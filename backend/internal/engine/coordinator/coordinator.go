@@ -79,19 +79,20 @@ type Coordinator struct {
 	shutdownTimeout   time.Duration
 	activeSubagents   int
 
-	// mu 保护会话调度表、命令信号量、任务队列及其活动占位；
-	// 存储读写、会话数据访问与 Run 执行均不持有 mu。
-	mu              sync.Mutex
-	closed          bool
-	sessionCommands map[identity.SessionID]*sessionCommand
-	schedules       map[identity.SessionID]*sessionSchedule
-	running         sync.WaitGroup
+	// mu 仅保护全局纯内存索引、队列状态与计数；持有期间不跨 I/O 或阻塞等待。
+	mu           sync.Mutex
+	closed       bool
+	sessionLocks map[identity.SessionID]*sessionLock
+	schedules    map[identity.SessionID]*sessionSchedule
+	running      sync.WaitGroup
 }
 
-// sessionCommand 串行化同一会话的命令与调度登记，不覆盖模型、工具执行和运行结算。
-// refs 包含持有者与等待者，归零后移除登记，不依赖已加载实例的存续时间。
-type sessionCommand struct {
+// sessionLock 按 SessionID 隔离，允许跨存储、配置 I/O 串行化同会话状态变更，不阻塞其他会话。
+// 会话锁不覆盖模型或工具执行、历史查询及审批。
+type sessionLock struct {
+	// held 是容量为 1 的互斥信号量：写入加锁、读取解锁，等待时支持 ctx 取消或超时。
 	held chan struct{}
+	// refs 由 mu 保护，统计持有者与等待者总数。
 	refs int
 }
 
@@ -99,37 +100,40 @@ func (s *Coordinator) lockSession(ctx context.Context, id identity.SessionID) (f
 	ctx, cancel := context.WithTimeout(ctx, s.transitionTimeout)
 	defer cancel()
 	s.mu.Lock()
-	command := s.sessionCommands[id]
-	if command == nil {
-		command = &sessionCommand{held: make(chan struct{}, 1)}
-		s.sessionCommands[id] = command
+	lock := s.sessionLocks[id]
+	if lock == nil {
+		lock = &sessionLock{held: make(chan struct{}, 1)}
+		s.sessionLocks[id] = lock
 	}
-	command.refs++
+	lock.refs++
+	// 先释放全局 mu，再通过 select 同时等待会话锁与 ctx.Done() 取消或超时。
 	s.mu.Unlock()
 
 	select {
-	case command.held <- struct{}{}:
+	case lock.held <- struct{}{}:
+		// 两个分支同时就绪时 select 随机选择，抢到锁后仍需确认 ctx 未结束。
 		if err := ctx.Err(); err != nil {
-			<-command.held
-			s.releaseSessionCommand(id, command)
+			<-lock.held
+			s.releaseSessionLock(id, lock)
 			return nil, err
 		}
 		return func() {
-			<-command.held
-			s.releaseSessionCommand(id, command)
+			<-lock.held
+			s.releaseSessionLock(id, lock)
 		}, nil
 	case <-ctx.Done():
-		s.releaseSessionCommand(id, command)
+		s.releaseSessionLock(id, lock)
 		return nil, ctx.Err()
 	}
 }
 
-func (s *Coordinator) releaseSessionCommand(id identity.SessionID, command *sessionCommand) {
+func (s *Coordinator) releaseSessionLock(id identity.SessionID, lock *sessionLock) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	command.refs--
-	if command.refs == 0 {
-		delete(s.sessionCommands, id)
+	lock.refs--
+	// 引用归零才删除，避免误删仍有等待者的锁对象，导致同会话出现两把锁。
+	if lock.refs == 0 {
+		delete(s.sessionLocks, id)
 	}
 }
 
@@ -167,7 +171,7 @@ func NewCoordinator(config Config) *Coordinator {
 		projects:          config.Projects,
 		loop:              config.Loop,
 		emitter:           config.Emitter,
-		sessionCommands:   make(map[identity.SessionID]*sessionCommand),
+		sessionLocks:      make(map[identity.SessionID]*sessionLock),
 		schedules:         make(map[identity.SessionID]*sessionSchedule),
 		runDependencies:   config.RunDependencies,
 		hookDispatcher:    config.HookDispatcher,
@@ -178,7 +182,7 @@ func NewCoordinator(config Config) *Coordinator {
 	}
 }
 
-// enter 将前台命令和队列准备计入关闭等待，禁止关闭存储后继续写入。
+// enter 将前台会话操作和队列准备计入关闭等待，禁止关闭存储后继续写入。
 func (r *Coordinator) enter() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -199,7 +203,7 @@ func (r *Coordinator) launchLocked(run *runmodel.Run, active *activeRun) error {
 	return nil
 }
 
-// Close 拒绝新命令，取消所有运行，并等待已接纳命令、准备和结算操作退出。
+// Close 拒绝新请求，取消所有运行，并等待已接纳的会话操作、准备和结算操作退出。
 // 超时后资源仍由 Application 保留，后续 Close 可以继续等待。
 func (r *Coordinator) Close(ctx context.Context) error {
 	r.mu.Lock()
@@ -225,7 +229,7 @@ func (r *Coordinator) Close(ctx context.Context) error {
 	case <-done:
 		r.mu.Lock()
 		ids := slices.Collect(maps.Keys(r.schedules))
-		clear(r.sessionCommands)
+		clear(r.sessionLocks)
 		r.mu.Unlock()
 		var closeErr error
 		for _, id := range ids {

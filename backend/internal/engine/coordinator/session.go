@@ -35,7 +35,7 @@ type SessionView struct {
 	PendingApprovals []approval.Approval
 }
 
-// loadSchedule 的调用方必须持有会话命令锁。
+// loadSchedule 的调用方必须持有会话锁。
 func (s *Coordinator) loadSchedule(ctx context.Context, id identity.SessionID) (*sessionSchedule, error) {
 	s.mu.Lock()
 	existing := s.schedules[id]

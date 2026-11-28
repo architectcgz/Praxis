@@ -7,7 +7,7 @@ import (
 	"praxis/internal/identity"
 )
 
-// StopRun 只取消命中的活动执行；主 Run 的取消与队列交接使用同一把会话命令锁。
+// StopRun 只取消命中的活动执行；主 Run 的取消与队列交接使用同一把会话锁。
 func (s *Coordinator) StopRun(ctx context.Context, sessionID identity.SessionID, runID identity.RunID) error {
 	if err := s.enter(); err != nil {
 		return err

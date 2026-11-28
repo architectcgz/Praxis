@@ -32,7 +32,7 @@ func (r *Coordinator) claimMainRun(ctx context.Context, sessionID identity.Sessi
 	return r.claimMainRunLocked(ctx, sessionID)
 }
 
-// claimMainRunLocked 在会话命令锁和 mu 下领取主执行；input 为 nil 表示由报告直接触发。
+// claimMainRunLocked 在会话锁和 mu 下领取主执行；input 为 nil 表示由报告直接触发。
 func (r *Coordinator) claimMainRunLocked(ctx context.Context, sessionID identity.SessionID) (*task.Task, *sessionSchedule, *activeRun, error) {
 	schedule := r.schedules[sessionID]
 	if r.closed || schedule == nil || schedule.closing {
@@ -127,7 +127,7 @@ func (r *Coordinator) startNext(ctx context.Context, input *task.Task, schedule 
 
 func (r *Coordinator) finishMainStart(input *task.Task, schedule *sessionSchedule, active *activeRun, retry bool, err error) error {
 	storageFailed := errors.Is(err, errorcode.ErrStorage)
-	// 必须释放占位；该内存状态不依赖可能已超时的会话命令锁。
+	// 必须释放占位；该内存状态不依赖可能已超时的会话锁。
 	r.mu.Lock()
 	if storageFailed {
 		schedule.queue.Pause()
