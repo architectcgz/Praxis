@@ -43,7 +43,6 @@ func (r *Coordinator) run(ctx context.Context, run *runmodel.Run, active *active
 						summaries[i] = tools.SubagentDefinition{
 							ID:          definition.ID,
 							Name:        definition.Name,
-							Role:        definition.Role,
 							Description: definition.Description,
 						}
 					}

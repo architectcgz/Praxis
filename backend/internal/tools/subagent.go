@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"praxis/internal/agent"
 	"praxis/internal/errorcode"
 	"praxis/internal/identity"
 	"time"
@@ -18,7 +17,6 @@ var errWaitTimeout = errors.New("subagent wait timed out")
 type SubagentDefinition struct {
 	ID          identity.AgentDefinitionID `json:"id"`
 	Name        string                     `json:"name"`
-	Role        agent.AgentRole            `json:"role"`
 	Description string                     `json:"description,omitempty"`
 }
 
@@ -78,7 +76,7 @@ func SubagentMainTools(ops SubagentParentOperations) []Tool {
 	return []Tool{
 		Function[struct{}]{
 			Name:         "list_agents",
-			Description:  "列出可委派的 Agent 定义摘要，包含 id、name、role 和可选的 description，不包含完整指令。选择 id 后可通过 subagent_start 的 definitionId 指定子代理身份。",
+			Description:  "列出可委派的 Agent 定义摘要，包含 id、name 和可选的 description，不包含完整指令。选择 id 后可通过 subagent_start 的 definitionId 指定子代理身份。",
 			InputSchema:  []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
 			IsReadOnly:   true,
 			SkipApproval: true,

@@ -50,21 +50,13 @@ func validateRequiredAgentDefinitions(root string, definitions []agent.AgentDefi
 			Detail: "Required primary agent definition is missing. Add primary/AGENT.md under the agent definitions directory.",
 		}
 	}
-	delegateIndex := slices.IndexFunc(definitions, func(definition agent.AgentDefinition) bool {
+	if slices.IndexFunc(definitions, func(definition agent.AgentDefinition) bool {
 		return definition.ID == agent.DefinitionDelegate
-	})
-	if delegateIndex == -1 {
+	}) == -1 {
 		return &ConfigurationError{
 			Path:   root,
 			Err:    errors.New("required delegate agent definition is missing"),
 			Detail: "Required delegate agent definition is missing. Add delegate/AGENT.md under the agent definitions directory.",
-		}
-	}
-	if definitions[delegateIndex].Role == agent.RolePrimary {
-		return &ConfigurationError{
-			Path:   filepath.Join(root, agent.DefinitionDelegate.String(), agentDefinitionFile),
-			Err:    errors.New("delegate agent definition cannot have primary role"),
-			Detail: "The delegate agent definition must not use role primary. Set role to delegate, advisor or curator in delegate/AGENT.md.",
 		}
 	}
 	return nil
@@ -103,9 +95,8 @@ func readAgentDefinitions(root string) ([]agent.AgentDefinition, error) {
 
 // agentDefinitionMetadata 仅描述 AGENT.md 文件头，文件格式不进入领域模型。
 type agentDefinitionMetadata struct {
-	Name        string          `yaml:"name"`
-	Role        agent.AgentRole `yaml:"role"`
-	Description string          `yaml:"description"`
+	Name        string `yaml:"name"`
+	Description string `yaml:"description"`
 }
 
 func readAgentDefinition(path string) (agent.AgentDefinition, error) {
@@ -124,7 +115,7 @@ func parseAgentDefinition(path, content string) (agent.AgentDefinition, error) {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	remaining, ok := strings.CutPrefix(content, "---\n")
 	if !ok {
-		return invalidAgentDefinition(path, "AGENT.md requires YAML front matter delimited by --- with name and role fields and an optional description field.", nil)
+		return invalidAgentDefinition(path, "AGENT.md requires YAML front matter delimited by --- with a name field and an optional description field.", nil)
 	}
 	header, body, ok := strings.Cut(remaining, "\n---\n")
 	if !ok {
@@ -134,7 +125,7 @@ func parseAgentDefinition(path, content string) (agent.AgentDefinition, error) {
 	decoder.KnownFields(true)
 	var metadata agentDefinitionMetadata
 	if err := decoder.Decode(&metadata); err != nil {
-		return invalidAgentDefinition(path, "AGENT.md metadata must be valid YAML containing only string name and role fields and an optional string description field.", err)
+		return invalidAgentDefinition(path, "AGENT.md metadata must be valid YAML containing only a string name field and an optional string description field.", err)
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
@@ -142,9 +133,6 @@ func parseAgentDefinition(path, content string) (agent.AgentDefinition, error) {
 	}
 	if metadata.Name == "" || metadata.Name != strings.TrimSpace(metadata.Name) || strings.ContainsFunc(metadata.Name, unicode.IsControl) {
 		return invalidAgentDefinition(path, "AGENT.md name must be nonempty, have no surrounding whitespace and contain no control characters.", nil)
-	}
-	if !metadata.Role.Valid() {
-		return invalidAgentDefinition(path, "AGENT.md role must be primary, delegate, advisor or curator.", nil)
 	}
 	if metadata.Description != strings.TrimSpace(metadata.Description) || strings.ContainsFunc(metadata.Description, unicode.IsControl) {
 		return invalidAgentDefinition(path, "AGENT.md description must have no surrounding whitespace and contain no control characters; it may be omitted or empty.", nil)
@@ -155,7 +143,6 @@ func parseAgentDefinition(path, content string) (agent.AgentDefinition, error) {
 	}
 	return agent.AgentDefinition{
 		Name:         metadata.Name,
-		Role:         metadata.Role,
 		Description:  metadata.Description,
 		Instructions: instructions,
 	}, nil
