@@ -13,6 +13,14 @@ import (
 )
 
 func (s *Coordinator) startSubagent(ctx context.Context, parent *runmodel.Run, parentActive *activeRun, assignment tools.SubagentAssignment, callID string) (tools.SubagentIDs, error) {
+	definition := parentActive.config.Definitions.Delegate()
+	if assignment.DefinitionID != "" {
+		var ok bool
+		definition, ok = parentActive.config.Definitions.DelegatableByID(assignment.DefinitionID)
+		if !ok {
+			return tools.SubagentIDs{}, fmt.Errorf("agent definition %q does not exist or cannot be delegated", assignment.DefinitionID)
+		}
+	}
 	catalog, err := tools.Restrict(parentActive.config.Tools, assignment.AllowedTools)
 	if err != nil {
 		return tools.SubagentIDs{}, err
@@ -72,7 +80,7 @@ func (s *Coordinator) startSubagent(ctx context.Context, parent *runmodel.Run, p
 	child := runmodel.New(s.runDependencies, runmodel.Config{
 		ParentRunID:  parent.ID(),
 		ParentCallID: callID,
-		Definition:   config.Definitions.Delegate,
+		Definition:   definition,
 		Model:        parent.Model(),
 		Subagents:    active.subagents,
 	}, active.session.BindHistory(agentID))
@@ -122,7 +130,7 @@ func (s *Coordinator) startSubagent(ctx context.Context, parent *runmodel.Run, p
 	s.emitter.Emit(event.Event{
 		Source: child.EventSource(""),
 		Payload: event.SubagentStarted{
-			Name:          config.Definitions.Delegate.Name,
+			Name:          definition.Name,
 			CreatedAt:     child.CreatedAt(),
 			Entries:       child.Entries(),
 			ParentAgentID: parent.AgentID(),

@@ -162,7 +162,7 @@ func (r *Coordinator) newMainRun(input *task.Task, schedule *sessionSchedule) (*
 	agentID := identity.AgentID(schedule.sessionID)
 	run := runmodel.New(r.runDependencies, runmodel.Config{
 		SourceTaskID: taskID,
-		Definition:   config.Definitions.Primary,
+		Definition:   config.Definitions.Primary(),
 		Model:        model,
 		Subagents:    schedule.subagents,
 	}, schedule.session.BindHistory(agentID))

@@ -36,6 +36,19 @@ func (r *Coordinator) run(ctx context.Context, run *runmodel.Run, active *active
 		var extras []tools.Tool
 		if run.Main() {
 			extras = tools.SubagentMainTools(tools.SubagentParentOperations{
+				ListDefinitions: func() []tools.SubagentDefinition {
+					definitions := active.config.Definitions.Delegatable()
+					summaries := make([]tools.SubagentDefinition, len(definitions))
+					for i, definition := range definitions {
+						summaries[i] = tools.SubagentDefinition{
+							ID:          definition.ID,
+							Name:        definition.Name,
+							Role:        definition.Role,
+							Description: definition.Description,
+						}
+					}
+					return summaries
+				},
 				Start: func(ctx context.Context, assignment tools.SubagentAssignment, callID string) (tools.SubagentIDs, error) {
 					return r.startSubagent(ctx, run, active, assignment, callID)
 				},

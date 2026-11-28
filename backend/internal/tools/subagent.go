@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"praxis/internal/agent"
 	"praxis/internal/errorcode"
 	"praxis/internal/identity"
 	"time"
@@ -13,9 +14,18 @@ const waitTimeout = 30 * time.Second
 
 var errWaitTimeout = errors.New("subagent wait timed out")
 
+// SubagentDefinition 仅提供身份选择所需的摘要，不包含完整指令。
+type SubagentDefinition struct {
+	ID          identity.AgentDefinitionID `json:"id"`
+	Name        string                     `json:"name"`
+	Role        agent.AgentRole            `json:"role"`
+	Description string                     `json:"description,omitempty"`
+}
+
 type SubagentAssignment struct {
-	Task         string     `json:"task"`
-	AllowedTools []ToolName `json:"allowedTools"`
+	DefinitionID identity.AgentDefinitionID `json:"definitionId,omitempty"`
+	Task         string                     `json:"task"`
+	AllowedTools []ToolName                 `json:"allowedTools"`
 }
 
 type SubagentIDs struct {
@@ -32,10 +42,11 @@ type SubagentReceipt struct {
 }
 
 type SubagentParentOperations struct {
-	Start  func(context.Context, SubagentAssignment, string) (SubagentIDs, error)
-	Wait   func(context.Context, []identity.AgentID, bool) ([]SubagentReceipt, error)
-	Send   func(context.Context, identity.AgentID, string) (identity.EntryID, error)
-	Cancel func(identity.AgentID) error
+	ListDefinitions func() []SubagentDefinition
+	Start           func(context.Context, SubagentAssignment, string) (SubagentIDs, error)
+	Wait            func(context.Context, []identity.AgentID, bool) ([]SubagentReceipt, error)
+	Send            func(context.Context, identity.AgentID, string) (identity.EntryID, error)
+	Cancel          func(identity.AgentID) error
 }
 
 type waitArguments struct {
@@ -65,10 +76,20 @@ type reportArguments struct {
 
 func SubagentMainTools(ops SubagentParentOperations) []Tool {
 	return []Tool{
+		Function[struct{}]{
+			Name:         "list_agents",
+			Description:  "列出可委派的 Agent 定义摘要，包含 id、name、role 和可选的 description，不包含完整指令。选择 id 后可通过 subagent_start 的 definitionId 指定子代理身份。",
+			InputSchema:  []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
+			IsReadOnly:   true,
+			SkipApproval: true,
+			Execute: func(_ context.Context, _ struct{}, _ Environment) (ToolResult, error) {
+				return JSONResult(map[string][]SubagentDefinition{"agents": ops.ListDefinitions()}, nil)
+			},
+		},
 		Function[SubagentAssignment]{
 			Name:         "subagent_start",
-			Description:  "异步委派一个完整子任务。allowedTools 必须显式指定要授权给子代理的工具，工具须在 list_tools 中标记为可委派。无需授权工具时传空数组。子代理由当前会话持有，本次主执行结束不会取消它；需要等待时可调用 subagent_wait。子任务结束后系统自动交付终态报告，主代理空闲且队列未暂停时会被唤醒。",
-			InputSchema:  []byte(`{"type":"object","properties":{"task":{"type":"string"},"allowedTools":{"type":"array","items":{"type":"string"}}},"required":["task","allowedTools"],"additionalProperties":false}`),
+			Description:  "异步委派一个完整子任务。definitionId 可选，可通过 list_agents 查看可委派的 Agent 定义，省略时默认使用 delegate。allowedTools 必须显式指定要授权给子代理的工具，工具须在 list_tools 中标记为可委派。无需授权工具时传空数组。子代理由当前会话持有，本次主执行结束不会取消它；需要等待时可调用 subagent_wait。子任务结束后系统自动交付终态报告，主代理空闲且队列未暂停时会被唤醒。",
+			InputSchema:  []byte(`{"type":"object","properties":{"definitionId":{"type":"string","description":"可选的 Agent 定义 ID，通过 list_agents 查看，省略时默认使用 delegate"},"task":{"type":"string"},"allowedTools":{"type":"array","items":{"type":"string"}}},"required":["task","allowedTools"],"additionalProperties":false}`),
 			SkipApproval: true,
 			PrepareArguments: func(args SubagentAssignment) (SubagentAssignment, error) {
 				if args.Task == "" || args.AllowedTools == nil {
