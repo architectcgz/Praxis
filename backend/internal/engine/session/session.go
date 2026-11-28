@@ -28,28 +28,10 @@ type HistoryStore interface {
 // Provider 持有同一批次的凭据，配置不写入会话日志，也不通过 DTO 暴露。
 type Configuration struct {
 	Models             *model.Catalog
-	Definitions        []agent.AgentDefinition
+	Definitions        agent.AgentDefinitions
 	Tools              tools.ToolCatalog
 	Provider           provider.Provider
 	GlobalApprovalMode security.ApprovalMode
-}
-
-func (c *Configuration) Definition(id identity.AgentDefinitionID) (agent.AgentDefinition, error) {
-	for _, definition := range c.Definitions {
-		if definition.ID == id {
-			return definition, nil
-		}
-	}
-	return agent.AgentDefinition{}, fmt.Errorf("agent definition %q is not configured", id)
-}
-
-func (c *Configuration) closeIdleConnections() {
-	if c == nil {
-		return
-	}
-	if closer, ok := c.Provider.(interface{ CloseIdleConnections() }); ok {
-		closer.CloseIdleConnections()
-	}
 }
 
 // sessionSettings 及其引用的配置和审批覆盖在发布后只读。
@@ -81,12 +63,11 @@ func (s *Session) Configure(config *Configuration, choice model.Choice, override
 	if choice.ModelID == "" {
 		choice = config.Models.DefaultModel().DefaultChoice()
 	}
-	previous := s.settings.Swap(&sessionSettings{
+	s.settings.Store(&sessionSettings{
 		configuration:    config,
 		choice:           choice,
 		approvalOverride: override,
 	})
-	previous.configuration.closeIdleConnections()
 }
 
 func (s *Session) Configuration() *Configuration {
@@ -147,6 +128,5 @@ func (s *Session) agentContext(agentID identity.AgentID) *AgentContext {
 }
 
 func (s *Session) Close(ctx context.Context) error {
-	s.Configuration().closeIdleConnections()
 	return s.log.Close(ctx)
 }

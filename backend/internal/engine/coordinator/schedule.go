@@ -3,7 +3,6 @@ package coordinator
 import (
 	"context"
 	"errors"
-	"praxis/internal/agent"
 	runmodel "praxis/internal/engine/run"
 	sessionmodel "praxis/internal/engine/session"
 	"praxis/internal/entry"
@@ -156,10 +155,6 @@ func (r *Coordinator) newMainRun(input *task.Task, schedule *sessionSchedule) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	definition, err := config.Definition(agent.DefinitionPrimary)
-	if err != nil {
-		return nil, nil, err
-	}
 	var taskID identity.TaskID
 	if input != nil {
 		taskID = input.ID
@@ -167,7 +162,7 @@ func (r *Coordinator) newMainRun(input *task.Task, schedule *sessionSchedule) (*
 	agentID := identity.AgentID(schedule.sessionID)
 	run := runmodel.New(r.runDependencies, runmodel.Config{
 		SourceTaskID: taskID,
-		Definition:   definition,
+		Definition:   config.Definitions.Primary,
 		Model:        model,
 		Subagents:    schedule.subagents,
 	}, schedule.session.BindHistory(agentID))

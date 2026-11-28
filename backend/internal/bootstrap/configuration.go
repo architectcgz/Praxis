@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"maps"
 	"net"
 	"net/http"
 	"praxis/internal/config"
@@ -11,13 +12,23 @@ import (
 	"praxis/internal/provider/router"
 	"praxis/internal/provider/streaming"
 	"praxis/internal/tools"
+	"sync"
 )
 
-// configuration 持有固定的工具实现和进程策略，每次加载返回独立的会话快照。
+// configuration 持有固定工具、进程策略与全局 HTTP 客户端，每次加载返回独立的会话快照。
 type configuration struct {
 	registry *tools.ToolRegistry
 	model    config.ModelRuntime
 	logger   *logging.Logger
+
+	// 按已使用的代理配置复用客户端，保留至应用退出，避免配置切换影响旧快照。
+	clientsMu sync.Mutex
+	clients   map[proxyKey]*http.Client
+}
+
+type proxyKey struct {
+	fromEnvironment bool
+	url             string
 }
 
 func loadConfiguration(ctx context.Context, root config.DataRoot, runtime config.Runtime, logger *logging.Logger, extensions []tools.Tool) (*configuration, error) {
@@ -29,6 +40,7 @@ func loadConfiguration(ctx context.Context, root config.DataRoot, runtime config
 		registry: registry,
 		model:    runtime.Model,
 		logger:   logger,
+		clients:  make(map[proxyKey]*http.Client),
 	}
 	if _, err := loader.loadSessionConfiguration(ctx, root); err != nil {
 		return nil, err
@@ -65,7 +77,7 @@ func (c *configuration) loadSessionConfiguration(ctx context.Context, root confi
 		Tools:       tools,
 		Provider: router.New(router.Dependencies{
 			Credentials: models.Credentials(),
-			HTTPClients: buildProviderClients(models.Proxies(), c.model),
+			HTTPClient:  c.providerClient(settings.Proxy),
 			Warnf:       c.logger.Warnf,
 			StreamLimits: streaming.Limits{
 				MaxFrameBytes:       c.model.Stream.MaxFrameBytes,
@@ -77,30 +89,45 @@ func (c *configuration) loadSessionConfiguration(ctx context.Context, root confi
 	}, nil
 }
 
-func buildProviderClients(proxies map[string]config.Proxy, policy config.ModelRuntime) map[string]*http.Client {
-	clients := make(map[string]*http.Client, len(proxies))
+func (c *configuration) providerClient(proxy config.Proxy) *http.Client {
+	key := proxyKey{fromEnvironment: proxy.FromEnvironment}
+	if proxy.URL != nil {
+		key.url = proxy.URL.String()
+	}
+	c.clientsMu.Lock()
+	defer c.clientsMu.Unlock()
+	if client := c.clients[key]; client != nil {
+		return client
+	}
+	policy := c.model
 	dialer := net.Dialer{
 		Timeout:   policy.ConnectTimeout,
 		KeepAlive: policy.ConnectionKeepAlive,
 	}
-	for id, proxy := range proxies {
-		transport := &http.Transport{
-			DialContext:           dialer.DialContext,
-			ForceAttemptHTTP2:     true,
-			IdleConnTimeout:       policy.IdleConnectionTimeout,
-			TLSHandshakeTimeout:   policy.ConnectTimeout,
-			ResponseHeaderTimeout: policy.ResponseHeaderTimeout,
-		}
-		switch {
-		case proxy.FromEnvironment:
-			transport.Proxy = http.ProxyFromEnvironment
-		case proxy.URL != nil:
-			transport.Proxy = http.ProxyURL(proxy.URL)
-		}
-		clients[id] = &http.Client{Transport: httpclient.StreamTransport{
-			Transport:   transport,
-			IdleTimeout: policy.StreamIdleTimeout,
-		}}
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		IdleConnTimeout:       policy.IdleConnectionTimeout,
+		TLSHandshakeTimeout:   policy.ConnectTimeout,
+		ResponseHeaderTimeout: policy.ResponseHeaderTimeout,
 	}
-	return clients
+	switch {
+	case proxy.FromEnvironment:
+		transport.Proxy = http.ProxyFromEnvironment
+	case proxy.URL != nil:
+		transport.Proxy = http.ProxyURL(proxy.URL)
+	}
+	client := &http.Client{Transport: httpclient.StreamTransport{
+		Transport:   transport,
+		IdleTimeout: policy.StreamIdleTimeout,
+	}}
+	c.clients[key] = client
+	return client
+}
+
+// closeIdleConnections 由应用在配置加载与执行全部退出后调用。
+func (c *configuration) closeIdleConnections() {
+	for client := range maps.Values(c.clients) {
+		client.CloseIdleConnections()
+	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"praxis/internal/agent"
 	runmodel "praxis/internal/engine/run"
 	"praxis/internal/entry"
 	"praxis/internal/errorcode"
@@ -58,10 +57,6 @@ func (s *Coordinator) startSubagent(ctx context.Context, parent *runmodel.Run, p
 		active.subagents.ReleaseSubagent(agentID)
 	}()
 
-	definition, err := config.Definition(agent.DefinitionDelegate)
-	if err != nil {
-		return tools.SubagentIDs{}, err
-	}
 	prepareCtx, cancelPrepare := context.WithTimeout(active.ctx, s.runDependencies.PrepareTimeout)
 	defer cancelPrepare()
 	if err := active.session.CreateSubagent(prepareCtx, agentID); err != nil {
@@ -77,7 +72,7 @@ func (s *Coordinator) startSubagent(ctx context.Context, parent *runmodel.Run, p
 	child := runmodel.New(s.runDependencies, runmodel.Config{
 		ParentRunID:  parent.ID(),
 		ParentCallID: callID,
-		Definition:   definition,
+		Definition:   config.Definitions.Delegate,
 		Model:        parent.Model(),
 		Subagents:    active.subagents,
 	}, active.session.BindHistory(agentID))
@@ -127,7 +122,7 @@ func (s *Coordinator) startSubagent(ctx context.Context, parent *runmodel.Run, p
 	s.emitter.Emit(event.Event{
 		Source: child.EventSource(""),
 		Payload: event.SubagentStarted{
-			Name:          definition.Name,
+			Name:          config.Definitions.Delegate.Name,
 			CreatedAt:     child.CreatedAt(),
 			Entries:       child.Entries(),
 			ParentAgentID: parent.AgentID(),

@@ -53,9 +53,10 @@ func buildSessions(store *storage.Store, core *coordinator.Coordinator) *session
 // Application 拥有进程资源；业务状态与执行生命周期分别由业务能力和 Coordinator 管理。
 type Application struct {
 	storageResources
-	frontend    bindings.Services
-	sessions    *sessionservice.Service
-	coordinator *coordinator.Coordinator
+	frontend      bindings.Services
+	sessions      *sessionservice.Service
+	coordinator   *coordinator.Coordinator
+	configuration *configuration
 }
 
 func (a *Application) Services() bindings.Services {
@@ -103,10 +104,13 @@ func Open(ctx context.Context, root config.DataRoot, runtime config.Runtime, opt
 		if a.coordinator != nil {
 			_ = a.coordinator.Close(closeCtx)
 		}
+		if a.configuration != nil {
+			a.configuration.closeIdleConnections()
+		}
 		_ = a.storage.Close(closeCtx)
 		_ = a.logger.Close()
 	}()
-	loader, err := loadConfiguration(ctx, root, runtime, a.logger, options.Tools)
+	a.configuration, err = loadConfiguration(ctx, root, runtime, a.logger, options.Tools)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +120,7 @@ func Open(ctx context.Context, root config.DataRoot, runtime config.Runtime, opt
 		return nil, err
 	}
 	coordinator := buildCoordinator(resources, func(ctx context.Context) (*session.Configuration, error) {
-		return loader.loadSessionConfiguration(ctx, root)
+		return a.configuration.loadSessionConfiguration(ctx, root)
 	}, hooks, emitter, options.Runner, root.ToolOutput, runtime)
 	a.sessions = buildSessions(a.storage, coordinator)
 	a.coordinator = coordinator
@@ -150,6 +154,7 @@ func (a *Application) Close(ctx context.Context) error {
 		// 清理超时时保留可写存储，后续关闭仍能接纳尚未完成的会话删除。
 		return errors.Join(sessionErr, err)
 	}
+	a.configuration.closeIdleConnections()
 	storageErr := a.storage.Close(ctx)
 	if sessionErr != nil || storageErr != nil {
 		logger.Errorf("application close encountered errors sessions=%v storage=%v", sessionErr, storageErr)

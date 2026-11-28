@@ -48,4 +48,10 @@ type AgentDefinition struct {
 	Instructions string
 }
 
+// AgentDefinitions 保存配置加载边界已确认存在的必需角色定义。
+type AgentDefinitions struct {
+	Primary  AgentDefinition
+	Delegate AgentDefinition
+}
+
 const ErrExecuting errorcode.Code = "agent.executing"

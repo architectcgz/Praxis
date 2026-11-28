@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"praxis/internal/errorcode"
 	"praxis/internal/identity"
@@ -87,16 +86,7 @@ func (s CredentialSnapshot) ProviderKey(providerID string) string {
 type ModelRegistry struct {
 	document    ModelDocument
 	credentials ProviderCredentials
-	proxies     map[string]Proxy
 }
-
-// Proxy 表示环境代理、显式地址或直连，地址在加载时已校验。
-type Proxy struct {
-	FromEnvironment bool
-	URL             *url.URL
-}
-
-func (r *ModelRegistry) Proxies() map[string]Proxy { return r.proxies }
 
 // LoadModels 读取并校验模型配置与凭据文件，然后返回不可变快照。
 func LoadModels(modelsPath, credentialsPath string) (*ModelRegistry, error) {
@@ -124,22 +114,9 @@ func LoadModels(modelsPath, credentialsPath string) (*ModelRegistry, error) {
 			Detail: "Provider IDs must be valid, credential type must be api_key and each key must be nonempty.",
 		}
 	}
-	proxies := make(map[string]Proxy, len(document.Providers))
-	for _, provider := range document.Providers {
-		proxy, err := parseProxy(provider.ProxyMode, provider.ProxyURL)
-		if err != nil {
-			return nil, &ConfigurationError{
-				Path:   modelsPath,
-				Err:    fmt.Errorf("provider %q: %w", provider.ID, err),
-				Detail: "Provider proxyMode and proxyUrl are inconsistent or invalid.",
-			}
-		}
-		proxies[provider.ID] = proxy
-	}
 	return &ModelRegistry{
 		document:    document,
 		credentials: credentials,
-		proxies:     proxies,
 	}, nil
 }
 

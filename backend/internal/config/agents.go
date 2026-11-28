@@ -21,49 +21,67 @@ const agentDefinitionFile = "AGENT.md"
 
 var definitionIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-// LoadAgentDefinitions 按定义 ID 返回角色定义；一级目录名就是定义 ID。
-func LoadAgentDefinitions(root string) ([]agent.AgentDefinition, error) {
+// LoadAgentDefinitions 校验全部一级目录中的定义，并返回必需的 primary 与 delegate；目录名就是定义 ID。
+func LoadAgentDefinitions(root string) (agent.AgentDefinitions, error) {
 	definitions, err := readAgentDefinitions(root)
 	if err != nil {
 		if _, ok := errors.AsType[*ConfigurationError](err); ok {
-			return nil, err
+			return agent.AgentDefinitions{}, err
 		}
-		return nil, &ConfigurationError{
+		return agent.AgentDefinitions{}, &ConfigurationError{
 			Path: root,
 			Err:  err,
+		}
+	}
+	if definitions.Primary.ID == "" {
+		return agent.AgentDefinitions{}, &ConfigurationError{
+			Path:   root,
+			Err:    errors.New("required primary agent definition is missing"),
+			Detail: "Required primary agent definition is missing. Add primary/AGENT.md under the agent definitions directory.",
+		}
+	}
+	if definitions.Delegate.ID == "" {
+		return agent.AgentDefinitions{}, &ConfigurationError{
+			Path:   root,
+			Err:    errors.New("required delegate agent definition is missing"),
+			Detail: "Required delegate agent definition is missing. Add delegate/AGENT.md under the agent definitions directory.",
 		}
 	}
 	return definitions, nil
 }
 
-func readAgentDefinitions(root string) ([]agent.AgentDefinition, error) {
+func readAgentDefinitions(root string) (agent.AgentDefinitions, error) {
 	if strings.TrimSpace(root) == "" {
-		return nil, errors.New("agent definitions directory is required")
+		return agent.AgentDefinitions{}, errors.New("agent definitions directory is required")
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, fmt.Errorf("read agent definitions directory: %w", err)
+		return agent.AgentDefinitions{}, fmt.Errorf("read agent definitions directory: %w", err)
 	}
-	// os.ReadDir 已按目录项名称排序，定义 ID 沿用目录名，无需重排。
-	var definitions []agent.AgentDefinition
+	var definitions agent.AgentDefinitions
 	for _, entry := range entries {
 		if entry.Type()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("agent definition %q cannot be a symbolic link", entry.Name())
+			return agent.AgentDefinitions{}, fmt.Errorf("agent definition %q cannot be a symbolic link", entry.Name())
 		}
 		if !entry.IsDir() {
 			continue
 		}
 		id := identity.AgentDefinitionID(entry.Name())
 		if !definitionIDPattern.MatchString(id.String()) {
-			return nil, fmt.Errorf("agentDefinition.id: definition id is invalid: %w", errorcode.ErrInvalidValue)
+			return agent.AgentDefinitions{}, fmt.Errorf("agentDefinition.id: definition id is invalid: %w", errorcode.ErrInvalidValue)
 		}
 		directory := filepath.Join(root, entry.Name())
 		definition, err := readAgentDefinition(filepath.Join(directory, agentDefinitionFile))
 		if err != nil {
-			return nil, err
+			return agent.AgentDefinitions{}, err
 		}
 		definition.ID = id
-		definitions = append(definitions, definition)
+		switch id {
+		case agent.DefinitionPrimary:
+			definitions.Primary = definition
+		case agent.DefinitionDelegate:
+			definitions.Delegate = definition
+		}
 	}
 	return definitions, nil
 }

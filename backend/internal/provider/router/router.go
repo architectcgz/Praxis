@@ -3,7 +3,6 @@ package router
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net/http"
 	"praxis/internal/model"
 	"praxis/internal/provider"
@@ -20,15 +19,15 @@ type Credentials interface {
 
 type Dependencies struct {
 	Credentials  Credentials
-	HTTPClients  map[string]*http.Client
+	HTTPClient   *http.Client
 	Warnf        func(string, ...any)
 	StreamLimits streaming.Limits
 }
 
-// Router 在同一会话内并发复用；只共享固定凭据和 HTTP 连接，不保存请求或解码状态。
+// Router 在同一会话内并发复用；凭据按会话冻结，HTTP 客户端由应用全局共享，不保存请求或解码状态。
 type Router struct {
 	credentials Credentials
-	clients     map[string]*http.Client
+	client      *http.Client
 	warnf       func(string, ...any)
 	limits      streaming.Limits
 }
@@ -37,19 +36,13 @@ type Router struct {
 func New(deps Dependencies) *Router {
 	return &Router{
 		credentials: deps.Credentials,
-		clients:     deps.HTTPClients,
+		client:      deps.HTTPClient,
 		warnf:       deps.Warnf,
 		limits:      deps.StreamLimits,
 	}
 }
 
 var _ provider.Provider = (*Router)(nil)
-
-func (r *Router) CloseIdleConnections() {
-	for client := range maps.Values(r.clients) {
-		client.CloseIdleConnections()
-	}
-}
 
 // Stream 选择本次请求的协议并发起模型调用，事件通道和解码状态仅属于本次调用。
 func (r *Router) Stream(ctx context.Context, request provider.Request) (<-chan provider.Event, error) {
@@ -61,7 +54,6 @@ func (r *Router) Stream(ctx context.Context, request provider.Request) (<-chan p
 	if apiKey == "" {
 		return nil, fmt.Errorf("API key is not configured for provider %q", config.ProviderID)
 	}
-	client := r.clients[config.ProviderID]
 	var protocol provider.Provider
 	switch model.APIFormat(config.APIFormat) {
 	case model.APIFormatAnthropicMessages:
@@ -69,7 +61,7 @@ func (r *Router) Stream(ctx context.Context, request provider.Request) (<-chan p
 			BaseURL: config.BaseURL,
 			APIKey:  apiKey,
 		}, anthropicmessages.Dependencies{
-			HTTPClient:   client,
+			HTTPClient:   r.client,
 			Warnf:        r.warnf,
 			StreamLimits: r.limits,
 		})
@@ -78,7 +70,7 @@ func (r *Router) Stream(ctx context.Context, request provider.Request) (<-chan p
 			BaseURL: config.BaseURL,
 			APIKey:  apiKey,
 		}, openaichat.Dependencies{
-			HTTPClient:   client,
+			HTTPClient:   r.client,
 			Warnf:        r.warnf,
 			StreamLimits: r.limits,
 		})
@@ -87,7 +79,7 @@ func (r *Router) Stream(ctx context.Context, request provider.Request) (<-chan p
 			BaseURL: config.BaseURL,
 			APIKey:  apiKey,
 		}, openairesponses.Dependencies{
-			HTTPClient:   client,
+			HTTPClient:   r.client,
 			Warnf:        r.warnf,
 			StreamLimits: r.limits,
 		})

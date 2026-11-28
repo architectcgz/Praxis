@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"praxis/internal/identity"
 	"praxis/internal/model"
 	"slices"
@@ -37,8 +36,6 @@ type ModelProvider struct {
 	ID          string  `json:"id"`
 	DisplayName string  `json:"displayName"`
 	BaseURL     string  `json:"baseUrl"`
-	ProxyURL    string  `json:"proxyUrl,omitempty"`
-	ProxyMode   string  `json:"proxyMode,omitempty"`
 	Models      []Model `json:"models"`
 }
 
@@ -246,35 +243,6 @@ func validateBaseURL(value string) error {
 		return errors.New("provider base URL must use http or https")
 	}
 	return nil
-}
-
-// parseProxy 解析后直接交给 HTTP 装配；旧文档省略模式时，空地址继承环境，非空地址使用显式代理。
-func parseProxy(mode, value string) (Proxy, error) {
-	if (mode == "" || mode == "environment") && value == "" {
-		return Proxy{FromEnvironment: true}, nil
-	}
-	if mode == "direct" && value == "" {
-		return Proxy{}, nil
-	}
-	if mode != "" && mode != "explicit" || value == "" {
-		return Proxy{}, errors.New("proxyMode must be environment or direct without proxyUrl, or explicit with proxyUrl")
-	}
-	if !canonicalString(value) {
-		return Proxy{}, errors.New("provider proxy URL must be normalized")
-	}
-	parsed, err := url.Parse(value)
-	if err != nil ||
-		parsed == nil ||
-		parsed.Host == "" ||
-		parsed.Path != "" ||
-		parsed.RawQuery != "" ||
-		parsed.Fragment != "" ||
-		(parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return Proxy{}, errors.New(
-			"provider proxy URL must be an absolute HTTP or HTTPS URL without a path, query, or fragment",
-		)
-	}
-	return Proxy{URL: parsed}, nil
 }
 
 // canonicalString 只检查首尾空白，不构造清洗后的字符串。
