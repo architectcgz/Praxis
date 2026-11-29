@@ -6,7 +6,6 @@ import (
 	"praxis/internal/engine/approval"
 	"praxis/internal/engine/coordinator"
 	"praxis/internal/engine/hook"
-	"praxis/internal/engine/loop"
 	"praxis/internal/engine/modelcall"
 	"praxis/internal/engine/run"
 	"praxis/internal/engine/toolexecution"
@@ -14,15 +13,7 @@ import (
 	"praxis/internal/tools"
 )
 
-func buildCoordinator(resources storageResources, systemTools coordinator.SystemToolProvider, hooks *hook.Dispatcher, emitter *event.Emitter, customRunner *loop.Runner, toolOutputDir string, runtime config.Runtime) *coordinator.Coordinator {
-	runDeps := run.Dependencies{
-		HookDispatcher: hooks,
-		Logger:         resources.logger,
-		Emitter:        emitter,
-		PrepareTimeout: runtime.Lifecycle.Preparation,
-		CommitTimeout:  runtime.Lifecycle.Commit,
-		SettleTimeout:  runtime.Lifecycle.Settlement,
-	}
+func buildCoordinator(resources storageResources, systemTools coordinator.SystemToolProvider, hooks *hook.Dispatcher, emitter *event.Emitter, toolOutputDir string, runtime config.Runtime) *coordinator.Coordinator {
 	budgetPolicy := appcontext.BudgetPolicy{
 		MinMarginTokens:      runtime.Context.MinMarginTokens,
 		MarginPercent:        runtime.Context.MarginPercent,
@@ -57,37 +48,26 @@ func buildCoordinator(resources storageResources, systemTools coordinator.System
 		InlineResultBytes: runtime.Tools.InlineResultBytes,
 	})
 
-	runnerDeps := loop.Dependencies{
-		ModelCaller:    modelCaller,
+	runDeps := run.Dependencies{
 		HookDispatcher: hooks,
+		Logger:         resources.logger,
 		Emitter:        emitter,
-		Logf:           resources.logger.Infof,
+		ModelCaller:    modelCaller,
+		PrepareTimeout: runtime.Lifecycle.Preparation,
+		CommitTimeout:  runtime.Lifecycle.Commit,
+		SettleTimeout:  runtime.Lifecycle.Settlement,
+		SummaryTimeout: runtime.Context.SummaryTimeout,
+		CompressionPolicy: appcontext.CompressionPolicy{
+			BudgetPolicy:         budgetPolicy,
+			NearLimitPercent:     runtime.Context.NearLimitPercent,
+			SummaryTargetPercent: runtime.Context.SummaryTargetPercent,
+			MaxSummaryTokens:     runtime.Context.MaxSummaryTokens,
+		},
+		ToolResultOverhead:   runtime.Context.ToolResultOverhead,
+		KeepToolResultTokens: runtime.Context.KeepToolResultTokens,
+		ReadOnlyParallelism:  runtime.Execution.ReadOnlyParallelism,
 	}
-	if customRunner != nil {
-		runnerDeps = customRunner.Dependencies
-	}
-	// 日志等共享能力在装配入口补齐，模型路由与工具目录由每次执行的参数提供。
-	if runnerDeps.Logf == nil {
-		runnerDeps.Logf = func(string, ...any) {}
-	}
-	// 执行状态由所属 Run 按次维护；复制共享依赖，不改写外部 Runner。
-	runnerDeps.ModelCaller = modelCaller
-	runnerDeps.Emitter = emitter
-	runnerDeps.HookDispatcher = hooks
-	runnerDeps.CommitTimeout = runtime.Lifecycle.Commit
-	runnerDeps.CompressionPolicy = appcontext.CompressionPolicy{
-		BudgetPolicy:         budgetPolicy,
-		NearLimitPercent:     runtime.Context.NearLimitPercent,
-		SummaryTargetPercent: runtime.Context.SummaryTargetPercent,
-		MaxSummaryTokens:     runtime.Context.MaxSummaryTokens,
-	}
-	runnerDeps.SummaryTimeout = runtime.Context.SummaryTimeout
-	runnerDeps.ToolResultOverhead = runtime.Context.ToolResultOverhead
-	runnerDeps.KeepToolResultTokens = runtime.Context.KeepToolResultTokens
-	runnerDeps.ReadOnlyParallelism = runtime.Execution.ReadOnlyParallelism
-	runner := loop.NewRunner(runnerDeps)
 	return coordinator.NewCoordinator(coordinator.Config{
-		Loop:              &runner,
 		Emitter:           emitter,
 		RunDependencies:   runDeps,
 		HookDispatcher:    hooks,

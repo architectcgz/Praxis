@@ -40,8 +40,15 @@ backend/
     ├── engine/                 # Agent 核心执行引擎（任务调度到执行收尾的主干链路）
     │   ├── coordinator/        # 会话装卸、执行准入与主/子 Run 并发管理
     │   ├── session/            # 会话对象：SessionInfo、审批覆盖、活跃上下文窗口与历史绑定
-    │   ├── run/                # 单次 Run 的准备、执行、结算与主/子代理协作
-    │   ├── loop/               # ReAct 多轮迭代、授权工具目录、单轮准入、工具屏障与压缩编排
+    │   ├── run/                # 单次 Run 的准备、ReAct 多轮迭代、结算与主/子代理协作
+    │   │   ├── run.go          # 执行配置、进度与条目接纳
+    │   │   ├── execute.go      # 执行入口与多轮推进
+    │   │   ├── turn.go         # 单轮模型请求与响应接纳
+    │   │   ├── tools.go        # 工具执行屏障、结果预算及回执提交
+    │   │   ├── run_tools.go    # 授权工具目录与本轮工具准入
+    │   │   ├── compression.go  # 上下文构建、容量评估及轮间压缩
+    │   │   ├── settle.go       # 执行结算、回执补齐与终态提交
+    │   │   └── subagent.go     # 主子代理之间的指令与报告交接
     │   ├── modelcall/          # 统一模型调用、重试、流收集与 ModelRequest 持久化
     │   ├── approval/           # 授权模式判定、AI 风险审核与人工审批等待
     │   ├── toolexecution/      # 工具参数解码、路径解析、调用执行与单调用取消
@@ -117,8 +124,7 @@ backend/
 - 按并发所有权与生命周期划分子包，每个包维护清晰的锁边界与内部不变量：
   - `engine/coordinator`：管理已加载会话索引与活动 Run 控制句柄，协调执行准入、报告续跑及配置重载门控。
   - `engine/session`：承载会话元数据 `SessionInfo`、历史分页 `HistoryPage` 及运行期 `Session`（审批覆盖、`AgentContext` 活跃窗口与 `AgentHistory` 绑定）。
-  - `engine/run`：管理单次 Run 的生命周期、进度统计、终态提交与父子代理协作。
-  - `engine/loop`：推进 ReAct 多轮迭代、只读并发/写串行工具屏障与 Turn 间压缩编排；`run_tools.go` 在包内维护单一不可变的 `runTools`，保存排序后的授权工具及名称索引，预计算初始、延迟定义，本轮已加载延迟工具通过去重排序后的名称切片传入工具准入与目录展示。
+  - `engine/run`：管理单次 Run 的生命周期、进度统计、终态提交与父子代理协作。创建时冻结模型、Provider 与授权工具，`Run.Execute` 直接推进 ReAct 多轮迭代，负责只读并发与写操作串行的工具屏障，以及 Turn 间的上下文压缩。`run_tools.go` 维护执行期只读的 `runTools`，保存排序后的授权工具及名称索引，预计算初始和延迟工具定义；本轮已加载工具的名称经去重排序后用于工具准入与目录展示。
   - `engine/modelcall`：封装单次逻辑模型请求的容量检查、重试（最多 4 次尝试）、流消费、`ModelRequest` 落盘与事件通知。
   - `engine/approval`：维护等待人工审批的活跃调用表，执行审批模式判定与模型风险审核。
   - `engine/toolexecution`：负责工具参数严格解码、项目路径规范化、调用执行、输出上限控制与单调用取消。
@@ -126,7 +132,7 @@ backend/
 
 ### 4. 外围能力模块 `provider/`、`tools/`、`config/`、`storage/`
 - `provider/`：聚合中立的 `Provider` 接口、统一流事件与各厂商协议适配器；只负责单次请求编解码与流资源释放，不承担重试、压缩或 Run 状态管理。
-- `tools/`：聚合 `Tool` 契约、注册表、只读工具集合与内置工具定义；每项工具就近组织 JSON Schema、参数校验与执行实现，不持有 Run 授权目录或 Turn 加载、准入状态。`list.go` 只通过调用方提供的列表和加载回调生成工具结果；系统名称通过注册表占位保留，执行实例由 Loop 绑定只读授权目录与本轮已加载名称。协作工具通过装配时传入的操作调用执行引擎，不反向依赖引擎包。
+- `tools/`：聚合 `Tool` 契约、注册表、只读工具集合与内置工具定义；每项工具就近组织 JSON Schema、参数校验与执行实现，不持有 Run 授权目录或 Turn 加载、准入状态。`list.go` 只通过调用方提供的列表和加载回调生成工具结果；系统名称通过注册表占位保留，执行实例由 Run 绑定只读授权目录与本轮已加载名称。协作工具通过装配时传入的操作调用执行引擎，不反向依赖引擎包。
 - `config/`：负责本地数据目录布局与各类用户可编辑配置文件的边界校验和加载。`bootstrap` 将加载结果装配为 `configuration.Snapshot`；配置服务统一发布，新 Run 只取得已解析的执行依赖。
 - `storage/`：集中负责 SQLite 元数据读写、JSONL 追加日志与会话加载恢复，实现消费方声明的存储接口。
 
@@ -146,7 +152,7 @@ backend/
    --> 均严禁依赖 engine/*、storage、service、wails；外围能力包不得依赖 event
 
 3. 执行引擎内部（engine/*）高层只依赖低层，从低到高依次为：
-   hook -> session / toolexecution / modelcall -> approval / loop -> run -> coordinator
+   hook -> session / toolexecution / modelcall -> approval / run -> coordinator
    （engine/* 不直接依赖 storage/、config/、service/、wails/）
 
 4. 数据存储（storage）
@@ -158,7 +164,7 @@ backend/
 
 6. 桌面协议边界（wails/*）
    --> 仅通过 service/* 调用业务能力，经启动时绑定的回调接收事件并推送前端通知，消费必要基础概念包与分页/元数据视图；
-       严禁直接依赖 engine/coordinator、engine/run、engine/loop、engine/modelcall、engine/approval、engine/toolexecution、storage/、config/、provider/
+       严禁直接依赖 engine/coordinator、engine/run、engine/modelcall、engine/approval、engine/toolexecution、storage/、config/、provider/
 
 7. 启动装配（bootstrap）
    --> 唯一全知装配层，负责实例化并连接 config、storage、provider、tools、event、engine/*、service/* 与 wails/bindings

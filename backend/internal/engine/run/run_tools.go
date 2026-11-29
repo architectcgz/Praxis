@@ -1,4 +1,4 @@
-package loop
+package run
 
 import (
 	"cmp"

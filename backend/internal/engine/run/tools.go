@@ -1,13 +1,13 @@
-package loop
+package run
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	appcontext "praxis/internal/context"
 	"praxis/internal/engine/hook"
 	"praxis/internal/engine/toolexecution"
 	"praxis/internal/entry"
-	"praxis/internal/errorcode"
 	"praxis/internal/event"
 	"praxis/internal/identity"
 	"praxis/internal/provider"
@@ -17,16 +17,22 @@ import (
 	"sync/atomic"
 )
 
-func prepareToolCalls(params RunParams, turnID identity.TurnID, values []provider.ToolCall) []entry.ToolCall {
+// ToolExecutor 完成授权、执行与输出边界控制；Run 提交回执后再调用后置 Hook。
+type ToolExecutor interface {
+	Execute(context.Context, entry.ToolCall, tools.Tool, entry.AppendEntry) (toolexecution.CallResult, error)
+	SpillResult(tools.ToolResult) (tools.ToolResult, error)
+}
+
+func (r *Run) prepareToolCalls(turnID identity.TurnID, values []provider.ToolCall) []entry.ToolCall {
 	calls := make([]entry.ToolCall, 0, len(values))
 	for _, call := range values {
 		calls = append(calls, entry.ToolCall{
 			CallKey: tools.CallKey{
-				RunID:  params.ID,
+				RunID:  r.id,
 				CallID: call.ID,
 			},
-			SessionID: params.SessionID,
-			AgentID:   params.AgentID,
+			SessionID: r.sessionID,
+			AgentID:   r.AgentID(),
 			TurnID:    turnID,
 			Name:      call.Name,
 			Arguments: call.Arguments,
@@ -36,20 +42,30 @@ func prepareToolCalls(params RunParams, turnID identity.TurnID, values []provide
 }
 
 // runToolCalls 用只读批次和修改屏障执行，完成顺序只影响通知，全部回执按声明顺序一次保存。
-func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDependencies, toolExecutor ToolExecutor, calls []entry.ToolCall, availableTools *runTools, loaded []tools.ToolName) error {
+func (r *Run) runToolCalls(
+	ctx context.Context,
+	budget *appcontext.Budget,
+	toolExecutor ToolExecutor,
+	calls []entry.ToolCall,
+	availableTools *runTools,
+	loaded []tools.ToolName,
+) error {
 	if len(calls) == 0 {
 		return nil
 	}
+	turnID := calls[0].TurnID
+	source := r.EventSource(turnID)
 	batchCtx, cancelBatch := context.WithCancel(ctx)
 	defer cancelBatch()
 	outcomes := make([]toolexecution.CallResult, len(calls))
 	failures := make([]error, len(calls))
 	completed := make([]bool, len(calls))
 	var executionErr error
-	deps.ExecuteTools(deps.AppendEntry, func(submitEntry entry.AppendEntry) {
+	r.executeTools(func(submitEntry entry.AppendEntry) {
 		execute := func(index int) {
 			call := calls[index]
 			if tool, ok := availableTools.resolve(call.Name, loaded); ok {
+				//写入时机发生在执行过程中，不能等结果返回后再写入，否则可能会丢失模型请求信息（这条限于auto模式下）
 				outcomes[index], failures[index] = toolExecutor.Execute(batchCtx, call, tool, submitEntry)
 			} else {
 				outcomes[index].ToolResult = tools.NewToolError("tool_not_available", "The requested tool is unavailable in this request. Use list_tools to inspect authorized tools and load_tools to load deferred tools for the next request.")
@@ -63,11 +79,14 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 				result = tools.NewToolError("tool_execution_failed", failures[index].Error())
 				outcomes[index].ToolResult = result
 			}
-			r.emit(params, call.TurnID, event.ToolResult{
-				CallID:  call.CallID,
-				Result:  result.Payload,
-				IsError: result.ErrorClass != "",
-				Timing:  outcomes[index].Timing,
+			r.deps.Emitter.Emit(event.Event{
+				Source: source,
+				Payload: event.ToolResult{
+					CallID:  call.CallID,
+					Result:  result.Payload,
+					IsError: result.ErrorClass != "",
+					Timing:  outcomes[index].Timing,
+				},
 			})
 		}
 		for index := 0; index < len(calls); {
@@ -76,13 +95,14 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 				break
 			}
 			end := index + 1
+			//只读工具可以并发执行，需要修改的工具必须按顺序执行
 			if availableTools.isReadOnly(calls[index].Name, loaded) {
 				for end < len(calls) && availableTools.isReadOnly(calls[end].Name, loaded) {
 					end++
 				}
 				var group sync.WaitGroup
 				var next atomic.Int64
-				for range min(end-index, r.ReadOnlyParallelism) {
+				for range min(end-index, r.deps.ReadOnlyParallelism) {
 					group.Go(func() {
 						for batchCtx.Err() == nil {
 							current := index + int(next.Add(1)) - 1
@@ -111,7 +131,7 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 			outcomes[index].ToolResult = tools.NewToolError("tool_interrupted", "The execution exited before a reliable tool result was available.")
 		}
 	}
-	if err := r.boundToolResults(ctx, params, deps, toolExecutor, availableTools, outcomes); err != nil {
+	if err := r.boundToolResults(ctx, budget, toolExecutor, availableTools, outcomes); err != nil {
 		executionErr = errors.Join(executionErr, err)
 	}
 	content := make([]entry.ContentBlock, len(calls))
@@ -128,8 +148,7 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 	}
 	value := entry.Entry{
 		ID:         identity.NewEntryID(),
-		RunID:      params.ID,
-		TurnID:     calls[0].TurnID,
+		TurnID:     turnID,
 		AuthorKind: entry.AuthorTool,
 		Payload: entry.Message{
 			Role:    entry.RoleTool,
@@ -138,28 +157,31 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 	}
 	commitCtx, cancel := r.commitContext(ctx)
 	defer cancel()
-	stored, inserted, err := deps.AppendEntry(commitCtx, value)
+	stored, inserted, err := r.AppendEntry(commitCtx, value)
 	if err != nil {
-		return errorcode.ErrStorage.Wrap(errors.Join(executionErr, err))
+		return storageFailure(errors.Join(executionErr, err))
 	}
-	r.emit(params, calls[0].TurnID, event.EntriesAppended{Entries: []*entry.Entry{stored}})
+	r.deps.Emitter.Emit(event.Event{
+		Source:  source,
+		Payload: event.EntriesAppended{Entries: []*entry.Entry{stored}},
+	})
 	if inserted {
 		for index, result := range outcomes {
 			if result.OperationID == "" {
 				continue
 			}
-			identity := runIdentity(params, calls[index].TurnID)
-			identity.OperationID = result.OperationID
-			if err := r.HookDispatcher.AfterToolExecution(commitCtx, hook.ToolExecutionResult{
+			hookIdentity := runIdentity(r, turnID)
+			hookIdentity.OperationID = result.OperationID
+			if err := r.deps.HookDispatcher.AfterToolExecution(commitCtx, hook.ToolExecutionResult{
 				ToolExecution: hook.ToolExecution{
-					Identity:  identity,
+					Identity:  hookIdentity,
 					Call:      calls[index],
 					Arguments: string(result.Arguments),
 				},
 				Result: result.ToolResult,
 				Err:    result.Err,
 			}); err != nil {
-				r.Logf("after tool execution hook failed: %v", err)
+				r.deps.Logger.Errorf("after tool execution hook failed: %v", err)
 			}
 		}
 	}
@@ -167,17 +189,20 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 }
 
 // boundToolResults 在正式回执创建前共享整组预算，优先转存最大的结果，不截断结构化内容。
-func (r *Runner) boundToolResults(ctx context.Context, params RunParams, deps RunDependencies, toolExecutor ToolExecutor, availableTools *runTools, results []toolexecution.CallResult) error {
-	if params.Model.ContextWindow <= 0 {
-		return nil
-	}
+func (r *Run) boundToolResults(
+	ctx context.Context,
+	budget *appcontext.Budget,
+	toolExecutor ToolExecutor,
+	availableTools *runTools,
+	results []toolexecution.CallResult,
+) error {
 	readCtx, cancel := r.commitContext(ctx)
 	defer cancel()
-	entries, err := deps.ReadEntries(readCtx)
+	entries, err := r.loopEntries(readCtx)
 	if err != nil {
-		return errorcode.ErrStorage.Wrap(err)
+		return storageFailure(err)
 	}
-	modelContext := appcontext.ModelContextFromEntries(params.SystemPrompt, entries)
+	modelContext := appcontext.ModelContextFromEntries(r.definition.Instructions, entries)
 	nextLoaded := modelContext.LoadedTools()
 	for _, result := range results {
 		if result.ToolResult.ErrorClass == "" {
@@ -186,32 +211,32 @@ func (r *Runner) boundToolResults(ctx context.Context, params RunParams, deps Ru
 	}
 	request := provider.Request{
 		Context:         modelContext,
-		Model:           params.Model,
+		Model:           r.model,
 		Tools:           availableTools.immediate,
 		DeferredTools:   availableTools.deferred,
 		LoadedTools:     availableTools.loadedTools(nextLoaded),
-		MaxOutputTokens: params.Model.MaxOutputTokens,
+		MaxOutputTokens: r.model.MaxOutputTokens,
 	}
-	input, err := r.ModelCaller.EstimateRequestTokens(request, deps.Budget)
+	input, err := r.deps.ModelCaller.EstimateRequestTokens(request, budget)
 	if err != nil {
 		return err
 	}
-	margin := r.CompressionPolicy.Margin(params.Model.ContextWindow)
-	budget := max(0, params.Model.ContextWindow-params.Model.MaxOutputTokens-margin-input)
+	margin := r.deps.CompressionPolicy.Margin(r.model.ContextWindow)
+	resultBudget := max(0, r.model.ContextWindow-r.model.MaxOutputTokens-margin-input)
 	sizes := make([]int, len(results))
 	order := make([]int, len(results))
 	total := 0
 	for i, result := range results {
-		sizes[i] = appcontext.EstimateTokens(result.ToolResult.Payload) + r.ToolResultOverhead
+		sizes[i] = appcontext.EstimateTokens(result.ToolResult.Payload) + r.deps.ToolResultOverhead
 		total += sizes[i]
 		order[i] = i
 	}
-	slices.SortStableFunc(order, func(a, b int) int { return sizes[b] - sizes[a] })
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(sizes[b], sizes[a]) })
 	for _, index := range order {
-		if total <= budget {
+		if total <= resultBudget {
 			break
 		}
-		if sizes[index] <= r.KeepToolResultTokens {
+		if sizes[index] <= r.deps.KeepToolResultTokens {
 			continue
 		}
 		prior := results[index].ToolResult
@@ -221,9 +246,7 @@ func (r *Runner) boundToolResults(ctx context.Context, params RunParams, deps Ru
 			bounded.SideEffect = prior.SideEffect
 		}
 		results[index].ToolResult = bounded
-		total -= sizes[index]
-		sizes[index] = appcontext.EstimateTokens(bounded.Payload) + r.ToolResultOverhead
-		total += sizes[index]
+		total += appcontext.EstimateTokens(bounded.Payload) + r.deps.ToolResultOverhead - sizes[index]
 	}
 	return nil
 }

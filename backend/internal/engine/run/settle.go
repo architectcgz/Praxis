@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// SettlePreparation 结束已经写入 RunPrepared、但没有进入 Loop 的执行。
+// SettlePreparation 结束已经写入 RunPrepared、但尚未启动的执行。
 func (r *Run) SettlePreparation(ctx context.Context, err error) error {
 	outcome, code, message := r.classifyOutcome(ctx, err)
 	return r.Settle(ctx, outcome, code, message)

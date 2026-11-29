@@ -94,6 +94,7 @@ func (s *Coordinator) StartSubagent(ctx context.Context, env tools.Environment, 
 		ParentCallID: env.CallID,
 		Definition:   definition,
 		Model:        parent.Model(),
+		Provider:     parentActive.config.Provider,
 		Tools:        append(delegated, s.systemTools.SystemTools(tools.Subagent)...),
 		Subagents:    active.subagents,
 	}, active.session.BindHistory(agentID))

@@ -199,7 +199,7 @@ func (r *Run) finishInstructions(ctx context.Context) (bool, error) {
 	return r.appendInstructions(ctx, instructions)
 }
 
-// acceptInstructions 在 Subagent Loop 的串行点把运行时指令变成普通 Input Entry。
+// acceptInstructions 在子 Run 的迭代间隙将补充指令写为普通输入条目。
 func (r *Run) acceptInstructions(ctx context.Context) (bool, error) {
 	r.collaboration.mu.Lock()
 	instructions := r.collaboration.instructions
@@ -232,7 +232,7 @@ func (r *Run) appendInstructions(ctx context.Context, instructions []instruction
 	return true, nil
 }
 
-// ReportToParent 投递到会话报告队列，由当前或后续主 Run 的 Loop 负责持久化。
+// ReportToParent 投递到会话报告队列，由当前或后续主 Run 接纳并持久化。
 func (r *Run) ReportToParent(ctx context.Context, text string) error {
 	if r.Main() {
 		return fmt.Errorf("this run has no parent")
@@ -251,7 +251,7 @@ func (r *Run) ReportToParent(ctx context.Context, text string) error {
 	return r.subagents.AcceptSubagentResult(ctx, result)
 }
 
-// AcceptSubagentResult 只更新会话报告队列，不绕过主 Run 的 Loop 写入 History。
+// AcceptSubagentResult 只更新会话报告队列，主 Run 接纳后再写入历史。
 func (s *Subagents) AcceptSubagentResult(ctx context.Context, result SubagentReport) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -313,7 +313,7 @@ func (s *Subagents) WaitSubagents(ctx context.Context, ids []identity.AgentID, a
 	return fresh, nil
 }
 
-// acceptReports 在主 Loop 的串行点接纳报告，创建者 Run 结束后的报告由后续主 Run 接收。
+// acceptReports 由主 Run 串行接纳报告，创建者 Run 结束后的报告由后续主 Run 接收。
 func (r *Run) acceptReports(ctx context.Context) error {
 	if !r.Main() {
 		return nil

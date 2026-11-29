@@ -8,7 +8,6 @@ import (
 	"praxis/internal/config"
 	"praxis/internal/engine/coordinator"
 	"praxis/internal/engine/hook"
-	"praxis/internal/engine/loop"
 	"praxis/internal/event"
 	"praxis/internal/logging"
 	configurationservice "praxis/internal/service/configuration"
@@ -69,7 +68,6 @@ func (a *Application) Services() bindings.Services {
 
 // Options 在装配阶段注入运行期固定的依赖。
 type Options struct {
-	Runner       *loop.Runner
 	Tools        []tools.Tool
 	Hooks        []any
 	OnAgentEvent func(event.Event)
@@ -121,7 +119,7 @@ func Open(ctx context.Context, root config.DataRoot, runtime config.Runtime, opt
 	if err != nil {
 		return nil, err
 	}
-	a.coordinator = buildCoordinator(resources, registry, hooks, emitter, options.Runner, root.ToolOutput, runtime)
+	a.coordinator = buildCoordinator(resources, registry, hooks, emitter, root.ToolOutput, runtime)
 	if err := registerSystemTools(registry, a.coordinator); err != nil {
 		return nil, err
 	}

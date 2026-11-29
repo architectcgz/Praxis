@@ -129,7 +129,7 @@ func (e *Executor) StopCall(ctx context.Context, request ControlRequest) error {
 	return nil
 }
 
-// Execute 消费 Loop 已准入的工具，冻结参数并按工具策略授权和执行；回执由 Loop 统一提交。
+// Execute 接收 Run 已准入的工具，冻结参数并按工具策略授权和执行；回执由 Run 统一提交。
 func (t *toolExecutor) Execute(ctx context.Context, call entry.ToolCall, tool tools.Tool, appendEntry entry.AppendEntry) (CallResult, error) {
 	s := t.executor
 	callCtx, cancelCall := context.WithCancelCause(ctx)

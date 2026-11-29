@@ -6,7 +6,7 @@ import (
 	"praxis/internal/agent"
 	appcontext "praxis/internal/context"
 	"praxis/internal/engine/hook"
-	"praxis/internal/engine/loop"
+	"praxis/internal/engine/modelcall"
 	sessionmodel "praxis/internal/engine/session"
 	"praxis/internal/entry"
 	"praxis/internal/errorcode"
@@ -14,27 +14,35 @@ import (
 	"praxis/internal/identity"
 	"praxis/internal/logging"
 	"praxis/internal/model"
+	"praxis/internal/provider"
 	"praxis/internal/tools"
 	"sync/atomic"
 	"time"
 )
 
 type Dependencies struct {
-	HookDispatcher *hook.Dispatcher
-	Logger         *logging.Logger
-	Emitter        *event.Emitter
-	PrepareTimeout time.Duration
-	CommitTimeout  time.Duration
-	SettleTimeout  time.Duration
+	HookDispatcher       *hook.Dispatcher
+	Logger               *logging.Logger
+	Emitter              *event.Emitter
+	ModelCaller          *modelcall.Caller
+	PrepareTimeout       time.Duration
+	CommitTimeout        time.Duration
+	SettleTimeout        time.Duration
+	SummaryTimeout       time.Duration
+	CompressionPolicy    appcontext.CompressionPolicy
+	ToolResultOverhead   int
+	KeepToolResultTokens int
+	ReadOnlyParallelism  int
 }
 
-// Config 保存调度准入时确定的执行身份、模型与只读工具配置。
+// Config 保存调度准入时确定的执行身份、模型、Provider 与只读工具配置。
 type Config struct {
 	SourceTaskID identity.TaskID
 	ParentRunID  identity.RunID
 	ParentCallID string
 	Definition   agent.AgentDefinition
 	Model        model.Config
+	Provider     provider.Provider
 	Tools        []tools.Tool
 	Subagents    *Subagents
 }
@@ -55,6 +63,7 @@ type Run struct {
 	sessionID     identity.SessionID
 	definition    agent.AgentDefinition
 	model         model.Config
+	provider      provider.Provider
 	tools         []tools.Tool
 	parentRunID   identity.RunID
 	parentCallID  string
@@ -81,6 +90,7 @@ func New(deps Dependencies, config Config, history sessionmodel.AgentHistory) *R
 		subagents:    config.Subagents,
 		definition:   config.Definition,
 		model:        config.Model,
+		provider:     config.Provider,
 		tools:        config.Tools,
 		toolUpdates:  make(chan toolUpdate),
 		createdAt:    time.Now().UTC(),
@@ -123,7 +133,7 @@ func (r *Run) Entries() []*entry.Entry {
 	return r.entries
 }
 
-// AppendEntry 保存普通事实；Entry 顺序由所属 Run Loop 决定。
+// AppendEntry 保存普通事实；Entry 顺序由所属 Run 的执行流程决定。
 func (r *Run) AppendEntry(ctx context.Context, value entry.Entry) (*entry.Entry, bool, error) {
 	value.RunID = r.id
 	if value.CreatedAt.IsZero() {
@@ -212,7 +222,7 @@ func (r *Run) TerminalSaved() bool {
 
 // executeTools 在所属协程处理等待状态和并发工具的条目保存；提交回调仅在本批工具中有效。
 // 取消由工具 Context 传播，此处仍接纳收尾事实，直到本批工具全部退出。
-func (r *Run) executeTools(appendEntry entry.AppendEntry, execute func(entry.AppendEntry)) {
+func (r *Run) executeTools(execute func(entry.AppendEntry)) {
 	submitEntry := func(ctx context.Context, value entry.Entry) (*entry.Entry, bool, error) {
 		update := toolUpdate{
 			ctx:   ctx,
@@ -251,7 +261,7 @@ func (r *Run) executeTools(appendEntry entry.AppendEntry, execute func(entry.App
 				}
 				continue
 			}
-			stored, inserted, err := appendEntry(update.ctx, update.entry)
+			stored, inserted, err := r.AppendEntry(update.ctx, update.entry)
 			update.saved <- entrySaveResult{
 				stored:   stored,
 				inserted: inserted,
@@ -296,28 +306,8 @@ func (r *Run) Outcome() entry.RunOutcome {
 	return r.terminal.RunOutcome()
 }
 
-func (s *Run) modelRunParams() (loop.RunParams, loop.RunDependencies) {
-	return loop.RunParams{
-			ID:           s.id,
-			SourceTaskID: s.sourceTaskID,
-			SessionID:    s.sessionID,
-			AgentID:      s.AgentID(),
-			SystemPrompt: s.definition.Instructions,
-			Model:        s.model,
-			Tools:        s.tools,
-		}, loop.RunDependencies{
-			AcceptSubagentReports: s.acceptReports,
-			AcceptInstructions:    s.acceptInstructions,
-			FinishInstructions:    s.finishInstructions,
-			Budget:                &appcontext.Budget{},
-			ReadEntries:           s.loopEntries,
-			AppendEntry:           s.AppendEntry,
-			ExecuteTools:          s.executeTools,
-		}
-}
-
-func (s *Run) loopEntries(ctx context.Context) ([]*entry.Entry, error) {
-	entries, err := s.history.ModelEntries(ctx)
+func (r *Run) loopEntries(ctx context.Context) ([]*entry.Entry, error) {
+	entries, err := r.history.ModelEntries(ctx)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil, err

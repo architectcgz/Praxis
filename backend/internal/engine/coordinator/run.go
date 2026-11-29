@@ -122,6 +122,7 @@ func (r *Coordinator) prepareMainRun(ctx context.Context, runtime *sessionRuntim
 		SourceTaskID: submissionID,
 		Definition:   active.config.Definitions.Primary(),
 		Model:        active.config.Model,
+		Provider:     active.config.Provider,
 		Tools:        append(active.config.Tools.Tools(), r.systemTools.SystemTools(tools.MainAgent)...),
 		Subagents:    runtime.subagents,
 	}, runtime.session.BindHistory(identity.AgentID(runtime.sessionID)))
@@ -217,13 +218,11 @@ func (r *Coordinator) run(ctx context.Context, run *runmodel.Run, active *active
 			active.subagents.WakeSubagentWaiters()
 		}
 	}()
-	runner := *r.loop
-	runner.Provider = active.config.Provider
 	authorizer := r.approvals.ForRun(run, active.projectPath, func() security.ApprovalMode {
 		return active.session.ApprovalMode(active.config.GlobalApprovalMode)
-	}, runner.Provider)
-	toolExecutor := r.tools.ForRun(run, active.projectPath, authorizer)
-	err := run.Execute(ctx, &runner, toolExecutor)
+	}, active.config.Provider)
+	executor := r.tools.ForRun(run, active.projectPath, authorizer)
+	err := run.Execute(ctx, executor)
 	if err != nil {
 		r.logger.Errorf("run failed run_id=%s: %v", run.ID(), err)
 	}

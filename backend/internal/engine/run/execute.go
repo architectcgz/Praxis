@@ -3,12 +3,14 @@ package run
 import (
 	"context"
 	"errors"
+	appcontext "praxis/internal/context"
 	"praxis/internal/engine/hook"
-	"praxis/internal/engine/loop"
+	"praxis/internal/engine/modelcall"
 	"praxis/internal/entry"
 	"praxis/internal/errorcode"
 	"praxis/internal/event"
 	"praxis/internal/identity"
+	"praxis/internal/provider"
 	"time"
 )
 
@@ -80,8 +82,8 @@ func (r *Run) prepareEntry(ctx context.Context) error {
 	return err
 }
 
-// Execute 在本次执行启动或 Loop 结束后提交终态，不接管独立子执行的收尾。
-func (r *Run) Execute(ctx context.Context, runner *loop.Runner, toolExecutor loop.ToolExecutor) (err error) {
+// Execute 推进本次执行并提交终态，不接管独立子执行的收尾。
+func (r *Run) Execute(ctx context.Context, toolExecutor ToolExecutor) (err error) {
 	ctx, scope := r.deps.HookDispatcher.Start(ctx, hook.Operation{
 		Identity: runIdentity(r, ""),
 		Kind:     hook.OperationAgent,
@@ -108,7 +110,7 @@ func (r *Run) Execute(ctx context.Context, runner *loop.Runner, toolExecutor loo
 				Source:  r.EventSource(""),
 				Payload: event.RunStarted{StartedAt: at},
 			})
-			err = r.executeLoop(ctx, runner, toolExecutor)
+			err = r.executeLoop(ctx, toolExecutor)
 		}
 	}
 	if settleErr := r.settleExecution(ctx, err); settleErr != nil {
@@ -117,7 +119,7 @@ func (r *Run) Execute(ctx context.Context, runner *loop.Runner, toolExecutor loo
 	return err
 }
 
-func (r *Run) executeLoop(ctx context.Context, runner *loop.Runner, toolExecutor loop.ToolExecutor) error {
+func (r *Run) executeLoop(ctx context.Context, toolExecutor ToolExecutor) error {
 	prepareCtx, cancelPrepare := context.WithTimeout(ctx, r.deps.PrepareTimeout)
 	if hookErr := r.deps.HookDispatcher.RunStarted(prepareCtx, hook.RunEvent{Identity: runIdentity(r, "")}); hookErr != nil {
 		r.deps.Logger.Errorf("run start hook failed: %v", hookErr)
@@ -127,9 +129,64 @@ func (r *Run) executeLoop(ctx context.Context, runner *loop.Runner, toolExecutor
 	if prepareErr != nil {
 		return prepareErr
 	}
-	params, deps := r.modelRunParams()
-	if _, err := runner.Run(ctx, params, deps, r.input, toolExecutor); err != nil {
-		return err
+	availableTools := newRunTools(r.tools)
+	budget := &appcontext.Budget{}
+	for {
+		if _, err := r.acceptInstructions(ctx); err != nil {
+			return err
+		}
+		if err := r.acceptReports(ctx); err != nil {
+			return err
+		}
+		entries, err := r.loopEntries(ctx)
+		if err != nil {
+			return err
+		}
+		modelContext := r.buildContext(ctx, entries)
+		loaded := availableTools.loadedTools(modelContext.LoadedTools())
+		request := provider.Request{
+			RunID:           r.id,
+			PromptCacheKey:  r.sessionID.String(),
+			Model:           r.model,
+			Context:         modelContext,
+			Tools:           availableTools.immediate,
+			DeferredTools:   availableTools.deferred,
+			LoadedTools:     loaded,
+			MaxOutputTokens: r.model.MaxOutputTokens,
+		}
+		request.Context, err = r.compress(ctx, budget, request)
+		if err != nil {
+			return modelcall.WrapModelError(err)
+		}
+		turnID := identity.NewTurnID()
+		request.TurnID = turnID
+		if _, _, err := r.AppendEntry(ctx, entry.Entry{
+			ID:      identity.NewEntryID(),
+			TurnID:  turnID,
+			Payload: entry.TurnStarted{},
+		}); err != nil {
+			return err
+		}
+		r.deps.Emitter.Emit(event.Event{
+			Source:  r.EventSource(turnID),
+			Payload: event.TurnStarted{},
+		})
+		finished, turnErr := r.runTurn(ctx, budget, toolExecutor, request, availableTools, loaded)
+		if err := r.finishTurn(ctx, turnID, turnErr); err != nil {
+			return err
+		}
+		if turnErr != nil {
+			return turnErr
+		}
+		if finished {
+			delivered, err := r.finishInstructions(ctx)
+			if err != nil {
+				return err
+			}
+			if !delivered {
+				break
+			}
+		}
 	}
 	commitCtx, cancel := r.commitContext(ctx)
 	defer cancel()

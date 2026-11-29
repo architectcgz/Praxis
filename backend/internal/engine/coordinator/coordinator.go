@@ -8,7 +8,6 @@ import (
 	"praxis/internal/agent"
 	"praxis/internal/engine/approval"
 	"praxis/internal/engine/hook"
-	"praxis/internal/engine/loop"
 	runmodel "praxis/internal/engine/run"
 	sessionmodel "praxis/internal/engine/session"
 	"praxis/internal/engine/toolexecution"
@@ -59,7 +58,6 @@ type Config struct {
 	SessionRecords    SessionStore
 	SessionLoader     SessionLoader
 	Projects          ProjectStore
-	Loop              *loop.Runner
 	Emitter           *event.Emitter
 	RunDependencies   runmodel.Dependencies
 	HookDispatcher    *hook.Dispatcher
@@ -78,7 +76,6 @@ type Coordinator struct {
 	sessionRecords    SessionStore
 	sessionLoader     SessionLoader
 	projects          ProjectStore
-	loop              *loop.Runner
 	emitter           *event.Emitter
 	runDependencies   runmodel.Dependencies
 	logger            *logging.Logger
@@ -200,7 +197,6 @@ func NewCoordinator(config Config) *Coordinator {
 		sessionRecords:    config.SessionRecords,
 		sessionLoader:     config.SessionLoader,
 		projects:          config.Projects,
-		loop:              config.Loop,
 		emitter:           config.Emitter,
 		sessionLocks:      make(map[identity.SessionID]*sessionLock),
 		sessions:          make(map[identity.SessionID]*sessionRuntime),
