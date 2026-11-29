@@ -38,6 +38,7 @@ export function useSessionCatalog() {
         setSessions(values)
     }, [])
 
+    const clearError = useCallback(() => setError(undefined), [])
     useEffect(() => () => { request.current += 1 }, [])
-    return { sessions, loading, error, refreshSessions, updateSessionTitle }
+    return { sessions, loading, error, refreshSessions, updateSessionTitle, clearError }
 }

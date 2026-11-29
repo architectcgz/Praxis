@@ -5,8 +5,7 @@ import type { StreamingOutput, StreamingOutputs } from '../agent/types'
  * 按 Agent、Run 和 Turn 合并实时事件，不修改输入对象。
  * 仅相邻同类文本增量拼接；回合与执行终态由 store 接纳正文并清理输出。
  */
-export function mergeStreamingEvent(outputs: StreamingOutputs, agentId: string, event: AgentEvent): StreamingOutputs {
-    if (!('runId' in event)) return outputs
+export function mergeStreamingEvent(outputs: StreamingOutputs, agentId: string, event: Extract<AgentEvent, { runId: string }>): StreamingOutputs {
     const previous = outputs[agentId]
     const output: StreamingOutput = previous?.runId === event.runId
         ? previous

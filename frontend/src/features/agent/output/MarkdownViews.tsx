@@ -1,4 +1,4 @@
-import { Children, isValidElement, memo, useDeferredValue, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
+import { Children, isValidElement, memo, useDeferredValue, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import { AlignLeft, ChevronRight, Code2 } from 'lucide-react'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -11,6 +11,7 @@ const markdownPlugins = [remarkGfm]
 const markdownComponents: Components = {
     table: MarkdownTable,
     a: MessageLink,
+    pre: MarkdownCodeBlock,
 }
 
 const codeLanguageLabels: Record<string, string> = {
@@ -37,18 +38,13 @@ const codeLanguageLabels: Record<string, string> = {
 export const MessageMarkdown = memo(function MessageMarkdown({ content, streaming = false }: { content: string; streaming?: boolean }) {
     const deferredContent = useDeferredValue(content)
     // 流式事件同步到达时复用已渲染内容，Markdown 解析不能阻塞计时和输入；落盘内容立即展示。
-    return <MarkdownContent content={streaming ? deferredContent : content} streaming={streaming} />
+    return <MarkdownContent content={streaming ? deferredContent : content} />
 })
 
-const MarkdownContent = memo(function MarkdownContent({ content, streaming }: { content: string; streaming: boolean }) {
-    const components = useMemo<Components>(() => ({
-        ...markdownComponents,
-        pre: (props) => <MarkdownCodeBlock {...props} streaming={streaming} />,
-    }), [streaming])
-
+const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
     return (
         <div className="message-markdown">
-            <ReactMarkdown components={components} remarkPlugins={markdownPlugins} skipHtml urlTransform={(url, key) => (
+            <ReactMarkdown components={markdownComponents} remarkPlugins={markdownPlugins} skipHtml urlTransform={(url, key) => (
                 key === 'href' ? parseMessageLink(url).kind === 'blocked' ? '' : url : defaultUrlTransform(url)
             )}>
                 {content}
@@ -78,17 +74,17 @@ function MessageLink({ href = '', children, title }: ComponentPropsWithoutRef<'a
     return <span>{children}</span>
 }
 
-function MarkdownCodeBlock({ children }: ComponentPropsWithoutRef<'pre'> & { streaming: boolean }) {
+function MarkdownCodeBlock({ children }: ComponentPropsWithoutRef<'pre'>) {
     const code = Children.toArray(children)[0]
     if (!isValidElement<ComponentPropsWithoutRef<'code'>>(code)) {
         return <pre className="markdown-plain-pre">{children}</pre>
     }
     const { label: language, isPlain } = parseCodeLanguage(code.props.className)
     const content = extractTextContent(code.props.children).replace(/\n$/, '')
-    const isDiff = isDiffContent(content, code.props.className)
+    const lines = content.split('\n')
+    const isDiff = hasDiffLines(lines, code.props.className)
     const plainBlock = isPlain && !isDiff
-    const changes = isDiff ? codeLineChanges(content, code.props.className) : null
-    const lineCount = content ? content.split('\n').length : 0
+    const changes = isDiff ? codeLineChanges(lines) : null
 
     return (
         <div className={`markdown-code-block ${plainBlock ? 'is-plain' : 'instrument'}`}>
@@ -106,12 +102,12 @@ function MarkdownCodeBlock({ children }: ComponentPropsWithoutRef<'pre'> & { str
                             <span>+{changes.added}</span>
                             <span>-{changes.removed}</span>
                         </span>
-                    ) : lineCount > 0 ? (
-                        <span className="markdown-code-lines">{lineCount} 行</span>
+                    ) : content ? (
+                        <span className="markdown-code-lines">{lines.length} 行</span>
                     ) : null}
                 </summary>
                 <pre className={isDiff ? 'markdown-code-diff' : undefined}>
-                    {isDiff ? <DiffCodeLines content={content} /> : code}
+                    {isDiff ? <DiffCodeLines lines={lines} /> : code}
                 </pre>
             </details>
             <CopyIconButton
@@ -127,13 +123,12 @@ function MarkdownCodeBlock({ children }: ComponentPropsWithoutRef<'pre'> & { str
 export function DiffCode({ content }: { content: string }) {
     return (
         <pre className="diff-code">
-            <DiffCodeLines content={content} />
+            <DiffCodeLines lines={content.split('\n')} />
         </pre>
     )
 }
 
-function DiffCodeLines({ content }: { content: string }) {
-    const lines = content.split('\n')
+function DiffCodeLines({ lines }: { lines: string[] }) {
     return (
         <code className="diff-code-lines">
             {lines.map((line, index) => (
@@ -146,7 +141,10 @@ function DiffCodeLines({ content }: { content: string }) {
 }
 
 export function isDiffContent(content: string, className?: string) {
-    const lines = content ? content.split('\n') : []
+    return hasDiffLines(content ? content.split('\n') : [], className)
+}
+
+function hasDiffLines(lines: string[], className?: string) {
     return /language-(diff|patch)\b/i.test(className || '') || lines.some((line) => (
         line.startsWith('diff --git ') ||
         line.startsWith('@@ ') ||
@@ -159,14 +157,15 @@ export function isDiffContent(content: string, className?: string) {
     ))
 }
 
-function codeLineChanges(content: string, className?: string) {
-    const lines = content ? content.split('\n') : []
-    const isDiff = isDiffContent(content, className)
-    if (!isDiff) return { added: lines.length, removed: 0 }
-    return {
-        added: lines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length,
-        removed: lines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length,
+function codeLineChanges(lines: string[]) {
+    let added = 0
+    let removed = 0
+    for (const line of lines) {
+        const kind = diffLineKind(line)
+        if (kind === 'added') added += 1
+        else if (kind === 'removed') removed += 1
     }
+    return { added, removed }
 }
 
 function diffLineKind(line: string) {

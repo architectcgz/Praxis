@@ -31,7 +31,7 @@ export function reloadConfig() {
     return getConfigurationBinding().Reload()
 }
 
-export function normalizeModelOptions(value: readonly {
+function normalizeModelOptions(value: readonly {
     providerId: string
     modelId: string
     label: string

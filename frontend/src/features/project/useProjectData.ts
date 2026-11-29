@@ -25,14 +25,9 @@ export function useProjectData() {
         }
     }, [])
 
-    const resetProjects = useCallback(() => {
-        request.current += 1
-        setProjects([])
-        setLoading(false)
-        setError(undefined)
-    }, [])
+    const clearError = useCallback(() => setError(undefined), [])
 
     useEffect(() => () => { request.current += 1 }, [])
 
-    return { projects, loading, error, refreshProjects, resetProjects }
+    return { projects, loading, error, refreshProjects, clearError }
 }

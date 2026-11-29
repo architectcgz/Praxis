@@ -1,3 +1,4 @@
+import { useCallback } from 'react'
 import { useSessionCommands } from '../session/useSessionCommands'
 import { useWorkspaceData } from './useWorkspaceData'
 export function useProjectWorkspace() {
@@ -10,5 +11,11 @@ export function useProjectWorkspace() {
         selectSession: data.selectSession,
         updateSessionTitle: data.updateSessionTitle,
     })
-    return { ...data, ...commands, error: commands.error || data.error, errorCode: commands.error ? commands.errorCode : data.errorCode }
+    const { clearError: clearDataError } = data
+    const { clearError: clearCommandError } = commands
+    const clearError = useCallback(() => {
+        clearDataError()
+        clearCommandError()
+    }, [clearDataError, clearCommandError])
+    return { ...data, ...commands, error: commands.error || data.error, clearError }
 }

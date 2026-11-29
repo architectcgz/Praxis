@@ -180,7 +180,7 @@ export function ProjectWorkspace() {
                         onOpenProject={() => { workspace.clearError(); setProjectOpen(true) }}
                         onOpenSession={openSession}
                         onDeleteSession={deleteSession}
-                        onRenameSession={(id, title) => workspace.renameSession(id, title)}
+                        onRenameSession={workspace.renameSession}
                         onRevealSessionFile={workspace.revealSessionFile}
                         onSelectProject={selectProject}
                         onSelectSession={selectSession}

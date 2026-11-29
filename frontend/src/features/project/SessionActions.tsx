@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState, type SubmitEvent } from 'react'
 import { Ellipsis, FolderOpen, Pencil, Trash2, X } from 'lucide-react'
 import { Overlay } from '../../components/ui'
 import { sessionMenuPlacement } from './sessionMenuPlacement'
@@ -195,6 +195,11 @@ function RenameSessionDialog({ initialTitle, busy, onClose, onSubmit }: RenameSe
     const [title, setTitle] = useState(initialTitle)
     const titleID = useId()
     const inputID = useId()
+    const normalizedTitle = title.trim()
+    const submit = (event: SubmitEvent<HTMLFormElement>) => {
+        event.preventDefault()
+        if (!busy && normalizedTitle) void onSubmit(normalizedTitle)
+    }
     return (
         <Overlay labelledBy={titleID} onClose={() => { if (!busy) onClose() }}>
             <section className="project-dialog session-dialog">
@@ -207,12 +212,12 @@ function RenameSessionDialog({ initialTitle, busy, onClose, onSubmit }: RenameSe
                         <X size={16} strokeWidth={1.8} aria-hidden="true" />
                     </button>
                 </div>
-                <form className="project-form" onSubmit={(event) => { event.preventDefault(); void onSubmit(title.trim()) }}>
+                <form className="project-form" onSubmit={submit}>
                     <label htmlFor={inputID}>会话名称</label>
                     <input id={inputID} value={title} onChange={(event) => setTitle(event.target.value)} autoComplete="off" autoFocus required disabled={busy} />
                     <div className="modal-actions">
                         <button className="modal-secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
-                        <button className="modal-primary" type="submit" disabled={busy || !title.trim()}>保存</button>
+                        <button className="modal-primary" type="submit" disabled={busy || !normalizedTitle}>保存</button>
                     </div>
                 </form>
             </section>

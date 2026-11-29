@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { closeSession, selectSession, subscribeAgentEvents } from '../../api'
 import type { SessionStore } from './sessionStore'
 
 /** 先订阅再请求初始快照，保留加载期间到达的通知。 */
 export function useSessionData(store: SessionStore) {
-    const data = useSyncExternalStore(store.subscribeData, store.getData)
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState<unknown>()
     const [closing, setClosing] = useState(false)
@@ -38,5 +37,5 @@ export function useSessionData(store: SessionStore) {
         } catch (reason) { setError(() => reason); return false }
         finally { setClosing(false) }
     }, [store])
-    return { ...data, sessionLoading: loading, sessionError: error, closing, releaseSession, updateTitle: store.updateTitle }
+    return { sessionLoading: loading, sessionError: error, closing, releaseSession }
 }

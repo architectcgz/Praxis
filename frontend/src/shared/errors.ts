@@ -1,28 +1,21 @@
 import { API_ERROR_CODES, BindingUnavailableError, isApiErrorCode, parseApiError, type ApiErrorCode } from '../api'
 
-export function apiErrorCode(error: unknown): ApiErrorCode | undefined {
-    const parsed = parseApiError(error)
-    if (!parsed || !isApiErrorCode(parsed.code)) {
-        return undefined
-    }
-    return parsed.code
-}
-
-export function readableError(error: unknown) {
+export function describeError(error: unknown): { message: string; code?: ApiErrorCode } {
     if (error instanceof BindingUnavailableError) {
-        return '桌面连接不可用，请在桌面应用中重试。'
+        return { message: '桌面连接不可用，请在桌面应用中重试。' }
     }
     const parsed = parseApiError(error)
     if (parsed) {
-        return parsed.message || readableApiError(parsed.code)
+        return {
+            message: parsed.message || readableApiError(parsed.code),
+            code: isApiErrorCode(parsed.code) ? parsed.code : undefined,
+        }
     }
-    if (error instanceof Error && error.message) {
-        return error.message
-    }
-    if (typeof error === 'string' && error.trim()) {
-        return error
-    }
-    return '操作未完成。'
+    return { message: '操作未完成。' }
+}
+
+export function readableError(error: unknown) {
+    return describeError(error).message
 }
 
 function readableApiError(code: string) {
@@ -62,6 +55,6 @@ function readableApiError(code: string) {
         case API_ERROR_CODES.internal:
             return 'Praxis 因内部错误无法完成操作。'
         default:
-            return code
+            return '操作未完成。'
     }
 }

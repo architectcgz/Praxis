@@ -36,10 +36,6 @@ export function formatCompactCount(value: number): string {
     return compactCount.format(value)
 }
 
-export function formatExactCount(value: number): string {
-    return exactCount.format(value)
-}
-
 function computeCacheRate(inputTokens: number, cacheReadInputTokens: number, hasInput: boolean, hasCacheRead: boolean): number | null {
     if (!hasInput || !hasCacheRead || inputTokens <= 0) return null
     return Math.min(100, Math.round((cacheReadInputTokens / inputTokens) * 100))

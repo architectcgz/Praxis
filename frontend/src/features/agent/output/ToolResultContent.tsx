@@ -15,7 +15,8 @@ const resultFieldLabels: Record<string, string> = {
     exitCode: '退出码',
 }
 
-export function ToolResultContent({ content, toolName }: { content: string; toolName?: string }) {
+export function ToolResultContent({ content, toolName }: { content: string | Record<string, unknown>; toolName?: 'read_file' }) {
+    if (typeof content !== 'string') return <StructuredObject record={content} />
     if (isDiffContent(content)) return <DiffCode content={content} />
     if (toolName === 'read_file') return <pre className="output-text output-file-content">{content}</pre>
     const structured = parseStructuredJSON(content)

@@ -21,12 +21,6 @@ export function stopRun(request: StopRunRequest) {
     return getCommandBinding().StopRun(request)
 }
 
-export type ToolCancelRequest = { sessionId: string; agentId: string; runId: string; callId: string }
-
-export function stopToolCall({ sessionId, agentId, runId, callId }: ToolCancelRequest) {
-    return getCommandBinding().StopToolCall({ sessionId, agentId, runId, callId })
-}
-
 export type ToolDecisionRequest = { sessionId: string; agentId: string; runId: string; callId: string }
 export type RawToolApproval = ToolDecisionRequest & {
     name: string

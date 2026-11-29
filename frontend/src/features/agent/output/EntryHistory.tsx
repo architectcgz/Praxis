@@ -13,7 +13,8 @@ function toolCallKey(runId?: string, callId?: string): string {
     return `${runId || ''}:${callId || ''}`
 }
 
-type HistoryItem = { message: HistoryMessage } | { request: ModelRequestActivity }
+type RequestFailureRow = { request: ModelRequestActivity; result: NonNullable<ModelRequestActivity['result']> }
+type HistoryItem = { message: HistoryMessage } | RequestFailureRow
 const itemTime = (item: HistoryItem) => ('message' in item ? item.message : item.request).createdAt
 
 /** 配对工具回执，并将失败的请求活动插入相应位置。 */
@@ -48,9 +49,10 @@ export function buildEntryHistory(entries: HistoryMessage[], requests: RequestAc
             block.kind === 'tool_result' && (!block.callId || !visibleCallKeys.has(toolCallKey(item.runId, block.callId)))))
         .map((message) => ({ message }))
     for (const request of requests.values()) {
-        if (request.result?.status === 'failed' || request.result?.status === 'interrupted') {
-            visible.push({ request })
-            if (request.result.error) errorRuns.add(request.runId)
+        const result = request.result
+        if (result?.status === 'failed' || result?.status === 'interrupted') {
+            visible.push({ request, result })
+            if (result.error) errorRuns.add(request.runId)
         }
     }
     visible.sort((left, right) => Date.parse(itemTime(left)) - Date.parse(itemTime(right)))
@@ -88,7 +90,7 @@ export const EntryHistory = memo(function EntryHistory({ rows, requests, agentNa
     onOpenSubagent: (id: string) => void
 }) {
     return rows.map((row) => {
-        if ('request' in row) return <RequestFailure request={row.request} key={`request:${row.request.requestId}`} />
+        if ('request' in row) return <RequestFailure {...row} key={`request:${row.request.requestId}`} />
         const { message, continuation, hasContinuation, copyContent, pairedResults } = row
         return <EntryView
             key={message.id}
@@ -112,9 +114,7 @@ const requestKindLabels = {
     summary: '上下文摘要',
 }
 
-function RequestFailure({ request }: { request: ModelRequestActivity }) {
-    const result = request.result
-    if (!result) return null
+function RequestFailure({ request, result }: RequestFailureRow) {
     const status = result.status === 'interrupted' ? '已中断' : '失败'
     return <details className="message entry-model-request">
         <summary className="entry-model-request-summary">

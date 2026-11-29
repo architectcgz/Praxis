@@ -15,6 +15,8 @@ export function useAgentData({ store, models, defaultModel }: { store: SessionSt
     const requests = useRef(new Map<string, number>())
     const data = useSyncExternalStore(store.subscribeData, store.getData)
     const mainEntry = data.byId[store.sessionId]
+    // 会话元数据和主代理条目在同一快照发布。
+    const loadedSession = data.session ? { info: data.session, mainAgent: mainEntry.agent } : null
     const subagentEntry = data.selectedId !== store.sessionId ? data.byId[data.selectedId] : undefined
     const approvalMode = data.session?.approvalMode ?? null
     const pendingApprovals = data.session?.pendingApprovals ?? emptyApprovals
@@ -70,10 +72,6 @@ export function useAgentData({ store, models, defaultModel }: { store: SessionSt
         () => Object.fromEntries(data.ids.filter((id) => data.byId[id].page || data.byId[id].entries.length).map((id) => [id, data.byId[id].entries])),
         [data.ids, data.byId],
     )
-    const agentEntriesErrors = useMemo(
-        () => Object.fromEntries(data.ids.filter((id) => data.byId[id].error).map((id) => [id, data.byId[id].error])),
-        [data.ids, data.byId],
-    )
     const agentUsages = useMemo<Record<string, UsageTotals>>(
         () => Object.fromEntries(data.ids.map((id) => [id, entryUsage(data.byId[id])])),
         [data.ids, data.byId],
@@ -92,10 +90,9 @@ export function useAgentData({ store, models, defaultModel }: { store: SessionSt
         pendingApprovals,
         agents,
         agentEntries,
-        agentEntriesErrors,
         agentUsages,
         sessionUsage,
-        mainAgent: mainEntry?.agent || null,
+        loadedSession,
         mainLoading: Boolean(mainEntry?.loading && !mainEntry.entries.length),
         mainHistoryLoading: mainEntry?.loading ?? false,
         mainHasEarlier: mainEntry?.page?.hasMore ?? false,

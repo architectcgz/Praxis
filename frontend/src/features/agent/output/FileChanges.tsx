@@ -114,13 +114,13 @@ export function FileChanges({ tool, duration }: { tool: ToolPresentation; durati
                                 <p className="output-muted">请求未提供差异内容</p>
                             )}
                         </details>
-                    )) : <pre className="output-text">{formatToolInput(tool.input)}</pre>}
+                    )) : <pre className="output-text">{formatToolInput(tool.decodedInput)}</pre>}
                 </section>
             )}
             {showOutputSection && (
                 <section className="output-section output-result">
                     <div className="output-section-label">输出</div>
-                    {tool.content ? <ToolResultContent content={tool.content} /> : <p className="output-muted">暂无输出</p>}
+                    {tool.content ? <ToolResultContent content={tool.contentRecord ?? tool.content} /> : <p className="output-muted">暂无输出</p>}
                 </section>
             )}
         </ActivityItem>

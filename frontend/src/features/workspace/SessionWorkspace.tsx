@@ -7,7 +7,6 @@ import { AgentSessionPanel } from '../agent/AgentSessionPanel'
 import { AgentTaskInput } from '../agent/AgentTaskInput'
 import { formatCompactCount, formatUsageDetails } from '../agent/modelUsage'
 import type { AgentDirectory } from '../agent/output/HandoffViews'
-import { PrimaryAgentTaskInput } from '../agent/PrimaryAgentTaskInput'
 import { SubagentDeck } from '../agent/SubagentDeck'
 import { SessionPanel } from '../session/SessionPanel'
 import { WORKSPACE_COMMANDS } from './useWorkspaceCommands'
@@ -48,8 +47,8 @@ export function SessionWorkspace({
     const page = useSessionPage(options)
     const inputRef = useRef<HTMLTextAreaElement>(null)
     const [deckCollapsed, setDeckCollapsed] = useState(false)
-    const title = page.session?.title || options.title || ''
-    const { busy, refreshing, close, status, subagentSummary, selectAgent } = page
+    const { busy, refreshing, close, status, subagentSummary, selectAgent, loadedSession } = page
+    const title = loadedSession?.info.title || options.title || ''
     const sessionID = options.sessionID
 
     const subagents = useMemo(
@@ -100,7 +99,7 @@ export function SessionWorkspace({
         })
     }, [sessionID, title, busy, refreshing, close, status, subagentSummary, openOverview, onStateChange])
 
-    const mainActive = Boolean(activeRunId(page.mainAgent))
+    const mainActive = Boolean(activeRunId(loadedSession?.mainAgent))
     const sessionUsageDetails = page.sessionUsage.hasUsage
         ? formatUsageDetails(page.sessionUsage, '会话总计用量（主代理 + 全部子代理）')
         : ''
@@ -127,11 +126,11 @@ export function SessionWorkspace({
 
             <div className="workbench-sheets">
                 <main className={`main-panel workbench-sheet ${showDeck ? 'main-sheet' : ''}`}>
-                    {page.session && (
+                    {loadedSession && (
                         <div className="workbench-sheet-head">
                             <div className="workbench-sheet-head-left">
                                 <span className={`deck-dot ${mainActive ? 'is-live' : 'is-done'}`} aria-hidden="true" />
-                                <strong className="workbench-sheet-title">{page.mainAgent?.name || 'Main Agent'}</strong>
+                                <strong className="workbench-sheet-title">{loadedSession.mainAgent.name || 'Main Agent'}</strong>
                                 <span className="workbench-sheet-subtitle">主对话与任务编排</span>
                             </div>
                             <div className="workbench-sheet-head-right">
@@ -148,16 +147,16 @@ export function SessionWorkspace({
 
                     <SessionPanel
                         loading={page.sessionLoading}
-                        hasSession={Boolean(page.session)}
+                        hasSession={loadedSession !== null}
                         sessionsCount={sessionsCount}
                         projectsCount={projectsCount}
                         onOpenProject={onOpenProject}
                     >
-                        {page.session && (
+                        {loadedSession && (
                             <AgentSessionPanel
                                 submissionRevision={page.submissionRevision}
                                 loading={page.mainLoading}
-                                agent={page.mainAgent}
+                                agent={loadedSession.mainAgent}
                                 agentDirectory={agentDirectory}
                                 entries={page.mainEntries}
                                 requests={page.mainRequests}
@@ -170,10 +169,10 @@ export function SessionWorkspace({
                                 onLoadEarlier={page.loadMainEarlier}
                                 onRetryHistory={page.retryMainHistory}
                                 busy={page.busy}
-                                composer={page.mainAgent ? (
+                                composer={(
                                     <AgentTaskInput
                                         inputRef={inputRef}
-                                        sessionId={page.session.id}
+                                        sessionId={loadedSession.info.id}
                                         approvalMode={page.approvalMode}
                                         onApprovalModeSaved={page.updateApprovalMode}
                                         active={mainActive}
@@ -191,22 +190,12 @@ export function SessionWorkspace({
                                         commands={WORKSPACE_COMMANDS}
                                         onCommand={page.runCommand}
                                     />
-                                ) : (
-                                    <PrimaryAgentTaskInput
-                                        inputRef={inputRef}
-                                        input={page.input}
-                                        setInput={page.setInput}
-                                        busy={page.busy}
-                                        onSend={() => void page.submitInput()}
-                                        commands={WORKSPACE_COMMANDS}
-                                        onCommand={page.runCommand}
-                                    />
                                 )}
                             />
                         )}
                     </SessionPanel>
 
-                    {page.session && (
+                    {loadedSession && (
                         <footer className="workbench-sheet-footer">
                             <span className="workbench-footer-hint">
                                 Enter 发送 · Shift+Enter 换行
@@ -225,7 +214,7 @@ export function SessionWorkspace({
                     )}
                 </main>
 
-                {showDeck && page.session && (
+                {showDeck && loadedSession && (
                     <SubagentDeck
                         subagents={subagents}
                         agentDirectory={agentDirectory}

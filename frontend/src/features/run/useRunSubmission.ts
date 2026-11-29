@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { API_ERROR_CODES, startRun, type ApiErrorCode, type ModelSelection } from '../../api'
-import { apiErrorCode, readableError } from '../../shared/errors'
+import { API_ERROR_CODES, startRun, type ModelSelection } from '../../api'
+import { describeError } from '../../shared/errors'
 
 type Options = {
     sessionID: string
@@ -13,8 +13,7 @@ type Options = {
 /** 请求身份按会话、正文和模型选择复用，失败重试不改变同一输入的提交身份。 */
 export function useRunSubmission({ sessionID, input, modelSelection, mainActive, setInput }: Options) {
     const [busy, setBusy] = useState(false)
-    const [error, setError] = useState('')
-    const [errorCode, setErrorCode] = useState<ApiErrorCode | undefined>()
+    const [error, setError] = useState<ReturnType<typeof describeError>>()
     const pending = useRef(false)
     const generation = useRef(0)
     const submission = useRef<{ key: string; id: string } | null>(null)
@@ -23,15 +22,16 @@ export function useRunSubmission({ sessionID, input, modelSelection, mainActive,
     const submitRun = useCallback(async () => {
         if (!input.trim() || mainActive || pending.current) return false
         if (!modelSelection.providerId || !modelSelection.modelId) {
-            setError('请先选择 Provider 和模型；没有可用模型时，请打开设置检查本地配置。')
-            setErrorCode(API_ERROR_CODES.modelNotConfigured)
+            setError({
+                message: '请先选择 Provider 和模型；没有可用模型时，请打开设置检查本地配置。',
+                code: API_ERROR_CODES.modelNotConfigured,
+            })
             return false
         }
         pending.current = true
         const request = ++generation.current
         setBusy(true)
-        setError('')
-        setErrorCode(undefined)
+        setError(undefined)
         try {
             const key = JSON.stringify([sessionID, input, modelSelection.providerId, modelSelection.modelId, modelSelection.reasoningLevel])
             if (submission.current?.key !== key) submission.current = { key, id: crypto.randomUUID() }
@@ -42,8 +42,7 @@ export function useRunSubmission({ sessionID, input, modelSelection, mainActive,
             return true
         } catch (reason) {
             if (request === generation.current) {
-                setError(readableError(reason))
-                setErrorCode(apiErrorCode(reason))
+                setError(describeError(reason))
             }
             return false
         } finally {
@@ -52,6 +51,6 @@ export function useRunSubmission({ sessionID, input, modelSelection, mainActive,
         }
     }, [input, mainActive, modelSelection, sessionID, setInput])
 
-    const clearError = useCallback(() => { setError(''); setErrorCode(undefined) }, [])
-    return { busy, error, errorCode, clearError, submitRun }
+    const clearError = useCallback(() => setError(undefined), [])
+    return { busy, error, clearError, submitRun }
 }

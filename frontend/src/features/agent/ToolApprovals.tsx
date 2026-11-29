@@ -29,12 +29,6 @@ export function ToolApprovalsProvider({ pendingApprovals, children }: { pendingA
     return <ToolApprovalsContext value={value}>{children}</ToolApprovalsContext>
 }
 
-/** 历史消息不读取当前审批状态；实时审批闸口仍由外层 Provider 维护。 */
-export function ToolApprovalScope({ historical, children }: { historical: boolean; children: ReactNode }) {
-    const approvals = useContext(ToolApprovalsContext)
-    return <ToolApprovalsContext value={historical ? null : approvals}>{children}</ToolApprovalsContext>
-}
-
 /** 按执行与调用身份关联审核，供活动账本读取后端冻结的参数。 */
 export function useToolApproval(runId: string, callId?: string) {
     const approvals = useContext(ToolApprovalsContext)

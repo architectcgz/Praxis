@@ -28,32 +28,33 @@ export type SubagentProgressSummary = {
 export function useSessionPage({ sessionID, title, models, defaultModel, createNewSession }: SessionPageOptions) {
     const [store] = useState(() => createSessionStore(sessionID))
     const data = useSessionData(store)
-    const { session, updateTitle } = data
     const agents = useAgentData({ store, models, defaultModel })
-    const mainControl = useRunControl(sessionID, activeRunId(agents.mainAgent))
+    const mainAgent = agents.loadedSession?.mainAgent
+    const mainRunId = activeRunId(mainAgent)
+    const mainControl = useRunControl(sessionID, mainRunId)
     const subagentControl = useRunControl(sessionID, activeRunId(agents.subagent))
     const submission = useRunSubmission({
         sessionID,
         input: agents.input,
         modelSelection: agents.modelSelection,
-        mainActive: Boolean(activeRunId(agents.mainAgent)),
+        mainActive: Boolean(mainRunId),
         setInput: agents.setInput,
     })
     const commands = useWorkspaceCommands({
-        projectID: session?.projectId || '',
+        projectID: agents.loadedSession?.info.projectId || '',
         createNewSession,
         setInput: agents.setInput,
     })
     const [submissionRevision, setSubmissionRevision] = useState(0)
 
-    useEffect(() => { if (title !== undefined) updateTitle(title) }, [title, updateTitle])
+    useEffect(() => { if (title !== undefined) store.updateTitle(title) }, [title, store])
 
     const submitInput = async () => {
         if (agents.input.trim().startsWith('/')) await commands.runCommand(agents.input.trim())
         else if (await submission.submitRun()) setSubmissionRevision((current) => current + 1)
     }
 
-    const operationError = submission.error || mainControl.error || subagentControl.error || commands.error
+    const operationError = submission.error?.message || mainControl.error || subagentControl.error || commands.error
     const error = operationError || (data.sessionError ? readableError(data.sessionError) : '')
     const clearSubmissionError = submission.clearError
     const clearMainControlError = mainControl.clearError
@@ -68,8 +69,8 @@ export function useSessionPage({ sessionID, title, models, defaultModel, createN
 
     const status = agents.agents.some((item) => item.state === 'waiting') ? 'waiting'
         : agents.agents.some((item) => item.state === 'executing') ? 'executing'
-        : agents.mainAgent?.state === 'failed' ? 'failed'
-        : agents.mainAgent?.state === 'interrupted' ? 'interrupted'
+        : mainAgent?.state === 'failed' ? 'failed'
+        : mainAgent?.state === 'interrupted' ? 'interrupted'
         : 'idle'
 
     const subagentSummary = useMemo<SubagentProgressSummary>(() => {
@@ -89,14 +90,13 @@ export function useSessionPage({ sessionID, title, models, defaultModel, createN
 
     return {
         ...agents,
-        session,
         sessionLoading: data.sessionLoading,
         busy: submission.busy || mainControl.busy || subagentControl.busy || commands.busy || data.closing,
         refreshing: data.sessionLoading,
         status,
         subagentSummary,
         error,
-        errorCode: submission.error ? submission.errorCode : undefined,
+        errorCode: submission.error?.code,
         clearError,
         submitInput,
         submissionRevision,

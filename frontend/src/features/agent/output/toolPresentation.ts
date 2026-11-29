@@ -5,8 +5,10 @@ export type ToolPresentation = {
     label: string
     summary: string
     input: Record<string, unknown>
+    decodedInput: DecodedToolValue
     result: Record<string, unknown>
     content: string
+    contentRecord?: Record<string, unknown>
     status: ToolStatus
     notice: string
     truncated: boolean
@@ -32,32 +34,34 @@ export function formatByteSize(bytes: number): string {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-/** 读取工具的 JSON 对象；普通文本、数组和无效 JSON 保留给正文展示。 */
-export function toolRecord(value: unknown): Record<string, unknown> {
-    if (typeof value === 'string') {
-        try {
-            value = JSON.parse(value)
-        } catch {
-            return {}
-        }
+type DecodedToolValue = { value: unknown; rawText?: string }
+
+function decodeToolValue(value: unknown): DecodedToolValue {
+    if (typeof value !== 'string') return { value }
+    try {
+        return { value: JSON.parse(value) as unknown, rawText: value }
+    } catch {
+        return { value: undefined, rawText: value }
     }
-    return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-/** 格式化原始工具参数，无法序列化时保留可读文本。 */
-export function formatToolInput(input: unknown): string {
-    if (typeof input === 'string') {
-        try {
-            const parsed = JSON.parse(input) as unknown
-            return JSON.stringify(parsed, null, 2) || input
-        } catch {
-            return input
-        }
+function toolRecord(value: unknown): Record<string, unknown> | undefined {
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+/** 格式化已解码参数；解码失败时保留原文。 */
+export function formatToolInput({ value, rawText }: DecodedToolValue): string {
+    if (rawText !== undefined) {
+        return value === undefined ? rawText : formatToolValue(value)
     }
+    return formatToolValue(value ?? {})
+}
+
+export function formatToolValue(value: unknown): string {
     try {
-        return JSON.stringify(input ?? {}, null, 2) || '{}'
+        return JSON.stringify(value, null, 2) || '{}'
     } catch {
-        return String(input)
+        return String(value)
     }
 }
 
@@ -104,14 +108,18 @@ function summarizeToolInput(name: string, input: Record<string, unknown>): strin
 
 /** 按真实结果生成状态和必要提示；错误详情保留在正文，没有结果时使用调用方状态。 */
 export function presentTool(name: string, inputValue: unknown, resultText?: string, isError = false, pendingStatus: ToolStatus = 'running'): ToolPresentation {
-    const input = toolRecord(inputValue)
-    const result = toolRecord(resultText)
+    const decodedInput = decodeToolValue(inputValue)
+    const input = toolRecord(decodedInput.value) ?? {}
+    const resultRecord = toolRecord(decodeToolValue(resultText).value)
+    const result = resultRecord ?? {}
     const label = toolLabels[name] || name || '工具'
     let summary = summarizeToolInput(name, input)
-    const content = typeof result.output === 'string' ? result.output
+    const text = typeof result.output === 'string' ? result.output
         : typeof result.content === 'string' ? result.content
         : typeof result.message === 'string' ? result.message
-        : Object.keys(result).length > 0 ? JSON.stringify(result, null, 2) : resultText || ''
+        : undefined
+    const contentRecord = text === undefined ? resultRecord : undefined
+    const content = text ?? (contentRecord && Object.keys(contentRecord).length > 0 ? JSON.stringify(contentRecord, null, 2) : resultText || '')
     const exitCode = typeof result.exitCode === 'number' ? result.exitCode : undefined
     const nextOffset = typeof result.nextOffset === 'number' ? result.nextOffset : undefined
     const truncated = result.truncated === true || nextOffset !== undefined
@@ -138,7 +146,7 @@ export function presentTool(name: string, inputValue: unknown, resultText?: stri
     } else if (status === 'completed' && !content.trim()) {
         notice = name === 'read_file' ? '文件为空 · 已读取的范围没有文本内容。' : ''
     }
-    return { name, label, summary, input, result, content, status, notice, truncated, exitCode, nextOffset }
+    return { name, label, summary, input, decodedInput, result, content, contentRecord, status, notice, truncated, exitCode, nextOffset }
 }
 
 export type PatchFile = {
@@ -177,8 +185,8 @@ export function patchFiles(input: Record<string, unknown>, result: Record<string
     const requested = parsePatchFiles(stringValue(input.patch))
     if (!Array.isArray(result.files)) return requested
     return result.files.flatMap((value) => {
-        const file = toolRecord(value)
-        if (typeof file.path !== 'string') return []
+        const file = toolRecord(decodeToolValue(value).value)
+        if (typeof file?.path !== 'string') return []
         const request = requested.find((item) => item.path === file.path || item.path === file.from)
         return [{
             path: file.path,

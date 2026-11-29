@@ -4,9 +4,8 @@ import {
     deleteSession as deleteSessionAPI,
     renameSession as renameSessionAPI,
     revealSessionFile as revealSessionFileAPI,
-    type ApiErrorCode,
 } from '../../api'
-import { apiErrorCode, readableError } from '../../shared/errors'
+import { readableError } from '../../shared/errors'
 
 type SessionCommandContext = {
     bridgeAvailable: boolean
@@ -28,7 +27,7 @@ export function useSessionCommands({
 }: SessionCommandContext) {
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
-    const [errorCode, setErrorCode] = useState<ApiErrorCode | undefined>()
+    const clearError = useCallback(() => setError(''), [])
     const viewRequestRef = useRef(0)
     const pending = useRef(false)
     useEffect(() => { viewRequestRef.current += 1; return () => { viewRequestRef.current += 1 } }, [selectedSessionID])
@@ -40,7 +39,6 @@ export function useSessionCommands({
         pending.current = true
         setBusy(true)
         setError('')
-        setErrorCode(undefined)
         try {
             const created = await createSession({
                 sessionId: crypto.randomUUID(),
@@ -54,14 +52,13 @@ export function useSessionCommands({
         } catch (err) {
             if (viewRequestRef.current === viewRequestID) {
                 setError(readableError(err))
-                setErrorCode(apiErrorCode(err))
             }
             return false
         } finally {
             pending.current = false
             setBusy(false)
         }
-    }, [bridgeAvailable, refreshCatalog, selectSession, setBusy, setError, setErrorCode, viewRequestRef])
+    }, [bridgeAvailable, refreshCatalog, selectSession])
 
     const deleteSession = useCallback(async (sessionID: string) => {
         if (pending.current || !sessionID || !bridgeAvailable) {
@@ -71,7 +68,6 @@ export function useSessionCommands({
         pending.current = true
         setBusy(true)
         setError('')
-        setErrorCode(undefined)
         try {
             await deleteSessionAPI(sessionID)
             clearSelectedSession(sessionID)
@@ -80,40 +76,37 @@ export function useSessionCommands({
         } catch (err) {
             if (viewRequestRef.current === viewRequestID) {
                 setError(readableError(err))
-                setErrorCode(apiErrorCode(err))
             }
             return false
         } finally {
             pending.current = false
             setBusy(false)
         }
-    }, [bridgeAvailable, refreshCatalog, clearSelectedSession, setBusy, setError, setErrorCode, viewRequestRef])
+    }, [bridgeAvailable, refreshCatalog, clearSelectedSession])
 
     const renameSession = useCallback(async (sessionID: string, title: string) => {
-        if (pending.current || !sessionID || !title.trim() || !bridgeAvailable) {
+        if (pending.current || !sessionID || !bridgeAvailable) {
             return false
         }
         const viewRequestID = viewRequestRef.current
         pending.current = true
         setBusy(true)
         setError('')
-        setErrorCode(undefined)
         try {
-            await renameSessionAPI(sessionID, title.trim())
-            if (viewRequestRef.current === viewRequestID) updateSessionTitle(sessionID, title.trim())
+            await renameSessionAPI(sessionID, title)
+            if (viewRequestRef.current === viewRequestID) updateSessionTitle(sessionID, title)
             await refreshCatalog()
             return true
         } catch (err) {
             if (viewRequestRef.current === viewRequestID) {
                 setError(readableError(err))
-                setErrorCode(apiErrorCode(err))
             }
             return false
         } finally {
             pending.current = false
             setBusy(false)
         }
-    }, [bridgeAvailable, refreshCatalog, updateSessionTitle, setBusy, setError, setErrorCode, viewRequestRef])
+    }, [bridgeAvailable, refreshCatalog, updateSessionTitle])
 
     const revealSessionFile = useCallback(async (sessionID: string) => {
         if (pending.current || !sessionID || !bridgeAvailable) return false
@@ -121,21 +114,19 @@ export function useSessionCommands({
         pending.current = true
         setBusy(true)
         setError('')
-        setErrorCode(undefined)
         try {
             await revealSessionFileAPI(sessionID)
             return true
         } catch (err) {
             if (viewRequestRef.current === viewRequestID) {
                 setError(readableError(err))
-                setErrorCode(apiErrorCode(err))
             }
             return false
         } finally {
             pending.current = false
             setBusy(false)
         }
-    }, [bridgeAvailable, setBusy, setError, setErrorCode, viewRequestRef])
+    }, [bridgeAvailable])
 
-    return { createNewSession, deleteSession, renameSession, revealSessionFile, busy, error, errorCode }
+    return { createNewSession, deleteSession, renameSession, revealSessionFile, busy, error, clearError }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { getModels, isBindingAvailable, subscribeAgentEvents, subscribeConfigurationEvents, type ApiErrorCode, type ModelCatalog } from '../../api'
-import { apiErrorCode, readableError } from '../../shared/errors'
+import { getModels, isBindingAvailable, subscribeAgentEvents, subscribeConfigurationEvents, type ModelCatalog } from '../../api'
+import { readableError } from '../../shared/errors'
 import { useProjectData } from '../project/useProjectData'
 import { useSessionCatalog } from '../session/useSessionCatalog'
 import { readRememberedSession, rememberSelectedSession } from './sessionPreference'
@@ -16,28 +16,28 @@ export function useWorkspaceData() {
     })
     const [modelsLoaded, setModelsLoaded] = useState(false)
     const [modelsError, setModelsError] = useState<unknown>()
-    const [error, setError] = useState('')
     const [catalogError, setCatalogError] = useState('')
-    const [errorCode, setErrorCode] = useState<ApiErrorCode | undefined>()
     const selectedID = useRef(selectedSessionID)
     const openedIDs = useRef<string[]>([])
-    const viewRequestRef = useRef(0)
     const catalogRequest = useRef(0)
     const initialSelectionApplied = useRef(false)
-    const { projects, loading: projectsLoading, error: projectsError, refreshProjects } = useProjectData()
-    const { sessions, loading: sessionsLoading, error: sessionsError, refreshSessions, updateSessionTitle } = useSessionCatalog()
+    const { projects, loading: projectsLoading, error: projectsError, refreshProjects, clearError: clearProjectsError } = useProjectData()
+    const { sessions, loading: sessionsLoading, error: sessionsError, refreshSessions, updateSessionTitle, clearError: clearSessionsError } = useSessionCatalog()
 
-    const clearError = useCallback(() => { setError(''); setErrorCode(undefined) }, [])
+    const clearError = useCallback(() => {
+        setCatalogError('')
+        setModelsError(undefined)
+        clearProjectsError()
+        clearSessionsError()
+    }, [clearProjectsError, clearSessionsError])
     const selectSession = useCallback((id: string) => {
-        viewRequestRef.current += 1
         selectedID.current = id
         setSelectedSessionID(id)
         if (id && !openedIDs.current.includes(id)) {
             openedIDs.current = [...openedIDs.current, id]
             setOpenedSessionIDs(openedIDs.current)
         }
-        clearError()
-    }, [clearError])
+    }, [])
 
     const clearSelectedSession = useCallback((id: string) => {
         const remaining = openedIDs.current.filter((item) => item !== id)
@@ -46,7 +46,7 @@ export function useWorkspaceData() {
         if (selectedID.current === id) selectSession(remaining.at(-1) || '')
     }, [selectSession])
 
-    const refreshCatalog = useCallback(async (manual = false, throwOnError = false) => {
+    const refreshCatalog = useCallback(async (manual = false) => {
         const requestID = ++catalogRequest.current
         if (!isBindingAvailable()) {
             if (manual) setCatalogError('桌面连接不可用，无法读取工作区。')
@@ -64,8 +64,8 @@ export function useWorkspaceData() {
                 selectSession(id)
             }
             setCatalogError('')
-        } catch (reason) {
-            if (catalogRequest.current === requestID && throwOnError) throw reason
+        } catch {
+            // 项目和会话目录各自记录查询错误，供工作区统一展示。
         } finally {
             if (catalogRequest.current === requestID) setCatalogLoaded(true)
         }
@@ -73,7 +73,7 @@ export function useWorkspaceData() {
 
     useEffect(() => {
         void refreshCatalog()
-        return () => { catalogRequest.current += 1; viewRequestRef.current += 1 }
+        return () => { catalogRequest.current += 1 }
     }, [refreshCatalog])
     useEffect(() => {
         if (!isBindingAvailable()) { setModelsLoaded(true); return }
@@ -108,8 +108,7 @@ export function useWorkspaceData() {
         selectSession, clearSelectedSession, updateSessionTitle, refreshCatalog,
         bridgeAvailable: isBindingAvailable(), workspaceLoading: !catalogLoaded || !modelsLoaded,
         refreshing: projectsLoading || sessionsLoading,
-        error: error || catalogError || (dataError === undefined ? '' : readableError(dataError)),
-        errorCode: error ? errorCode : catalogError ? 'binding_unavailable' : apiErrorCode(dataError),
-        clearError, setError, setErrorCode, viewRequestRef,
+        error: catalogError || (dataError === undefined ? '' : readableError(dataError)),
+        clearError,
     }
 }

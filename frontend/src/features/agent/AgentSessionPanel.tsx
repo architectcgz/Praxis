@@ -9,7 +9,7 @@ import type { RequestActivities } from './history/entries'
 type AgentSessionPanelProps = {
     submissionRevision: number
     loading: boolean
-    agent: AgentView | null
+    agent: AgentView
     agentDirectory?: AgentDirectory
     entries: HistoryMessage[]
     requests: RequestActivities
@@ -48,10 +48,6 @@ export function AgentSessionPanel({
     if (loading) {
         return <div className="agent-loading" aria-busy="true"><LoaderCircle size={18} className="is-spinning" aria-hidden="true" /><span>加载对话中</span></div>
     }
-    if (!agent) {
-        return composer
-    }
-
     return (
         <AgentConversation
             key={`${agent.SessionID}:${agent.ID}`}

@@ -7,7 +7,7 @@ import { HandoffToolCard, isHandoffTool, type AgentDirectory } from './HandoffVi
 import { TerminalOutput } from './TerminalOutput'
 import { ToolResultContent } from './ToolResultContent'
 import { ActivityItem, activityTone, isOpenByDefault } from './ActivityLedger'
-import { formatByteSize, formatToolInput, presentTool, toolRecord, type ToolStatus } from './toolPresentation'
+import { formatByteSize, formatToolInput, formatToolValue, presentTool, type ToolStatus } from './toolPresentation'
 import { DurationLabel } from '../../timing/DurationLabel'
 import { useToolApproval } from '../ToolApprovals'
 
@@ -182,9 +182,8 @@ function ToolCard({
         return <ReadFileActivity tool={tool} result={result} awaitingApproval={awaitingApproval} duration={duration} />
     }
 
-    const formattedInput = toolInput !== undefined ? formatToolInput(toolInput) : ''
-    const inputRecord = toolInput !== undefined ? toolRecord(toolInput) : {}
-    const hasStructuredInput = Object.keys(inputRecord).length > 0
+    const formattedInput = toolInput !== undefined ? formatToolInput(tool.decodedInput) : ''
+    const hasStructuredInput = Object.keys(tool.input).length > 0
     const resultSize = typeof tool.result.size === 'number' ? tool.result.size : undefined
     const metrics = (resultSize !== undefined || tool.truncated) ? (
         <>
@@ -224,7 +223,7 @@ function ToolCard({
                             getText={() => formattedInput}
                         />
                     </div>
-                    {hasStructuredInput ? <ToolInputFields name={name} record={inputRecord} /> : <pre className="output-text">{formattedInput}</pre>}
+                    {hasStructuredInput ? <ToolInputFields name={name} record={tool.input} /> : <pre className="output-text">{formattedInput}</pre>}
                 </section>
             )}
             {!awaitingApproval && (
@@ -243,7 +242,7 @@ function ToolCard({
                     {result === undefined
                         ? <p className="output-muted">{tool.status === 'running' ? '正在执行，等待工具返回结果…' : '暂无输出'}</p>
                         : tool.content
-                            ? <ToolResultContent content={tool.content} toolName={name} />
+                            ? <ToolResultContent content={tool.contentRecord ?? tool.content} />
                             : <p className="output-muted">{tool.notice || '暂无输出'}</p>}
                 </section>
             )}
@@ -376,10 +375,10 @@ function renderInputValue(toolName: string, key: string, value: unknown) {
                 </span>
             )
         }
-        return <pre className="output-text">{formatToolInput(value)}</pre>
+        return <pre className="output-text">{formatToolValue(value)}</pre>
     }
     if (typeof value === 'object' && value !== null) {
-        return <pre className="output-text">{formatToolInput(value)}</pre>
+        return <pre className="output-text">{formatToolValue(value)}</pre>
     }
     if (typeof value === 'number') {
         if (toolName === 'bash' && key === 'timeout') return <span>{value} 秒</span>

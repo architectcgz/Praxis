@@ -23,8 +23,11 @@ export function CopyIconButton({ className, copiedLabel, label, getText }: CopyI
     const copy = async () => {
         setCopied(false)
         setError('')
+        if (!navigator.clipboard?.writeText) {
+            setError('复制失败：当前环境无法访问剪贴板')
+            return
+        }
         try {
-            if (!navigator.clipboard?.writeText) throw new Error('当前环境无法访问剪贴板')
             await navigator.clipboard.writeText(getText())
             setCopied(true)
         } catch (reason) {

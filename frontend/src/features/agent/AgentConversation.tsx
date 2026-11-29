@@ -3,7 +3,7 @@ import { ArrowDown, Bot, CircleAlert, MessageSquare } from 'lucide-react'
 import { activeRunId, type HistoryMessage, type AgentView, type ToolApproval } from '../../api'
 import type { RequestActivities } from './history/entries'
 import type { StreamingOutput } from './types'
-import { ApprovalGate, ToolApprovalScope, ToolApprovalsProvider } from './ToolApprovals'
+import { ApprovalGate, ToolApprovalsProvider } from './ToolApprovals'
 import { AgentActivityView, PendingOutputView, StreamingTurnView } from './output/MessageViews'
 import type { AgentDirectory } from './output/HandoffViews'
 import { buildEntryHistory, EntryHistory } from './output/EntryHistory'
@@ -112,91 +112,89 @@ export function AgentConversation({
     return (
         <ToolApprovalsProvider key={`${agent.SessionID}-${agent.ID}`} pendingApprovals={agentApprovals}>
             <div className="agent-conversation">
-                <ToolApprovalScope historical={false}>
-                    <div className="message-thread-container">
-                        <div
-                            className={`message-thread thread ${threadEmpty ? 'empty' : ''}`}
-                            ref={messageThreadRef}
-                            onScroll={updateOutputFollowing}
-                        >
-                            {hasEarlier && (
-                                <div className="thread-top-slot">
-                                    <button
-                                        className="quiet-button"
-                                        type="button"
-                                        disabled={historyLoading}
-                                        onClick={() => { followingOutputRef.current = false; void onLoadEarlier() }}
-                                        aria-busy={historyLoading}
-                                    >
-                                        {historyLoading ? '正在加载历史…' : '加载更早的历史'}
-                                    </button>
-                                </div>
-                            )}
-                            {entriesError && (
-                                <div className="thread-top-slot">
-                                    <div className="message-error-box thread-error-box" role="alert">
-                                        <CircleAlert size={15} strokeWidth={1.8} aria-hidden="true" />
-                                        <span>{entriesError}</span>
-                                        <button className="quiet-button" type="button" disabled={historyLoading} onClick={() => void onRetryHistory()}>重试加载</button>
-                                    </div>
-                                </div>
-                            )}
-                            {threadEmpty ? (
-                                <div className="message-empty" role="status">
-                                    <div className="message-empty-content">
-                                        <div className="message-empty-icon" aria-hidden="true">
-                                            {agent.Kind === 'subagent' ? <Bot size={24} strokeWidth={1.6} /> : <MessageSquare size={24} strokeWidth={1.6} />}
-                                        </div>
-                                        <h3 className="message-empty-title">
-                                            {agent.Kind === 'subagent' ? `${agent.name} 暂无输出记录` : '开始新对话'}
-                                        </h3>
-                                        <p className="message-empty-text">
-                                            {agent.Kind === 'subagent'
-                                                ? '子代理由主代理委派启动，使用独立的上下文与工具授权。开始执行后，思考过程、工具活动与汇报会展示在这里。'
-                                                : `向 ${agent.name} 发送输入开始执行；执行期间可审批高风险工具，结束后再发送下一条输入。`}
-                                        </p>
-                                    </div>
-                                </div>
-                            ) : (
-                                <EntryHistory
-                                    rows={history.rows}
-                                    requests={requests}
-                                    agentName={agent.name}
-                                    agentDirectory={agentDirectory}
-                                    streamingOutput={historyOutput}
-                                    onOpenSubagent={onOpenSubagent}
-                                />
-                            )}
-                            {visibleStreamingOutput?.turns.map((turn, index) => (
-                                <StreamingTurnView
-                                    agentName={agent.name}
-                                    agentDirectory={agentDirectory}
-                                    events={turn.events}
-                                    runStartedAt={runId === visibleStreamingOutput.runId ? agent.runStartedAt : undefined}
-                                    active={active && index === visibleStreamingOutput.turns.length - 1 && !visibleStreamingOutput.error}
-                                    continuation={index > 0}
-                                    hasContinuation={index < visibleStreamingOutput.turns.length - 1}
-                                    onOpenSubagent={onOpenSubagent}
-                                    key={`${visibleStreamingOutput.runId}-${turn.turnId}`}
-                                />
-                            ))}
-                            {!visibleStreamingOutput && runError && <AgentActivityView error={runError} />}
-                            {visibleStreamingOutput?.error && !history.errorRuns.has(visibleStreamingOutput.runId) && <AgentActivityView error={visibleStreamingOutput.error} />}
-                            {waitingForOutput && <PendingOutputView agentName={agent.name} runStartedAt={agent.runStartedAt} />}
-                        </div>
-                        {showScrollButton && (
-                            <button
-                                className="scroll-to-bottom-button"
-                                type="button"
-                                title="滚动到底部"
-                                aria-label="滚动到底部"
-                                onClick={scrollToBottom}
-                            >
-                                <ArrowDown size={18} strokeWidth={2} aria-hidden="true" />
-                            </button>
+                <div className="message-thread-container">
+                    <div
+                        className={`message-thread thread ${threadEmpty ? 'empty' : ''}`}
+                        ref={messageThreadRef}
+                        onScroll={updateOutputFollowing}
+                    >
+                        {hasEarlier && (
+                            <div className="thread-top-slot">
+                                <button
+                                    className="quiet-button"
+                                    type="button"
+                                    disabled={historyLoading}
+                                    onClick={() => { followingOutputRef.current = false; void onLoadEarlier() }}
+                                    aria-busy={historyLoading}
+                                >
+                                    {historyLoading ? '正在加载历史…' : '加载更早的历史'}
+                                </button>
+                            </div>
                         )}
+                        {entriesError && (
+                            <div className="thread-top-slot">
+                                <div className="message-error-box thread-error-box" role="alert">
+                                    <CircleAlert size={15} strokeWidth={1.8} aria-hidden="true" />
+                                    <span>{entriesError}</span>
+                                    <button className="quiet-button" type="button" disabled={historyLoading} onClick={() => void onRetryHistory()}>重试加载</button>
+                                </div>
+                            </div>
+                        )}
+                        {threadEmpty ? (
+                            <div className="message-empty" role="status">
+                                <div className="message-empty-content">
+                                    <div className="message-empty-icon" aria-hidden="true">
+                                        {agent.Kind === 'subagent' ? <Bot size={24} strokeWidth={1.6} /> : <MessageSquare size={24} strokeWidth={1.6} />}
+                                    </div>
+                                    <h3 className="message-empty-title">
+                                        {agent.Kind === 'subagent' ? `${agent.name} 暂无输出记录` : '开始新对话'}
+                                    </h3>
+                                    <p className="message-empty-text">
+                                        {agent.Kind === 'subagent'
+                                            ? '子代理由主代理委派启动，使用独立的上下文与工具授权。开始执行后，思考过程、工具活动与汇报会展示在这里。'
+                                            : `向 ${agent.name} 发送输入开始执行；执行期间可审批高风险工具，结束后再发送下一条输入。`}
+                                    </p>
+                                </div>
+                            </div>
+                        ) : (
+                            <EntryHistory
+                                rows={history.rows}
+                                requests={requests}
+                                agentName={agent.name}
+                                agentDirectory={agentDirectory}
+                                streamingOutput={historyOutput}
+                                onOpenSubagent={onOpenSubagent}
+                            />
+                        )}
+                        {visibleStreamingOutput?.turns.map((turn, index) => (
+                            <StreamingTurnView
+                                agentName={agent.name}
+                                agentDirectory={agentDirectory}
+                                events={turn.events}
+                                runStartedAt={runId === visibleStreamingOutput.runId ? agent.runStartedAt : undefined}
+                                active={active && index === visibleStreamingOutput.turns.length - 1 && !visibleStreamingOutput.error}
+                                continuation={index > 0}
+                                hasContinuation={index < visibleStreamingOutput.turns.length - 1}
+                                onOpenSubagent={onOpenSubagent}
+                                key={`${visibleStreamingOutput.runId}-${turn.turnId}`}
+                            />
+                        ))}
+                        {!visibleStreamingOutput && runError && <AgentActivityView error={runError} />}
+                        {visibleStreamingOutput?.error && !history.errorRuns.has(visibleStreamingOutput.runId) && <AgentActivityView error={visibleStreamingOutput.error} />}
+                        {waitingForOutput && <PendingOutputView agentName={agent.name} runStartedAt={agent.runStartedAt} />}
                     </div>
-                </ToolApprovalScope>
+                    {showScrollButton && (
+                        <button
+                            className="scroll-to-bottom-button"
+                            type="button"
+                            title="滚动到底部"
+                            aria-label="滚动到底部"
+                            onClick={scrollToBottom}
+                        >
+                            <ArrowDown size={18} strokeWidth={2} aria-hidden="true" />
+                        </button>
+                    )}
+                </div>
                 <ApprovalGate />
                 {composer}
             </div>
