@@ -18,11 +18,12 @@ type Host interface {
 }
 
 type Bindings struct {
-	host     Host
-	projects *ProjectBindings
-	sessions *SessionBindings
-	agents   *AgentBindings
-	commands *CommandBindings
+	host          Host
+	projects      *ProjectBindings
+	sessions      *SessionBindings
+	agents        *AgentBindings
+	commands      *CommandBindings
+	configuration *ConfigurationBindings
 }
 
 type PageConfig struct {
@@ -48,7 +49,8 @@ func New(host Host, pages PageConfig) *Bindings {
 			defaultHistorySize: pages.DefaultHistorySize,
 			historyLimitRule:   fmt.Sprintf("min=1,max=%d", pages.MaxHistorySize),
 		},
-		commands: &CommandBindings{host: host},
+		commands:      &CommandBindings{host: host},
+		configuration: &ConfigurationBindings{host: host},
 	}
 }
 
@@ -58,6 +60,7 @@ func (b *Bindings) All() []application.Service {
 		application.NewService(b.sessions),
 		application.NewService(b.agents),
 		application.NewService(b.commands),
+		application.NewService(b.configuration),
 	}
 }
 
@@ -68,10 +71,14 @@ func (b *Bindings) EmitAgentEvent(event coreevent.Event) {
 	var requestInfo *coreevent.ModelRequestInfo
 	var requestResult *ModelRequestResult
 	switch payload := event.Payload.(type) {
-	case coreevent.SessionConfigReloaded:
-		data = AgentSessionConfigReloaded{
-			Models:         publicModelOptions(payload.Models),
-			ModelSelection: ModelSelection(payload.ModelChoice),
+	case coreevent.ConfigurationUpdated:
+		b.host.EmitEvent("praxis:configuration", ConfigurationUpdatedEvent{
+			Models:       publicModelOptions(payload.Models),
+			DefaultModel: ModelSelection(payload.DefaultModel),
+		})
+		return
+	case coreevent.SessionApprovalUpdated:
+		data = AgentSessionApprovalUpdated{
 			ApprovalMode: publicApprovalMode(sessionservice.ApprovalSettings{
 				SessionID:     event.Source.SessionID,
 				GlobalMode:    payload.GlobalMode,
@@ -132,17 +139,6 @@ func (b *Bindings) EmitAgentEvent(event coreevent.Event) {
 			ParentRunID:   payload.ParentRunID.String(),
 			CallID:        payload.CallID,
 		}
-	case coreevent.TaskQueueChanged:
-		tasks := make([]QueuedTask, 0, len(payload.Tasks))
-		for _, task := range payload.Tasks {
-			tasks = append(tasks, QueuedTask{
-				ID:        task.ID.String(),
-				Prompt:    task.Prompt,
-				Sequence:  task.Sequence,
-				CreatedAt: task.CreatedAt,
-			})
-		}
-		data = AgentTaskQueueChanged{Tasks: tasks, Paused: payload.Paused}
 	case coreevent.TextDelta:
 		data = AgentTextDelta{Text: payload.Text}
 	case coreevent.ThinkingDelta:
@@ -194,8 +190,6 @@ func (b *Bindings) EmitAgentEvent(event coreevent.Event) {
 			FailureMessage: payload.FailureMessage,
 		}
 	case coreevent.ErrorOccurred:
-		data = AgentErrorOccurred{Message: payload.Message}
-	case coreevent.TaskQueueStorageFailed:
 		data = AgentErrorOccurred{Message: payload.Message}
 	default:
 		b.host.LogError("unsupported agent event payload: %T", event.Payload)

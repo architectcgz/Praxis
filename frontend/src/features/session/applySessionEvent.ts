@@ -1,7 +1,6 @@
 import { activeRunId } from '../../api/agents'
 import { parseToolApproval } from '../../api/commands'
 import { isRequestEvent, type AgentEvent } from '../../api/events'
-import { normalizeModelOptions } from '../../api/models'
 import { mergeStreamingEvent } from '../run/streaming'
 import type { AgentEntry, SessionData, SessionOutput } from './sessionStore'
 import { mergeMessages, mergeRequests } from '../agent/history/entries'
@@ -13,18 +12,12 @@ export function applySessionEvent(sessionId: string, data: SessionData, output: 
         const entry = data.byId[id]
         if (entry) data = { ...data, byId: { ...data.byId, [id]: transform(entry) } }
     }
-    if (event.kind === 'task_queue_changed') {
-        if (data.session) data = { ...data, session: { ...data.session, tasks: event.data.tasks, queuePaused: event.data.paused } }
-        return { data, output }
-    }
-    if (event.kind === 'session_config_reloaded') {
+    if (event.kind === 'session_approval_updated') {
         if (data.session) {
             data = {
                 ...data,
                 session: {
                     ...data.session,
-                    models: normalizeModelOptions(event.data.models),
-                    modelSelection: event.data.modelSelection,
                     approvalMode: event.data.approvalMode,
                 },
             }
@@ -40,7 +33,6 @@ export function applySessionEvent(sessionId: string, data: SessionData, output: 
         }
         return { data, output }
     }
-    if (event.kind === 'task_queue_storage_failed') return { data, output }
     const { agentId: id, runId } = event
     const current = data.byId[id]
     if (event.kind === 'tool_approval_required' && data.session && !data.endedRuns.has(runId)) {

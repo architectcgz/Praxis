@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { isBindingAvailable, subscribeAgentEvents, type ApiErrorCode } from '../../api'
+import { getModels, isBindingAvailable, subscribeAgentEvents, subscribeConfigurationEvents, type ApiErrorCode, type ModelCatalog } from '../../api'
 import { apiErrorCode, readableError } from '../../shared/errors'
 import { useProjectData } from '../project/useProjectData'
 import { useSessionCatalog } from '../session/useSessionCatalog'
@@ -10,6 +10,12 @@ export function useWorkspaceData() {
     const [selectedSessionID, setSelectedSessionID] = useState(readRememberedSession)
     const [openedSessionIDs, setOpenedSessionIDs] = useState<string[]>([])
     const [catalogLoaded, setCatalogLoaded] = useState(false)
+    const [modelCatalog, setModelCatalog] = useState<ModelCatalog>({
+        models: [],
+        defaultModel: { providerId: '', modelId: '', reasoningLevel: '' },
+    })
+    const [modelsLoaded, setModelsLoaded] = useState(false)
+    const [modelsError, setModelsError] = useState<unknown>()
     const [error, setError] = useState('')
     const [catalogError, setCatalogError] = useState('')
     const [errorCode, setErrorCode] = useState<ApiErrorCode | undefined>()
@@ -69,6 +75,24 @@ export function useWorkspaceData() {
         void refreshCatalog()
         return () => { catalogRequest.current += 1; viewRequestRef.current += 1 }
     }, [refreshCatalog])
+    useEffect(() => {
+        if (!isBindingAvailable()) { setModelsLoaded(true); return }
+        let active = true
+        let receivedUpdate = false
+        const unsubscribe = subscribeConfigurationEvents((catalog) => {
+            receivedUpdate = true
+            setModelCatalog(catalog)
+            setModelsError(undefined)
+            setModelsLoaded(true)
+        })
+        void getModels().then((catalog) => {
+            // 重载通知比首屏查询更新，不能被尚未返回的查询结果覆盖。
+            if (active && !receivedUpdate) { setModelCatalog(catalog); setModelsError(undefined) }
+        }, (reason: unknown) => {
+            if (active && !receivedUpdate) setModelsError(() => reason)
+        }).finally(() => { if (active) setModelsLoaded(true) })
+        return () => { active = false; unsubscribe() }
+    }, [])
     useEffect(() => { rememberSelectedSession(selectedSessionID) }, [selectedSessionID])
     useEffect(() => {
         const subscriptions = openedSessionIDs.map((id) => subscribeAgentEvents(id, (event) => {
@@ -77,11 +101,12 @@ export function useWorkspaceData() {
         return () => subscriptions.forEach((unsubscribe) => unsubscribe())
     }, [openedSessionIDs, updateSessionTitle])
 
-    const dataError = sessionsError ?? projectsError
+    const dataError = modelsError ?? sessionsError ?? projectsError
     return {
         projects, sessions, selectedSessionID, openedSessionIDs,
+        models: modelCatalog.models, defaultModel: modelCatalog.defaultModel,
         selectSession, clearSelectedSession, updateSessionTitle, refreshCatalog,
-        bridgeAvailable: isBindingAvailable(), workspaceLoading: !catalogLoaded,
+        bridgeAvailable: isBindingAvailable(), workspaceLoading: !catalogLoaded || !modelsLoaded,
         refreshing: projectsLoading || sessionsLoading,
         error: error || catalogError || (dataError === undefined ? '' : readableError(dataError)),
         errorCode: error ? errorCode : catalogError ? 'binding_unavailable' : apiErrorCode(dataError),

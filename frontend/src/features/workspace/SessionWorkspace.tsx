@@ -10,13 +10,12 @@ import type { AgentDirectory } from '../agent/output/HandoffViews'
 import { PrimaryAgentTaskInput } from '../agent/PrimaryAgentTaskInput'
 import { SubagentDeck } from '../agent/SubagentDeck'
 import { SessionPanel } from '../session/SessionPanel'
-import { TaskQueue } from '../task/TaskQueue'
 import { WORKSPACE_COMMANDS } from './useWorkspaceCommands'
 import { useSessionPage, type SessionPageOptions, type SubagentProgressSummary } from './useSessionPage'
 
 export type SessionPageControls = Pick<
     ReturnType<typeof useSessionPage>,
-    'busy' | 'refreshing' | 'models' | 'close' | 'status' | 'queuedCount'
+    'busy' | 'refreshing' | 'close' | 'status'
 > & {
     title: string
     subagentSummary: SubagentProgressSummary
@@ -50,7 +49,7 @@ export function SessionWorkspace({
     const inputRef = useRef<HTMLTextAreaElement>(null)
     const [deckCollapsed, setDeckCollapsed] = useState(false)
     const title = page.session?.title || options.title || ''
-    const { busy, refreshing, models, close, status, queuedCount, subagentSummary, selectAgent } = page
+    const { busy, refreshing, close, status, subagentSummary, selectAgent } = page
     const sessionID = options.sessionID
 
     const subagents = useMemo(
@@ -94,14 +93,12 @@ export function SessionWorkspace({
             title,
             busy,
             refreshing,
-            models,
             close,
             status,
-            queuedCount,
             subagentSummary,
             openOverview,
         })
-    }, [sessionID, title, busy, refreshing, models, close, status, queuedCount, subagentSummary, openOverview, onStateChange])
+    }, [sessionID, title, busy, refreshing, close, status, subagentSummary, openOverview, onStateChange])
 
     const mainActive = Boolean(activeRunId(page.mainAgent))
     const sessionUsageDetails = page.sessionUsage.hasUsage
@@ -174,38 +171,26 @@ export function SessionWorkspace({
                                 onRetryHistory={page.retryMainHistory}
                                 busy={page.busy}
                                 composer={page.mainAgent ? (
-                                    <>
-                                        <div className="command-band agent-input-accessory">
-                                            <TaskQueue
-                                                tasks={page.session.tasks}
-                                                paused={page.session.queuePaused}
-                                                busy={page.busy}
-                                                onCancel={page.cancelQueuedTask}
-                                                onChangePaused={page.changeQueue}
-                                            />
-                                        </div>
-                                        <AgentTaskInput
-                                            inputRef={inputRef}
-                                            sessionId={page.session.id}
-                                            approvalMode={page.approvalMode}
-                                            onApprovalModeSaved={page.updateApprovalMode}
-                                            active={mainActive}
-                                            canQueue={page.canQueue}
-                                            input={page.input}
-                                            setInput={page.setInput}
-                                            models={page.models}
-                                            selectedProviderID={page.selectedProviderID}
-                                            selectedModelID={page.selectedModelID}
-                                            reasoning={page.reasoning}
-                                            busy={page.busy}
-                                            onSend={() => void page.submitInput()}
-                                            onStop={() => void page.stopMain()}
-                                            onModelChange={page.selectModel}
-                                            onReasoningChange={page.selectReasoning}
-                                            commands={WORKSPACE_COMMANDS}
-                                            onCommand={page.runCommand}
-                                        />
-                                    </>
+                                    <AgentTaskInput
+                                        inputRef={inputRef}
+                                        sessionId={page.session.id}
+                                        approvalMode={page.approvalMode}
+                                        onApprovalModeSaved={page.updateApprovalMode}
+                                        active={mainActive}
+                                        input={page.input}
+                                        setInput={page.setInput}
+                                        models={page.models}
+                                        selectedProviderID={page.selectedProviderID}
+                                        selectedModelID={page.selectedModelID}
+                                        reasoning={page.reasoning}
+                                        busy={page.busy}
+                                        onSend={() => void page.submitInput()}
+                                        onStop={() => void page.stopMain()}
+                                        onModelChange={page.selectModel}
+                                        onReasoningChange={page.selectReasoning}
+                                        commands={WORKSPACE_COMMANDS}
+                                        onCommand={page.runCommand}
+                                    />
                                 ) : (
                                     <PrimaryAgentTaskInput
                                         inputRef={inputRef}
@@ -224,7 +209,7 @@ export function SessionWorkspace({
                     {page.session && (
                         <footer className="workbench-sheet-footer">
                             <span className="workbench-footer-hint">
-                                {page.canQueue ? 'Enter 加入待办队列 · Shift+Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}
+                                Enter 发送 · Shift+Enter 换行
                             </span>
                             {page.sessionUsage.hasUsage && (
                                 <div className="usage-inline" title={sessionUsageDetails} aria-label={sessionUsageDetails}>
@@ -256,8 +241,6 @@ export function SessionWorkspace({
                         agentEntries={page.agentEntries}
                         agentUsages={page.agentUsages}
                         outputStore={page.outputStore}
-                        queuedCount={page.queuedCount}
-                        queuePaused={page.session.queuePaused}
                         busy={page.busy}
                         modalOpen={modalOpen}
                         onSelectOverview={openOverview}

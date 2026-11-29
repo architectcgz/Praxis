@@ -7,7 +7,6 @@ import (
 
 	"praxis/internal/errorcode"
 	"praxis/internal/identity"
-	"praxis/internal/model"
 	"praxis/internal/security"
 )
 
@@ -20,12 +19,11 @@ const (
 
 const maxAutoTitleRunes = 40
 
-// SessionInfo 是 Project 的持久化协作容器；ModelChoice 未指定模型时，会话运行时继承默认选择。
+// SessionInfo 是 Project 的持久化协作容器。
 type SessionInfo struct {
 	ID           identity.SessionID
 	ProjectID    identity.ProjectID
 	Title        string
-	ModelChoice  model.Choice
 	State        SessionState
 	ApprovalMode *security.ApprovalMode `json:",omitempty"`
 	CreatedAt    time.Time

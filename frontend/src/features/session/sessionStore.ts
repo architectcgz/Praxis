@@ -5,7 +5,6 @@ import {
     type AgentView,
     type HistoryMessage,
     type HistoryPage,
-    type ModelSelection,
     type SessionApprovalMode,
     type SessionSnapshot,
 } from '../../api'
@@ -139,12 +138,6 @@ export function createSessionStore(sessionId: string) {
         updateTitle(title: string) {
             if (data.session) {
                 data = { ...data, session: { ...data.session, title } }
-                emitData()
-            }
-        },
-        updateModelSelection(modelSelection: ModelSelection) {
-            if (data.session) {
-                data = { ...data, session: { ...data.session, modelSelection } }
                 emitData()
             }
         },

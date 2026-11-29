@@ -153,7 +153,7 @@ export function AgentConversation({
                                         <p className="message-empty-text">
                                             {agent.Kind === 'subagent'
                                                 ? '子代理由主代理委派启动，使用独立的上下文与工具授权。开始执行后，思考过程、工具活动与汇报会展示在这里。'
-                                                : `向 ${agent.name} 发送任务或问题开始推进工作，执行过程中可随时排队追加任务或审批高风险工具。`}
+                                                : `向 ${agent.name} 发送输入开始执行；执行期间可审批高风险工具，结束后再发送下一条输入。`}
                                         </p>
                                     </div>
                                 </div>

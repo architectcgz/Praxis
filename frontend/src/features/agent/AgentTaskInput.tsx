@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
-import { ArrowUp, Brain, ChevronDown, Cpu, ListPlus, Server, Square } from 'lucide-react'
+import { ArrowUp, Brain, ChevronDown, Cpu, Server, Square } from 'lucide-react'
 import type { ModelOption, SessionApprovalMode } from '../../api'
 import { useSlashCommandMenu } from './SlashCommandMenu'
 import { ApprovalModeSelect } from './ApprovalModeSelect'
@@ -11,7 +11,6 @@ type AgentTaskInputProps = {
     approvalMode: SessionApprovalMode | null
     onApprovalModeSaved: (settings: SessionApprovalMode) => void
     active: boolean
-    canQueue: boolean
     input: string
     setInput: (value: string) => void
     models: ModelOption[]
@@ -33,7 +32,6 @@ export function AgentTaskInput({
     approvalMode,
     onApprovalModeSaved,
     active,
-    canQueue,
     input,
     setInput,
     models,
@@ -92,7 +90,7 @@ export function AgentTaskInput({
         textarea.style.overflowY = 'hidden'
     }, [input, inputRef])
 
-    const sendDisabled = busy || !input.trim()
+    const sendDisabled = busy || !input.trim() || (active && !input.trim().startsWith('/'))
 
     const handleInputKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
         if (slash.handleKeyDown(event) || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
@@ -117,7 +115,7 @@ export function AgentTaskInput({
                     value={input}
                     onChange={(event) => slash.changeInput(event.target.value)}
                     onKeyDown={handleInputKeyDown}
-                    placeholder={canQueue ? '输入后续任务，发送后按 FIFO 排队执行（/ 触发命令）' : '向主代理下达任务或指令（/ 触发命令，Shift+Enter 换行）'}
+                    placeholder={active ? '当前执行进行中，可点击停止或稍后发送（/ 触发命令）' : '向主代理发送输入（/ 触发命令，Shift+Enter 换行）'}
                     disabled={busy}
                     rows={1}
                 />
@@ -230,6 +228,7 @@ export function AgentTaskInput({
                                     max={Math.max(0, reasoningLevels.length - 1)}
                                     step="1"
                                     value={selectedReasoningIndex}
+                                    disabled={busy}
                                     aria-label="思考强度"
                                     style={{ '--thinking-intensity-progress': reasoningProgress } as CSSProperties}
                                     onChange={(event) => onReasoningChange(reasoningLevels[Number(event.target.value)])}
@@ -272,21 +271,14 @@ export function AgentTaskInput({
                             </button>
                         )}
                         <button
-                            className={`composer-submit ${canQueue ? 'composer-submit-queue' : ''}`}
+                            className="composer-submit"
                             type="button"
-                            title={canQueue ? '加入任务队列' : '发送输入（Enter）'}
-                            aria-label={canQueue ? '加入任务队列' : '发送输入'}
+                            title="发送输入（Enter）"
+                            aria-label="发送输入"
                             onClick={onSend}
                             disabled={sendDisabled}
                         >
-                            {canQueue ? (
-                                <>
-                                    <ListPlus size={14} strokeWidth={2} aria-hidden="true" />
-                                    <span>排队</span>
-                                </>
-                            ) : (
-                                <ArrowUp size={16} strokeWidth={2.1} aria-hidden="true" />
-                            )}
+                            <ArrowUp size={16} strokeWidth={2.1} aria-hidden="true" />
                         </button>
                     </div>
                 </div>

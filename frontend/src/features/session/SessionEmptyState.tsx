@@ -55,9 +55,9 @@ export function SessionEmptyState({ sessionsCount, projectsCount = 0, onOpenProj
                         <ListOrdered size={18} strokeWidth={1.8} />
                     </div>
                     <div className="session-empty-feature-content">
-                        <h2 className="session-empty-feature-title">队列与连续日志</h2>
+                        <h2 className="session-empty-feature-title">单次执行与连续日志</h2>
                         <p className="session-empty-feature-text">
-                            执行中可按 FIFO 追加后续输入，历史、耗时与 Token 用量按条目落盘，支持 /reload 热重载。
+                            每次执行一个输入，历史、耗时与 Token 用量按条目落盘；全部执行结束后可用 /reload 重载配置。
                         </p>
                     </div>
                 </div>

@@ -2,37 +2,25 @@ package bindings
 
 import (
 	"praxis/internal/identity"
+	"praxis/internal/model"
 	sessionservice "praxis/internal/service/session"
-	"praxis/internal/task"
 	"praxis/wails/validation"
 	"strings"
-	"time"
 )
 
 type CommandBindings struct{ host Host }
 
-type CreateTaskRequest struct {
-	SubmissionID string `json:"submissionId" validate:"id"`
-	SessionID    string `json:"sessionId" validate:"session_id"`
-	Prompt       string `json:"prompt" validate:"task_prompt"`
+type StartRunRequest struct {
+	SubmissionID   string `json:"submissionId" validate:"id"`
+	SessionID      string `json:"sessionId" validate:"session_id"`
+	Prompt         string `json:"prompt" validate:"run_prompt"`
+	ProviderID     string `json:"providerId" validate:"required,config_id"`
+	ModelID        string `json:"modelId" validate:"required,id"`
+	ReasoningLevel string `json:"reasoningLevel" validate:"omitempty,id"`
 }
 
-type CreateTaskResponse struct {
-	TaskID          string `json:"taskId"`
-	SchedulingError string `json:"schedulingError,omitempty"`
-}
-
-type CancelTaskRequest struct {
-	SessionID string `json:"sessionId" validate:"session_id"`
-	TaskID    string `json:"taskId" validate:"id"`
-}
-
-// QueuedTask 展示内存待办与正文，不携带执行终态。
-type QueuedTask struct {
-	ID        string    `json:"id"`
-	Prompt    string    `json:"prompt"`
-	Sequence  uint64    `json:"sequence"`
-	CreatedAt time.Time `json:"createdAt"`
+type StartRunResponse struct {
+	RunID string `json:"runId"`
 }
 
 type StopRunRequest struct {
@@ -64,29 +52,33 @@ type ToolCancelRequest struct {
 	CallID    string `json:"callId" validate:"id"`
 }
 
-// CreateTask 在首次提交时取得会话写入绑定，后续输入复用同一绑定。
-func (b *CommandBindings) CreateTask(wire CreateTaskRequest) (CreateTaskResponse, error) {
+// StartRun 以本次提交的模型选择启动一次执行，已有主执行时直接拒绝。
+func (b *CommandBindings) StartRun(wire StartRunRequest) (StartRunResponse, error) {
 	wire.Prompt = strings.TrimSpace(wire.Prompt)
+	wire.ProviderID = strings.TrimSpace(wire.ProviderID)
+	wire.ModelID = strings.TrimSpace(wire.ModelID)
+	wire.ReasoningLevel = strings.TrimSpace(wire.ReasoningLevel)
 	if err := validation.Struct(wire); err != nil {
-		return CreateTaskResponse{}, publicInputError(b.host, "CommandBindings.CreateTask.request", err)
+		return StartRunResponse{}, publicInputError(b.host, "CommandBindings.StartRun.request", err)
 	}
 	ctx, services, err := b.host.BindingContext()
 	if err != nil {
-		return CreateTaskResponse{}, err
+		return StartRunResponse{}, err
 	}
-	input := task.Input{
+	runID, err := services.Sessions.StartRun(ctx, sessionservice.StartRunInput{
 		SubmissionID: identity.TaskID(wire.SubmissionID),
 		SessionID:    identity.SessionID(wire.SessionID),
 		Prompt:       wire.Prompt,
-	}
-	result, err := services.Sessions.SubmitTask(ctx, input)
+		ModelChoice: model.Choice{
+			ProviderID:     wire.ProviderID,
+			ModelID:        wire.ModelID,
+			ReasoningLevel: wire.ReasoningLevel,
+		},
+	})
 	if err != nil {
-		return CreateTaskResponse{}, publicError(b.host, "CommandBindings.CreateTask", err)
+		return StartRunResponse{}, publicError(b.host, "CommandBindings.StartRun", err)
 	}
-	return CreateTaskResponse{
-		TaskID:          result.Task.ID.String(),
-		SchedulingError: result.SchedulingError,
-	}, nil
+	return StartRunResponse{RunID: runID.String()}, nil
 }
 
 func (b *CommandBindings) StopRun(wire StopRunRequest) error {
@@ -98,40 +90,6 @@ func (b *CommandBindings) StopRun(wire StopRunRequest) error {
 		return err
 	}
 	return publicError(b.host, "CommandBindings.StopRun", services.Sessions.StopRun(ctx, identity.SessionID(wire.SessionID), identity.RunID(wire.RunID)))
-}
-
-// CancelTask 只移除该 Session 尚未开始的输入，不影响当前 Loop。
-func (b *CommandBindings) CancelTask(wire CancelTaskRequest) error {
-	if err := validation.Struct(wire); err != nil {
-		return publicInputError(b.host, "CommandBindings.CancelTask.request", err)
-	}
-	ctx, services, err := b.host.BindingContext()
-	if err != nil {
-		return err
-	}
-	return publicError(b.host, "CommandBindings.CancelTask", services.Sessions.CancelTask(ctx, identity.SessionID(wire.SessionID), identity.TaskID(wire.TaskID)))
-}
-
-func (b *CommandBindings) PauseQueue(sessionID string) error {
-	if err := validation.Value("sessionId", sessionID, "session_id"); err != nil {
-		return publicInputError(b.host, "PauseQueue", err)
-	}
-	ctx, services, err := b.host.BindingContext()
-	if err != nil {
-		return err
-	}
-	return publicError(b.host, "PauseQueue", services.Sessions.PauseQueue(ctx, identity.SessionID(sessionID)))
-}
-
-func (b *CommandBindings) ResumeQueue(sessionID string) error {
-	if err := validation.Value("sessionId", sessionID, "session_id"); err != nil {
-		return publicInputError(b.host, "ResumeQueue", err)
-	}
-	ctx, services, err := b.host.BindingContext()
-	if err != nil {
-		return err
-	}
-	return publicError(b.host, "ResumeQueue", services.Sessions.ResumeQueue(ctx, identity.SessionID(sessionID)))
 }
 
 func publicToolApprovals(values []sessionservice.ToolApproval) []ToolApproval {

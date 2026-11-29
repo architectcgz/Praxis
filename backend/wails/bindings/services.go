@@ -5,12 +5,11 @@ import (
 	"errors"
 	"praxis/internal/engine/session"
 	"praxis/internal/identity"
-	"praxis/internal/model"
 	"praxis/internal/project"
 	"praxis/internal/security"
+	configurationservice "praxis/internal/service/configuration"
 	projectservice "praxis/internal/service/project"
 	sessionservice "praxis/internal/service/session"
-	"praxis/internal/task"
 )
 
 // 接口只声明 Wails 实际消费的业务能力，协议投影留在 binding。
@@ -28,30 +27,32 @@ type SessionService interface {
 	SelectSession(context.Context, identity.SessionID) (sessionservice.SessionView, error)
 	CloseSession(context.Context, identity.SessionID) error
 	AgentHistory(context.Context, identity.SessionID, identity.AgentID, *int64, int) (session.HistoryPage, error)
-	SelectModel(context.Context, identity.SessionID, model.Choice) error
 	SetApprovalMode(context.Context, identity.SessionID, *security.ApprovalMode) (sessionservice.ApprovalSettings, error)
-	ReloadSessionConfig(context.Context, identity.SessionID) error
 	StopRun(context.Context, identity.SessionID, identity.RunID) error
 	StopToolCall(context.Context, sessionservice.ToolControl) error
 	ApproveToolCall(context.Context, sessionservice.ToolDecision) error
 	DenyToolCall(context.Context, sessionservice.ToolDecision) error
-	SubmitTask(context.Context, task.Input) (sessionservice.SubmitResult, error)
-	CancelTask(context.Context, identity.SessionID, identity.TaskID) error
-	PauseQueue(context.Context, identity.SessionID) error
-	ResumeQueue(context.Context, identity.SessionID) error
+	StartRun(context.Context, sessionservice.StartRunInput) (identity.RunID, error)
+}
+
+type ConfigurationService interface {
+	ModelCatalog() configurationservice.ModelCatalog
+	Reload(context.Context) error
 }
 
 // Services 是桌面 binding 调用的业务服务集。
 type Services struct {
-	Projects ProjectService
-	Sessions SessionService
+	Projects      ProjectService
+	Sessions      SessionService
+	Configuration ConfigurationService
 }
 
 // Validate 在宿主接入边界检查完整装配，失败时不开放 binding。
 func (s Services) Validate() error {
 	for name, missing := range map[string]bool{
-		"projects": s.Projects == nil,
-		"sessions": s.Sessions == nil,
+		"projects":      s.Projects == nil,
+		"sessions":      s.Sessions == nil,
+		"configuration": s.Configuration == nil,
 	} {
 		if missing {
 			return errors.New("frontend " + name + " is required")

@@ -3,13 +3,9 @@ package session
 import (
 	"context"
 	"fmt"
-	"praxis/internal/agent"
 	"praxis/internal/entry"
 	"praxis/internal/identity"
-	"praxis/internal/model"
-	"praxis/internal/provider"
 	"praxis/internal/security"
-	"praxis/internal/tools"
 	"sync"
 	"sync/atomic"
 )
@@ -24,91 +20,35 @@ type HistoryStore interface {
 	Close(context.Context) error
 }
 
-// Configuration 属于已打开的会话；发布后只读，只有显式 reload 才整体替换。
-// Provider 持有同一批次的凭据，配置不写入会话日志，也不通过 DTO 暴露。
-type Configuration struct {
-	Models             *model.Catalog
-	Definitions        agent.AgentDefinitions
-	Tools              tools.ToolCatalog
-	Provider           provider.Provider
-	GlobalApprovalMode security.ApprovalMode
-}
-
-// sessionSettings 及其引用的配置和审批覆盖在发布后只读。
-type sessionSettings struct {
-	configuration    *Configuration
-	choice           model.Choice
-	approvalOverride *security.ApprovalMode
-}
-
-// Session 的设置原子发布；agentsMu 只保护成员表，各 Agent 的上下文由所属执行串行访问。
+// Session 的审批覆盖原子发布；agentsMu 只保护成员表，各 Agent 的上下文由所属执行串行访问。
 type Session struct {
-	settings atomic.Pointer[sessionSettings]
-	agentsMu sync.RWMutex
-	data     *Data
-	log      HistoryStore
+	approvalOverride atomic.Pointer[security.ApprovalMode]
+	agentsMu         sync.RWMutex
+	data             *Data
+	log              HistoryStore
 }
 
 func New(data *Data, log HistoryStore) *Session {
-	s := &Session{
+	return &Session{
 		data: data,
 		log:  log,
-	}
-	s.settings.Store(&sessionSettings{})
-	return s
-}
-
-// Configure 发布会话配置；替换已发布的快照时，调用方须保证没有活跃的 Run。
-func (s *Session) Configure(config *Configuration, choice model.Choice, override *security.ApprovalMode) {
-	if choice.ModelID == "" {
-		choice = config.Models.DefaultModel().DefaultChoice()
-	}
-	s.settings.Store(&sessionSettings{
-		configuration:    config,
-		choice:           choice,
-		approvalOverride: override,
-	})
-}
-
-func (s *Session) Configuration() *Configuration {
-	return s.settings.Load().configuration
-}
-
-func (s *Session) Choice() model.Choice {
-	return s.settings.Load().choice
-}
-
-func (s *Session) SetChoice(choice model.Choice) {
-	for {
-		current := s.settings.Load()
-		next := new(*current)
-		next.choice = choice
-		if s.settings.CompareAndSwap(current, next) {
-			return
-		}
 	}
 }
 
 func (s *Session) SetApprovalMode(override *security.ApprovalMode) {
-	for {
-		current := s.settings.Load()
-		next := new(*current)
-		next.approvalOverride = override
-		if s.settings.CompareAndSwap(current, next) {
-			return
-		}
+	if override == nil {
+		s.approvalOverride.Store(nil)
+		return
 	}
+	s.approvalOverride.Store(new(*override))
 }
 
-func (s *Session) ApprovalMode() security.ApprovalMode {
-	settings := s.settings.Load()
-	return security.EffectiveApprovalMode(settings.configuration.GlobalApprovalMode, settings.approvalOverride)
+func (s *Session) ApprovalMode(global security.ApprovalMode) security.ApprovalMode {
+	return security.EffectiveApprovalMode(global, s.approvalOverride.Load())
 }
 
-func (s *Session) RunConfiguration() (*Configuration, model.Config, error) {
-	settings := s.settings.Load()
-	model, err := settings.configuration.Models.Get(settings.choice)
-	return settings.configuration, model, err
+func (s *Session) ApprovalOverride() *security.ApprovalMode {
+	return s.approvalOverride.Load()
 }
 
 // AgentContext 返回指定 Agent 最近摘要及之后的活跃历史窗口只读切片，供所属串行执行筛选使用。

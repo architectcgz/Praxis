@@ -9,9 +9,9 @@ import (
 	"praxis/internal/engine/coordinator"
 	"praxis/internal/engine/hook"
 	"praxis/internal/engine/loop"
-	"praxis/internal/engine/session"
 	"praxis/internal/event"
 	"praxis/internal/logging"
+	configurationservice "praxis/internal/service/configuration"
 	projectservice "praxis/internal/service/project"
 	sessionservice "praxis/internal/service/session"
 	"praxis/internal/storage"
@@ -42,9 +42,10 @@ func openStorage(ctx context.Context, root config.DataRoot, logOutput io.Writer,
 	}, nil
 }
 
-func buildSessions(store *storage.Store, core *coordinator.Coordinator) *sessionservice.Service {
+func buildSessions(store *storage.Store, core *coordinator.Coordinator, configurations *configurationservice.Service) *sessionservice.Service {
 	return sessionservice.NewService(sessionservice.Dependencies{
 		Core:     core,
+		Config:   configurations,
 		Projects: store.Projects,
 		Sessions: store.Sessions,
 	})
@@ -114,29 +115,34 @@ func Open(ctx context.Context, root config.DataRoot, runtime config.Runtime, opt
 	if err != nil {
 		return nil, err
 	}
-	a.configuration = newConfiguration(registry, runtime.Model, a.logger)
+	a.configuration = newConfiguration(root, registry, runtime.Model, a.logger)
 	emitter := event.NewEmitter(options.OnAgentEvent)
 	hooks, err := hook.NewDispatcher(options.Hooks...)
 	if err != nil {
 		return nil, err
 	}
-	a.coordinator = buildCoordinator(resources, func(ctx context.Context) (*session.Configuration, error) {
-		return a.configuration.loadSessionConfiguration(ctx, root)
-	}, registry, hooks, emitter, options.Runner, root.ToolOutput, runtime)
+	a.coordinator = buildCoordinator(resources, registry, hooks, emitter, options.Runner, root.ToolOutput, runtime)
 	if err := registerSystemTools(registry, a.coordinator); err != nil {
 		return nil, err
 	}
-	if _, err := a.configuration.loadSessionConfiguration(ctx, root); err != nil {
+	configurations := configurationservice.NewService(configurationservice.Dependencies{
+		Load:    a.configuration.load,
+		Gate:    a.coordinator,
+		Emitter: emitter,
+		Logger:  a.logger,
+	})
+	if err := configurations.Initialize(ctx); err != nil {
 		return nil, err
 	}
-	a.sessions = buildSessions(a.storage, a.coordinator)
+	a.sessions = buildSessions(a.storage, a.coordinator, configurations)
 	projects := projectservice.NewService(projectservice.Dependencies{
 		Projects:  a.storage.Projects,
 		Directory: storage.LocalDirectory{},
 	})
 	a.frontend = bindings.Services{
-		Projects: projects,
-		Sessions: a.sessions,
+		Projects:      projects,
+		Sessions:      a.sessions,
+		Configuration: configurations,
 	}
 	a.logger.Infof("application open completed ready=true")
 	ready = true

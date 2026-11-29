@@ -7,7 +7,6 @@ export type WorkspaceSessionTab = {
     id: string
     title: string
     status: string
-    queuedCount: number
     busy: boolean
 }
 
@@ -77,15 +76,10 @@ export function WorkspaceHeader({
                                         className="session-tab-select"
                                         aria-current={isActive ? 'page' : undefined}
                                         onClick={() => onSelectSession(tab.id)}
-                                        title={`${tab.title}${tab.queuedCount > 0 ? ` · ${tab.queuedCount} 个待办` : ''}`}
+                                        title={tab.title}
                                     >
                                         {tab.status !== 'idle' && <span className={`session-tab-dot is-${tab.status}`} aria-hidden="true" />}
                                         <span className="session-tab-label">{tab.title}</span>
-                                        {tab.queuedCount > 0 && (
-                                            <span className="session-tab-queue" title={`${tab.queuedCount} 个待执行任务`}>
-                                                {tab.queuedCount}
-                                            </span>
-                                        )}
                                     </button>
                                     <button
                                         type="button"

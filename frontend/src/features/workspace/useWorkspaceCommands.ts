@@ -4,16 +4,15 @@ import { readableError } from '../../shared/errors'
 
 export const WORKSPACE_COMMANDS = [
     { name: '/new', description: '在当前项目中新建会话' },
-    { name: '/reload', description: '重新加载当前会话配置，清理未开始的待办，需先结束执行' },
+    { name: '/reload', description: '重新加载应用配置，需先结束全部主、子执行' },
 ] as const
 
 type Options = {
-    sessionID: string
     projectID: string
     createNewSession: (projectID: string) => Promise<boolean>
     setInput: (value: string) => void
 }
-export function useWorkspaceCommands({ sessionID, projectID, createNewSession, setInput }: Options) {
+export function useWorkspaceCommands({ projectID, createNewSession, setInput }: Options) {
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
     const [commandNotice, setCommandNotice] = useState('')
@@ -29,12 +28,12 @@ export function useWorkspaceCommands({ sessionID, projectID, createNewSession, s
         setBusy(true); setError(''); setCommandNotice('')
         try {
             if (command === '/new') return await createNewSession(projectID)
-            await reloadConfig(sessionID)
-            if (request === generation.current) { setInput(''); setCommandNotice('当前会话配置已重新加载') }
+            await reloadConfig()
+            if (request === generation.current) { setInput(''); setCommandNotice('应用配置已重新加载，所有会话已更新') }
             return true
         } catch (reason) { if (request === generation.current) setError(readableError(reason)); return false }
         finally { pending.current = false; if (request === generation.current) setBusy(false) }
-    }, [createNewSession, projectID, sessionID, setInput])
+    }, [createNewSession, projectID, setInput])
     const clearError = useCallback(() => setError(''), [])
     return { busy, error, clearError, runCommand, commandNotice, clearCommandNotice }
 }

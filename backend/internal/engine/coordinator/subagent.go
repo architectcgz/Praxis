@@ -27,23 +27,22 @@ func (s *Coordinator) StartSubagent(ctx context.Context, env tools.Environment, 
 		return tools.SubagentIDs{}, err
 	}
 	parent := parentActive.run
-	definition := parentActive.config.Definitions.Delegate()
+	definitions := parentActive.config.Definitions
+	definition := definitions.Delegate()
 	if assignment.DefinitionID != "" {
 		var ok bool
-		definition, ok = parentActive.config.Definitions.DelegatableByID(assignment.DefinitionID)
+		definition, ok = definitions.DelegatableByID(assignment.DefinitionID)
 		if !ok {
 			return tools.SubagentIDs{}, fmt.Errorf("agent definition %q does not exist or cannot be delegated", assignment.DefinitionID)
 		}
 	}
-	catalog, err := tools.Restrict(parentActive.config.Tools, assignment.AllowedTools)
+	catalog, err := tools.Restrict(parentActive.tools, assignment.AllowedTools)
 	if err != nil {
 		return tools.SubagentIDs{}, err
 	}
 	agentID := identity.NewAgentID()
-	active := newActiveRun(ctx, parentActive.session, parentActive.projectPath, parentActive.subagents)
-	config := *parentActive.config
-	config.Tools = catalog
-	active.config = &config
+	active := newActiveRun(ctx, parentActive.session, parentActive.projectPath, parentActive.subagents, parentActive.config)
+	active.tools = catalog
 	s.mu.Lock()
 	runtime := s.sessions[parent.SessionID()]
 	if s.closed || runtime.closing || parentActive.ctx.Err() != nil {
@@ -201,7 +200,7 @@ func (s *Coordinator) ReportToParent(ctx context.Context, env tools.Environment,
 	return child.ReportToParent(ctx, text)
 }
 
-// callingMainRun 在索引锁内校验调用归属，返回后只借用冻结配置与生命周期句柄。
+// callingMainRun 在索引锁内校验调用归属，返回后只借用执行依赖与生命周期句柄。
 func (s *Coordinator) callingMainRun(env tools.Environment) (*activeRun, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

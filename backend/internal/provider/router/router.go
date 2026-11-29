@@ -12,7 +12,7 @@ import (
 	"praxis/internal/provider/streaming"
 )
 
-// Credentials 提供会话已冻结的凭据，不读取运行期间的配置编辑状态。
+// Credentials 提供应用已加载的凭据，不直接读取配置文件。
 type Credentials interface {
 	ProviderKey(string) string
 }
@@ -24,7 +24,7 @@ type Dependencies struct {
 	StreamLimits streaming.Limits
 }
 
-// Router 在同一会话内并发复用；凭据按会话冻结，HTTP 客户端由应用全局共享，不保存请求或解码状态。
+// Router 由应用统一持有并供各会话并发复用，不保存模型选择、请求或解码状态。
 type Router struct {
 	credentials Credentials
 	client      *http.Client
@@ -32,7 +32,7 @@ type Router struct {
 	limits      streaming.Limits
 }
 
-// New 保存装配层提供的共享依赖；具体协议及凭据由每次请求的冻结配置确定。
+// New 保存装配层提供的共享依赖；具体协议及凭据由请求中的模型参数确定。
 func New(deps Dependencies) *Router {
 	return &Router{
 		credentials: deps.Credentials,

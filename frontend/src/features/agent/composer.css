@@ -62,17 +62,6 @@
     background: linear-gradient(180deg, transparent 0%, var(--composer-fade) 24%);
 }
 
-/* 扩展内容与输入框共用阅读列，具体展示由调用方提供。 */
-.agent-input-accessory {
-    padding-top: 0;
-    padding-bottom: 8px;
-    background: transparent;
-}
-
-.agent-input-accessory:empty {
-    display: none;
-}
-
 /* 一体柔和云盒：聚焦只把边框加深一档中性色，不使用主色边框或外侧光晕。 */
 .composer-shell {
     display: block;
@@ -445,15 +434,6 @@
 
 .composer-submit:active:not(:disabled) {
     transform: scale(0.95);
-}
-
-.composer-submit-queue {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--font-size-meta);
-    font-weight: 650;
-    white-space: nowrap;
 }
 
 /* 停止键是危险语义，但保持低权重：软底 + 深色文字。 */

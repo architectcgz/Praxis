@@ -2,17 +2,12 @@ import { getSessionBinding } from './bindings'
 import type { SessionSnapshot as GeneratedSessionSnapshot } from '../../bindings/praxis/wails/bindings'
 import type { HistoryPage } from './agents'
 import { parseToolApproval, type RawToolApproval, type ToolApproval } from './commands'
-import { normalizeModelOptions, type ModelOption } from './models'
-import type { QueuedTask } from './tasks'
 
 export type SessionSnapshot = Omit<
     GeneratedSessionSnapshot,
-    'history' | 'tasks' | 'models' | 'modelSelection' | 'approvalMode' | 'pendingApprovals'
+    'history' | 'approvalMode' | 'pendingApprovals'
 > & {
     history: HistoryPage
-    tasks: QueuedTask[]
-    models: ModelOption[]
-    modelSelection: ModelSelection
     approvalMode: SessionApprovalMode
     pendingApprovals: ToolApproval[]
 }
@@ -33,7 +28,6 @@ export type SessionApprovalMode = {
     sessionMode: ApprovalMode | null
     effectiveMode: ApprovalMode
 }
-export type ModelSelection = { providerId: string; modelId: string; reasoningLevel: string }
 
 export async function listSessions(projectID: string) {
     return await getSessionBinding().ListSessions(projectID) ?? []
@@ -41,27 +35,21 @@ export async function listSessions(projectID: string) {
 
 export function createSession(request: CreateSessionRequest) { return getSessionBinding().CreateSession(request) }
 
-/** 保存会话覆盖；null 恢复继承，有效模式在显式 /reload 后更新。 */
+/** 保存并立即应用会话覆盖；null 恢复继承全局默认值。 */
 export function setSessionApprovalMode(sessionId: string, mode: ApprovalMode | null) {
     return getSessionBinding().SetSessionApprovalMode({ sessionId, mode }) as Promise<SessionApprovalMode>
 }
 
-export function selectSessionModel(sessionID: string, selection: ModelSelection) {
-    return getSessionBinding().SelectModel({ sessionId: sessionID, ...selection })
-}
-
-/** 后端快照一次返回首屏历史、模型目录、模型选择、审批模式和挂起审批。 */
+/** 后端快照返回首屏历史、审批模式和挂起审批。 */
 export async function selectSession(sessionID: string): Promise<SessionSnapshot> {
     const raw = await getSessionBinding().SelectSession(sessionID) as unknown as Omit<
         SessionSnapshot,
-        'models' | 'pendingApprovals'
+        'pendingApprovals'
     > & {
-        models?: ModelOption[]
         pendingApprovals?: RawToolApproval[]
     }
     return {
         ...raw,
-        models: normalizeModelOptions(raw.models),
         pendingApprovals: (raw.pendingApprovals ?? []).map(parseToolApproval),
     }
 }

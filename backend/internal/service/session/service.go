@@ -12,14 +12,32 @@ import (
 	"praxis/internal/model"
 	projectmodel "praxis/internal/project"
 	"praxis/internal/security"
-	"praxis/internal/task"
+	configurationservice "praxis/internal/service/configuration"
 	"sync"
 	"time"
 )
 
-type SessionView = coordinator.SessionView
-type ApprovalSettings = coordinator.ApprovalSettings
-type SubmitResult = coordinator.SubmitResult
+// ApprovalSettings 结合应用默认值与会话覆盖描述当前有效审批模式。
+type ApprovalSettings struct {
+	SessionID     identity.SessionID
+	GlobalMode    security.ApprovalMode
+	SessionMode   *security.ApprovalMode
+	EffectiveMode security.ApprovalMode
+}
+
+type SessionView struct {
+	Session          sessionmodel.SessionInfo
+	Approval         ApprovalSettings
+	PendingApprovals []approval.Approval
+}
+
+type StartRunInput struct {
+	SessionID    identity.SessionID
+	SubmissionID identity.TaskID
+	Prompt       string
+	ModelChoice  model.Choice
+}
+
 type ToolApproval = approval.Approval
 type ToolDecision = approval.DecisionRequest
 type ToolControl = toolexecution.ControlRequest
@@ -40,6 +58,7 @@ type SessionStore interface {
 
 type Dependencies struct {
 	Core     *coordinator.Coordinator
+	Config   *configurationservice.Service
 	Projects ProjectStore
 	Sessions SessionStore
 }
@@ -47,6 +66,7 @@ type Dependencies struct {
 // Service 提供会话与执行用例，不持有运行期会话句柄；执行调度由协调器负责。
 type Service struct {
 	core            *coordinator.Coordinator
+	config          *configurationservice.Service
 	projects        ProjectStore
 	sessions        SessionStore
 	createdMu       sync.Mutex
@@ -63,6 +83,7 @@ type CreateResult struct{ Session sessionmodel.SessionInfo }
 func NewService(deps Dependencies) *Service {
 	return &Service{
 		core:            deps.Core,
+		config:          deps.Config,
 		projects:        deps.Projects,
 		sessions:        deps.Sessions,
 		createdSessions: make(map[identity.SessionID]struct{}),
@@ -70,7 +91,15 @@ func NewService(deps Dependencies) *Service {
 }
 
 func (s *Service) SelectSession(ctx context.Context, id identity.SessionID) (SessionView, error) {
-	return s.core.SelectSession(ctx, id)
+	view, err := s.core.SelectSession(ctx, id)
+	if err != nil {
+		return SessionView{}, err
+	}
+	return SessionView{
+		Session:          view.Session,
+		Approval:         s.approvalSettings(view.Session),
+		PendingApprovals: view.PendingApprovals,
+	}, nil
 }
 
 func (s *Service) CloseSession(ctx context.Context, id identity.SessionID) error {
@@ -163,32 +192,34 @@ func (s *Service) AgentHistory(ctx context.Context, id identity.SessionID, agent
 	return s.core.AgentHistory(ctx, id, agentID, before, limit)
 }
 
-func (s *Service) SubmitTask(ctx context.Context, input task.Input) (SubmitResult, error) {
-	return s.core.SubmitTask(ctx, input)
-}
-
-func (s *Service) CancelTask(ctx context.Context, sessionID identity.SessionID, taskID identity.TaskID) error {
-	return s.core.CancelTask(ctx, sessionID, taskID)
-}
-
-func (s *Service) PauseQueue(ctx context.Context, id identity.SessionID) error {
-	return s.core.PauseQueue(ctx, id)
-}
-
-func (s *Service) ResumeQueue(ctx context.Context, id identity.SessionID) error {
-	return s.core.ResumeQueue(ctx, id)
-}
-
-func (s *Service) SelectModel(ctx context.Context, id identity.SessionID, choice model.Choice) error {
-	return s.core.SelectModel(ctx, id, choice)
+func (s *Service) StartRun(ctx context.Context, input StartRunInput) (identity.RunID, error) {
+	runConfig, err := s.config.Current().ResolveRunConfig(input.ModelChoice)
+	if err != nil {
+		return "", err
+	}
+	return s.core.StartRun(ctx, coordinator.StartRunInput{
+		SessionID:    input.SessionID,
+		SubmissionID: input.SubmissionID,
+		Prompt:       input.Prompt,
+	}, runConfig)
 }
 
 func (s *Service) SetApprovalMode(ctx context.Context, id identity.SessionID, mode *security.ApprovalMode) (ApprovalSettings, error) {
-	return s.core.SetApprovalMode(ctx, id, mode)
+	info, err := s.core.SetApprovalMode(ctx, id, mode)
+	if err != nil {
+		return ApprovalSettings{}, err
+	}
+	return s.approvalSettings(info), nil
 }
 
-func (s *Service) ReloadSessionConfig(ctx context.Context, id identity.SessionID) error {
-	return s.core.ReloadSessionConfig(ctx, id)
+func (s *Service) approvalSettings(info sessionmodel.SessionInfo) ApprovalSettings {
+	global := s.config.Current().GlobalApprovalMode
+	return ApprovalSettings{
+		SessionID:     info.ID,
+		GlobalMode:    global,
+		SessionMode:   info.ApprovalMode,
+		EffectiveMode: security.EffectiveApprovalMode(global, info.ApprovalMode),
+	}
 }
 
 func (s *Service) StopRun(ctx context.Context, sessionID identity.SessionID, runID identity.RunID) error {

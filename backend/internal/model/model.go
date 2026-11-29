@@ -70,10 +70,8 @@ type CatalogEntry struct {
 	Config Config
 }
 
-// Config 保存 Run 选定并持久化的只读模型配置，能力列表在执行链路中共享。
-//
-// 这些字段不能在 Run 运行期间从当前模型配置重新读取，否则修改配置
-// 会改变已经创建的 Run 的请求协议和资源边界。
+// Config 保存已加载的模型参数，Run 开始时按用户选择取得并直接使用。
+// Run 期间禁止切换模型，各轮请求使用相同协议与资源参数。
 type Config struct {
 	ProviderID      string
 	ModelID         string
@@ -186,7 +184,7 @@ func (c *Catalog) ListModels() []Option {
 	return c.options
 }
 
-// DefaultModel 返回会话可继承的模型；空目录返回零值。
+// DefaultModel 返回应用全局默认模型；空目录返回零值。
 func (c *Catalog) DefaultModel() Option {
 	return c.defaultModel
 }

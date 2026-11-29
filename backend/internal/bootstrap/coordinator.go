@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"context"
 	"praxis/internal/config"
 	appcontext "praxis/internal/context"
 	"praxis/internal/engine/approval"
@@ -10,13 +9,12 @@ import (
 	"praxis/internal/engine/loop"
 	"praxis/internal/engine/modelcall"
 	"praxis/internal/engine/run"
-	"praxis/internal/engine/session"
 	"praxis/internal/engine/toolexecution"
 	"praxis/internal/event"
 	"praxis/internal/tools"
 )
 
-func buildCoordinator(resources storageResources, loadConfig func(context.Context) (*session.Configuration, error), systemTools coordinator.SystemToolProvider, hooks *hook.Dispatcher, emitter *event.Emitter, customRunner *loop.Runner, toolOutputDir string, runtime config.Runtime) *coordinator.Coordinator {
+func buildCoordinator(resources storageResources, systemTools coordinator.SystemToolProvider, hooks *hook.Dispatcher, emitter *event.Emitter, customRunner *loop.Runner, toolOutputDir string, runtime config.Runtime) *coordinator.Coordinator {
 	runDeps := run.Dependencies{
 		HookDispatcher: hooks,
 		Logger:         resources.logger,
@@ -68,7 +66,7 @@ func buildCoordinator(resources storageResources, loadConfig func(context.Contex
 	if customRunner != nil {
 		runnerDeps = customRunner.Dependencies
 	}
-	// 日志等共享能力在装配入口补齐，Provider 和工具目录在执行开始时绑定会话快照。
+	// 日志等共享能力在装配入口补齐，模型路由与工具目录由每次执行的参数提供。
 	if runnerDeps.Logf == nil {
 		runnerDeps.Logf = func(string, ...any) {}
 	}
@@ -92,7 +90,6 @@ func buildCoordinator(resources storageResources, loadConfig func(context.Contex
 		Loop:              &runner,
 		Emitter:           emitter,
 		RunDependencies:   runDeps,
-		LoadConfig:        loadConfig,
 		HookDispatcher:    hooks,
 		Logger:            resources.logger,
 		Tools:             executor,

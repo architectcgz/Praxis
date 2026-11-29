@@ -2,6 +2,7 @@ import { System } from '@wailsio/runtime'
 import {
     AgentBindings,
     CommandBindings,
+    ConfigurationBindings,
     ProjectBindings,
     SessionBindings,
 } from '../../bindings/praxis/wails/bindings'
@@ -31,6 +32,10 @@ export function getProjectBinding() {
 
 export function getSessionBinding() {
     return requireBinding(SessionBindings)
+}
+
+export function getConfigurationBinding() {
+    return requireBinding(ConfigurationBindings)
 }
 
 export function getAgentBinding() {

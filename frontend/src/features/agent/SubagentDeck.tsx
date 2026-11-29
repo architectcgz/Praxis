@@ -29,8 +29,6 @@ export type SubagentDeckProps = {
     agentEntries: Record<string, HistoryMessage[]>
     agentUsages: Record<string, UsageTotals>
     outputStore: AgentOutputSource
-    queuedCount: number
-    queuePaused: boolean
     busy: boolean
     modalOpen: boolean
     onSelectOverview: () => void
@@ -122,8 +120,6 @@ export function SubagentDeck({
     agentEntries,
     agentUsages,
     outputStore,
-    queuedCount,
-    queuePaused,
     busy,
     modalOpen,
     onSelectOverview,
@@ -616,9 +612,7 @@ export function SubagentDeck({
                     </div>
 
                     <footer className="workbench-sheet-footer deck-overview-footer">
-                        <span>
-                            主队列：{queuedCount > 0 ? (queuePaused ? `已暂停（待执行 ${queuedCount} 项）` : `待执行 ${queuedCount} 项`) : '空闲'}
-                        </span>
+                        <span>独立子代理上下文</span>
                         <span className="deck-footer-metrics">子代理累计 {totalToolCalls} 次工具调用</span>
                     </footer>
                 </>

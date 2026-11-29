@@ -3,7 +3,6 @@ import type { ModelOption } from '../../api'
 
 type SettingsPanelProps = {
     models: ModelOption[]
-    hasActiveSession: boolean
 }
 
 const configFiles = [
@@ -14,7 +13,7 @@ const configFiles = [
     { path: '~/.praxis/config/agents/', description: '主代理与自定义子代理角色定义目录' },
 ] as const
 
-export function SettingsPanel({ models, hasActiveSession }: SettingsPanelProps) {
+export function SettingsPanel({ models }: SettingsPanelProps) {
     const providerCount = new Set(models.map((item) => item.providerId)).size
     return (
         <section className="region settings-region" aria-labelledby="settings-title">
@@ -28,44 +27,38 @@ export function SettingsPanel({ models, hasActiveSession }: SettingsPanelProps) 
                                 </div>
                                 <div className="settings-card-header-text">
                                     <h2 id="settings-models-title">已加载模型目录</h2>
-                                    <p>会话优先恢复手动选择；未选择时使用全局默认模型。</p>
+                                    <p>模型目录由应用统一加载，无需打开会话；未手动选择时跟随全局默认模型。</p>
                                 </div>
                             </div>
                             <div className="settings-card-body">
-                                {hasActiveSession ? (
-                                    <>
-                                        <div className="settings-card-stats">
-                                            <div className="settings-stat">
-                                                <span className="settings-stat-value">{providerCount}</span>
-                                                <span className="settings-stat-label">Provider</span>
-                                            </div>
-                                            <div className="settings-stat">
-                                                <span className="settings-stat-value">{models.length}</span>
-                                                <span className="settings-stat-label">可用模型</span>
-                                            </div>
-                                        </div>
-                                        {models.length > 0 ? (
-                                            <ul className="settings-model-list">
-                                                {models.map((model) => (
-                                                    <li className="settings-model-row" key={`${model.providerId}:${model.modelId}`}>
-                                                        <div className="settings-model-main">
-                                                            <strong>{model.label}</strong>
-                                                            <code>{model.providerName} / {model.modelId}</code>
-                                                        </div>
-                                                        <span className="settings-model-reasoning">
-                                                            {model.reasoningLevels.length > 0
-                                                                ? `推理: ${model.reasoningLevels.join(' · ')}`
-                                                                : '无推理档位'}
-                                                        </span>
-                                                    </li>
-                                                ))}
-                                            </ul>
-                                        ) : (
-                                            <p className="settings-empty-note">当前会话未加载任何可用模型，请检查 models.json 与 auth.json 后在会话内执行 <code>/reload</code>。</p>
-                                        )}
-                                    </>
+                                <div className="settings-card-stats">
+                                    <div className="settings-stat">
+                                        <span className="settings-stat-value">{providerCount}</span>
+                                        <span className="settings-stat-label">Provider</span>
+                                    </div>
+                                    <div className="settings-stat">
+                                        <span className="settings-stat-value">{models.length}</span>
+                                        <span className="settings-stat-label">可用模型</span>
+                                    </div>
+                                </div>
+                                {models.length > 0 ? (
+                                    <ul className="settings-model-list">
+                                        {models.map((model) => (
+                                            <li className="settings-model-row" key={`${model.providerId}:${model.modelId}`}>
+                                                <div className="settings-model-main">
+                                                    <strong>{model.label}</strong>
+                                                    <code>{model.providerName} / {model.modelId}</code>
+                                                </div>
+                                                <span className="settings-model-reasoning">
+                                                    {model.reasoningLevels.length > 0
+                                                        ? `推理: ${model.reasoningLevels.join(' · ')}`
+                                                        : '无推理档位'}
+                                                </span>
+                                            </li>
+                                        ))}
+                                    </ul>
                                 ) : (
-                                    <p className="settings-empty-note">模型目录按会话快照加载。打开或新建一个会话后，可在此查看该会话已加载的 Provider 与模型列表，并在输入区随时切换。</p>
+                                    <p className="settings-empty-note">应用当前没有可用模型，请检查 models.json 与 auth.json 后执行 <code>/reload</code>。</p>
                                 )}
                             </div>
                         </section>
@@ -76,16 +69,17 @@ export function SettingsPanel({ models, hasActiveSession }: SettingsPanelProps) 
                                     <RefreshCw size={16} strokeWidth={1.8} />
                                 </div>
                                 <div className="settings-card-header-text">
-                                    <h2 id="settings-reload-title">配置快照与热重载</h2>
-                                    <p>编辑配置文件不会影响正在执行的任务或其他已打开会话。</p>
+                                    <h2 id="settings-reload-title">应用配置与全局重载</h2>
+                                    <p>配置统一由应用加载，显式重载后更新全局模型目录与会话审批默认值。</p>
                                 </div>
                             </div>
                             <div className="settings-card-body">
                                 <ul className="settings-rules-list">
-                                    <li>已加载会话使用各自打开时的只读配置快照，正在执行的 Run 参数固定不变。</li>
-                                    <li>保存配置文件后，可在目标会话空闲时输入 <code>/reload</code> 单独刷新该会话配置。</li>
-                                    <li>存在活动执行或待审批调用时，<code>/reload</code> 会被拒绝；重载成功后会清理未开始的待办队列。</li>
-                                    <li>会话内切换审批模式会立即应用于后续工具调用，不需要重载，也不会影响已发起的审批或待办队列。</li>
+                                    <li>所有会话使用应用当前模型目录、凭据、Agent 定义与工具配置，不各自加载配置。</li>
+                                    <li>保存配置文件后，结束全部主、子执行，再输入 <code>/reload</code> 更新应用配置；加载失败时保留当前配置。</li>
+                                    <li>任一会话存在主、子执行或待审批调用时拒绝重载；加载成功后发布新的应用配置。</li>
+                                    <li>每次发送输入时使用当前选择的 Provider、模型与推理等级。选择可随时调整，只影响下一次 Run，不改变正在进行的执行。</li>
+                                    <li>每次只执行一个输入。会话内切换审批模式立即应用于后续工具调用，不影响已经发起的审批。</li>
                                 </ul>
                             </div>
                         </section>

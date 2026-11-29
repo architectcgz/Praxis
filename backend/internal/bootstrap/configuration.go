@@ -6,24 +6,23 @@ import (
 	"net"
 	"net/http"
 	"praxis/internal/config"
-	"praxis/internal/engine/session"
 	"praxis/internal/logging"
 	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/router"
 	"praxis/internal/provider/streaming"
+	configurationservice "praxis/internal/service/configuration"
 	"praxis/internal/tools"
-	"sync"
 )
 
-// configuration 持有固定工具、进程策略与全局 HTTP 客户端，每次加载返回独立的会话快照。
+// configuration 只加载配置并复用 HTTP 客户端；快照发布由配置服务负责。
 type configuration struct {
+	root     config.DataRoot
 	registry *tools.ToolRegistry
 	model    config.ModelRuntime
 	logger   *logging.Logger
 
-	// 按已使用的代理配置复用客户端，保留至应用退出，避免配置切换影响旧快照。
-	clientsMu sync.Mutex
-	clients   map[proxyKey]*http.Client
+	// 客户端仅在串行加载时按代理配置复用，应用关闭并等待全部操作退出后统一释放。
+	clients map[proxyKey]*http.Client
 }
 
 type proxyKey struct {
@@ -31,8 +30,9 @@ type proxyKey struct {
 	url             string
 }
 
-func newConfiguration(registry *tools.ToolRegistry, runtime config.ModelRuntime, logger *logging.Logger) *configuration {
+func newConfiguration(root config.DataRoot, registry *tools.ToolRegistry, runtime config.ModelRuntime, logger *logging.Logger) *configuration {
 	return &configuration{
+		root:     root,
 		registry: registry,
 		model:    runtime,
 		logger:   logger,
@@ -40,7 +40,8 @@ func newConfiguration(registry *tools.ToolRegistry, runtime config.ModelRuntime,
 	}
 }
 
-func (c *configuration) loadSessionConfiguration(ctx context.Context, root config.DataRoot) (*session.Configuration, error) {
+func (c *configuration) load(ctx context.Context) (*configurationservice.Snapshot, error) {
+	root := c.root
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -63,11 +64,11 @@ func (c *configuration) loadSessionConfiguration(ctx context.Context, root confi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &session.Configuration{
+	return &configurationservice.Snapshot{
 		Models:      models.Catalog(),
 		Definitions: definitions,
 		Tools:       tools,
-		Provider: router.New(router.Dependencies{
+		ModelRouter: router.New(router.Dependencies{
 			Credentials: models.Credentials(),
 			HTTPClient:  c.providerClient(settings.Proxy),
 			Warnf:       c.logger.Warnf,
@@ -86,8 +87,6 @@ func (c *configuration) providerClient(proxy config.Proxy) *http.Client {
 	if proxy.URL != nil {
 		key.url = proxy.URL.String()
 	}
-	c.clientsMu.Lock()
-	defer c.clientsMu.Unlock()
 	if client := c.clients[key]; client != nil {
 		return client
 	}

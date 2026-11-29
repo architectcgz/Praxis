@@ -5,11 +5,11 @@ package validation
 import (
 	"errors"
 	"fmt"
+	"praxis/internal/entry"
 	"praxis/internal/errorcode"
 	"praxis/internal/identity"
 	"praxis/internal/pathutil"
 	"praxis/internal/security"
-	"praxis/internal/task"
 	apperr "praxis/wails/error"
 	"reflect"
 	"strings"
@@ -65,10 +65,10 @@ func newValidator() *validator.Validate {
 		"absolute_path": func(field validator.FieldLevel) bool {
 			return pathutil.IsAbsoluteNormalized(field.Field().String())
 		},
-		"task_text": func(field validator.FieldLevel) bool {
+		"input_text": func(field validator.FieldLevel) bool {
 			value := field.Field().String()
 			// validator 的 max 按字符计数，正文协议限制必须按 UTF-8 字节计算。
-			return utf8.ValidString(value) && len(value) <= task.MaxInputBytes
+			return utf8.ValidString(value) && len(value) <= entry.MaxInputBytes
 		},
 	} {
 		if err := v.RegisterValidation(name, rule); err != nil {
@@ -83,7 +83,7 @@ func newValidator() *validator.Validate {
 	v.RegisterAlias("config_id", "required,normalized,config_id_format")
 	v.RegisterAlias("project_name", "required,notblank,project_name_format")
 	v.RegisterAlias("project_path", "required,absolute_path")
-	v.RegisterAlias("task_prompt", "required,notblank,task_text")
+	v.RegisterAlias("run_prompt", "required,notblank,input_text")
 	return v
 }
 
@@ -141,7 +141,7 @@ func inputError(err error, field string) error {
 	case "approval_mode":
 		reason = "invalid approval mode"
 	}
-	if failure.Tag() == "task_prompt" {
+	if failure.Tag() == "run_prompt" {
 		reason = "prompt must be non-empty UTF-8 text within the size limit"
 	}
 	return fmt.Errorf("%s: %s: %w", field, reason, code)

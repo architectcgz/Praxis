@@ -30,11 +30,14 @@ type AgentToolCall struct {
 	Arguments string `json:"arguments"`
 }
 
-// AgentSessionConfigReloaded 在重载成功后同步新的模型目录、有效模型和授权模式。
-type AgentSessionConfigReloaded struct {
-	Models         []ModelOption       `json:"models"`
-	ModelSelection ModelSelection      `json:"modelSelection"`
-	ApprovalMode   SessionApprovalMode `json:"approvalMode"`
+// ConfigurationUpdatedEvent 在全局通道同步模型目录与默认模型。
+type ConfigurationUpdatedEvent struct {
+	Models       []ModelOption  `json:"models"`
+	DefaultModel ModelSelection `json:"defaultModel"`
+}
+
+type AgentSessionApprovalUpdated struct {
+	ApprovalMode SessionApprovalMode `json:"approvalMode"`
 }
 
 // AgentSessionTitleChanged 在首条输入自动命名后直接推送标题与更新时间。
@@ -77,11 +80,6 @@ type AgentSubagentStarted struct {
 	ParentAgentID string           `json:"parentAgentId"`
 	ParentRunID   string           `json:"parentRunId"`
 	CallID        string           `json:"callId"`
-}
-
-type AgentTaskQueueChanged struct {
-	Tasks  []QueuedTask `json:"tasks"`
-	Paused bool         `json:"paused"`
 }
 
 type AgentToolStarted struct {

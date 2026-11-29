@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const MaxInputBytes = 32 * 1024
+
 type AuthorKind string
 
 const (

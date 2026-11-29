@@ -49,7 +49,6 @@ export function ProjectWorkspace() {
             id,
             title,
             status: controls?.status || 'idle',
-            queuedCount: controls?.queuedCount || 0,
             busy: Boolean(controls?.busy),
         }
     }), [workspace.openedSessionIDs, workspace.sessions, pageControls])
@@ -212,6 +211,8 @@ export function ProjectWorkspace() {
                         <SessionWorkspace
                             key={id}
                             sessionID={id}
+                            models={workspace.models}
+                            defaultModel={workspace.defaultModel}
                             title={workspace.sessions.find((item) => item.id === id)?.title}
                             projectName={sessionProjectNameMap.get(id)}
                             active={page === 'session' && workspace.selectedSessionID === id}
@@ -220,7 +221,6 @@ export function ProjectWorkspace() {
                             modalOpen={projectOpen || Boolean(closingSessionID)}
                             onOpenProject={() => { workspace.clearError(); setProjectOpen(true) }}
                             createNewSession={workspace.createNewSession}
-                            refreshCatalog={workspace.refreshCatalog}
                             onOpenSettings={openSettings}
                             onStateChange={onPageState}
                         />
@@ -238,15 +238,10 @@ export function ProjectWorkspace() {
                                                 <span className="workbench-sheet-subtitle">本地配置文件是模型目录、凭据、工具启停和审批默认值的唯一来源</span>
                                             </div>
                                             <div className="workbench-sheet-head-right">
-                                                <span className={`settings-status-badge ${activePage ? '' : 'is-muted'}`}>
-                                                    {activePage ? `当前会话：${activePage.title || '未命名会话'}` : '尚未打开会话'}
-                                                </span>
+                                                <span className="settings-status-badge">全局应用配置</span>
                                             </div>
                                         </div>
-                                        <SettingsPanel
-                                            models={activePage?.models || []}
-                                            hasActiveSession={Boolean(activePage)}
-                                        />
+                                        <SettingsPanel models={workspace.models} />
                                     </>
                                 ) : page === 'project' ? (
                                     <>
@@ -355,7 +350,7 @@ export function ProjectWorkspace() {
                 >
                     <section className="session-close-dialog">
                         <h2 id="close-session-page-title">关闭会话页？</h2>
-                        <p>将停止此会话的全部执行并清空待办队列，未发送的草稿会丢失。已保存的会话历史仍然保留。</p>
+                        <p>将停止此会话的全部执行，未发送的草稿会丢失。已保存的会话历史仍然保留。</p>
                         <div className="session-close-actions">
                             <button
                                 type="button"

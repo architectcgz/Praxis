@@ -227,19 +227,6 @@
     background: var(--danger);
 }
 
-.session-tab-queue {
-    flex: none;
-    padding: 0 5px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-pill);
-    background: var(--panel-sub);
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: var(--font-size-meta);
-    font-variant-numeric: tabular-nums;
-    line-height: 1.4;
-}
-
 .session-tab-close {
     flex: 0 0 auto;
     width: 20px;

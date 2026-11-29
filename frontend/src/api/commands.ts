@@ -2,6 +2,20 @@ import type { StopRunRequest } from '../../bindings/praxis/wails/bindings'
 import { getCommandBinding } from './bindings'
 import { parseToolCallInput, type ToolCallInput } from './tools'
 
+export type StartRunRequest = {
+    submissionId: string
+    sessionId: string
+    prompt: string
+    providerId: string
+    modelId: string
+    reasoningLevel: string
+}
+
+/** 本次输入携带当前模型选择，后端直接启动一次执行。 */
+export function startRun(request: StartRunRequest) {
+    return getCommandBinding().StartRun(request)
+}
+
 /** 停止指定 Run。 */
 export function stopRun(request: StopRunRequest) {
     return getCommandBinding().StopRun(request)

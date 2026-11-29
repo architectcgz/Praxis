@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { listAgentHistory, type HistoryMessage, type ModelOption, type ToolApproval } from '../../api'
+import { listAgentHistory, type HistoryMessage, type ModelOption, type ModelSelection, type ToolApproval } from '../../api'
 import { readableError } from '../../shared/errors'
 import { entryUsage, type SessionStore } from '../session/sessionStore'
 import type { RequestActivities } from './history/entries'
@@ -8,24 +8,17 @@ import { useAgentTaskInput } from './useAgentTaskInput'
 
 const emptyEntries: HistoryMessage[] = []
 const emptyRequests: RequestActivities = new Map()
-const emptyModels: ModelOption[] = []
 const emptyApprovals: ToolApproval[] = []
 
 /** 主代理与被检视子代理各自独立分页，用量按 Agent 独立汇总并合成会话总计。 */
-export function useAgentData({ store }: { store: SessionStore }) {
+export function useAgentData({ store, models, defaultModel }: { store: SessionStore; models: ModelOption[]; defaultModel: ModelSelection }) {
     const requests = useRef(new Map<string, number>())
     const data = useSyncExternalStore(store.subscribeData, store.getData)
     const mainEntry = data.byId[store.sessionId]
     const subagentEntry = data.selectedId !== store.sessionId ? data.byId[data.selectedId] : undefined
-    const models = data.session?.models ?? emptyModels
     const approvalMode = data.session?.approvalMode ?? null
     const pendingApprovals = data.session?.pendingApprovals ?? emptyApprovals
-    const taskInput = useAgentTaskInput(
-        data.session ? store.sessionId : '',
-        models,
-        data.session?.modelSelection ?? null,
-        store.updateModelSelection,
-    )
+    const taskInput = useAgentTaskInput(models, defaultModel)
 
     const loadHistory = useCallback(async (id: string, older = false) => {
         const current = store.getData().byId[id]

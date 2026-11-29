@@ -45,7 +45,7 @@ type RunDependencies struct {
 	ExecuteTools          func(appendEntry entry.AppendEntry, execute func(submitEntry entry.AppendEntry))
 }
 
-// Dependencies 保存 Loop 的共享能力；Provider 在执行开始时绑定会话配置。
+// Dependencies 保存 Loop 的共享能力；Provider 在执行开始时绑定应用的模型路由。
 type Dependencies struct {
 	CommitTimeout        time.Duration
 	CompressionPolicy    appcontext.CompressionPolicy

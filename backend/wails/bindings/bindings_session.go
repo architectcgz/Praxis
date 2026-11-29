@@ -3,7 +3,6 @@ package bindings
 import (
 	"praxis/internal/engine/session"
 	"praxis/internal/identity"
-	"praxis/internal/model"
 	"praxis/internal/security"
 	sessionservice "praxis/internal/service/session"
 	"praxis/wails/validation"
@@ -18,16 +17,12 @@ type SessionBindings struct {
 }
 
 type SessionSnapshot struct {
-	QueuePaused      bool                `json:"queuePaused"`
 	ID               string              `json:"id"`
 	ProjectID        string              `json:"projectId"`
 	Title            string              `json:"title"`
 	CreatedAt        time.Time           `json:"createdAt"`
 	UpdatedAt        time.Time           `json:"updatedAt"`
-	Tasks            []QueuedTask        `json:"tasks"`
 	History          HistoryPage         `json:"history"`
-	Models           []ModelOption       `json:"models"`
-	ModelSelection   ModelSelection      `json:"modelSelection"`
 	ApprovalMode     SessionApprovalMode `json:"approvalMode"`
 	PendingApprovals []ToolApproval      `json:"pendingApprovals"`
 }
@@ -48,30 +43,6 @@ type CreateSessionRequest struct {
 type CreateSessionResponse struct {
 	SessionID string `json:"sessionId"`
 	ProjectID string `json:"projectId"`
-}
-
-type ModelOption struct {
-	ProviderID            string   `json:"providerId"`
-	ModelID               string   `json:"modelId"`
-	Label                 string   `json:"label"`
-	ProviderName          string   `json:"providerName"`
-	ReasoningLevels       []string `json:"reasoningLevels"`
-	DefaultReasoningLevel string   `json:"defaultReasoningLevel"`
-}
-
-// SelectModelRequest 只向指定会话提交完整的模型选择。
-type SelectModelRequest struct {
-	SessionID      string `json:"sessionId" validate:"session_id"`
-	ProviderID     string `json:"providerId" validate:"required,config_id"`
-	ModelID        string `json:"modelId" validate:"required,id"`
-	ReasoningLevel string `json:"reasoningLevel" validate:"omitempty,id"`
-}
-
-// ModelSelection 只返回会话选择的公开字段，不包含完整模型配置。
-type ModelSelection struct {
-	ProviderID     string `json:"providerId"`
-	ModelID        string `json:"modelId"`
-	ReasoningLevel string `json:"reasoningLevel"`
 }
 
 // SetSessionApprovalModeRequest 设置会话覆盖；mode=null 表示继承全局授权模式。
@@ -130,7 +101,7 @@ func (b *SessionBindings) CreateSession(wire CreateSessionRequest) (CreateSessio
 	}, nil
 }
 
-// SelectSession 加载会话并返回完整初始快照（首屏历史、待办队列、模型目录、模型选择、审批模式与挂起审批）。
+// SelectSession 加载会话并返回首屏历史、审批模式与挂起审批。
 func (b *SessionBindings) SelectSession(sessionID string) (SessionSnapshot, error) {
 	if err := validation.Value("sessionId", sessionID, "session_id"); err != nil {
 		return SessionSnapshot{}, publicInputError(b.host, "SessionBindings.SelectSession.request", err)
@@ -148,26 +119,14 @@ func (b *SessionBindings) SelectSession(sessionID string) (SessionSnapshot, erro
 		return SessionSnapshot{}, publicError(b.host, "SessionBindings.SelectSession.history", err)
 	}
 	result := SessionSnapshot{
-		QueuePaused:      view.QueuePaused,
 		ID:               view.Session.ID.String(),
 		ProjectID:        view.Session.ProjectID.String(),
 		Title:            view.Session.Title,
 		CreatedAt:        view.Session.CreatedAt,
 		UpdatedAt:        view.Session.UpdatedAt,
-		Tasks:            make([]QueuedTask, 0, len(view.Tasks)),
 		History:          publicHistoryPage(page),
-		Models:           publicModelOptions(view.Models),
-		ModelSelection:   ModelSelection(view.ModelChoice),
 		ApprovalMode:     publicApprovalMode(view.Approval),
 		PendingApprovals: publicToolApprovals(view.PendingApprovals),
-	}
-	for _, value := range view.Tasks {
-		result.Tasks = append(result.Tasks, QueuedTask{
-			ID:        value.ID.String(),
-			Prompt:    value.Prompt,
-			Sequence:  value.Sequence,
-			CreatedAt: value.CreatedAt,
-		})
 	}
 	return result, nil
 }
@@ -225,44 +184,6 @@ func (b *SessionBindings) CloseSession(sessionID string) error {
 	return publicError(b.host, "CloseSession", services.Sessions.CloseSession(ctx, identity.SessionID(sessionID)))
 }
 
-// ReloadConfig 只重新加载指定会话；执行中拒绝重载，加载失败保留原配置。
-func (b *SessionBindings) ReloadConfig(sessionID string) error {
-	if err := validation.Value("sessionId", sessionID, "session_id"); err != nil {
-		return publicInputError(b.host, "SessionBindings.ReloadConfig.request", err)
-	}
-	ctx, services, err := b.host.BindingContext()
-	if err != nil {
-		return err
-	}
-	if err := services.Sessions.ReloadSessionConfig(ctx, identity.SessionID(sessionID)); err != nil {
-		return publicError(b.host, "SessionBindings.ReloadConfig", err)
-	}
-	return nil
-}
-
-// SelectModel 只更新指定会话的选择；队列唤醒由 Coordinator 编排。
-func (b *SessionBindings) SelectModel(wire SelectModelRequest) error {
-	wire.ProviderID = strings.TrimSpace(wire.ProviderID)
-	wire.ModelID = strings.TrimSpace(wire.ModelID)
-	wire.ReasoningLevel = strings.TrimSpace(wire.ReasoningLevel)
-	if err := validation.Struct(wire); err != nil {
-		return publicInputError(b.host, "SessionBindings.SelectModel.request", err)
-	}
-	ctx, services, err := b.host.BindingContext()
-	if err != nil {
-		return err
-	}
-	choice := model.Choice{
-		ProviderID:     wire.ProviderID,
-		ModelID:        wire.ModelID,
-		ReasoningLevel: wire.ReasoningLevel,
-	}
-	if err := services.Sessions.SelectModel(ctx, identity.SessionID(wire.SessionID), choice); err != nil {
-		return publicError(b.host, "SessionBindings.SelectModel", err)
-	}
-	return nil
-}
-
 // RevealSessionFile 打开系统文件管理器定位会话日志；非法 ID、文件缺失或启动失败时返回公开错误。
 func (b *SessionBindings) RevealSessionFile(sessionID string) error {
 	if err := validation.Value("sessionId", sessionID, "session_id"); err != nil {
@@ -313,25 +234,6 @@ func (b *SessionBindings) SetSessionApprovalMode(wire SetSessionApprovalModeRequ
 		return SessionApprovalMode{}, publicError(b.host, "SessionBindings.SetSessionApprovalMode", err)
 	}
 	return publicApprovalMode(value), nil
-}
-
-func publicModelOptions(models []model.Option) []ModelOption {
-	result := make([]ModelOption, 0, len(models))
-	for _, option := range models {
-		levels := option.ReasoningLevels
-		if levels == nil {
-			levels = []string{}
-		}
-		result = append(result, ModelOption{
-			ProviderID:            option.ProviderID,
-			ModelID:               option.ModelID,
-			Label:                 option.Label,
-			ProviderName:          option.ProviderName,
-			ReasoningLevels:       levels,
-			DefaultReasoningLevel: option.DefaultReasoningLevel,
-		})
-	}
-	return result
 }
 
 func publicApprovalMode(value sessionservice.ApprovalSettings) SessionApprovalMode {

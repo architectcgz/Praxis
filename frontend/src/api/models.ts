@@ -1,4 +1,6 @@
-import { getSessionBinding } from './bindings'
+import { Events } from '@wailsio/runtime'
+import type { ModelCatalogResponse } from '../../bindings/praxis/wails/bindings'
+import { getConfigurationBinding, isBindingAvailable } from './bindings'
 
 export type ModelOption = {
     providerId: string
@@ -9,8 +11,24 @@ export type ModelOption = {
     defaultReasoningLevel: string
 }
 
-export function reloadConfig(sessionID: string) {
-    return getSessionBinding().ReloadConfig(sessionID)
+export type ModelSelection = { providerId: string; modelId: string; reasoningLevel: string }
+export type ModelCatalog = { models: ModelOption[]; defaultModel: ModelSelection }
+
+export async function getModels(): Promise<ModelCatalog> {
+    const catalog = await getConfigurationBinding().GetModels()
+    return { models: normalizeModelOptions(catalog.models), defaultModel: catalog.defaultModel }
+}
+
+export function subscribeConfigurationEvents(listener: (catalog: ModelCatalog) => void) {
+    if (!isBindingAvailable()) return () => { }
+    return Events.On('praxis:configuration', (notification) => {
+        const catalog = notification.data as ModelCatalogResponse
+        listener({ models: normalizeModelOptions(catalog.models), defaultModel: catalog.defaultModel })
+    })
+}
+
+export function reloadConfig() {
+    return getConfigurationBinding().Reload()
 }
 
 export function normalizeModelOptions(value: readonly {

@@ -1,23 +1,25 @@
-// Package coordinator 协调进程内 Run 执行、审批等待和内存输入队列交接。
+// Package coordinator 协调进程内 Run 执行、审批等待和会话生命周期。
 package coordinator
 
 import (
 	"context"
 	"errors"
 	"maps"
+	"praxis/internal/agent"
 	"praxis/internal/engine/approval"
 	"praxis/internal/engine/hook"
 	"praxis/internal/engine/loop"
 	runmodel "praxis/internal/engine/run"
 	sessionmodel "praxis/internal/engine/session"
 	"praxis/internal/engine/toolexecution"
+	"praxis/internal/errorcode"
 	"praxis/internal/event"
 	"praxis/internal/identity"
 	"praxis/internal/logging"
 	"praxis/internal/model"
 	"praxis/internal/project"
+	"praxis/internal/provider"
 	"praxis/internal/security"
-	"praxis/internal/task"
 	"praxis/internal/tools"
 	"slices"
 	"sync"
@@ -35,7 +37,6 @@ type ProjectStore interface {
 
 type SessionStore interface {
 	Get(context.Context, identity.SessionID) (sessionmodel.SessionInfo, error)
-	SetModelChoice(context.Context, identity.SessionID, model.Choice, time.Time) error
 	// UpdateTitle 仅当原标题等于 expectedTitle 时原子更新；未匹配时返回 ErrRequestConflict。
 	UpdateTitle(ctx context.Context, id identity.SessionID, expectedTitle, title string, at time.Time) error
 	SetApprovalMode(context.Context, identity.SessionID, *security.ApprovalMode, time.Time) (sessionmodel.SessionInfo, error)
@@ -55,7 +56,6 @@ type Config struct {
 	SystemTools       SystemToolProvider
 	Tools             *toolexecution.Executor
 	Approvals         *approval.Gate
-	LoadConfig        func(context.Context) (*sessionmodel.Configuration, error)
 	SessionRecords    SessionStore
 	SessionLoader     SessionLoader
 	Projects          ProjectStore
@@ -69,33 +69,33 @@ type Config struct {
 	ActiveSubagents   int
 }
 
-// Coordinator 统一拥有队列调度、执行忙闲状态和取消句柄。
+// Coordinator 统一拥有执行忙闲状态、审批等待和取消句柄。
 type Coordinator struct {
 	systemTools       SystemToolProvider
 	tools             *toolexecution.Executor
 	approvals         *approval.Gate
-	loadConfig        func(context.Context) (*sessionmodel.Configuration, error)
+	hookDispatcher    *hook.Dispatcher
 	sessionRecords    SessionStore
 	sessionLoader     SessionLoader
 	projects          ProjectStore
 	loop              *loop.Runner
 	emitter           *event.Emitter
 	runDependencies   runmodel.Dependencies
-	hookDispatcher    *hook.Dispatcher
 	logger            *logging.Logger
 	transitionTimeout time.Duration
 	shutdownTimeout   time.Duration
 	activeSubagents   int
 
-	// mu 仅保护全局纯内存索引、队列状态与计数；持有期间不跨 I/O 或阻塞等待。
+	// mu 仅保护全局纯内存索引、执行状态与计数；持有期间不跨 I/O 或阻塞等待。
 	mu           sync.Mutex
 	closed       bool
+	reloading    bool
 	sessionLocks map[identity.SessionID]*sessionLock
 	sessions     map[identity.SessionID]*sessionRuntime
 	running      sync.WaitGroup
 }
 
-// sessionLock 按 SessionID 隔离，允许跨存储、配置 I/O 串行化同会话状态变更，不阻塞其他会话。
+// sessionLock 按 SessionID 隔离，允许跨存储 I/O 串行化同会话状态变更，不阻塞其他会话。
 // 会话锁不覆盖模型或工具执行、历史查询及审批。
 type sessionLock struct {
 	// held 是容量为 1 的互斥信号量：写入加锁、读取解锁，等待时支持 ctx 取消或超时。
@@ -145,6 +145,26 @@ func (s *Coordinator) releaseSessionLock(id identity.SessionID, lock *sessionLoc
 	}
 }
 
+// RunConfig 是单次执行开始时解析的只读依赖，不属于会话持久化数据。
+type RunConfig struct {
+	Model              model.Config
+	Provider           provider.Provider
+	Definitions        agent.AgentDefinitions
+	Tools              tools.ToolCatalog
+	GlobalApprovalMode security.ApprovalMode
+}
+
+type StartRunInput struct {
+	SessionID    identity.SessionID
+	SubmissionID identity.TaskID
+	Prompt       string
+}
+
+type SessionApprovalSnapshot struct {
+	SessionID        identity.SessionID
+	ApprovalOverride *security.ApprovalMode
+}
+
 // activeRun 是会话持有的执行控制句柄，不提供运行状态查询。
 type activeRun struct {
 	run         *runmodel.Run // 在提交准备事实前登记，由 mu 保护。
@@ -153,18 +173,21 @@ type activeRun struct {
 	projectPath string
 	subagents   *runmodel.Subagents
 
-	config *sessionmodel.Configuration
+	config RunConfig
+	tools  tools.ToolCatalog
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	done   chan struct{}
 }
 
-func newActiveRun(ctx context.Context, session *sessionmodel.Session, projectPath string, subagents *runmodel.Subagents) *activeRun {
+func newActiveRun(ctx context.Context, session *sessionmodel.Session, projectPath string, subagents *runmodel.Subagents, config RunConfig) *activeRun {
 	runCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	return &activeRun{
 		session:     session,
 		projectPath: projectPath,
 		subagents:   subagents,
+		config:      config,
+		tools:       config.Tools,
 		ctx:         runCtx,
 		cancel:      cancel,
 		done:        make(chan struct{}),
@@ -176,7 +199,6 @@ func NewCoordinator(config Config) *Coordinator {
 		systemTools:       config.SystemTools,
 		tools:             config.Tools,
 		approvals:         config.Approvals,
-		loadConfig:        config.LoadConfig,
 		sessionRecords:    config.SessionRecords,
 		sessionLoader:     config.SessionLoader,
 		projects:          config.Projects,
@@ -193,7 +215,7 @@ func NewCoordinator(config Config) *Coordinator {
 	}
 }
 
-// enter 将前台会话操作和队列准备计入关闭等待，禁止关闭存储后继续写入。
+// enter 将前台会话操作和执行准备计入关闭等待，禁止关闭存储后继续写入。
 func (r *Coordinator) enter() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -204,14 +226,56 @@ func (r *Coordinator) enter() error {
 	return nil
 }
 
-// launchLocked 只接收已由调度器标记忙碌的执行，不再竞争槽位；调用方持有 mu。
-func (r *Coordinator) launchLocked(run *runmodel.Run, active *activeRun) error {
-	if r.closed {
-		return errCoordinatorClosed
+// BeginReload 只负责执行准入与资源存活；配置加载和发布由配置服务完成。
+func (s *Coordinator) BeginReload() (func(bool) []SessionApprovalSnapshot, error) {
+	if err := s.enter(); err != nil {
+		return nil, err
 	}
+	s.mu.Lock()
+	var err error
+	switch {
+	case s.closed:
+		err = errCoordinatorClosed
+	case s.reloading:
+		err = errorcode.ErrRequestConflict
+	default:
+		for _, runtime := range s.sessions {
+			if runtime.active != nil || runtime.subagents.Active() {
+				err = agent.ErrExecuting
+				break
+			}
+		}
+	}
+	if err != nil {
+		s.mu.Unlock()
+		s.running.Done()
+		return nil, err
+	}
+	s.reloading = true
+	s.mu.Unlock()
+	return func(reloaded bool) []SessionApprovalSnapshot {
+		s.mu.Lock()
+		var snapshots []SessionApprovalSnapshot
+		if reloaded {
+			snapshots = make([]SessionApprovalSnapshot, 0, len(s.sessions))
+			for id, runtime := range s.sessions {
+				snapshots = append(snapshots, SessionApprovalSnapshot{
+					SessionID:        id,
+					ApprovalOverride: runtime.session.ApprovalOverride(),
+				})
+			}
+		}
+		s.reloading = false
+		s.mu.Unlock()
+		s.running.Done()
+		return snapshots
+	}, nil
+}
+
+// launchLocked 的调用方已持有会话锁和 mu，并确认执行仍可启动。
+func (r *Coordinator) launchLocked(run *runmodel.Run, active *activeRun) {
 	run.BindCancellation(active.cancel)
 	r.running.Go(func() { r.run(active.ctx, run, active) })
-	return nil
 }
 
 // Close 拒绝新请求，取消所有运行，并等待已接纳的会话操作、准备和结算操作退出。
@@ -260,7 +324,6 @@ type sessionRuntime struct {
 	sessionID   identity.SessionID
 	session     *sessionmodel.Session
 	projectPath string // 加载时确定，会话打开期间主执行和子执行共用同一目录。
-	queue       task.TaskQueue
 	active      *activeRun
 	subagents   *runmodel.Subagents
 	closing     bool

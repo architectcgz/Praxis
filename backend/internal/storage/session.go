@@ -10,7 +10,6 @@ import (
 	"praxis/internal/engine/session"
 	"praxis/internal/errorcode"
 	"praxis/internal/identity"
-	"praxis/internal/model"
 	"praxis/internal/security"
 	"praxis/internal/storage/jsonl"
 	"time"
@@ -27,7 +26,7 @@ type SessionRepository struct {
 
 func (r SessionRepository) Get(ctx context.Context, id identity.SessionID) (session.SessionInfo, error) {
 	return scanSession(r.database.QueryRowContext(ctx, `
-		SELECT id, project_id, title, state, created_at, updated_at, approval_mode, provider_id, model_id, reasoning_level
+		SELECT id, project_id, title, state, created_at, updated_at, approval_mode
 		FROM sessions WHERE id = ?`, id.String()))
 }
 
@@ -56,10 +55,10 @@ func (r SessionRepository) Create(ctx context.Context, value session.SessionInfo
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO sessions (id, project_id, title, state, created_at, updated_at, approval_mode, provider_id, model_id, reasoning_level)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO sessions (id, project_id, title, state, created_at, updated_at, approval_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		value.ID.String(), value.ProjectID.String(), value.Title,
-		string(value.State), value.CreatedAt.UnixNano(), value.UpdatedAt.UnixNano(), value.ApprovalMode, value.ModelChoice.ProviderID, value.ModelChoice.ModelID, value.ModelChoice.ReasoningLevel)
+		string(value.State), value.CreatedAt.UnixNano(), value.UpdatedAt.UnixNano(), value.ApprovalMode)
 	if err != nil {
 		return fmt.Errorf("create session metadata: %w", err)
 	}
@@ -69,7 +68,7 @@ func (r SessionRepository) Create(ctx context.Context, value session.SessionInfo
 
 func (r SessionRepository) ListByProject(ctx context.Context, id identity.ProjectID, limit int) ([]session.SessionInfo, error) {
 	rows, err := r.database.QueryContext(ctx, `
-		SELECT id, project_id, title, state, created_at, updated_at, approval_mode, provider_id, model_id, reasoning_level
+		SELECT id, project_id, title, state, created_at, updated_at, approval_mode
 		FROM sessions WHERE project_id = ?
 		ORDER BY updated_at DESC, id`, id.String())
 	if err != nil {
@@ -112,7 +111,7 @@ func (r SessionRepository) UpdateTitle(ctx context.Context, id identity.SessionI
 func (r SessionRepository) SetApprovalMode(ctx context.Context, id identity.SessionID, mode *security.ApprovalMode, at time.Time) (session.SessionInfo, error) {
 	value, err := scanSession(r.database.QueryRowContext(ctx, `
 		UPDATE sessions SET approval_mode = ?, updated_at = ? WHERE id = ?
-		RETURNING id, project_id, title, state, created_at, updated_at, approval_mode, provider_id, model_id, reasoning_level`,
+		RETURNING id, project_id, title, state, created_at, updated_at, approval_mode`,
 		mode, at.UnixNano(), id.String()))
 	if err != nil {
 		return session.SessionInfo{}, fmt.Errorf("update session approval mode: %w", err)
@@ -125,7 +124,7 @@ func (r SessionRepository) SetApprovalMode(ctx context.Context, id identity.Sess
 func (r SessionRepository) Delete(ctx context.Context, id identity.SessionID) error {
 	value, err := scanSession(r.database.QueryRowContext(ctx, `
 		DELETE FROM sessions WHERE id = ?
-		RETURNING id, project_id, title, state, created_at, updated_at, approval_mode, provider_id, model_id, reasoning_level`, id.String()))
+		RETURNING id, project_id, title, state, created_at, updated_at, approval_mode`, id.String()))
 	if err != nil {
 		return fmt.Errorf("delete session metadata: %w", err)
 	}
@@ -167,24 +166,8 @@ func openSessionMetadataDatabase(ctx context.Context, dataRoot string) (*sql.DB,
 	if err != nil {
 		return nil, fmt.Errorf("open session database: %w", err)
 	}
-	// 单连接避免 SQLite 连接间竞争写锁，结构变更由事务保证原子性。
+	// 单连接避免 SQLite 连接间竞争写锁。
 	db.SetMaxOpenConns(1)
-	var hasSessions int
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'").Scan(&hasSessions); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if hasSessions > 0 {
-		var columns int
-		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('sessions') WHERE name IN ('provider_id','model_id','reasoning_level')").Scan(&columns); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
-		if columns != 3 {
-			_ = db.Close()
-			return nil, fmt.Errorf("session database format is unsupported; select a new data directory")
-		}
-	}
 
 	_, err = db.ExecContext(ctx, `
 		PRAGMA foreign_keys = ON;
@@ -195,10 +178,7 @@ func openSessionMetadataDatabase(ctx context.Context, dataRoot string) (*sql.DB,
 			state TEXT NOT NULL,
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL,
-			approval_mode TEXT CHECK (approval_mode IN ('ask', 'auto', 'yolo')),
-			provider_id TEXT NOT NULL DEFAULT '',
-			model_id TEXT NOT NULL DEFAULT '',
-			reasoning_level TEXT NOT NULL DEFAULT ''
+			approval_mode TEXT CHECK (approval_mode IN ('ask', 'auto', 'yolo'))
 		);
 		CREATE INDEX IF NOT EXISTS sessions_project_updated ON sessions (project_id, updated_at DESC, id);
 	`)
@@ -212,7 +192,7 @@ func scanSession(row interface{ Scan(...any) error }) (session.SessionInfo, erro
 	var value session.SessionInfo
 	var createdAt, updatedAt int64
 	var mode sql.NullString
-	if err := row.Scan(&value.ID, &value.ProjectID, &value.Title, &value.State, &createdAt, &updatedAt, &mode, &value.ModelChoice.ProviderID, &value.ModelChoice.ModelID, &value.ModelChoice.ReasoningLevel); err != nil {
+	if err := row.Scan(&value.ID, &value.ProjectID, &value.Title, &value.State, &createdAt, &updatedAt, &mode); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return session.SessionInfo{}, errorcode.ErrNotFound
 		}
@@ -230,9 +210,4 @@ func scanSession(row interface{ Scan(...any) error }) (session.SessionInfo, erro
 
 func sessionPath(projectsRoot string, projectID identity.ProjectID, sessionID identity.SessionID) string {
 	return filepath.Join(projectsRoot, projectID.String(), "sessions", sessionID.String())
-}
-
-func (r SessionRepository) SetModelChoice(ctx context.Context, id identity.SessionID, choice model.Choice, at time.Time) error {
-	_, err := r.database.ExecContext(ctx, `UPDATE sessions SET provider_id=?,model_id=?,reasoning_level=?,updated_at=? WHERE id=?`, choice.ProviderID, choice.ModelID, choice.ReasoningLevel, at.UnixNano(), id)
-	return err
 }

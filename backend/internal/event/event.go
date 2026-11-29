@@ -6,7 +6,6 @@ import (
 	"praxis/internal/identity"
 	"praxis/internal/model"
 	"praxis/internal/security"
-	"praxis/internal/task"
 	"praxis/internal/timing"
 	"time"
 )
@@ -14,7 +13,8 @@ import (
 type Kind string
 
 const (
-	KindSessionConfigReloaded   Kind = "session_config_reloaded"
+	KindConfigurationUpdated    Kind = "configuration_updated"
+	KindSessionApprovalUpdated  Kind = "session_approval_updated"
 	KindSessionTitleChanged     Kind = "session_title_changed"
 	KindEntriesAppended         Kind = "entries_appended"
 	KindTurnStarted             Kind = "turn_started"
@@ -38,8 +38,6 @@ const (
 	KindRunEnded                Kind = "run_ended"
 	KindSubagentStarted         Kind = "subagent_started"
 	KindSubagentReleased        Kind = "subagent_released"
-	KindTaskQueueChanged        Kind = "task_queue_changed"
-	KindTaskQueueStorageFailed  Kind = "task_queue_storage_failed"
 	KindError                   Kind = "error"
 )
 
@@ -74,16 +72,24 @@ type EntriesAppended struct {
 func (EntriesAppended) Kind() Kind { return KindEntriesAppended }
 func (EntriesAppended) isPayload() {}
 
-type SessionConfigReloaded struct {
-	Models        []model.Option
-	ModelChoice   model.Choice
+// ConfigurationUpdated 通知前端全局应用配置重载后的模型目录与默认选择。
+type ConfigurationUpdated struct {
+	Models       []model.Option
+	DefaultModel model.Choice
+}
+
+func (ConfigurationUpdated) Kind() Kind { return KindConfigurationUpdated }
+func (ConfigurationUpdated) isPayload() {}
+
+// SessionApprovalUpdated 向已打开会话同步全局配置重载后的有效授权模式。
+type SessionApprovalUpdated struct {
 	GlobalMode    security.ApprovalMode
 	SessionMode   *security.ApprovalMode
 	EffectiveMode security.ApprovalMode
 }
 
-func (SessionConfigReloaded) Kind() Kind { return KindSessionConfigReloaded }
-func (SessionConfigReloaded) isPayload() {}
+func (SessionApprovalUpdated) Kind() Kind { return KindSessionApprovalUpdated }
+func (SessionApprovalUpdated) isPayload() {}
 
 type SessionTitleChanged struct {
 	Title     string
@@ -246,21 +252,6 @@ type SubagentReleased struct{}
 
 func (SubagentReleased) Kind() Kind { return KindSubagentReleased }
 func (SubagentReleased) isPayload() {}
-
-type TaskQueueChanged struct {
-	Tasks  []task.Task
-	Paused bool
-}
-
-func (TaskQueueChanged) Kind() Kind { return KindTaskQueueChanged }
-func (TaskQueueChanged) isPayload() {}
-
-type TaskQueueStorageFailed struct {
-	Message string
-}
-
-func (TaskQueueStorageFailed) Kind() Kind { return KindTaskQueueStorageFailed }
-func (TaskQueueStorageFailed) isPayload() {}
 
 type ErrorOccurred struct {
 	Message string
