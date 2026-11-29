@@ -24,13 +24,16 @@ func (r *Run) Prepare(ctx context.Context, prompt string) (bool, error) {
 	if err := r.prepareEntry(ctx); err != nil {
 		return false, err
 	}
-	inputID := identity.NewEntryID()
-	authorKind := entry.AuthorAgent
+	var inputID identity.EntryID
+	var authorKind entry.AuthorKind
 	if r.Main() {
 		inputID = identity.TaskInputEntryID(r.sourceTaskID)
 		authorKind = entry.AuthorUser
+	} else {
+		inputID = identity.NewEntryID()
+		authorKind = entry.AuthorAgent
 	}
-	stored, _, err := r.AppendEntry(ctx, entry.Entry{
+	stored, err := r.AppendEntry(ctx, entry.Entry{
 		ID:         inputID,
 		AuthorKind: authorKind,
 		Payload: entry.Message{
@@ -70,7 +73,7 @@ func (r *Run) PrepareReports(ctx context.Context) (bool, error) {
 }
 
 func (r *Run) prepareEntry(ctx context.Context) error {
-	_, _, err := r.AppendEntry(ctx, entry.Entry{
+	_, err := r.AppendEntry(ctx, entry.Entry{
 		ID:        identity.NewEntryID(),
 		CreatedAt: r.createdAt,
 		Payload: entry.RunPrepared{
@@ -98,7 +101,7 @@ func (r *Run) Execute(ctx context.Context, toolExecutor ToolExecutor) (err error
 	if err = ctx.Err(); err == nil {
 		startCtx, cancel := r.commitContext(ctx)
 		at := time.Now().UTC()
-		_, _, saveErr := r.AppendEntry(startCtx, entry.Entry{
+		_, saveErr := r.AppendEntry(startCtx, entry.Entry{
 			ID:      identity.NewEntryID(),
 			Payload: entry.RunStarted{At: at},
 		})
@@ -146,7 +149,7 @@ func (r *Run) executeLoop(ctx context.Context, toolExecutor ToolExecutor) error 
 		loaded := availableTools.loadedTools(modelContext.LoadedTools())
 		request := provider.Request{
 			RunID:           r.id,
-			PromptCacheKey:  r.sessionID.String(),
+			PromptCacheKey:  r.SessionID().String(),
 			Model:           r.model,
 			Context:         modelContext,
 			Tools:           availableTools.immediate,
@@ -160,7 +163,7 @@ func (r *Run) executeLoop(ctx context.Context, toolExecutor ToolExecutor) error 
 		}
 		turnID := identity.NewTurnID()
 		request.TurnID = turnID
-		if _, _, err := r.AppendEntry(ctx, entry.Entry{
+		if _, err := r.AppendEntry(ctx, entry.Entry{
 			ID:      identity.NewEntryID(),
 			TurnID:  turnID,
 			Payload: entry.TurnStarted{},
@@ -190,7 +193,7 @@ func (r *Run) executeLoop(ctx context.Context, toolExecutor ToolExecutor) error 
 	}
 	commitCtx, cancel := r.commitContext(ctx)
 	defer cancel()
-	if _, _, err := r.AppendEntry(commitCtx, entry.Entry{
+	if _, err := r.AppendEntry(commitCtx, entry.Entry{
 		ID:      identity.NewEntryID(),
 		Payload: entry.RunEndingStarted{},
 	}); err != nil {

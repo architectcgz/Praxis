@@ -194,7 +194,7 @@ func (t *toolExecutor) Execute(ctx context.Context, call entry.ToolCall, tool to
 	if err := s.deps.HookDispatcher.BeforeToolExecution(callCtx, toolHookEvent(call, string(args), operationID)); err != nil {
 		return CallResult{}, err
 	}
-	if tools.RequiresApproval(tool) && t.authorizer != nil {
+	if tools.RequiresApproval(tool) {
 		denied, authErr := t.authorizer.Authorize(callCtx, call, args, operationID, appendEntry)
 		if errors.Is(context.Cause(callCtx), errCallStopped) {
 			return callError("tool_interrupted", errCallStopped.Error()), nil

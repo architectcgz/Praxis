@@ -115,4 +115,4 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 }
 
 // AppendEntry 是执行流程唯一的同步事实提交能力，归属在准备时绑定。
-type AppendEntry func(context.Context, Entry) (*Entry, bool, error)
+type AppendEntry func(context.Context, Entry) (*Entry, error)

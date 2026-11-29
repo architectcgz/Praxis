@@ -145,12 +145,7 @@ func (r *RunGate) review(
 		}
 		return RiskReview{}, errorcode.ErrProvider.Wrap(fmt.Errorf("risk review failed (attempts: %d): %w", response.Attempts, err))
 	}
-	return RiskReview{
-		RequestID:  response.RequestID,
-		ProviderID: model.ProviderID,
-		ModelID:    model.ModelID,
-		Assessment: assessment,
-	}, nil
+	return RiskReview{Assessment: assessment}, nil
 }
 
 func parseRiskAssessment(text string, maxReasonBytes int) (security.RiskAssessment, error) {

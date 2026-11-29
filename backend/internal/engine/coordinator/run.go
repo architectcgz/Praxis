@@ -3,6 +3,7 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"praxis/internal/agent"
 	"praxis/internal/engine/hook"
 	runmodel "praxis/internal/engine/run"
@@ -227,10 +228,11 @@ func (r *Coordinator) run(ctx context.Context, run *runmodel.Run, active *active
 		r.logger.Errorf("run failed run_id=%s: %v", run.ID(), err)
 	}
 	if !run.Main() {
-		if active.onDone != nil {
-			if callbackErr := active.onDone(); callbackErr != nil {
-				err = errorcode.ErrStorage.Wrap(errors.Join(err, callbackErr))
-			}
+		if run.TerminalSaved() {
+			active.subagents.AcceptSubagentResult(run.ResultForParent())
+		} else {
+			saveErr := errorcode.ErrStorage.Wrap(fmt.Errorf("subagent %s did not save its terminal result", run.AgentID()))
+			err = errorcode.ErrStorage.Wrap(errors.Join(err, saveErr))
 		}
 		if errors.Is(err, errorcode.ErrStorage) {
 			r.mu.Lock()

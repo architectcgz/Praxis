@@ -53,28 +53,20 @@ func (t *runTools) loadedTools(names []tools.ToolName) []tools.ToolName {
 	return slices.Compact(loaded)
 }
 
-func (t *runTools) resolve(name tools.ToolName, loaded []tools.ToolName) (tools.Tool, bool) {
+func (t *runTools) resolve(name tools.ToolName, loaded []tools.ToolName) tools.Tool {
 	if len(t.deferred) > 0 {
 		switch name {
 		case tools.ListToolsName:
-			return tools.NewListTools(func() []tools.ListedTool { return t.list(loaded) }), true
+			return tools.NewListTools(func() []tools.ListedTool { return t.list(loaded) })
 		case tools.LoadToolsName:
-			return tools.NewLoadTools(t.load), true
+			return tools.NewLoadTools(t.load)
 		}
 	}
-	tool, ok := t.byName[name]
-	if !ok {
-		return nil, false
+	tool := t.byName[name]
+	if tool != nil && (tools.ExposeInitially(tool) || slices.Contains(loaded, name)) {
+		return tool
 	}
-	if !tools.ExposeInitially(tool) && !slices.Contains(loaded, name) {
-		return nil, false
-	}
-	return tool, true
-}
-
-func (t *runTools) isReadOnly(name tools.ToolName, loaded []tools.ToolName) bool {
-	value, ok := t.resolve(name, loaded)
-	return ok && tools.IsReadOnly(value)
+	return nil
 }
 
 func (t *runTools) list(loaded []tools.ToolName) []tools.ListedTool {

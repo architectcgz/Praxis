@@ -38,7 +38,6 @@ type Dependencies struct {
 // Config 保存调度准入时确定的执行身份、模型、Provider 与只读工具配置。
 type Config struct {
 	SourceTaskID identity.TaskID
-	ParentRunID  identity.RunID
 	ParentCallID string
 	Definition   agent.AgentDefinition
 	Model        model.Config
@@ -60,12 +59,10 @@ type Run struct {
 	cancel        context.CancelCauseFunc
 	waiting       int
 	id            identity.RunID
-	sessionID     identity.SessionID
 	definition    agent.AgentDefinition
 	model         model.Config
 	provider      provider.Provider
 	tools         []tools.Tool
-	parentRunID   identity.RunID
 	parentCallID  string
 	sourceTaskID  identity.TaskID
 	input         *entry.Entry
@@ -75,7 +72,6 @@ type Run struct {
 	progress      runProgress
 	currentTurnID identity.TurnID
 	entries       []*entry.Entry
-	entryIndexes  map[identity.EntryID]int
 }
 
 func New(deps Dependencies, config Config, history sessionmodel.AgentHistory) *Run {
@@ -83,9 +79,7 @@ func New(deps Dependencies, config Config, history sessionmodel.AgentHistory) *R
 		deps:         deps,
 		history:      history,
 		id:           identity.NewRunID(),
-		sessionID:    history.SessionID(),
 		sourceTaskID: config.SourceTaskID,
-		parentRunID:  config.ParentRunID,
 		parentCallID: config.ParentCallID,
 		subagents:    config.Subagents,
 		definition:   config.Definition,
@@ -94,16 +88,14 @@ func New(deps Dependencies, config Config, history sessionmodel.AgentHistory) *R
 		tools:        config.Tools,
 		toolUpdates:  make(chan toolUpdate),
 		createdAt:    time.Now().UTC(),
-		entryIndexes: make(map[identity.EntryID]int),
 	}
 	run.initCollaboration()
 	return run
 }
 
 type entrySaveResult struct {
-	stored   *entry.Entry
-	inserted bool
-	err      error
+	stored *entry.Entry
+	err    error
 }
 
 // toolUpdate 将并行工具的等待变化和条目保存交给所属执行流程。
@@ -117,13 +109,13 @@ type toolUpdate struct {
 
 // runProgress 只在本次执行内累计，结束时写入终态载荷。
 type runProgress struct {
-	Usage            model.UsageTotals
-	Iterations       uint64
-	ModelRequests    uint64
-	OutputBytes      int64
-	ToolCalls        int
-	FinalStopReason  string
-	FinalAssistantID identity.EntryID
+	Usage           model.UsageTotals
+	Iterations      uint64
+	ModelRequests   uint64
+	OutputBytes     int64
+	ToolCalls       int
+	FinalStopReason string
+	FinalAssistant  *entry.Entry
 }
 
 func (r *Run) Main() bool { return r.parentCallID == "" }
@@ -134,27 +126,24 @@ func (r *Run) Entries() []*entry.Entry {
 }
 
 // AppendEntry 保存普通事实；Entry 顺序由所属 Run 的执行流程决定。
-func (r *Run) AppendEntry(ctx context.Context, value entry.Entry) (*entry.Entry, bool, error) {
+func (r *Run) AppendEntry(ctx context.Context, value entry.Entry) (*entry.Entry, error) {
 	value.RunID = r.id
 	if value.CreatedAt.IsZero() {
 		value.CreatedAt = time.Now().UTC()
 	}
-	stored, inserted, err := r.history.Append(ctx, value)
+	stored, err := r.history.Append(ctx, value)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-			return stored, inserted, err
+			return nil, err
 		}
-		return stored, inserted, storageFailure(err)
+		return nil, storageFailure(err)
 	}
-	if inserted {
-		r.accept(stored)
-	}
-	return stored, inserted, nil
+	r.accept(stored)
+	return stored, nil
 }
 
 // accept 只消费已经持久化成功的事实，并推进运行时状态。
 func (r *Run) accept(value *entry.Entry) {
-	r.entryIndexes[value.ID] = len(r.entries)
 	r.entries = append(r.entries, value)
 	switch p := value.Payload.(type) {
 	case entry.RunStarted:
@@ -184,16 +173,16 @@ func (p *runProgress) accept(value *entry.Entry) {
 		return
 	}
 	if message.Role == entry.RoleAssistant {
-		p.FinalAssistantID, p.FinalStopReason = "", ""
+		p.FinalAssistant, p.FinalStopReason = nil, ""
 		if response := message.Response; response != nil && (response.StopReason == "completed" || response.StopReason == "stop_sequence") {
-			p.FinalAssistantID, p.FinalStopReason = value.ID, response.StopReason
+			p.FinalAssistant, p.FinalStopReason = value, response.StopReason
 		}
 	}
 	for _, block := range message.Content {
 		switch block := block.(type) {
 		case entry.ToolCallBlock:
 			p.ToolCalls++
-			p.FinalAssistantID, p.FinalStopReason = "", ""
+			p.FinalAssistant, p.FinalStopReason = nil, ""
 		case entry.ToolResultBlock:
 			p.OutputBytes += int64(len(block.Text))
 		}
@@ -202,7 +191,7 @@ func (p *runProgress) accept(value *entry.Entry) {
 
 func (r *Run) EventSource(turnID identity.TurnID) event.EventSource {
 	return event.EventSource{
-		SessionID: r.sessionID,
+		SessionID: r.SessionID(),
 		AgentID:   r.AgentID(),
 		RunID:     r.id,
 		TurnID:    turnID,
@@ -223,7 +212,7 @@ func (r *Run) TerminalSaved() bool {
 // executeTools 在所属协程处理等待状态和并发工具的条目保存；提交回调仅在本批工具中有效。
 // 取消由工具 Context 传播，此处仍接纳收尾事实，直到本批工具全部退出。
 func (r *Run) executeTools(execute func(entry.AppendEntry)) {
-	submitEntry := func(ctx context.Context, value entry.Entry) (*entry.Entry, bool, error) {
+	submitEntry := func(ctx context.Context, value entry.Entry) (*entry.Entry, error) {
 		update := toolUpdate{
 			ctx:   ctx,
 			entry: value,
@@ -232,9 +221,9 @@ func (r *Run) executeTools(execute func(entry.AppendEntry)) {
 		select {
 		case r.toolUpdates <- update:
 			result := <-update.saved
-			return result.stored, result.inserted, result.err
+			return result.stored, result.err
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 	done := make(chan struct{})
@@ -261,11 +250,10 @@ func (r *Run) executeTools(execute func(entry.AppendEntry)) {
 				}
 				continue
 			}
-			stored, inserted, err := r.AppendEntry(update.ctx, update.entry)
+			stored, err := r.AppendEntry(update.ctx, update.entry)
 			update.saved <- entrySaveResult{
-				stored:   stored,
-				inserted: inserted,
-				err:      err,
+				stored: stored,
+				err:    err,
 			}
 		}
 	}
@@ -276,7 +264,7 @@ func (r *Run) ID() identity.RunID {
 }
 
 func (r *Run) SessionID() identity.SessionID {
-	return r.sessionID
+	return r.history.SessionID()
 }
 
 func (r *Run) AgentID() identity.AgentID {
@@ -320,7 +308,7 @@ func (r *Run) loopEntries(ctx context.Context) ([]*entry.Entry, error) {
 func runIdentity(run *Run, turnID identity.TurnID) hook.Identity {
 	return hook.Identity{
 		SourceTaskID: run.sourceTaskID,
-		SessionID:    run.sessionID,
+		SessionID:    run.SessionID(),
 		AgentID:      run.AgentID(),
 		RunID:        run.id,
 		TurnID:       turnID,

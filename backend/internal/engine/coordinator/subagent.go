@@ -90,7 +90,6 @@ func (s *Coordinator) StartSubagent(ctx context.Context, env tools.Environment, 
 	created = true
 
 	child := runmodel.New(s.runDependencies, runmodel.Config{
-		ParentRunID:  parent.ID(),
 		ParentCallID: env.CallID,
 		Definition:   definition,
 		Model:        parent.Model(),
@@ -116,13 +115,6 @@ func (s *Coordinator) StartSubagent(ctx context.Context, env tools.Environment, 
 		Cancel:  active.cancel,
 		Done:    active.done,
 	})
-	active.onDone = func() error {
-		if !child.TerminalSaved() {
-			return errorcode.ErrStorage.Wrap(fmt.Errorf("subagent %s did not save its terminal result", agentID))
-		}
-		return active.subagents.AcceptSubagentResult(context.WithoutCancel(active.ctx), child.ResultForParent())
-	}
-
 	s.mu.Lock()
 	switch {
 	case s.closed:

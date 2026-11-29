@@ -276,46 +276,24 @@ func previousRecordStart(file *os.File, end int64) (int64, error) {
 	return 0, nil
 }
 
-// ReadFrom 从连续索引位置恢复读取；未换行的尾部备份后截断，调用方须排除并发读写。
-func ReadFrom(ctx context.Context, path, backupDir string, offset int64, apply func(Position, []byte) error) error {
-	return readFrom(ctx, path, backupDir, offset, true, apply)
-}
-
-// ScanFrom 只交付完整记录；普通索引补齐不备份或截断尚未完成的尾行。
-func ScanFrom(ctx context.Context, path string, offset int64, apply func(Position, []byte) error) error {
-	return readFrom(ctx, path, "", offset, false, apply)
-}
-
-func readFrom(ctx context.Context, path, backupDir string, offset int64, recoverTail bool, apply func(Position, []byte) error) (err error) {
-	flags := os.O_RDONLY
-	if recoverTail {
-		flags = os.O_RDWR
-	}
-	file, err := os.OpenFile(path, flags, 0o600)
+// RecoverTail 备份后截断未换行的尾部；调用方须排除并发读写。
+func RecoverTail(ctx context.Context, path, backupDir string) (err error) {
+	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		err = errors.Join(err, file.Close())
 	}()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if err := validateCursor(file, info.Size(), offset); err != nil {
-		return err
-	}
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return err
-	}
 	reader := bufio.NewReader(file)
+	var offset int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		line, readErr := reader.ReadBytes('\n')
 		if errors.Is(readErr, io.EOF) {
-			if len(line) > 0 && recoverTail {
+			if len(line) > 0 {
 				if err := truncateTail(file, backupDir, offset, line); err != nil {
 					return fmt.Errorf("%s offset %d: %w", path, offset, err)
 				}
@@ -325,44 +303,8 @@ func readFrom(ctx context.Context, path, backupDir string, offset int64, recover
 		if readErr != nil {
 			return readErr
 		}
-		if err := apply(Position{Offset: offset, Length: int64(len(line))}, line); err != nil {
-			return fmt.Errorf("%s offset %d: %w", path, offset, err)
-		}
 		offset += int64(len(line))
 	}
-}
-
-// ReadAt 只读已完整写入的一行，不执行尾行修复或读取其他记录。
-func ReadAt(ctx context.Context, path string, position Position) (data []byte, err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if position.Length <= 0 {
-		return nil, errors.New("log record length must be positive")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, file.Close()) }()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if err := validateCursor(file, info.Size(), position.Offset); err != nil {
-		return nil, err
-	}
-	if position.Offset > info.Size() || position.Length > info.Size()-position.Offset {
-		return nil, fmt.Errorf("%s offset %d: log record exceeds file size", path, position.Offset)
-	}
-	data = make([]byte, position.Length)
-	if _, err := file.ReadAt(data, position.Offset); err != nil {
-		return nil, fmt.Errorf("%s offset %d: %w", path, position.Offset, err)
-	}
-	if data[len(data)-1] != '\n' || bytes.IndexByte(data[:len(data)-1], '\n') >= 0 {
-		return nil, fmt.Errorf("%s offset %d: expected one complete log record", path, position.Offset)
-	}
-	return data, nil
 }
 
 // truncateTail 先同步尾行备份及其目录，再截断原日志，避免修复时丢失待检查的原始内容。

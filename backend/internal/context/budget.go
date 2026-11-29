@@ -47,13 +47,13 @@ func (b *Budget) Estimate(c ModelContext, key string, reservedTokens int) (int, 
 		}
 	}
 	if shared {
+		if len(c.Entries) == len(b.prefix) {
+			return b.input, nil
+		}
 		increment := ModelContext{Entries: c.Entries[len(b.prefix):]}
 		extra, err := increment.EstimatedTokens()
 		if err != nil {
 			return 0, err
-		}
-		if len(increment.Entries) == 0 {
-			extra = 0
 		}
 		return b.input + extra, nil
 	}
@@ -88,7 +88,7 @@ func (p BudgetPolicy) Margin(window int) int {
 
 func (p BudgetPolicy) CheckCapacity(input, output, window int) error {
 	margin := p.Margin(window)
-	if window > 0 && input+output+margin > window {
+	if input+output+margin > window {
 		return &ContextWindowExceededError{
 			EstimatedInputTokens: input + margin,
 			MaxOutputTokens:      output,

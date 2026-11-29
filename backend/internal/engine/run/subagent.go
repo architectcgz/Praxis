@@ -19,16 +19,14 @@ type SubagentHandle struct {
 
 // SubagentReport 保留创建者身份，正文由会话内的主 Run 接纳。
 type SubagentReport struct {
-	ReportID     identity.ReportID
-	AgentID      identity.AgentID
-	RunID        identity.RunID
-	ParentRunID  identity.RunID
-	ParentCallID string
-	Outcome      entry.RunOutcome
-	FailureCode  entry.RunFailureCode
-	Text         string
-	Final        bool
-	Partial      bool
+	ReportID    identity.ReportID
+	AgentID     identity.AgentID
+	RunID       identity.RunID
+	Outcome     entry.RunOutcome
+	FailureCode entry.RunFailureCode
+	Text        string
+	Final       bool
+	Partial     bool
 }
 
 type instruction struct {
@@ -213,7 +211,7 @@ func (r *Run) appendInstructions(ctx context.Context, instructions []instruction
 		return false, nil
 	}
 	for _, instruction := range instructions {
-		stored, _, err := r.AppendEntry(ctx, entry.Entry{
+		stored, err := r.AppendEntry(ctx, entry.Entry{
 			ID:         instruction.id,
 			AuthorKind: entry.AuthorAgent,
 			Payload: entry.Message{
@@ -237,30 +235,25 @@ func (r *Run) ReportToParent(ctx context.Context, text string) error {
 	if r.Main() {
 		return fmt.Errorf("this run has no parent")
 	}
+	result := SubagentReport{
+		ReportID: identity.NewReportID(),
+		AgentID:  r.AgentID(),
+		RunID:    r.id,
+		Text:     text,
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	result := SubagentReport{
-		ReportID:     identity.NewReportID(),
-		AgentID:      r.AgentID(),
-		RunID:        r.id,
-		ParentRunID:  r.parentRunID,
-		ParentCallID: r.parentCallID,
-		Text:         text,
-	}
-	return r.subagents.AcceptSubagentResult(ctx, result)
+	r.subagents.AcceptSubagentResult(result)
+	return nil
 }
 
 // AcceptSubagentResult 只更新会话报告队列，主 Run 接纳后再写入历史。
-func (s *Subagents) AcceptSubagentResult(ctx context.Context, result SubagentReport) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (s *Subagents) AcceptSubagentResult(result SubagentReport) {
 	s.mu.Lock()
 	s.pending = append(s.pending, result)
 	s.wakeLocked()
 	s.mu.Unlock()
-	return nil
 }
 
 func (s *Subagents) WaitSubagents(ctx context.Context, ids []identity.AgentID, all bool) ([]SubagentReport, error) {
@@ -325,7 +318,7 @@ func (r *Run) acceptReports(ctx context.Context) error {
 	r.subagents.mu.Unlock()
 	for index, report := range reports {
 		text := subagentReportText(report)
-		stored, _, err := r.AppendEntry(ctx, entry.Entry{
+		stored, err := r.AppendEntry(ctx, entry.Entry{
 			ID:         identity.NewEntryID(),
 			AuthorKind: entry.AuthorAgent,
 			Payload: entry.Message{
@@ -394,13 +387,11 @@ func (s *Subagents) Wait(ctx context.Context) error {
 
 func (r *Run) ResultForParent() SubagentReport {
 	result := SubagentReport{
-		ReportID:     identity.NewReportID(),
-		AgentID:      r.AgentID(),
-		RunID:        r.id,
-		ParentRunID:  r.parentRunID,
-		ParentCallID: r.parentCallID,
-		Outcome:      r.terminal.RunOutcome(),
-		Final:        true,
+		ReportID: identity.NewReportID(),
+		AgentID:  r.AgentID(),
+		RunID:    r.id,
+		Outcome:  r.terminal.RunOutcome(),
+		Final:    true,
 	}
 	switch payload := r.terminal.Payload.(type) {
 	case entry.RunFailed:
@@ -408,8 +399,8 @@ func (r *Run) ResultForParent() SubagentReport {
 	case entry.RunInterrupted:
 		result.FailureCode = entry.RunFailureCode(payload.Reason)
 	}
-	if index, ok := r.entryIndexes[r.progress.FinalAssistantID]; ok {
-		result.Text = r.entries[index].TextContent()
+	if assistant := r.progress.FinalAssistant; assistant != nil {
+		result.Text = assistant.TextContent()
 	} else {
 		for i := len(r.entries) - 1; i >= 0; i-- {
 			request, ok := r.entries[i].Payload.(entry.ModelRequest)

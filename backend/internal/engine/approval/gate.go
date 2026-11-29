@@ -50,9 +50,6 @@ type DecisionRequest struct {
 }
 
 type RiskReview struct {
-	RequestID  identity.ModelRequestID
-	ProviderID string
-	ModelID    string
 	Assessment security.RiskAssessment
 }
 

@@ -12,16 +12,13 @@ import (
 
 const recoveryBatchSize = 200
 
-func (r SessionRepository) Load(ctx context.Context, id identity.SessionID) (*session.Session, error) {
-	if _, err := r.Get(ctx, id); err != nil {
-		return nil, err
-	}
-	store, err := r.OpenLog(ctx, id)
+func (r SessionRepository) Load(ctx context.Context, info session.SessionInfo) (*session.Session, error) {
+	store, err := r.OpenLog(ctx, info)
 	if err != nil {
 		return nil, err
 	}
 	log := &entryLog{store: store}
-	data := session.Open(id)
+	data := session.Open(info.ID)
 	agents := store.Agents()
 	slices.Sort(agents)
 	for _, agentID := range agents {

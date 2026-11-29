@@ -47,15 +47,17 @@ func (r *Run) Settle(ctx context.Context, outcome entry.RunOutcome, code entry.R
 
 func (r *Run) settle(ctx context.Context, outcome entry.RunOutcome, code entry.RunFailureCode, message string) error {
 	stats := entry.RunStats{
-		StartedAt:        r.startedAt,
-		EndedAt:          time.Now().UTC(),
-		Usage:            r.progress.Usage,
-		ModelRequests:    r.progress.ModelRequests,
-		Iterations:       r.progress.Iterations,
-		OutputBytes:      r.progress.OutputBytes,
-		ToolCalls:        r.progress.ToolCalls,
-		FinalAssistantID: r.progress.FinalAssistantID,
-		FinalStopReason:  r.progress.FinalStopReason,
+		StartedAt:       r.startedAt,
+		EndedAt:         time.Now().UTC(),
+		Usage:           r.progress.Usage,
+		ModelRequests:   r.progress.ModelRequests,
+		Iterations:      r.progress.Iterations,
+		OutputBytes:     r.progress.OutputBytes,
+		ToolCalls:       r.progress.ToolCalls,
+		FinalStopReason: r.progress.FinalStopReason,
+	}
+	if assistant := r.progress.FinalAssistant; assistant != nil {
+		stats.FinalAssistantID = assistant.ID
 	}
 	var payload entry.Payload
 	state := agent.AgentIdle
@@ -163,7 +165,7 @@ func failureCode(err error) entry.RunFailureCode {
 // 日志尚未确认完整时 AppendEntry 直接返回保存错误，此时不能发布 Run 终态。
 func (r *Run) closeToolCalls(ctx context.Context) error {
 	for _, receipt := range entry.MissingToolResultEntries(r.entries, time.Now().UTC()) {
-		stored, _, err := r.AppendEntry(ctx, receipt)
+		stored, err := r.AppendEntry(ctx, receipt)
 		if err != nil {
 			return fmt.Errorf("close tool receipts: %w", err)
 		}

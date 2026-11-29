@@ -43,7 +43,7 @@ type SessionStore interface {
 
 // SessionLoader 打开并恢复会话历史，仅由负责运行期会话生命周期的协调器调用。
 type SessionLoader interface {
-	Load(context.Context, identity.SessionID) (*sessionmodel.Session, error)
+	Load(context.Context, sessionmodel.SessionInfo) (*sessionmodel.Session, error)
 }
 
 // SystemToolProvider 只提供按角色读取系统工具的能力，不暴露注册入口。
@@ -165,7 +165,6 @@ type SessionApprovalSnapshot struct {
 // activeRun 是会话持有的执行控制句柄，不提供运行状态查询。
 type activeRun struct {
 	run         *runmodel.Run // 在提交准备事实前登记，由 mu 保护。
-	onDone      func() error
 	session     *sessionmodel.Session
 	projectPath string
 	subagents   *runmodel.Subagents

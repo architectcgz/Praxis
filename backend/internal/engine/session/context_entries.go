@@ -9,16 +9,16 @@ import (
 	"time"
 )
 
-func (s *Session) appendEntry(ctx context.Context, agentID identity.AgentID, value entry.Entry, terminal bool) (*entry.Entry, bool, error) {
+func (s *Session) appendEntry(ctx context.Context, agentID identity.AgentID, value entry.Entry, terminal bool) (*entry.Entry, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	agentCtx := s.agentContext(agentID)
 	if agentCtx == nil {
-		return nil, false, errorcode.ErrNotFound
+		return nil, errorcode.ErrNotFound
 	}
 	if value.RunID == "" || value.ID == "" {
-		return nil, false, errorcode.ErrInvalidValue
+		return nil, errorcode.ErrInvalidValue
 	}
 	if value.CreatedAt.IsZero() {
 		value.CreatedAt = time.Now().UTC()
@@ -26,13 +26,13 @@ func (s *Session) appendEntry(ctx context.Context, agentID identity.AgentID, val
 	stored := new(value)
 	if terminal {
 		if err := s.log.CommitTerminal(ctx, agentID, stored); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	} else if err := s.log.Append(ctx, agentID, stored); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	agentCtx.Accept(stored)
-	return stored, true, nil
+	return stored, nil
 }
 
 // HistoryPage 表示一个 Agent 的完整 History 页面，Entry 顺序为旧到新。

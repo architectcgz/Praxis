@@ -33,7 +33,7 @@ func (r *Run) prepareToolCalls(turnID identity.TurnID, values []provider.ToolCal
 				RunID:  r.id,
 				CallID: call.ID,
 			},
-			SessionID: r.sessionID,
+			SessionID: r.SessionID(),
 			AgentID:   r.AgentID(),
 			TurnID:    turnID,
 			Name:      call.Name,
@@ -54,6 +54,10 @@ func (r *Run) runToolCalls(
 	if len(calls) == 0 {
 		return nil
 	}
+	resolved := make([]tools.Tool, len(calls))
+	for index, call := range calls {
+		resolved[index] = availableTools.resolve(call.Name, loaded)
+	}
 	turnID := calls[0].TurnID
 	source := r.EventSource(turnID)
 	batchCtx, cancelBatch := context.WithCancel(ctx)
@@ -65,7 +69,7 @@ func (r *Run) runToolCalls(
 	r.executeTools(func(submitEntry entry.AppendEntry) {
 		execute := func(index int) {
 			call := calls[index]
-			if tool, ok := availableTools.resolve(call.Name, loaded); ok {
+			if tool := resolved[index]; tool != nil {
 				//写入时机发生在执行过程中，不能等结果返回后再写入，否则可能会丢失模型请求信息（这条限于auto模式下）
 				outcomes[index], failures[index] = toolExecutor.Execute(batchCtx, call, tool, submitEntry)
 			} else {
@@ -97,8 +101,8 @@ func (r *Run) runToolCalls(
 			}
 			end := index + 1
 			//只读工具可以并发执行，需要修改的工具必须按顺序执行
-			if availableTools.isReadOnly(calls[index].Name, loaded) {
-				for end < len(calls) && availableTools.isReadOnly(calls[end].Name, loaded) {
+			if tools.IsReadOnly(resolved[index]) {
+				for end < len(calls) && tools.IsReadOnly(resolved[end]) {
 					end++
 				}
 				var group sync.WaitGroup
@@ -158,7 +162,7 @@ func (r *Run) runToolCalls(
 	}
 	commitCtx, cancel := r.commitContext(ctx)
 	defer cancel()
-	stored, inserted, err := r.AppendEntry(commitCtx, value)
+	stored, err := r.AppendEntry(commitCtx, value)
 	if err != nil {
 		return storageFailure(errors.Join(executionErr, err))
 	}
@@ -166,24 +170,22 @@ func (r *Run) runToolCalls(
 		Source:  source,
 		Payload: event.EntriesAppended{Entries: []*entry.Entry{stored}},
 	})
-	if inserted {
-		for index, result := range outcomes {
-			if result.OperationID == "" {
-				continue
-			}
-			hookIdentity := runIdentity(r, turnID)
-			hookIdentity.OperationID = result.OperationID
-			if err := r.deps.HookDispatcher.AfterToolExecution(commitCtx, hook.ToolExecutionResult{
-				ToolExecution: hook.ToolExecution{
-					Identity:  hookIdentity,
-					Call:      calls[index],
-					Arguments: string(result.Arguments),
-				},
-				Result: result.ToolResult,
-				Err:    result.Err,
-			}); err != nil {
-				r.deps.Logger.Errorf("after tool execution hook failed: %v", err)
-			}
+	for index, result := range outcomes {
+		if result.OperationID == "" {
+			continue
+		}
+		hookIdentity := runIdentity(r, turnID)
+		hookIdentity.OperationID = result.OperationID
+		if err := r.deps.HookDispatcher.AfterToolExecution(commitCtx, hook.ToolExecutionResult{
+			ToolExecution: hook.ToolExecution{
+				Identity:  hookIdentity,
+				Call:      calls[index],
+				Arguments: string(result.Arguments),
+			},
+			Result: result.ToolResult,
+			Err:    result.Err,
+		}); err != nil {
+			r.deps.Logger.Errorf("after tool execution hook failed: %v", err)
 		}
 	}
 	return executionErr

@@ -51,7 +51,7 @@ func (r *Run) runTurn(
 	calls := r.prepareToolCalls(turnID, response.ToolCalls())
 	commitCtx, cancel := r.commitContext(ctx)
 	defer cancel()
-	stored, inserted, err := r.AppendEntry(commitCtx, entry.Entry{
+	stored, err := r.AppendEntry(commitCtx, entry.Entry{
 		ID:         identity.NewEntryID(),
 		TurnID:     turnID,
 		AuthorKind: entry.AuthorAgent,
@@ -73,15 +73,13 @@ func (r *Run) runTurn(
 		Payload: event.EntriesAppended{Entries: []*entry.Entry{stored}},
 	})
 	finished = len(calls) == 0 && (stopReason == provider.StopCompleted || stopReason == provider.StopSequence)
-	if inserted {
-		committed := hook.EntryCommitted{Identity: runIdentity(r, turnID), Entry: *stored}
-		if hookErr := r.deps.HookDispatcher.AssistantCommitted(commitCtx, committed); hookErr != nil {
-			r.deps.Logger.Errorf("assistant committed hook failed: %v", hookErr)
-		}
-		if finished {
-			if hookErr := r.deps.HookDispatcher.FinalOutputCommitted(commitCtx, committed); hookErr != nil {
-				r.deps.Logger.Errorf("final output committed hook failed: %v", hookErr)
-			}
+	committed := hook.EntryCommitted{Identity: runIdentity(r, turnID), Entry: *stored}
+	if hookErr := r.deps.HookDispatcher.AssistantCommitted(commitCtx, committed); hookErr != nil {
+		r.deps.Logger.Errorf("assistant committed hook failed: %v", hookErr)
+	}
+	if finished {
+		if hookErr := r.deps.HookDispatcher.FinalOutputCommitted(commitCtx, committed); hookErr != nil {
+			r.deps.Logger.Errorf("final output committed hook failed: %v", hookErr)
 		}
 	}
 	cancel()
@@ -113,7 +111,7 @@ func (r *Run) finishTurn(ctx context.Context, turnID identity.TurnID, turnErr er
 		}
 	}
 	commitCtx, cancel := r.commitContext(ctx)
-	_, _, err := r.AppendEntry(commitCtx, entry.Entry{
+	_, err := r.AppendEntry(commitCtx, entry.Entry{
 		ID:      identity.NewEntryID(),
 		TurnID:  turnID,
 		Payload: ending,
@@ -135,7 +133,7 @@ func (r *Run) request(ctx context.Context, budget *appcontext.Budget, request pr
 		Provider:     r.provider,
 		Request:      request,
 		Kind:         kind,
-		SessionID:    r.sessionID,
+		SessionID:    r.SessionID(),
 		AgentID:      r.AgentID(),
 		SourceTaskID: r.sourceTaskID,
 		AppendEntry:  r.AppendEntry,

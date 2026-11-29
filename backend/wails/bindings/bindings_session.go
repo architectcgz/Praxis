@@ -91,13 +91,13 @@ func (b *SessionBindings) CreateSession(wire CreateSessionRequest) (CreateSessio
 		SessionID: identity.SessionID(wire.SessionID),
 		ProjectID: identity.ProjectID(wire.ProjectID),
 	}
-	result, err := services.Sessions.CreateSession(ctx, params)
+	info, err := services.Sessions.CreateSession(ctx, params)
 	if err != nil {
 		return CreateSessionResponse{}, publicError(b.host, "SessionBindings.CreateSession", err)
 	}
 	return CreateSessionResponse{
-		SessionID: result.Session.ID.String(),
-		ProjectID: result.Session.ProjectID.String(),
+		SessionID: info.ID.String(),
+		ProjectID: info.ProjectID.String(),
 	}, nil
 }
 

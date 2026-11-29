@@ -40,7 +40,7 @@ type CompressionPolicy struct {
 	MaxSummaryTokens     int
 }
 
-// CompressOptions 使用调用方提供的模型窗口和可选转存能力，不直接访问文件系统。
+// CompressOptions 使用调用方提供的模型窗口和必需的转存回调，不直接访问文件系统。
 type CompressOptions struct {
 	InputTokens          int
 	ContextWindow        int
@@ -230,9 +230,6 @@ func retainedHistory(entries []*sessionentry.Entry, input *sessionentry.Entry) (
 
 // spillRetainedToolResults 仅复制实际替换的条目和内容切片；文件路径按工具调用身份关联原文。
 func spillRetainedToolResults(retained []*sessionentry.Entry, options CompressOptions) ([]*sessionentry.Entry, map[toolCallKey]string) {
-	if options.SpillToolResult == nil {
-		return retained, nil
-	}
 	type candidate struct {
 		entryIndex int
 		blockIndex int

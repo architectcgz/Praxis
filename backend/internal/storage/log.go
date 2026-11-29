@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"praxis/internal/engine/session"
 	"praxis/internal/identity"
 	"praxis/internal/storage/jsonl"
 	"strings"
@@ -14,7 +15,6 @@ import (
 
 // SessionLog 管理一个 Session 下各 Agent 的 JSONL 文件和专属 Writer。
 type SessionLog struct {
-	sessionID identity.SessionID
 	directory string
 	backupDir string
 	mainAgent identity.AgentID
@@ -22,16 +22,11 @@ type SessionLog struct {
 	writers   map[identity.AgentID]*jsonl.Writer
 }
 
-func (r SessionRepository) OpenLog(ctx context.Context, id identity.SessionID) (*SessionLog, error) {
-	info, err := r.Get(ctx, id)
-	if err != nil {
-		return nil, err
-	}
+func (r SessionRepository) OpenLog(ctx context.Context, info session.SessionInfo) (*SessionLog, error) {
 	log := &SessionLog{
-		sessionID: id,
-		directory: sessionPath(r.projectsRoot, info.ProjectID, id),
+		directory: sessionPath(r.projectsRoot, info.ProjectID, info.ID),
 		backupDir: r.backupDir,
-		mainAgent: identity.AgentID(id),
+		mainAgent: info.MainAgentID(),
 		writers:   make(map[identity.AgentID]*jsonl.Writer),
 	}
 	mainPath := log.path(log.mainAgent)
@@ -81,7 +76,7 @@ func (l *SessionLog) recoverFile(ctx context.Context, path string) error {
 	if err := jsonl.CheckRegularFile(path); err != nil {
 		return err
 	}
-	return jsonl.ReadFrom(ctx, path, l.backupDir, 0, func(jsonl.Position, []byte) error { return nil })
+	return jsonl.RecoverTail(ctx, path, l.backupDir)
 }
 
 func (l *SessionLog) writer(agentID identity.AgentID) (*jsonl.Writer, error) {

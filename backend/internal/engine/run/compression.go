@@ -2,7 +2,6 @@ package run
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	appcontext "praxis/internal/context"
 	"praxis/internal/engine/hook"
@@ -106,7 +105,7 @@ func (r *Run) compress(ctx context.Context, budget *appcontext.Budget, toolExecu
 	summaryEntry.ID = identity.NewEntryID()
 	commitCtx, cancel := r.commitContext(ctx)
 	defer cancel()
-	accepted, _, err := r.AppendEntry(commitCtx, *summaryEntry)
+	accepted, err := r.AppendEntry(commitCtx, *summaryEntry)
 	if err != nil {
 		return value, storageFailure(err)
 	}
@@ -157,7 +156,7 @@ func (r *Run) remindContextBudget(request provider.Request, budget *appcontext.B
 func (r *Run) summarizeContext(ctx context.Context, input appcontext.ModelContext, limit int) (string, identity.ModelRequestID, error) {
 	request := provider.Request{
 		RunID:           r.id,
-		PromptCacheKey:  r.sessionID.String(),
+		PromptCacheKey:  r.SessionID().String(),
 		Context:         input,
 		Model:           r.model,
 		MaxOutputTokens: limit,
@@ -167,9 +166,6 @@ func (r *Run) summarizeContext(ctx context.Context, input appcontext.ModelContex
 	response, err := r.request(requestCtx, nil, request, entry.ModelRequestSummary)
 	if err != nil {
 		return "", response.RequestID, err
-	}
-	if len(response.ToolCalls()) != 0 {
-		return "", response.RequestID, errors.New("context summary returned a tool call")
 	}
 	return strings.TrimSpace(response.Text()), response.RequestID, nil
 }

@@ -40,7 +40,7 @@ func (s *Session) BindHistory(agentID identity.AgentID) AgentHistory {
 func (h AgentHistory) SessionID() identity.SessionID { return h.session.data.ID }
 func (h AgentHistory) AgentID() identity.AgentID     { return h.agentID }
 
-func (h AgentHistory) Append(ctx context.Context, value entry.Entry) (*entry.Entry, bool, error) {
+func (h AgentHistory) Append(ctx context.Context, value entry.Entry) (*entry.Entry, error) {
 	return h.session.appendEntry(ctx, h.agentID, value, false)
 }
 
@@ -53,6 +53,5 @@ func (h AgentHistory) ModelEntries(ctx context.Context) ([]*entry.Entry, error) 
 
 // CommitTerminal 提交 Run 的最后一条 Entry 并同步刷盘。
 func (h AgentHistory) CommitTerminal(ctx context.Context, value entry.Entry) (*entry.Entry, error) {
-	stored, _, err := h.session.appendEntry(ctx, h.agentID, value, true)
-	return stored, err
+	return h.session.appendEntry(ctx, h.agentID, value, true)
 }

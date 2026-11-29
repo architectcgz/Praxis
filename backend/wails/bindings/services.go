@@ -19,7 +19,7 @@ type ProjectService interface {
 }
 
 type SessionService interface {
-	CreateSession(context.Context, sessionservice.CreateInput) (sessionservice.CreateResult, error)
+	CreateSession(context.Context, sessionservice.CreateInput) (session.SessionInfo, error)
 	DeleteSession(context.Context, identity.SessionID) error
 	ListSessionsByProject(context.Context, identity.ProjectID, int) ([]session.SessionInfo, error)
 	RenameSession(context.Context, identity.SessionID, string) error

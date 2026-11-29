@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,16 +167,8 @@ func orderCatalogEntries(entries []model.CatalogEntry, groups []ModelGroup) {
 		groupOrder[group.ID] = index
 	}
 	slices.SortStableFunc(entries, func(left, right model.CatalogEntry) int {
-		leftGroup, leftOK := groupOrder[left.Option.GroupID]
-		rightGroup, rightOK := groupOrder[right.Option.GroupID]
-		if leftOK && rightOK && leftGroup != rightGroup {
-			return leftGroup - rightGroup
-		}
-		if leftOK != rightOK {
-			if leftOK {
-				return -1
-			}
-			return 1
+		if order := cmp.Compare(groupOrder[left.Option.GroupID], groupOrder[right.Option.GroupID]); order != 0 {
+			return order
 		}
 		if left.Option.Label == right.Option.Label {
 			if left.Option.ProviderID == right.Option.ProviderID {
@@ -192,7 +185,7 @@ func (r *ModelRegistry) Credentials() CredentialSnapshot {
 	keys := make(map[string]string, len(r.document.Providers))
 	for _, provider := range r.document.Providers {
 		credential, exists := r.credentials[provider.ID]
-		if exists && credential.Type == CredentialTypeAPIKey {
+		if exists {
 			keys[provider.ID] = credential.Key
 		}
 	}

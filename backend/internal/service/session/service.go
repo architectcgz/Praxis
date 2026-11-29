@@ -78,8 +78,6 @@ type CreateInput struct {
 	ProjectID identity.ProjectID
 }
 
-type CreateResult struct{ Session sessionmodel.SessionInfo }
-
 func NewService(deps Dependencies) *Service {
 	return &Service{
 		core:            deps.Core,
@@ -114,30 +112,30 @@ func (s *Service) SessionLogPath(ctx context.Context, id identity.SessionID) (st
 	return s.sessions.SessionLogPath(ctx, id)
 }
 
-func (s *Service) CreateSession(ctx context.Context, input CreateInput) (CreateResult, error) {
+func (s *Service) CreateSession(ctx context.Context, input CreateInput) (sessionmodel.SessionInfo, error) {
 	if existing, err := s.sessions.Get(ctx, input.SessionID); err == nil {
 		if existing.ProjectID != input.ProjectID {
-			return CreateResult{}, errorcode.ErrRequestConflict
+			return sessionmodel.SessionInfo{}, errorcode.ErrRequestConflict
 		}
-		return CreateResult{Session: existing}, nil
+		return existing, nil
 	} else if !errors.Is(err, errorcode.ErrNotFound) {
-		return CreateResult{}, err
+		return sessionmodel.SessionInfo{}, err
 	}
 	project, err := s.projects.Get(ctx, input.ProjectID)
 	if err != nil {
-		return CreateResult{}, err
+		return sessionmodel.SessionInfo{}, err
 	}
 	if project.State != projectmodel.ProjectActive {
-		return CreateResult{}, errorcode.ErrRequestConflict
+		return sessionmodel.SessionInfo{}, errorcode.ErrRequestConflict
 	}
 	info := sessionmodel.NewSessionInfo(input.SessionID, input.ProjectID, time.Now().UTC())
 	if err := s.sessions.Create(ctx, info); err != nil {
-		return CreateResult{}, err
+		return sessionmodel.SessionInfo{}, err
 	}
 	s.createdMu.Lock()
 	s.createdSessions[info.ID] = struct{}{}
 	s.createdMu.Unlock()
-	return CreateResult{Session: info}, nil
+	return info, nil
 }
 
 func (s *Service) DeleteSession(ctx context.Context, id identity.SessionID) error {

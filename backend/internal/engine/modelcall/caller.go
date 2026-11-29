@@ -305,7 +305,7 @@ func (c *Caller) doAttempt(ctx context.Context, call Call, retryCount int) (resp
 }
 
 func (c *Caller) saveModelRequest(ctx context.Context, call Call, request entry.ModelRequest) error {
-	stored, _, err := call.AppendEntry(ctx, entry.Entry{
+	stored, err := call.AppendEntry(ctx, entry.Entry{
 		ID:      identity.NewEntryID(),
 		RunID:   request.RunID,
 		TurnID:  request.TurnID,
@@ -378,12 +378,16 @@ func WrapModelError(err error) error {
 
 // EstimateRequestTokens 估算完整模型请求（含工具定义、输出 Schema 与请求预留）的输入 token。
 func (c *Caller) EstimateRequestTokens(request provider.Request, budget *appcontext.Budget) (int, error) {
-	key, overhead, err := requestShape(request)
+	overhead, err := EstimateOverhead(provider.ActiveTools(request), request.OutputSchema)
 	if err != nil {
 		return 0, err
 	}
 	reserved := overhead + c.deps.BudgetPolicy.RequestReserveTokens
 	if budget != nil {
+		key, err := requestShapeKey(request)
+		if err != nil {
+			return 0, err
+		}
 		return budget.Estimate(request.Context, key, reserved)
 	}
 	tokens, err := request.Context.EstimatedTokens()
@@ -423,15 +427,6 @@ func requestShapeKey(request provider.Request) (string, error) {
 		return "", err
 	}
 	return string(data), nil
-}
-
-func requestShape(request provider.Request) (string, int, error) {
-	key, err := requestShapeKey(request)
-	if err != nil {
-		return "", 0, err
-	}
-	overhead, err := EstimateOverhead(provider.ActiveTools(request), request.OutputSchema)
-	return key, overhead, err
 }
 
 func streamModel(
@@ -538,9 +533,7 @@ func collectResponse(
 		default:
 			return response, errors.New("provider stream emitted an unknown event")
 		}
-		if onProviderEvent != nil {
-			onProviderEvent(event)
-		}
+		onProviderEvent(event)
 	}
 }
 

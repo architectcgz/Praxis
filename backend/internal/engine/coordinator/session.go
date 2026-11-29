@@ -45,7 +45,7 @@ func (s *Coordinator) loadSession(ctx context.Context, id identity.SessionID) (*
 	if err != nil {
 		return nil, errorcode.ErrStorage.Wrap(err)
 	}
-	owner, err := s.sessionLoader.Load(ctx, id)
+	owner, err := s.sessionLoader.Load(ctx, info)
 	if err != nil {
 		return nil, err
 	}
