@@ -21,7 +21,7 @@ func DefaultToolsDocument() ToolsDocument {
 }
 
 // LoadTools 在文件边界解析出有效启用集合；缺失的注册项默认启用。
-func LoadTools(path string, registry *tools.ToolRegistry) (*tools.Catalog, error) {
+func LoadTools(path string, registry *tools.ToolRegistry) (*tools.ToolSet, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, &ConfigurationError{Path: path, Err: fmt.Errorf("read tool config: %w", err)}
@@ -83,5 +83,5 @@ func LoadTools(path string, registry *tools.ToolRegistry) (*tools.Catalog, error
 			enabled[definition.Name], _ = registry.Get(definition.Name)
 		}
 	}
-	return tools.NewCatalog(enabled), nil
+	return tools.NewToolSet(enabled), nil
 }

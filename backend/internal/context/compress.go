@@ -105,7 +105,10 @@ func Compress(ctx context.Context, value ModelContext, input *sessionentry.Entry
 	if err != nil {
 		return ModelContext{}, false, err
 	}
-	compressed.Entries[0].Payload = sessionentry.Summary{Text: summaryResultPrefix + text}
+	compressed.Entries[0].Payload = sessionentry.Summary{
+		Text:        summaryResultPrefix + text,
+		LoadedTools: value.LoadedTools(),
+	}
 	after, err := compressed.EstimatedTokens()
 	if err != nil {
 		return ModelContext{}, false, err

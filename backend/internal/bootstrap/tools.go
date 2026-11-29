@@ -38,7 +38,12 @@ func buildToolRegistry(policy config.ToolRuntime, extensions []tools.Tool) (*too
 }
 
 func registerSystemTools(registry *tools.ToolRegistry, core *coordinator.Coordinator) error {
-	for _, candidate := range append(tools.SubagentTools(subagentRuntime{Coordinator: core}), tools.NewListTools()) {
+	for _, definition := range []tools.ToolDefinition{tools.ListToolsDefinition(), tools.LoadToolsDefinition()} {
+		if err := registry.ReserveSystem(definition); err != nil {
+			return err
+		}
+	}
+	for _, candidate := range tools.SubagentTools(subagentRuntime{Coordinator: core}) {
 		if err := registry.RegisterSystem(candidate); err != nil {
 			return err
 		}

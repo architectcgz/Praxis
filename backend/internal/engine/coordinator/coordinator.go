@@ -150,7 +150,7 @@ type RunConfig struct {
 	Model              model.Config
 	Provider           provider.Provider
 	Definitions        agent.AgentDefinitions
-	Tools              tools.ToolCatalog
+	Tools              *tools.ToolSet
 	GlobalApprovalMode security.ApprovalMode
 }
 
@@ -174,7 +174,6 @@ type activeRun struct {
 	subagents   *runmodel.Subagents
 
 	config RunConfig
-	tools  tools.ToolCatalog
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	done   chan struct{}
@@ -187,7 +186,6 @@ func newActiveRun(ctx context.Context, session *sessionmodel.Session, projectPat
 		projectPath: projectPath,
 		subagents:   subagents,
 		config:      config,
-		tools:       config.Tools,
 		ctx:         runCtx,
 		cancel:      cancel,
 		done:        make(chan struct{}),

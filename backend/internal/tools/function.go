@@ -7,12 +7,14 @@ import (
 
 // Function 声明工具定义与类型化的执行函数，可直接注册。
 type Function[Arguments any] struct {
-	Name         ToolName
-	Description  string
-	InputSchema  json.RawMessage
-	Role         AgentRole
-	IsReadOnly   bool
-	SkipApproval bool
+	Name               ToolName
+	Description        string
+	InputSchema        json.RawMessage
+	Role               AgentRole
+	IsReadOnly         bool
+	SkipApproval       bool
+	InitiallyExposed   bool
+	DisallowDelegation bool
 
 	// DefaultArguments 和 PrepareArguments 分别用于填充业务默认值和准备已解码的参数，可省略。
 	DefaultArguments func() Arguments
@@ -34,7 +36,11 @@ func (t Function[Arguments]) AppliesTo(role AgentRole) bool {
 
 func (t Function[Arguments]) ReadOnly() bool { return t.IsReadOnly }
 
+func (t Function[Arguments]) ExposeInitially() bool { return t.InitiallyExposed }
+
 func (t Function[Arguments]) RequiresApproval() bool { return !t.SkipApproval }
+
+func (t Function[Arguments]) Delegatable() bool { return !t.DisallowDelegation }
 
 func (t Function[Arguments]) NewArguments() any {
 	if t.DefaultArguments != nil {

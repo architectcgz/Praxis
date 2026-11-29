@@ -8,6 +8,7 @@ import (
 	"praxis/internal/identity"
 	"praxis/internal/model"
 	"praxis/internal/timing"
+	"praxis/internal/tools"
 	"strings"
 	"time"
 )
@@ -39,11 +40,12 @@ type ModelResponse struct {
 	Timing     *timing.Timing          `json:"timing,omitempty"`
 }
 
-// Summary 保存上下文压缩后的历史资料快照，同时作为活跃模型上下文的截断点。
+// Summary 保存上下文压缩后的历史资料与已加载工具事实，同时作为活跃模型上下文的截断点。
 type Summary struct {
-	Text       string                    `json:"text"`
-	RequestIDs []identity.ModelRequestID `json:"requestIds"`
-	Timing     *timing.Timing            `json:"timing,omitempty"`
+	Text        string                    `json:"text"`
+	LoadedTools []tools.ToolName          `json:"loadedTools,omitempty"`
+	RequestIDs  []identity.ModelRequestID `json:"requestIds"`
+	Timing      *timing.Timing            `json:"timing,omitempty"`
 }
 
 func (Summary) kind() string { return kindSummary }

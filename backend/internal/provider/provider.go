@@ -1,12 +1,14 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	appcontext "praxis/internal/context"
 	"praxis/internal/identity"
 	"praxis/internal/model"
 	"praxis/internal/tools"
+	"slices"
 )
 
 // ToolCall 是 Provider 与模型调用方共享的纯工具请求数据。
@@ -27,6 +29,8 @@ type Request struct {
 	Model           model.Config
 	MaxOutputTokens int
 	Tools           []tools.ToolDefinition
+	DeferredTools   []tools.ToolDefinition
+	LoadedTools     []tools.ToolName
 	TurnID          identity.TurnID
 	// OutputSchema 非空时启用严格 JSON Schema 输出；为空时不指定输出格式。
 	OutputSchema *OutputSchema
@@ -89,4 +93,25 @@ type Provider interface {
 	// 返回 nil 错误时，事件通道必须非 nil。
 	// 调用方提前停止消费时必须取消 context，以释放 Provider 流资源。
 	Stream(context.Context, Request) (<-chan Event, error)
+}
+
+// ActiveTools 返回本轮已展开的工具定义，未加载的延迟工具不计入其中。
+func ActiveTools(request Request) []tools.ToolDefinition {
+	if len(request.LoadedTools) == 0 {
+		return request.Tools
+	}
+	definitions := slices.Clone(request.Tools)
+	loaded := make(map[tools.ToolName]bool, len(request.LoadedTools))
+	for _, name := range request.LoadedTools {
+		loaded[name] = true
+	}
+	for _, definition := range request.DeferredTools {
+		if loaded[definition.Name] {
+			definitions = append(definitions, definition)
+		}
+	}
+	slices.SortFunc(definitions, func(a, b tools.ToolDefinition) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return definitions
 }

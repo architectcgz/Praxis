@@ -16,7 +16,7 @@ type requestPayload struct {
 	Include         []string            `json:"include"`
 	Reasoning       *reasoningConfig    `json:"reasoning,omitempty"`
 	MaxOutputTokens int                 `json:"max_output_tokens"`
-	Tools           []responseTool      `json:"tools,omitempty"`
+	Tools           []any               `json:"tools,omitempty"`
 	PromptCacheKey  string              `json:"prompt_cache_key,omitempty"`
 	Text            *responseTextConfig `json:"text,omitempty"`
 }
@@ -38,6 +38,25 @@ type responseTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	Parameters  json.RawMessage `json:"parameters"`
+}
+type responseToolSearch struct {
+	Type        string          `json:"type"`
+	Execution   string          `json:"execution"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+type inputToolSearchCall struct {
+	Type      string          `json:"type"`
+	Execution string          `json:"execution"`
+	CallID    string          `json:"call_id"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+type inputToolSearchOutput struct {
+	Type      string         `json:"type"`
+	Execution string         `json:"execution"`
+	CallID    string         `json:"call_id"`
+	Status    string         `json:"status"`
+	Tools     []responseTool `json:"tools"`
 }
 type inputMessage struct {
 	Type    string      `json:"type"`

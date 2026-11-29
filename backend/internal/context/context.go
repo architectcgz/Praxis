@@ -3,7 +3,10 @@ package context
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	sessionentry "praxis/internal/entry"
+	"praxis/internal/tools"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -105,4 +108,25 @@ func (e *ContextWindowExceededError) Error() string {
 func NearContextLimit(inputTokens, maxOutputTokens, contextWindow, thresholdPercent int) bool {
 	threshold := percent(contextWindow, thresholdPercent)
 	return inputTokens+maxOutputTokens >= threshold
+}
+
+// LoadedTools 合并活跃摘要与成功工具回执的加载事实，连续压缩仍保留完整集合。
+func (c ModelContext) LoadedTools() []tools.ToolName {
+	loaded := make(map[tools.ToolName]bool)
+	for _, entry := range c.Entries {
+		if summary, ok := entry.Payload.(sessionentry.Summary); ok {
+			for _, name := range summary.LoadedTools {
+				loaded[name] = true
+			}
+		}
+		_, blocks := entry.Dialogue()
+		for _, block := range blocks {
+			if result, ok := block.(sessionentry.ToolResultBlock); ok && !result.IsError {
+				for _, name := range result.LoadedTools {
+					loaded[name] = true
+				}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(loaded))
 }

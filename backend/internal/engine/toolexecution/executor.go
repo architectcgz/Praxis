@@ -73,12 +73,11 @@ func NewExecutor(deps ExecutorDependencies) *Executor {
 	}
 }
 
-// RunTools 绑定单次 Run 的工具目录、项目范围与授权门控。
-type RunTools struct {
+// toolExecutor 绑定单次 Run 的项目范围与授权门控，不保存工具目录或准入状态。
+type toolExecutor struct {
 	run         RunOwner
 	executor    *Executor
 	projectPath string
-	catalog     tools.ToolCatalog
 	authorizer  Authorizer
 }
 
@@ -92,12 +91,11 @@ type CallResult struct {
 	Err         error
 }
 
-func (e *Executor) ForRun(run RunOwner, projectPath string, catalog tools.ToolCatalog, authorizer Authorizer) *RunTools {
-	return &RunTools{
+func (e *Executor) ForRun(run RunOwner, projectPath string, authorizer Authorizer) *toolExecutor {
+	return &toolExecutor{
 		executor:    e,
 		run:         run,
 		projectPath: projectPath,
-		catalog:     catalog,
 		authorizer:  authorizer,
 	}
 }
@@ -131,9 +129,9 @@ func (e *Executor) StopCall(ctx context.Context, request ControlRequest) error {
 	return nil
 }
 
-// Execute 冻结工具参数、按工具策略决定是否授权并执行调用；工具回执由 Loop 统一提交。
-func (runTools *RunTools) Execute(ctx context.Context, call entry.ToolCall, appendEntry entry.AppendEntry) (CallResult, error) {
-	s := runTools.executor
+// Execute 消费 Loop 已准入的工具，冻结参数并按工具策略授权和执行；回执由 Loop 统一提交。
+func (t *toolExecutor) Execute(ctx context.Context, call entry.ToolCall, tool tools.Tool, appendEntry entry.AppendEntry) (CallResult, error) {
+	s := t.executor
 	callCtx, cancelCall := context.WithCancelCause(ctx)
 	defer cancelCall(nil)
 
@@ -147,17 +145,10 @@ func (runTools *RunTools) Execute(ctx context.Context, call entry.ToolCall, appe
 	if err := callCtx.Err(); err != nil {
 		return callError("tool_interrupted", cancelReason(callCtx, err)), nil
 	}
-	t, ok := runTools.catalog.Get(call.Name)
-	if !ok {
-		return callError("tool_not_allowed", "The requested tool is disabled or unregistered."), nil
-	}
 	operationID := identity.NewOperationID()
-	if err := callCtx.Err(); err != nil {
-		return callError("tool_interrupted", cancelReason(callCtx, err)), nil
-	}
 
 	// JSON 只在编排边界解码；工具准备与实际执行都使用类型化参数。
-	arguments := t.NewArguments()
+	arguments := tool.NewArguments()
 	var path *string
 	var defaultPath string
 	if value, ok := arguments.(tools.PathArguments); ok {
@@ -180,16 +171,16 @@ func (runTools *RunTools) Execute(ctx context.Context, call entry.ToolCall, appe
 			return callError("invalid_tool_call", "path contains control characters"), nil
 		}
 		if !filepath.IsAbs(*path) {
-			*path = filepath.Join(runTools.projectPath, *path)
+			*path = filepath.Join(t.projectPath, *path)
 		}
 		*path = filepath.Clean(*path)
 	}
-	prepared, err := t.Prepare(arguments, tools.Environment{
+	prepared, err := tool.Prepare(arguments, tools.Environment{
 		SessionID:       call.SessionID,
 		AgentID:         call.AgentID,
 		RunID:           call.RunID,
-		ProjectPath:     runTools.projectPath,
-		OutputDirectory: s.deps.Outputs.Directory(runTools.run.SessionID()),
+		ProjectPath:     t.projectPath,
+		OutputDirectory: s.deps.Outputs.Directory(t.run.SessionID()),
 		CallID:          call.CallID,
 	})
 	if err != nil {
@@ -203,8 +194,8 @@ func (runTools *RunTools) Execute(ctx context.Context, call entry.ToolCall, appe
 	if err := s.deps.HookDispatcher.BeforeToolExecution(callCtx, toolHookEvent(call, string(args), operationID)); err != nil {
 		return CallResult{}, err
 	}
-	if tools.RequiresApproval(t) && runTools.authorizer != nil {
-		denied, authErr := runTools.authorizer.Authorize(callCtx, call, args, operationID, appendEntry)
+	if tools.RequiresApproval(tool) && t.authorizer != nil {
+		denied, authErr := t.authorizer.Authorize(callCtx, call, args, operationID, appendEntry)
 		if errors.Is(context.Cause(callCtx), errCallStopped) {
 			return callError("tool_interrupted", errCallStopped.Error()), nil
 		}
@@ -225,7 +216,7 @@ func (runTools *RunTools) Execute(ctx context.Context, call entry.ToolCall, appe
 	observed := observedCall{
 		call:    prepared.Call,
 		name:    call.Name,
-		run:     runTools.run,
+		run:     t.run,
 		hooks:   s.deps.HookDispatcher,
 		emitter: s.deps.Emitter,
 		identity: hook.Identity{
@@ -354,6 +345,6 @@ func callError(code, message string) CallResult {
 	return CallResult{ToolResult: tools.NewToolError(code, message)}
 }
 
-func (runTools *RunTools) SpillResult(result tools.ToolResult) (tools.ToolResult, error) {
-	return runTools.executor.deps.Outputs.Bound(runTools.run.SessionID(), result, 0)
+func (t *toolExecutor) SpillResult(result tools.ToolResult) (tools.ToolResult, error) {
+	return t.executor.deps.Outputs.Bound(t.run.SessionID(), result, 0)
 }

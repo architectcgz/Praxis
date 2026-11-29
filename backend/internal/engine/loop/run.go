@@ -19,11 +19,11 @@ import (
 // ToolExecutor 完成授权、执行与输出边界控制，返回实际结果及后置 Hook 所需的调用信息。
 // Loop 提交真实回执后调用后置 Hook，历史写入由条目提交入口负责。
 type ToolExecutor interface {
-	Execute(context.Context, entry.ToolCall, entry.AppendEntry) (toolexecution.CallResult, error)
+	Execute(context.Context, entry.ToolCall, tools.Tool, entry.AppendEntry) (toolexecution.CallResult, error)
 	SpillResult(tools.ToolResult) (tools.ToolResult, error)
 }
 
-// RunParams 保存一次执行的身份、系统提示词、工具目录与冻结模型配置，供各轮模型请求共用。
+// RunParams 保存一次执行的身份、系统提示词、授权工具与冻结模型配置，供各轮模型请求共用。
 type RunParams struct {
 	ID           identity.RunID
 	SourceTaskID identity.TaskID
@@ -31,7 +31,7 @@ type RunParams struct {
 	AgentID      identity.AgentID
 	SystemPrompt string
 	Model        model.Config
-	Tools        *tools.Discovery
+	Tools        []tools.Tool
 }
 
 // RunDependencies 绑定本次 Loop 的历史读取、事实提交和计时能力，不持有执行或会话对象。
@@ -75,7 +75,8 @@ func (r *Runner) commitContext(ctx context.Context) (context.Context, context.Ca
 
 // Run 每轮读取 Session 已接纳的历史，逐条提交模型输出和工具回执，直到最终回答或失败。
 // 返回最后一次 Turn 身份，供执行服务关联失败展示；Run 结算由调用方负责。
-func (r *Runner) Run(ctx context.Context, params RunParams, deps RunDependencies, input *entry.Entry, executor ToolExecutor) (turnID identity.TurnID, err error) {
+func (r *Runner) Run(ctx context.Context, params RunParams, deps RunDependencies, input *entry.Entry, toolExecutor ToolExecutor) (turnID identity.TurnID, err error) {
+	availableTools := newRunTools(params.Tools)
 	for {
 		if _, err := deps.AcceptInstructions(ctx); err != nil {
 			return turnID, err
@@ -88,13 +89,23 @@ func (r *Runner) Run(ctx context.Context, params RunParams, deps RunDependencies
 			return turnID, err
 		}
 		modelContext := r.BuildContext(ctx, params, entries)
-		visible := params.Tools.Visible()
-		definitions := visible.List()
-		modelContext, err = r.Compress(ctx, params, deps, input, modelContext, definitions)
+		loaded := availableTools.loadedTools(modelContext.LoadedTools())
+		request := provider.Request{
+			RunID:           params.ID,
+			PromptCacheKey:  params.SessionID.String(),
+			Model:           params.Model,
+			Context:         modelContext,
+			Tools:           availableTools.immediate,
+			DeferredTools:   availableTools.deferred,
+			LoadedTools:     loaded,
+			MaxOutputTokens: params.Model.MaxOutputTokens,
+		}
+		request.Context, err = r.Compress(ctx, params, deps, input, request)
 		if err != nil {
 			return turnID, modelcall.WrapModelError(err)
 		}
 		turnID = identity.NewTurnID()
+		request.TurnID = turnID
 		_, _, err = deps.AppendEntry(ctx, entry.Entry{
 			ID:        identity.NewEntryID(),
 			RunID:     params.ID,
@@ -105,17 +116,8 @@ func (r *Runner) Run(ctx context.Context, params RunParams, deps RunDependencies
 		if err != nil {
 			return turnID, err
 		}
-		request := provider.Request{
-			RunID:           params.ID,
-			PromptCacheKey:  params.SessionID.String(),
-			Model:           params.Model,
-			Context:         modelContext,
-			Tools:           definitions,
-			MaxOutputTokens: params.Model.MaxOutputTokens,
-			TurnID:          turnID,
-		}
 		r.emit(params, turnID, coreevent.TurnStarted{})
-		finished, err := r.runTurn(ctx, params, deps, executor, request, visible)
+		finished, err := r.runTurn(ctx, params, deps, toolExecutor, request, availableTools, loaded)
 		endedAt := time.Now().UTC()
 		var ending entry.Payload = entry.TurnCompleted{}
 		if err != nil {

@@ -17,7 +17,7 @@ import (
 type Snapshot struct {
 	Models             *model.Catalog
 	Definitions        agent.AgentDefinitions
-	Tools              tools.ToolCatalog
+	Tools              *tools.ToolSet
 	ModelRouter        provider.Provider
 	GlobalApprovalMode security.ApprovalMode
 }

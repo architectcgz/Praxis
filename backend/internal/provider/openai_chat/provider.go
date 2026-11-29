@@ -98,9 +98,10 @@ func buildPayload(request provider.Request) ([]byte, error) {
 	if reasoning := request.Model.ReasoningLevel; reasoning != "" && reasoning != "off" {
 		payload.ReasoningEffort = reasoning
 	}
-	if len(request.Tools) > 0 {
-		payload.Tools = make([]chatTool, 0, len(request.Tools))
-		for _, tool := range request.Tools {
+	activeTools := provider.ActiveTools(request)
+	if len(activeTools) > 0 {
+		payload.Tools = make([]chatTool, 0, len(activeTools))
+		for _, tool := range activeTools {
 			payload.Tools = append(payload.Tools, chatTool{
 				Type: "function",
 				Function: chatFunctionDefinition{

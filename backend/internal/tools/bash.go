@@ -56,7 +56,8 @@ func (a *bashArguments) PathArgument() *string { return &a.Path }
 
 func NewBash(shell string, limits BashLimits) Tool {
 	return Function[bashArguments]{
-		Name: "bash",
+		Name:             "bash",
+		InitiallyExposed: true,
 		Description: "在已授权的项目目录内执行 Bash 命令或多行脚本，返回合并后的 stdout 和 stderr。" +
 			"输入 command，可选 path 和 timeout（秒）；相对 path 按项目根目录解析。" +
 			"脚本在宿主机执行；只在用户显式授予命令权限时可用。" +

@@ -35,9 +35,10 @@ type anthropicJSONSchema struct {
 	Schema json.RawMessage `json:"schema"`
 }
 type anthropicToolDefinition struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	DeferLoading bool            `json:"defer_loading,omitzero"`
 }
 type anthropicMessage struct {
 	Role    string            `json:"role"`
@@ -56,8 +57,13 @@ type requestToolUseBlock struct {
 type requestToolResultBlock struct {
 	Type      string `json:"type"`
 	ToolUseID string `json:"tool_use_id"`
-	Content   string `json:"content"`
+	Content   any    `json:"content"`
 	IsError   bool   `json:"is_error,omitzero"`
+}
+
+type requestToolReferenceBlock struct {
+	Type     string `json:"type"`
+	ToolName string `json:"tool_name"`
 }
 
 // decodeObject 保留未知附加字段的扩展空间，但不补齐缺失或 null 的必填字段。

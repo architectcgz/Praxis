@@ -38,6 +38,22 @@ type responseFunctionCallOutput struct {
 	Status    *string `json:"status"`
 }
 
+type responseToolSearchCallOutput struct {
+	ID        *string         `json:"id"`
+	Type      string          `json:"type"`
+	CallID    string          `json:"call_id"`
+	Execution string          `json:"execution"`
+	Arguments json.RawMessage `json:"arguments"`
+	Status    *string         `json:"status"`
+}
+
+func (i *responseToolSearchCallOutput) outputIdentity() (string, string) {
+	if i.ID == nil {
+		return "", i.Type
+	}
+	return *i.ID, i.Type
+}
+
 func (i *responseMessageOutput) outputIdentity() (string, string)   { return i.ID, i.Type }
 func (i *responseReasoningOutput) outputIdentity() (string, string) { return i.ID, i.Type }
 func (i *responseFunctionCallOutput) outputIdentity() (string, string) {
@@ -88,6 +104,21 @@ func (i *responseOutput) UnmarshalJSON(data []byte) error {
 		}
 		if item.CallID == "" || item.Name == "" || item.ID != nil && *item.ID == "" {
 			return errors.New("responses invalid function identity")
+		}
+		status, i.Value = item.Status, &item
+	case "tool_search_call":
+		var item responseToolSearchCallOutput
+		if err := decodeObject(data, &item, "call_id", "execution"); err != nil {
+			return err
+		}
+		if item.CallID == "" || item.Execution != "client" || item.ID != nil && *item.ID == "" {
+			return errors.New("responses invalid client tool search identity")
+		}
+		args := bytes.TrimSpace(item.Arguments)
+		if len(args) > 0 && !bytes.Equal(args, []byte("null")) {
+			if _, err := compactJSONObject(args); err != nil {
+				return err
+			}
 		}
 		status, i.Value = item.Status, &item
 	default:

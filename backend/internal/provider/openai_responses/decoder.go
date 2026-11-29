@@ -1,6 +1,7 @@
 package openairesponses
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -150,6 +151,21 @@ func (d decoder) Decode(ctx context.Context, reader *streaming.SSEReader, emit s
 			return "", err
 		}
 	}
+}
+
+func compactJSONObject(raw json.RawMessage) (string, error) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return "", fmt.Errorf("responses tool search arguments must be a JSON object: %w", err)
+	}
+	if object == nil {
+		return "", errors.New("responses tool search arguments must be a JSON object")
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return "", err
+	}
+	return compact.String(), nil
 }
 
 func stringValue(value *string) string {
@@ -353,6 +369,14 @@ func (s *responseDecoderState) finishItem(index int, output responseOutput, emit
 			return errors.New("responses conflicting final arguments")
 		}
 		state.Arguments, state.ArgumentsDone = item.Arguments, true
+	case *responseToolSearchCallOutput:
+		before := state.Item.(*responseToolSearchCallOutput)
+		if item.CallID != before.CallID || item.Execution != before.Execution || stringValue(item.Status) == "in_progress" {
+			return errors.New("responses conflicting tool search identity or status")
+		}
+		if _, err := compactJSONObject(item.Arguments); err != nil {
+			return err
+		}
 	}
 	for key, part := range state.Parts {
 		text, exists := parts[key]
@@ -401,6 +425,19 @@ func validateFinalItem(current, final responseOutputValue) error {
 		snapshot := final.(*responseFunctionCallOutput)
 		if item.CallID != snapshot.CallID || item.Name != snapshot.Name || item.Arguments != snapshot.Arguments {
 			return errors.New("responses terminal snapshot conflicts with function call")
+		}
+	case *responseToolSearchCallOutput:
+		snapshot := final.(*responseToolSearchCallOutput)
+		args, err := compactJSONObject(item.Arguments)
+		if err != nil {
+			return err
+		}
+		finalArgs, err := compactJSONObject(snapshot.Arguments)
+		if err != nil {
+			return err
+		}
+		if item.CallID != snapshot.CallID || item.Execution != snapshot.Execution || args != finalArgs {
+			return errors.New("responses terminal snapshot conflicts with tool search call")
 		}
 	}
 	return nil
@@ -483,6 +520,18 @@ func (s *responseDecoderState) complete(response *responseSnapshot, emit streami
 			}
 			seenCalls[item.CallID] = true
 			toolCount++
+		case *responseToolSearchCallOutput:
+			if item.Status != nil && *item.Status != "completed" {
+				return "", errors.New("responses completed with incomplete tool search")
+			}
+			if seenCalls[item.CallID] {
+				return "", errors.New("responses duplicate call_id")
+			}
+			if _, err := compactJSONObject(item.Arguments); err != nil {
+				return "", err
+			}
+			seenCalls[item.CallID] = true
+			toolCount++
 		case *responseReasoningOutput:
 			if item.Status != nil && *item.Status != "completed" {
 				return "", errors.New("responses completed with incomplete reasoning")
@@ -520,6 +569,22 @@ func (s *responseDecoderState) complete(response *responseSnapshot, emit streami
 					ID:        item.CallID,
 					Name:      tools.ToolName(item.Name),
 					Arguments: item.Arguments,
+				},
+				OutputIndex: &index,
+			}); err != nil {
+				return "", err
+			}
+		case *responseToolSearchCallOutput:
+			compactArgs, err := compactJSONObject(item.Arguments)
+			if err != nil {
+				return "", err
+			}
+			if err := emit(provider.Event{
+				Kind: provider.StreamToolCall,
+				ToolCall: provider.ToolCall{
+					ID:        item.CallID,
+					Name:      tools.LoadToolsName,
+					Arguments: compactArgs,
 				},
 				OutputIndex: &index,
 			}); err != nil {

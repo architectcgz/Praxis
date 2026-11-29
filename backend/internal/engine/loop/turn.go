@@ -16,9 +16,10 @@ func (r *Runner) runTurn(
 	ctx context.Context,
 	params RunParams,
 	deps RunDependencies,
-	executor ToolExecutor,
+	toolExecutor ToolExecutor,
 	request provider.Request,
-	visible tools.ToolCatalog,
+	availableTools *runTools,
+	loaded []tools.ToolName,
 ) (finished bool, err error) {
 	turnID := request.TurnID
 	iteration := hook.Iteration{Identity: runIdentity(params, turnID)}
@@ -92,5 +93,5 @@ func (r *Runner) runTurn(
 			Arguments: call.Arguments,
 		})
 	}
-	return false, r.runToolCalls(ctx, params, deps, executor, calls, visible)
+	return false, r.runToolCalls(ctx, params, deps, toolExecutor, calls, availableTools, loaded)
 }

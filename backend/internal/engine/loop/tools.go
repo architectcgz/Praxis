@@ -36,7 +36,7 @@ func prepareToolCalls(params RunParams, turnID identity.TurnID, values []provide
 }
 
 // runToolCalls 用只读批次和修改屏障执行，完成顺序只影响通知，全部回执按声明顺序一次保存。
-func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDependencies, executor ToolExecutor, calls []entry.ToolCall, visible tools.ToolCatalog) error {
+func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDependencies, toolExecutor ToolExecutor, calls []entry.ToolCall, availableTools *runTools, loaded []tools.ToolName) error {
 	if len(calls) == 0 {
 		return nil
 	}
@@ -49,10 +49,10 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 	deps.ExecuteTools(deps.AppendEntry, func(submitEntry entry.AppendEntry) {
 		execute := func(index int) {
 			call := calls[index]
-			if _, ok := visible.Get(call.Name); ok {
-				outcomes[index], failures[index] = executor.Execute(batchCtx, call, submitEntry)
+			if tool, ok := availableTools.resolve(call.Name, loaded); ok {
+				outcomes[index], failures[index] = toolExecutor.Execute(batchCtx, call, tool, submitEntry)
 			} else {
-				outcomes[index].ToolResult = tools.NewToolError("tool_not_available", "The requested tool is unavailable in this request. Use list_tools to discover and load tools for the next request.")
+				outcomes[index].ToolResult = tools.NewToolError("tool_not_available", "The requested tool is unavailable in this request. Use list_tools to inspect authorized tools and load_tools to load deferred tools for the next request.")
 			}
 			if failures[index] != nil {
 				cancelBatch()
@@ -76,8 +76,8 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 				break
 			}
 			end := index + 1
-			if tools.IsReadOnly(visible, calls[index].Name) {
-				for end < len(calls) && tools.IsReadOnly(visible, calls[end].Name) {
+			if availableTools.isReadOnly(calls[index].Name, loaded) {
+				for end < len(calls) && availableTools.isReadOnly(calls[end].Name, loaded) {
 					end++
 				}
 				var group sync.WaitGroup
@@ -111,18 +111,19 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 			outcomes[index].ToolResult = tools.NewToolError("tool_interrupted", "The execution exited before a reliable tool result was available.")
 		}
 	}
-	if err := r.boundToolResults(ctx, params, deps, executor, outcomes); err != nil {
+	if err := r.boundToolResults(ctx, params, deps, toolExecutor, availableTools, outcomes); err != nil {
 		executionErr = errors.Join(executionErr, err)
 	}
 	content := make([]entry.ContentBlock, len(calls))
 	for index, call := range calls {
 		result := outcomes[index]
 		content[index] = entry.ToolResultBlock{
-			CallID:  call.CallID,
-			Name:    call.Name,
-			Text:    result.ToolResult.Payload,
-			IsError: result.ToolResult.ErrorClass != "",
-			Timing:  result.Timing,
+			CallID:      call.CallID,
+			Name:        call.Name,
+			Text:        result.ToolResult.Payload,
+			IsError:     result.ToolResult.ErrorClass != "",
+			Timing:      result.Timing,
+			LoadedTools: result.ToolResult.LoadedTools,
 		}
 	}
 	value := entry.Entry{
@@ -166,7 +167,7 @@ func (r *Runner) runToolCalls(ctx context.Context, params RunParams, deps RunDep
 }
 
 // boundToolResults 在正式回执创建前共享整组预算，优先转存最大的结果，不截断结构化内容。
-func (r *Runner) boundToolResults(ctx context.Context, params RunParams, deps RunDependencies, executor ToolExecutor, results []toolexecution.CallResult) error {
+func (r *Runner) boundToolResults(ctx context.Context, params RunParams, deps RunDependencies, toolExecutor ToolExecutor, availableTools *runTools, results []toolexecution.CallResult) error {
 	if params.Model.ContextWindow <= 0 {
 		return nil
 	}
@@ -176,10 +177,19 @@ func (r *Runner) boundToolResults(ctx context.Context, params RunParams, deps Ru
 	if err != nil {
 		return errorcode.ErrStorage.Wrap(err)
 	}
+	modelContext := appcontext.ModelContextFromEntries(params.SystemPrompt, entries)
+	nextLoaded := modelContext.LoadedTools()
+	for _, result := range results {
+		if result.ToolResult.ErrorClass == "" {
+			nextLoaded = append(nextLoaded, result.ToolResult.LoadedTools...)
+		}
+	}
 	request := provider.Request{
-		Context:         appcontext.ModelContextFromEntries(params.SystemPrompt, entries),
+		Context:         modelContext,
 		Model:           params.Model,
-		Tools:           params.Tools.Visible().List(),
+		Tools:           availableTools.immediate,
+		DeferredTools:   availableTools.deferred,
+		LoadedTools:     availableTools.loadedTools(nextLoaded),
 		MaxOutputTokens: params.Model.MaxOutputTokens,
 	}
 	input, err := r.ModelCaller.EstimateRequestTokens(request, deps.Budget)
@@ -205,7 +215,7 @@ func (r *Runner) boundToolResults(ctx context.Context, params RunParams, deps Ru
 			continue
 		}
 		prior := results[index].ToolResult
-		bounded, err := executor.SpillResult(prior)
+		bounded, err := toolExecutor.SpillResult(prior)
 		if err != nil {
 			bounded = tools.NewToolError("tool_output_save_failed", "The operation already ran, but saving its output failed: "+err.Error()+". Do not rerun the operation to recover output.")
 			bounded.SideEffect = prior.SideEffect

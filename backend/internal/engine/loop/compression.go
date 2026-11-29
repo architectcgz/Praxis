@@ -13,14 +13,14 @@ import (
 	"praxis/internal/identity"
 	"praxis/internal/provider"
 	"praxis/internal/timing"
-	"praxis/internal/tools"
 	"slices"
 	"strings"
 )
 
 // Compress 在上下文构建完成后独立评估容量，按需生成摘要并通过统一入口提交 Session。
-func (r *Runner) Compress(ctx context.Context, params RunParams, deps RunDependencies, input *sessionentry.Entry, value appcontext.ModelContext, definitions []tools.ToolDefinition) (compressed appcontext.ModelContext, err error) {
-	reservedTokens, err := modelcall.EstimateOverhead(definitions, nil)
+func (r *Runner) Compress(ctx context.Context, params RunParams, deps RunDependencies, input *sessionentry.Entry, request provider.Request) (compressed appcontext.ModelContext, err error) {
+	value := request.Context
+	reservedTokens, err := modelcall.EstimateOverhead(provider.ActiveTools(request), nil)
 	if err != nil {
 		return value, errorcode.ErrContract.Wrap(err)
 	}
@@ -45,12 +45,6 @@ func (r *Runner) Compress(ctx context.Context, params RunParams, deps RunDepende
 			r.Logf("after context compression hook failed: %v", hookErr)
 		}
 	}()
-	request := provider.Request{
-		Context:         value,
-		Model:           params.Model,
-		Tools:           definitions,
-		MaxOutputTokens: params.Model.MaxOutputTokens,
-	}
 	inputTokens, err := r.ModelCaller.EstimateRequestTokens(request, deps.Budget)
 	if err != nil {
 		return value, errorcode.ErrContract.Wrap(err)

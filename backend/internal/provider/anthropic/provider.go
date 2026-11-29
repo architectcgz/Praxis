@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"praxis/internal/provider"
 	"praxis/internal/provider/streaming"
+	"praxis/internal/tools"
 )
 
 const anthropicVersion = "2023-06-01"
@@ -77,7 +78,11 @@ func (p *Provider) Stream(
 
 func buildPayload(request provider.Request) ([]byte, error) {
 	modelID := request.Model.ModelID
-	encodedContext, err := encodeContext(request.Context, request.Model)
+	deferredNames := make(map[tools.ToolName]bool, len(request.DeferredTools))
+	for _, tool := range request.DeferredTools {
+		deferredNames[tool.Name] = true
+	}
+	encodedContext, err := encodeContext(request.Context, request.Model, deferredNames)
 	if err != nil {
 		return nil, err
 	}
@@ -120,6 +125,19 @@ func buildPayload(request provider.Request) ([]byte, error) {
 			Name:        string(tool.Name),
 			Description: tool.Description,
 			InputSchema: json.RawMessage(tool.InputSchema),
+		})
+	}
+	loadedNames := make(map[tools.ToolName]bool, len(request.LoadedTools))
+	for _, name := range request.LoadedTools {
+		loadedNames[name] = true
+	}
+	// 历史引用要求顶层保留延迟标记；没有引用的已加载工具直接发送常规定义。
+	for _, tool := range request.DeferredTools {
+		body.Tools = append(body.Tools, anthropicToolDefinition{
+			Name:         string(tool.Name),
+			Description:  tool.Description,
+			InputSchema:  json.RawMessage(tool.InputSchema),
+			DeferLoading: !loadedNames[tool.Name] || encodedContext.Referenced[tool.Name],
 		})
 	}
 	payload, err := json.Marshal(body)

@@ -8,32 +8,34 @@ import (
 	sessionentry "praxis/internal/entry"
 	"praxis/internal/model"
 	"praxis/internal/provider"
+	"praxis/internal/tools"
 	"strings"
 )
 
 // encodeContext 按原始顺序编码 input items，仅重放与目标模型身份完全一致的推理状态。
 // 上下文结构由消息写入与恢复边界保证，此处不复查。
-func encodeContext(ctx context.ModelContext, config model.Config) ([]json.RawMessage, error) {
+func encodeContext(ctx context.ModelContext, config model.Config, deferredByName map[tools.ToolName]tools.ToolDefinition) ([]json.RawMessage, map[tools.ToolName]bool, error) {
 	var input []json.RawMessage
+	delivered := make(map[tools.ToolName]bool)
 	if ctx.SystemPrompt != "" {
 		item, err := json.Marshal(inputMessage{Type: "message", Role: "system", Content: []inputText{{Type: "input_text", Text: ctx.SystemPrompt}}})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		input = append(input, item)
 	}
 	ids := provider.BuildToolCallIDMap(ctx)
 	for index, entry := range ctx.Entries {
-		items, err := responseItems(entry, config, ids)
+		items, err := responseItems(entry, config, ids, deferredByName, delivered)
 		if err != nil {
-			return nil, fmt.Errorf("openai responses context entry %d: %w", index, err)
+			return nil, nil, fmt.Errorf("openai responses context entry %d: %w", index, err)
 		}
 		input = append(input, items...)
 	}
-	return input, nil
+	return input, delivered, nil
 }
 
-func responseItems(entry *sessionentry.Entry, config model.Config, ids map[string]string) ([]json.RawMessage, error) {
+func responseItems(entry *sessionentry.Entry, config model.Config, ids map[string]string, deferredByName map[tools.ToolName]tools.ToolDefinition, delivered map[tools.ToolName]bool) ([]json.RawMessage, error) {
 	var items []json.RawMessage
 	var text strings.Builder
 	messageRole, blocks := entry.Dialogue()
@@ -73,6 +75,22 @@ func responseItems(entry *sessionentry.Entry, config model.Config, ids map[strin
 			if messageRole != sessionentry.RoleAssistant {
 				return nil, errors.New("responses function call requires assistant role")
 			}
+			if len(deferredByName) > 0 && block.Name == tools.LoadToolsName {
+				args, err := compactJSONObject(json.RawMessage(block.Arguments))
+				if err != nil {
+					// 失败调用的参数原文可能不是对象，搜索调用重放仍须满足协议结构。
+					args = "{}"
+				}
+				if err := appendItem(inputToolSearchCall{
+					Type:      "tool_search_call",
+					Execution: "client",
+					CallID:    ids[block.CallID],
+					Arguments: json.RawMessage(args),
+				}); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if err := appendItem(inputFunctionCall{
 				Type:      "function_call",
 				CallID:    ids[block.CallID],
@@ -82,6 +100,32 @@ func responseItems(entry *sessionentry.Entry, config model.Config, ids map[strin
 				return nil, err
 			}
 		case sessionentry.ToolResultBlock:
+			if len(deferredByName) > 0 && block.Name == tools.LoadToolsName {
+				resolved := make([]responseTool, 0, len(block.LoadedTools))
+				if !block.IsError {
+					for _, name := range block.LoadedTools {
+						if tool, ok := deferredByName[name]; ok {
+							resolved = append(resolved, responseTool{
+								Type:        "function",
+								Name:        string(tool.Name),
+								Description: tool.Description,
+								Parameters:  json.RawMessage(tool.InputSchema),
+							})
+							delivered[name] = true
+						}
+					}
+				}
+				if err := appendItem(inputToolSearchOutput{
+					Type:      "tool_search_output",
+					Execution: "client",
+					CallID:    ids[block.CallID],
+					Status:    "completed",
+					Tools:     resolved,
+				}); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if err := appendItem(inputFunctionOutput{
 				Type:   "function_call_output",
 				CallID: ids[block.CallID],

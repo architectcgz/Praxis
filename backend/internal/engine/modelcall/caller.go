@@ -407,13 +407,17 @@ func EstimateOverhead(definitions []tools.ToolDefinition, schema *provider.Outpu
 
 func requestShapeKey(request provider.Request) (string, error) {
 	data, err := json.Marshal(struct {
-		Model  any
-		Tools  []tools.ToolDefinition
-		Schema *provider.OutputSchema
+		Model         any
+		Tools         []tools.ToolDefinition
+		DeferredTools []tools.ToolDefinition
+		LoadedTools   []tools.ToolName
+		Schema        *provider.OutputSchema
 	}{
-		Model:  request.Model,
-		Tools:  request.Tools,
-		Schema: request.OutputSchema,
+		Model:         request.Model,
+		Tools:         request.Tools,
+		DeferredTools: request.DeferredTools,
+		LoadedTools:   request.LoadedTools,
+		Schema:        request.OutputSchema,
 	})
 	if err != nil {
 		return "", err
@@ -426,7 +430,7 @@ func requestShape(request provider.Request) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	overhead, err := EstimateOverhead(request.Tools, request.OutputSchema)
+	overhead, err := EstimateOverhead(provider.ActiveTools(request), request.OutputSchema)
 	return key, overhead, err
 }
 

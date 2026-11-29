@@ -8,20 +8,25 @@ import (
 	sessionentry "praxis/internal/entry"
 	"praxis/internal/model"
 	"praxis/internal/provider"
+	"praxis/internal/tools"
 )
 
 type anthropicContext struct {
-	System   string
-	Messages []anthropicMessage
+	System     string
+	Messages   []anthropicMessage
+	Referenced map[tools.ToolName]bool
 }
 
 // encodeContext 按 block 语义拆分消息；tool_result 仅影响自身角色，不覆盖其他内容。
 // 上下文结构由消息写入与恢复边界保证，此处不复查。
-func encodeContext(ctx context.ModelContext, config model.Config) (anthropicContext, error) {
-	result := anthropicContext{System: ctx.SystemPrompt}
+func encodeContext(ctx context.ModelContext, config model.Config, deferred map[tools.ToolName]bool) (anthropicContext, error) {
+	result := anthropicContext{
+		System:     ctx.SystemPrompt,
+		Referenced: make(map[tools.ToolName]bool),
+	}
 	ids := provider.BuildToolCallIDMap(ctx)
 	for index, entry := range ctx.Entries {
-		messages, err := anthropicEntry(entry, config, ids)
+		messages, err := anthropicEntry(entry, config, ids, deferred, result.Referenced)
 		if err != nil {
 			return anthropicContext{}, fmt.Errorf("anthropic context entry %d: %w", index, err)
 		}
@@ -60,7 +65,7 @@ func encodeContext(ctx context.ModelContext, config model.Config) (anthropicCont
 	return result, nil
 }
 
-func anthropicEntry(entry *sessionentry.Entry, config model.Config, ids map[string]string) ([]anthropicMessage, error) {
+func anthropicEntry(entry *sessionentry.Entry, config model.Config, ids map[string]string, deferred, referenced map[tools.ToolName]bool) ([]anthropicMessage, error) {
 	var messages []anthropicMessage
 	entryRole, blocks := entry.Dialogue()
 	for index, block := range blocks {
@@ -87,12 +92,28 @@ func anthropicEntry(entry *sessionentry.Entry, config model.Config, ids map[stri
 			}
 		case sessionentry.ToolResultBlock:
 			messageRole = "user"
-			content = requestToolResultBlock{
+			result := requestToolResultBlock{
 				Type:      "tool_result",
 				ToolUseID: ids[block.CallID],
 				Content:   block.Text,
 				IsError:   block.IsError,
 			}
+			if !block.IsError && len(block.LoadedTools) > 0 {
+				refs := make([]requestToolReferenceBlock, 0, len(block.LoadedTools))
+				for _, name := range block.LoadedTools {
+					if deferred[name] {
+						refs = append(refs, requestToolReferenceBlock{
+							Type:     "tool_reference",
+							ToolName: string(name),
+						})
+						referenced[name] = true
+					}
+				}
+				if len(refs) > 0 {
+					result.Content = refs
+				}
+			}
+			content = result
 		case sessionentry.ReasoningStateBlock:
 			state := block.State
 			if !config.CanReplayReasoningState(state) {

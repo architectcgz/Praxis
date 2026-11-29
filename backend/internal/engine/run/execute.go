@@ -9,7 +9,6 @@ import (
 	"praxis/internal/errorcode"
 	"praxis/internal/event"
 	"praxis/internal/identity"
-	"praxis/internal/tools"
 	"time"
 )
 
@@ -82,7 +81,7 @@ func (r *Run) prepareEntry(ctx context.Context) error {
 }
 
 // Execute 在本次执行启动或 Loop 结束后提交终态，不接管独立子执行的收尾。
-func (r *Run) Execute(ctx context.Context, runner *loop.Runner, prepareTools func(context.Context) (*tools.Discovery, loop.ToolExecutor, error)) (err error) {
+func (r *Run) Execute(ctx context.Context, runner *loop.Runner, toolExecutor loop.ToolExecutor) (err error) {
 	ctx, scope := r.deps.HookDispatcher.Start(ctx, hook.Operation{
 		Identity: runIdentity(r, ""),
 		Kind:     hook.OperationAgent,
@@ -109,7 +108,7 @@ func (r *Run) Execute(ctx context.Context, runner *loop.Runner, prepareTools fun
 				Source:  r.EventSource(""),
 				Payload: event.RunStarted{StartedAt: at},
 			})
-			err = r.executeLoop(ctx, runner, prepareTools)
+			err = r.executeLoop(ctx, runner, toolExecutor)
 		}
 	}
 	if settleErr := r.settleExecution(ctx, err); settleErr != nil {
@@ -118,26 +117,18 @@ func (r *Run) Execute(ctx context.Context, runner *loop.Runner, prepareTools fun
 	return err
 }
 
-func (r *Run) executeLoop(ctx context.Context, runner *loop.Runner, prepareTools func(context.Context) (*tools.Discovery, loop.ToolExecutor, error)) error {
+func (r *Run) executeLoop(ctx context.Context, runner *loop.Runner, toolExecutor loop.ToolExecutor) error {
 	prepareCtx, cancelPrepare := context.WithTimeout(ctx, r.deps.PrepareTimeout)
-	defer cancelPrepare()
 	if hookErr := r.deps.HookDispatcher.RunStarted(prepareCtx, hook.RunEvent{Identity: runIdentity(r, "")}); hookErr != nil {
 		r.deps.Logger.Errorf("run start hook failed: %v", hookErr)
 	}
-	if err := prepareCtx.Err(); err != nil {
-		return err
-	}
-	discovery, tools, err := prepareTools(prepareCtx)
 	prepareErr := prepareCtx.Err()
 	cancelPrepare()
-	if err != nil {
-		return err
-	}
 	if prepareErr != nil {
 		return prepareErr
 	}
-	params, deps := r.modelRunParams(discovery)
-	if _, err := runner.Run(ctx, params, deps, r.input, tools); err != nil {
+	params, deps := r.modelRunParams()
+	if _, err := runner.Run(ctx, params, deps, r.input, toolExecutor); err != nil {
 		return err
 	}
 	commitCtx, cancel := r.commitContext(ctx)

@@ -95,11 +95,12 @@ type ToolCallBlock struct {
 }
 
 type ToolResultBlock struct {
-	CallID  string         `json:"callId"`
-	Name    tools.ToolName `json:"name"`
-	Text    string         `json:"text"`
-	IsError bool           `json:"isError,omitzero"`
-	Timing  *timing.Timing `json:"timing,omitempty"`
+	CallID      string           `json:"callId"`
+	Name        tools.ToolName   `json:"name"`
+	Text        string           `json:"text"`
+	IsError     bool             `json:"isError,omitzero"`
+	Timing      *timing.Timing   `json:"timing,omitempty"`
+	LoadedTools []tools.ToolName `json:"loadedTools,omitempty"`
 }
 
 type ReasoningStateBlock struct {

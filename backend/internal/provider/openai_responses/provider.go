@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"praxis/internal/provider"
 	"praxis/internal/provider/streaming"
+	"praxis/internal/tools"
 )
 
 type Config struct {
@@ -73,7 +74,11 @@ func (p *Provider) Stream(
 }
 
 func buildPayload(request provider.Request) ([]byte, int, error) {
-	input, err := encodeContext(request.Context, request.Model)
+	deferredByName := make(map[tools.ToolName]tools.ToolDefinition, len(request.DeferredTools))
+	for _, tool := range request.DeferredTools {
+		deferredByName[tool.Name] = tool
+	}
+	input, delivered, err := encodeContext(request.Context, request.Model, deferredByName)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -101,8 +106,17 @@ func buildPayload(request provider.Request) ([]byte, int, error) {
 		payload.Reasoning = &reasoningConfig{Effort: reasoning, Summary: "auto"}
 	}
 	if len(request.Tools) > 0 {
-		payload.Tools = make([]responseTool, 0, len(request.Tools))
+		payload.Tools = make([]any, 0, len(request.Tools))
 		for _, tool := range request.Tools {
+			if len(request.DeferredTools) > 0 && tool.Name == tools.LoadToolsName {
+				payload.Tools = append(payload.Tools, responseToolSearch{
+					Type:        "tool_search",
+					Execution:   "client",
+					Description: tool.Description,
+					Parameters:  json.RawMessage(tool.InputSchema),
+				})
+				continue
+			}
 			payload.Tools = append(payload.Tools, responseTool{
 				Type:        "function",
 				Name:        string(tool.Name),
@@ -110,6 +124,22 @@ func buildPayload(request provider.Request) ([]byte, int, error) {
 				Parameters:  json.RawMessage(tool.InputSchema),
 			})
 		}
+	}
+	loadedNames := make(map[tools.ToolName]bool, len(request.LoadedTools))
+	for _, name := range request.LoadedTools {
+		loadedNames[name] = true
+	}
+	// 历史搜索结果中缺少定义的已加载工具必须在顶层补齐，不依赖初始工具列表非空。
+	for _, tool := range request.DeferredTools {
+		if !loadedNames[tool.Name] || delivered[tool.Name] {
+			continue
+		}
+		payload.Tools = append(payload.Tools, responseTool{
+			Type:        "function",
+			Name:        string(tool.Name),
+			Description: tool.Description,
+			Parameters:  json.RawMessage(tool.InputSchema),
+		})
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {

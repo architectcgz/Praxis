@@ -42,7 +42,8 @@ func (a *patchArguments) PathArgument() *string { return &a.Path }
 
 func NewApplyPatch(maxPatchBytes int) Tool {
 	return Function[patchArguments]{
-		Name: "apply_patch",
+		Name:             "apply_patch",
+		InitiallyExposed: true,
 		Description: "在已授权的项目目录内应用一个或多个文件补丁。" +
 			"patch 必须使用 *** Begin Patch、*** Update File、*** Add File、*** Delete File 和 *** End Patch 格式；" +
 			"path 可选，省略时按项目根目录解析。所有目标文件会先完成格式、内容和写入范围校验，" +

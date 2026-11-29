@@ -10,6 +10,11 @@ import (
 
 type ToolName string
 
+const (
+	ListToolsName ToolName = "list_tools"
+	LoadToolsName ToolName = "load_tools"
+)
+
 // ToolDefinition 是 Provider 中立的模型可见工具定义。
 type ToolDefinition struct {
 	Name        ToolName
@@ -29,10 +34,11 @@ func (k CallKey) String() string {
 
 // ToolResult 是工具执行后交给本次执行实例和模型调用服务的结果。
 type ToolResult struct {
-	Payload    string
-	ErrorClass string
-	SideEffect bool
-	Truncated  bool
+	Payload     string
+	ErrorClass  string
+	SideEffect  bool
+	Truncated   bool
+	LoadedTools []ToolName
 }
 
 // NewToolSuccess 创建成功的工具结果，payload 由具体工具负责生成。
@@ -92,13 +98,7 @@ type PreparedCall struct {
 	Call      func(context.Context) (ToolResult, error)
 }
 
-// ToolCatalog 提供当前启用的工具定义和实现。
-type ToolCatalog interface {
-	List() []ToolDefinition
-	Get(ToolName) (Tool, bool)
-}
-
-// ToolKind 区分可配置、可委派的业务工具与不可配置、不可委派的内置系统工具，分类在注册时确定。
+// ToolKind 仅在注册与配置边界区分可配置工具与不可配置的内置系统工具。
 type ToolKind uint8
 
 const (
@@ -121,12 +121,16 @@ type RolePolicy interface{ AppliesTo(AgentRole) bool }
 // ReadOnlyTool 是工具实现对副作用边界的明确声明，未知扩展默认串行执行。
 type ReadOnlyTool interface{ ReadOnly() bool }
 
-func IsReadOnly(catalog ToolCatalog, name ToolName) bool {
-	t, ok := catalog.Get(name)
-	if !ok {
-		return false
-	}
-	capability, ok := t.(ReadOnlyTool)
+// InitialExposure 声明工具是否初始暴露，未声明的扩展工具默认延迟加载。
+type InitialExposure interface{ ExposeInitially() bool }
+
+func ExposeInitially(value Tool) bool {
+	policy, ok := value.(InitialExposure)
+	return ok && policy.ExposeInitially()
+}
+
+func IsReadOnly(value Tool) bool {
+	capability, ok := value.(ReadOnlyTool)
 	return ok && capability.ReadOnly()
 }
 
@@ -136,4 +140,12 @@ type ApprovalPolicy interface{ RequiresApproval() bool }
 func RequiresApproval(value Tool) bool {
 	policy, ok := value.(ApprovalPolicy)
 	return !ok || policy.RequiresApproval()
+}
+
+// DelegationPolicy 声明工具是否可授权给子代理；未实现该接口的工具默认可委派。
+type DelegationPolicy interface{ Delegatable() bool }
+
+func IsDelegatable(value Tool) bool {
+	policy, ok := value.(DelegationPolicy)
+	return !ok || policy.Delegatable()
 }

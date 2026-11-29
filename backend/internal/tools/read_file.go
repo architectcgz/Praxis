@@ -58,6 +58,7 @@ func NewReadFile(limits ReadFileLimits) Tool {
 			fmt.Sprintf("单次最多读取 %d 字节原文，编码后的结果最多内联 %d 字节。", limits.MaxReadBytes, limits.InlineResultBytes),
 		InputSchema:      json.RawMessage(fmt.Sprintf(readFileInputSchema, utf8.UTFMax, limits.MaxReadBytes, limits.DefaultReadBytes)),
 		IsReadOnly:       true,
+		InitiallyExposed: true,
 		DefaultArguments: func() readFileArguments { return readFileArguments{Limit: new(limits.DefaultReadBytes)} },
 		PrepareArguments: func(args readFileArguments) (readFileArguments, error) {
 			if args.Offset < 0 {

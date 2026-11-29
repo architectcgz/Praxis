@@ -28,13 +28,14 @@ type Dependencies struct {
 	SettleTimeout  time.Duration
 }
 
-// Config 保存调度准入时确定的执行身份和模型配置。
+// Config 保存调度准入时确定的执行身份、模型与只读工具配置。
 type Config struct {
 	SourceTaskID identity.TaskID
 	ParentRunID  identity.RunID
 	ParentCallID string
 	Definition   agent.AgentDefinition
 	Model        model.Config
+	Tools        []tools.Tool
 	Subagents    *Subagents
 }
 
@@ -54,6 +55,7 @@ type Run struct {
 	sessionID     identity.SessionID
 	definition    agent.AgentDefinition
 	model         model.Config
+	tools         []tools.Tool
 	parentRunID   identity.RunID
 	parentCallID  string
 	sourceTaskID  identity.TaskID
@@ -79,6 +81,7 @@ func New(deps Dependencies, config Config, history sessionmodel.AgentHistory) *R
 		subagents:    config.Subagents,
 		definition:   config.Definition,
 		model:        config.Model,
+		tools:        config.Tools,
 		toolUpdates:  make(chan toolUpdate),
 		createdAt:    time.Now().UTC(),
 		entryIndexes: make(map[identity.EntryID]int),
@@ -293,7 +296,7 @@ func (r *Run) Outcome() entry.RunOutcome {
 	return r.terminal.RunOutcome()
 }
 
-func (s *Run) modelRunParams(discovery *tools.Discovery) (loop.RunParams, loop.RunDependencies) {
+func (s *Run) modelRunParams() (loop.RunParams, loop.RunDependencies) {
 	return loop.RunParams{
 			ID:           s.id,
 			SourceTaskID: s.sourceTaskID,
@@ -301,7 +304,7 @@ func (s *Run) modelRunParams(discovery *tools.Discovery) (loop.RunParams, loop.R
 			AgentID:      s.AgentID(),
 			SystemPrompt: s.definition.Instructions,
 			Model:        s.model,
-			Tools:        discovery,
+			Tools:        s.tools,
 		}, loop.RunDependencies{
 			AcceptSubagentReports: s.acceptReports,
 			AcceptInstructions:    s.acceptInstructions,
