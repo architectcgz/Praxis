@@ -154,7 +154,7 @@ func (r *Run) executeLoop(ctx context.Context, toolExecutor ToolExecutor) error 
 			LoadedTools:     loaded,
 			MaxOutputTokens: r.model.MaxOutputTokens,
 		}
-		request.Context, err = r.compress(ctx, budget, request)
+		request.Context, err = r.compress(ctx, budget, toolExecutor, request)
 		if err != nil {
 			return modelcall.WrapModelError(err)
 		}

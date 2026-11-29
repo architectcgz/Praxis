@@ -13,6 +13,7 @@ import (
 	"praxis/internal/identity"
 	"praxis/internal/provider"
 	"praxis/internal/timing"
+	"praxis/internal/tools"
 	"slices"
 	"strings"
 )
@@ -34,7 +35,7 @@ func (r *Run) buildContext(ctx context.Context, entries []*entry.Entry) appconte
 }
 
 // compress 在上下文构建完成后评估容量，摘要写入成功后才用于模型请求。
-func (r *Run) compress(ctx context.Context, budget *appcontext.Budget, request provider.Request) (compressed appcontext.ModelContext, err error) {
+func (r *Run) compress(ctx context.Context, budget *appcontext.Budget, toolExecutor ToolExecutor, request provider.Request) (compressed appcontext.ModelContext, err error) {
 	value := request.Context
 	reservedTokens, err := modelcall.EstimateOverhead(provider.ActiveTools(request), nil)
 	if err != nil {
@@ -70,10 +71,19 @@ func (r *Run) compress(ctx context.Context, budget *appcontext.Budget, request p
 	var requests []identity.ModelRequestID
 	policy := r.deps.CompressionPolicy
 	generated, needed, err := appcontext.Compress(ctx, value, r.input, appcontext.CompressOptions{
-		InputTokens:     inputTokens,
-		ContextWindow:   r.model.ContextWindow,
-		MaxOutputTokens: r.model.MaxOutputTokens,
-		ReservedTokens:  reservedTokens + policy.Margin(r.model.ContextWindow) + policy.RequestReserveTokens,
+		InputTokens:          inputTokens,
+		ContextWindow:        r.model.ContextWindow,
+		MaxOutputTokens:      r.model.MaxOutputTokens,
+		ReservedTokens:       reservedTokens + policy.Margin(r.model.ContextWindow) + policy.RequestReserveTokens,
+		KeepToolResultTokens: r.deps.KeepToolResultTokens,
+		SpillToolResult: func(payload string) (string, string, error) {
+			result, err := toolExecutor.SpillResult(tools.NewToolSuccess(payload, false))
+			if err != nil {
+				r.deps.Logger.Errorf("spill tool result during compression failed run_id=%s: %v", r.id, err)
+				return "", "", err
+			}
+			return result.Payload, tools.OutputFilePath(result.Payload), nil
+		},
 	}, policy, func(summaryCtx context.Context, summaryInput appcontext.ModelContext, limit int) (string, error) {
 		text, requestID, err := r.summarizeContext(summaryCtx, summaryInput, limit)
 		if requestID != "" {
@@ -117,6 +127,9 @@ func (r *Run) remindContextBudget(request provider.Request, budget *appcontext.B
 	if err != nil {
 		return request, err
 	}
+	if err := policy.CheckCapacity(tokens, request.MaxOutputTokens, request.Model.ContextWindow); err != nil {
+		return request, err
+	}
 	if appcontext.NearContextLimit(tokens, request.MaxOutputTokens, request.Model.ContextWindow, policy.NearLimitPercent) {
 		hint := &entry.Entry{
 			Payload: entry.Message{
@@ -126,13 +139,18 @@ func (r *Run) remindContextBudget(request provider.Request, budget *appcontext.B
 				},
 			},
 		}
-		request.Context.Entries = append(slices.Clone(request.Context.Entries), hint)
-		tokens, err = r.deps.ModelCaller.EstimateRequestTokens(request, budget)
+		hinted := request
+		hinted.Context.Entries = append(slices.Clone(request.Context.Entries), hint)
+		tokens, err = r.deps.ModelCaller.EstimateRequestTokens(hinted, budget)
 		if err != nil {
 			return request, err
 		}
+		// 提示不能挤掉原本能装入窗口的上下文。
+		if policy.CheckCapacity(tokens, hinted.MaxOutputTokens, hinted.Model.ContextWindow) == nil {
+			return hinted, nil
+		}
 	}
-	return request, policy.CheckCapacity(tokens, request.MaxOutputTokens, request.Model.ContextWindow)
+	return request, nil
 }
 
 // summarizeContext 在 Turn 之间生成归属于 Run 的摘要，不执行工具或发布回答文本。

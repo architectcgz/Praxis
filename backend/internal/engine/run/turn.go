@@ -98,7 +98,7 @@ func (r *Run) runTurn(
 			},
 		})
 	}
-	return false, r.runToolCalls(ctx, budget, toolExecutor, calls, availableTools, loaded)
+	return false, r.runToolCalls(ctx, toolExecutor, calls, availableTools, loaded)
 }
 
 // finishTurn 在执行取消后仍提交本轮结束事实，保存成功后才发布通知。

@@ -6,8 +6,10 @@ import (
 	"errors"
 	appcontext "praxis/internal/context"
 	"praxis/internal/engine/hook"
+	"praxis/internal/engine/modelcall"
 	"praxis/internal/engine/toolexecution"
 	"praxis/internal/entry"
+	"praxis/internal/errorcode"
 	"praxis/internal/event"
 	"praxis/internal/identity"
 	"praxis/internal/provider"
@@ -44,7 +46,6 @@ func (r *Run) prepareToolCalls(turnID identity.TurnID, values []provider.ToolCal
 // runToolCalls 用只读批次和修改屏障执行，完成顺序只影响通知，全部回执按声明顺序一次保存。
 func (r *Run) runToolCalls(
 	ctx context.Context,
-	budget *appcontext.Budget,
 	toolExecutor ToolExecutor,
 	calls []entry.ToolCall,
 	availableTools *runTools,
@@ -131,7 +132,7 @@ func (r *Run) runToolCalls(
 			outcomes[index].ToolResult = tools.NewToolError("tool_interrupted", "The execution exited before a reliable tool result was available.")
 		}
 	}
-	if err := r.boundToolResults(ctx, budget, toolExecutor, availableTools, outcomes); err != nil {
+	if err := r.boundToolResults(toolExecutor, availableTools, loaded, outcomes); err != nil {
 		executionErr = errors.Join(executionErr, err)
 	}
 	content := make([]entry.ContentBlock, len(calls))
@@ -188,48 +189,42 @@ func (r *Run) runToolCalls(
 	return executionErr
 }
 
-// boundToolResults 在正式回执创建前共享整组预算，优先转存最大的结果，不截断结构化内容。
+// boundToolResults 只限制本轮整组输出的内联体积；旧历史的空间由轮间压缩回收。
 func (r *Run) boundToolResults(
-	ctx context.Context,
-	budget *appcontext.Budget,
 	toolExecutor ToolExecutor,
 	availableTools *runTools,
+	loaded []tools.ToolName,
 	results []toolexecution.CallResult,
 ) error {
-	readCtx, cancel := r.commitContext(ctx)
-	defer cancel()
-	entries, err := r.loopEntries(readCtx)
-	if err != nil {
-		return storageFailure(err)
-	}
-	modelContext := appcontext.ModelContextFromEntries(r.definition.Instructions, entries)
-	nextLoaded := modelContext.LoadedTools()
+	nextLoaded := slices.Clone(loaded)
 	for _, result := range results {
 		if result.ToolResult.ErrorClass == "" {
 			nextLoaded = append(nextLoaded, result.ToolResult.LoadedTools...)
 		}
 	}
 	request := provider.Request{
-		Context:         modelContext,
-		Model:           r.model,
-		Tools:           availableTools.immediate,
-		DeferredTools:   availableTools.deferred,
-		LoadedTools:     availableTools.loadedTools(nextLoaded),
-		MaxOutputTokens: r.model.MaxOutputTokens,
+		Tools:         availableTools.immediate,
+		DeferredTools: availableTools.deferred,
+		LoadedTools:   availableTools.loadedTools(nextLoaded),
 	}
-	input, err := r.deps.ModelCaller.EstimateRequestTokens(request, budget)
+	overhead, err := modelcall.EstimateOverhead(provider.ActiveTools(request), nil)
 	if err != nil {
-		return err
+		return errorcode.ErrContract.Wrap(err)
 	}
-	margin := r.deps.CompressionPolicy.Margin(r.model.ContextWindow)
-	resultBudget := max(0, r.model.ContextWindow-r.model.MaxOutputTokens-margin-input)
+	policy := r.deps.CompressionPolicy
+	netWindow := max(0, r.model.ContextWindow-r.model.MaxOutputTokens-policy.Margin(r.model.ContextWindow)-
+		policy.RequestReserveTokens-appcontext.EstimateTokens(r.definition.Instructions)-overhead)
+	resultBudget := netWindow - min(policy.MaxSummaryTokens, netWindow/4)
 	sizes := make([]int, len(results))
 	order := make([]int, len(results))
 	total := 0
 	for i, result := range results {
-		sizes[i] = appcontext.EstimateTokens(result.ToolResult.Payload) + r.deps.ToolResultOverhead
-		total += sizes[i]
+		sizes[i] = appcontext.EstimateTokens(result.ToolResult.Payload)
+		total += sizes[i] + r.deps.ToolResultOverhead
 		order[i] = i
+	}
+	if total <= resultBudget {
+		return nil
 	}
 	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(sizes[b], sizes[a]) })
 	for _, index := range order {
@@ -240,13 +235,19 @@ func (r *Run) boundToolResults(
 			continue
 		}
 		prior := results[index].ToolResult
+		if tools.OutputFilePath(prior.Payload) != "" {
+			continue
+		}
 		bounded, err := toolExecutor.SpillResult(prior)
 		if err != nil {
-			bounded = tools.NewToolError("tool_output_save_failed", "The operation already ran, but saving its output failed: "+err.Error()+". Do not rerun the operation to recover output.")
-			bounded.SideEffect = prior.SideEffect
+			r.deps.Logger.Errorf("spill tool result failed run_id=%s: %v", r.id, err)
+			continue
 		}
-		results[index].ToolResult = bounded
-		total += appcontext.EstimateTokens(bounded.Payload) + r.deps.ToolResultOverhead - sizes[index]
+		size := appcontext.EstimateTokens(bounded.Payload)
+		if size < sizes[index] {
+			results[index].ToolResult = bounded
+			total -= sizes[index] - size
+		}
 	}
 	return nil
 }

@@ -18,6 +18,17 @@ func (f OutputFiles) Directory(sessionID identity.SessionID) string {
 	return filepath.Join(f.Root, sessionID.String())
 }
 
+// OutputFilePath 只读取结果正文中的文件引用，不验证路径或访问文件。
+func OutputFilePath(payload string) string {
+	var reference struct {
+		OutputFile string `json:"outputFile"`
+	}
+	if err := json.Unmarshal([]byte(payload), &reference); err != nil {
+		return ""
+	}
+	return reference.OutputFile
+}
+
 // Bound 在 Entry 创建之前转存完整结果，保留工具的错误和副作用状态。
 func (f OutputFiles) Bound(sessionID identity.SessionID, result ToolResult, limit int) (ToolResult, error) {
 	if len(result.Payload) <= limit {

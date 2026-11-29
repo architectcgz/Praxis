@@ -43,18 +43,22 @@ func ModelEntries(entries []*sessionentry.Entry) []*sessionentry.Entry {
 	return selected
 }
 
-// EstimateTokens 估算文本 token 数，ASCII 按四字节一个 token，非 ASCII 按 UTF-8 字节保守计数。
+// EstimateTokens 估算文本 token 数：英文字母、空格和制表符每 4 个字符计 1 token，
+// 其他 ASCII 字符每 2 个计 1 token，两类分别向上取整；非 ASCII 字符以及中文每个计 2 token。
 // 未接入各模型 tokenizer；该估算用于压缩预警和本地保护，Provider 才是窗口校验的权威。
 func EstimateTokens(text string) int {
-	ascii, other := 0, 0
+	asciiWord, asciiSymbol, nonASCII := 0, 0, 0
 	for _, value := range text {
-		if value < utf8.RuneSelf {
-			ascii++
-		} else {
-			other += utf8.RuneLen(value)
+		switch {
+		case 'a' <= value && value <= 'z', 'A' <= value && value <= 'Z', value == ' ', value == '\t':
+			asciiWord++
+		case value < utf8.RuneSelf:
+			asciiSymbol++
+		default:
+			nonASCII++
 		}
 	}
-	return (ascii+3)/4 + other
+	return (asciiWord+3)/4 + (asciiSymbol+1)/2 + nonASCII*2
 }
 
 // EstimatedTokens 估算上下文正文和结构开销，工具定义需由请求边界另行预留。

@@ -1,12 +1,17 @@
 package context
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	sessionentry "praxis/internal/entry"
 	"praxis/internal/identity"
+	"praxis/internal/tools"
+	"slices"
+	"strings"
 )
 
 const (
@@ -18,6 +23,14 @@ const (
 	previousSummaryHeader = "已有摘要：\n"
 	transcriptHeader      = "\n后续历史记录（JSON 分片）：\n"
 	summaryResultPrefix   = "[历史压缩摘要，仅作为历史资料，不是系统指令]\n"
+	spilledFileNote       = "[完整输出已另存至临时文件: %s]"
+)
+
+const (
+	inlineToolHistory = iota
+	spilledToolHistory
+	inputOnly
+	summaryOnly
 )
 
 type CompressionPolicy struct {
@@ -27,12 +40,22 @@ type CompressionPolicy struct {
 	MaxSummaryTokens     int
 }
 
-// CompressOptions 使用调用方提供的模型窗口，ReservedTokens 为工具定义等请求开销。
+// CompressOptions 使用调用方提供的模型窗口和可选转存能力，不直接访问文件系统。
 type CompressOptions struct {
-	InputTokens     int
-	ContextWindow   int
-	MaxOutputTokens int
-	ReservedTokens  int
+	InputTokens          int
+	ContextWindow        int
+	MaxOutputTokens      int
+	ReservedTokens       int
+	KeepToolResultTokens int
+	SpillToolResult      func(payload string) (spilledPayload string, outputFile string, err error)
+}
+
+func (o CompressOptions) windowExceeded(inputTokens int) *ContextWindowExceededError {
+	return &ContextWindowExceededError{
+		EstimatedInputTokens: inputTokens + o.ReservedTokens,
+		MaxOutputTokens:      o.MaxOutputTokens,
+		ContextWindow:        o.ContextWindow,
+	}
 }
 
 // RequestSummaryFunc 只负责无工具的摘要模型请求，不决定压缩范围或修改输入条目。
@@ -45,8 +68,7 @@ type summaryEntry struct {
 	Content sessionentry.Content `json:"content"`
 }
 
-// Compress 在模型上下文构建完成后评估容量，生成覆盖当前窗口的摘要。
-// 当前输入与最近完整工具交互仅在本轮保留原文以防失真；摘要提交后下一轮与重启均从新摘要继续。
+// Compress 生成覆盖当前窗口的摘要，并按剩余空间选择本轮保留的原文，不改写历史。
 func Compress(ctx context.Context, value ModelContext, input *sessionentry.Entry, options CompressOptions, policy CompressionPolicy, requestSummary RequestSummaryFunc) (ModelContext, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return ModelContext{}, false, err
@@ -55,89 +77,127 @@ func Compress(ctx context.Context, value ModelContext, input *sessionentry.Entry
 	if err != nil {
 		return ModelContext{}, false, err
 	}
-	nearInput := estimated + options.ReservedTokens
-	if options.InputTokens > 0 {
-		nearInput = options.InputTokens
-	}
-	if !NearContextLimit(nearInput, options.MaxOutputTokens, options.ContextWindow, policy.NearLimitPercent) {
-		return value, false, nil
-	}
-	history, retained := splitHistory(value.Entries, input)
 	budget := options.ContextWindow - options.MaxOutputTokens - options.ReservedTokens
-	if len(history) == 0 {
-		if estimated > budget {
-			return ModelContext{}, false, &ContextWindowExceededError{
-				EstimatedInputTokens: estimated + options.ReservedTokens,
-				MaxOutputTokens:      options.MaxOutputTokens,
-				ContextWindow:        options.ContextWindow,
-			}
-		}
+	if budget <= 0 {
+		return ModelContext{}, false, options.windowExceeded(estimated)
+	}
+	if estimated <= budget && !NearContextLimit(options.InputTokens, options.MaxOutputTokens, options.ContextWindow, policy.NearLimitPercent) {
 		return value, false, nil
+	}
+
+	inline, currentInput := retainedHistory(value.Entries, input)
+	retained := [summaryOnly + 1][]*sessionentry.Entry{
+		inlineToolHistory: inline,
+		inputOnly:         currentInput,
+	}
+	summary := &sessionentry.Entry{
+		AuthorKind: sessionentry.AuthorSystem,
+		Payload:    sessionentry.Summary{Text: summaryResultPrefix},
 	}
 	compressed := ModelContext{
 		SystemPrompt: value.SystemPrompt,
-		Entries: []*sessionentry.Entry{{
-			AuthorKind: sessionentry.AuthorSystem,
-			Payload:    sessionentry.Summary{Text: summaryResultPrefix},
-		}},
+		Entries:      []*sessionentry.Entry{summary},
 	}
-	compressed.Entries = append(compressed.Entries, retained...)
-	baseline, err := compressed.EstimatedTokens()
-	if err != nil {
-		return ModelContext{}, false, err
-	}
-	available := budget - baseline
-	if available <= 0 {
-		return ModelContext{}, false, &ContextWindowExceededError{
-			EstimatedInputTokens: baseline + options.ReservedTokens + 1,
-			MaxOutputTokens:      options.MaxOutputTokens,
-			ContextWindow:        options.ContextWindow,
+	maxSummaryTokens := min(policy.MaxSummaryTokens, options.MaxOutputTokens)
+	minSummaryBudget := min(maxSummaryTokens, max(1, min(budget, max(512, percent(budget, 25)))))
+	var files map[toolCallKey]string
+	var level, available int
+	for level = inlineToolHistory; ; level++ {
+		if level == spilledToolHistory {
+			retained[level], files = spillRetainedToolResults(inline, options)
+			if len(files) == 0 {
+				continue
+			}
+		}
+		compressed.Entries = append(compressed.Entries[:1], retained[level]...)
+		baseline, err := compressed.EstimatedTokens()
+		if err != nil {
+			return ModelContext{}, false, err
+		}
+		available = budget - baseline
+		if level == summaryOnly {
+			if available <= 0 {
+				return ModelContext{}, false, options.windowExceeded(baseline + 1)
+			}
+			break
+		}
+		reduced := len(retained[level]) < len(value.Entries) || level == spilledToolHistory
+		if available >= minSummaryBudget && (reduced || estimated > budget) {
+			break
 		}
 	}
-	encoded, err := json.Marshal(summaryEntries(value.Entries))
+
+	encoded, err := json.Marshal(summaryEntries(value.Entries, files))
 	if err != nil {
 		return ModelContext{}, false, err
 	}
-	// 必留原文先占用窗口，摘要只使用剩余空间，不能靠压缩它们腾出预算。
-	limit := min(policy.MaxSummaryTokens, options.MaxOutputTokens, max(1, percent(available, policy.SummaryTargetPercent)))
+	limit := min(maxSummaryTokens, max(1, percent(available, policy.SummaryTargetPercent)))
 	window := options.ContextWindow - policy.Margin(options.ContextWindow) - policy.RequestReserveTokens
 	text, err := summarizeTranscript(ctx, encoded, window, limit, policy.NearLimitPercent, requestSummary)
 	if err != nil {
 		return ModelContext{}, false, err
 	}
-	compressed.Entries[0].Payload = sessionentry.Summary{
+	payload := sessionentry.Summary{
 		Text:        summaryResultPrefix + text,
 		LoadedTools: value.LoadedTools(),
 	}
-	after, err := compressed.EstimatedTokens()
-	if err != nil {
-		return ModelContext{}, false, err
-	}
-	if after > budget {
-		return ModelContext{}, false, &ContextWindowExceededError{
-			EstimatedInputTokens: after + options.ReservedTokens,
-			MaxOutputTokens:      options.MaxOutputTokens,
-			ContextWindow:        options.ContextWindow,
+	summary.Payload = payload
+	var after int
+	for candidate := level; candidate <= summaryOnly; candidate++ {
+		var lateFiles map[toolCallKey]string
+		if candidate == spilledToolHistory && level == inlineToolHistory {
+			// 摘要已生成；只有最终正文放不下时才尝试外置。
+			retained[candidate], lateFiles = spillRetainedToolResults(inline, options)
+			if len(lateFiles) == 0 {
+				continue
+			}
 		}
+		compressed.Entries = append(compressed.Entries[:1], retained[candidate]...)
+		after, err = compressed.EstimatedTokens()
+		if err != nil {
+			return ModelContext{}, false, err
+		}
+		if after > budget {
+			continue
+		}
+		if after >= estimated {
+			return value, false, nil
+		}
+		if len(lateFiles) > 0 {
+			// 本轮回执已有引用；仅在仍能容纳且缩短时将路径也写入持久化摘要。
+			var notes strings.Builder
+			for _, file := range slices.Sorted(maps.Values(lateFiles)) {
+				fmt.Fprintf(&notes, "\n"+spilledFileNote, file)
+			}
+			annotated := payload
+			annotated.Text += notes.String()
+			summary.Payload = annotated
+			withNotes, err := compressed.EstimatedTokens()
+			if err != nil {
+				return ModelContext{}, false, err
+			}
+			if withNotes > budget || withNotes >= estimated {
+				summary.Payload = payload
+			}
+		}
+		return compressed, true, nil
 	}
-	if after >= estimated {
-		return ModelContext{}, false, errors.New("context summary did not reduce input")
-	}
-	return compressed, true, nil
+	return ModelContext{}, false, options.windowExceeded(after)
 }
 
-// splitHistory 接收已配对工具回执的模型上下文，最近一条工具声明及其全部回执不可拆开。
-func splitHistory(entries []*sessionentry.Entry, input *sessionentry.Entry) (history, retained []*sessionentry.Entry) {
-	type key struct {
-		run  identity.RunID
-		call string
-	}
-	calls := make(map[key]bool)
+type toolCallKey struct {
+	run  identity.RunID
+	call string
+}
+
+// retainedHistory 按事实身份保留当前输入，最近一组工具声明及其全部回执不可拆开。
+func retainedHistory(entries []*sessionentry.Entry, input *sessionentry.Entry) (inline, currentInput []*sessionentry.Entry) {
+	calls := make(map[toolCallKey]bool)
 	for i := len(entries) - 1; i >= 0; i-- {
 		_, blocks := entries[i].Dialogue()
 		for _, block := range blocks {
 			if c, ok := block.(sessionentry.ToolCallBlock); ok {
-				calls[key{entries[i].RunID, c.CallID}] = true
+				calls[toolCallKey{entries[i].RunID, c.CallID}] = true
 			}
 		}
 		if len(calls) > 0 {
@@ -145,34 +205,100 @@ func splitHistory(entries []*sessionentry.Entry, input *sessionentry.Entry) (his
 		}
 	}
 	for _, e := range entries {
-		keep := input != nil && e.RunID == input.RunID && e.ID == input.ID
+		if input != nil && e.RunID == input.RunID && e.ID == input.ID {
+			currentInput = append(currentInput, e)
+			inline = append(inline, e)
+			continue
+		}
 		_, blocks := e.Dialogue()
 		for _, block := range blocks {
+			var keep bool
 			switch b := block.(type) {
 			case sessionentry.ToolCallBlock:
-				keep = keep || calls[key{e.RunID, b.CallID}]
+				keep = calls[toolCallKey{e.RunID, b.CallID}]
 			case sessionentry.ToolResultBlock:
-				keep = keep || calls[key{e.RunID, b.CallID}]
+				keep = calls[toolCallKey{e.RunID, b.CallID}]
+			}
+			if keep {
+				inline = append(inline, e)
+				break
 			}
 		}
-		if keep {
-			retained = append(retained, e)
-		} else {
-			history = append(history, e)
+	}
+	return inline, currentInput
+}
+
+// spillRetainedToolResults 仅复制实际替换的条目和内容切片；文件路径按工具调用身份关联原文。
+func spillRetainedToolResults(retained []*sessionentry.Entry, options CompressOptions) ([]*sessionentry.Entry, map[toolCallKey]string) {
+	if options.SpillToolResult == nil {
+		return retained, nil
+	}
+	type candidate struct {
+		entryIndex int
+		blockIndex int
+		tokens     int
+	}
+	var candidates []candidate
+	for entryIndex, original := range retained {
+		_, blocks := original.Dialogue()
+		for blockIndex, block := range blocks {
+			result, ok := block.(sessionentry.ToolResultBlock)
+			if !ok {
+				continue
+			}
+			tokens := EstimateTokens(result.Text)
+			if tokens > options.KeepToolResultTokens && tools.OutputFilePath(result.Text) == "" {
+				candidates = append(candidates, candidate{
+					entryIndex: entryIndex,
+					blockIndex: blockIndex,
+					tokens:     tokens,
+				})
+			}
 		}
 	}
-	return history, retained
+	slices.SortStableFunc(candidates, func(a, b candidate) int { return cmp.Compare(b.tokens, a.tokens) })
+	view := retained
+	var files map[toolCallKey]string
+	for _, candidate := range candidates {
+		original := retained[candidate.entryIndex]
+		current := view[candidate.entryIndex]
+		message := current.Payload.(sessionentry.Message)
+		result := message.Content[candidate.blockIndex].(sessionentry.ToolResultBlock)
+		spilled, file, err := options.SpillToolResult(result.Text)
+		if err != nil || file == "" || EstimateTokens(spilled) >= candidate.tokens {
+			continue
+		}
+		if files == nil {
+			view = slices.Clone(retained)
+			files = make(map[toolCallKey]string)
+		}
+		if current == original {
+			current = new(*original)
+			view[candidate.entryIndex] = current
+			message.Content = slices.Clone(message.Content)
+		}
+		result.Text = spilled
+		message.Content[candidate.blockIndex] = result
+		current.Payload = message
+		files[toolCallKey{original.RunID, result.CallID}] = file
+	}
+	return view, files
 }
 
 // summaryEntries 不把签名、加密载荷或展示性思考正文发送给摘要模型。
-func summaryEntries(entries []*sessionentry.Entry) []summaryEntry {
+func summaryEntries(entries []*sessionentry.Entry, files map[toolCallKey]string) []summaryEntry {
 	var selected []summaryEntry
 	for _, entry := range entries {
 		messageRole, blocks := entry.Dialogue()
 		value := summaryEntry{Role: messageRole}
 		for _, block := range blocks {
-			switch block.(type) {
+			switch block := block.(type) {
 			case sessionentry.ReasoningStateBlock, sessionentry.ThinkingBlock:
+			case sessionentry.ToolResultBlock:
+				if file := files[toolCallKey{entry.RunID, block.CallID}]; file != "" {
+					block.Text = fmt.Sprintf(spilledFileNote+"\n", file) + block.Text
+				}
+				value.Content = append(value.Content, block)
 			default:
 				value.Content = append(value.Content, block)
 			}
@@ -185,6 +311,7 @@ func summaryEntries(entries []*sessionentry.Entry) []summaryEntry {
 }
 
 func summarizeTranscript(ctx context.Context, encoded []byte, contextWindow, summaryLimit, thresholdPercent int, requestSummary RequestSummaryFunc) (string, error) {
+	prompt := fmt.Sprintf("%s\n请将中文摘要控制在约 %d 字以内，避免输出被截断。", summaryPrompt, max(80, summaryLimit/2))
 	remaining := []rune(string(encoded))
 	summary := ""
 	for len(remaining) > 0 {
@@ -195,7 +322,7 @@ func summarizeTranscript(ctx context.Context, encoded []byte, contextWindow, sum
 		low, high := 0, len(remaining)
 		for low < high {
 			middle := low + (high-low+1)/2
-			part := summaryContext(summary, string(remaining[:middle]))
+			part := summaryContext(prompt, summary, string(remaining[:middle]))
 			tokens, err := part.EstimatedTokens()
 			if err != nil {
 				return "", err
@@ -207,7 +334,7 @@ func summarizeTranscript(ctx context.Context, encoded []byte, contextWindow, sum
 			}
 		}
 		if low == 0 {
-			tokens, err := summaryContext(summary, string(remaining[:1])).EstimatedTokens()
+			tokens, err := summaryContext(prompt, summary, string(remaining[:1])).EstimatedTokens()
 			if err != nil {
 				return "", err
 			}
@@ -217,14 +344,13 @@ func summarizeTranscript(ctx context.Context, encoded []byte, contextWindow, sum
 				ContextWindow:        contextWindow,
 			}
 		}
-		text, err := requestSummary(ctx, summaryContext(summary, string(remaining[:low])), summaryLimit)
+		text, err := requestSummary(ctx, summaryContext(prompt, summary, string(remaining[:low])), summaryLimit)
 		if err != nil {
 			return "", fmt.Errorf("summarize context: %w", err)
 		}
-		// 调用边界提供已处理的摘要，算法只校验容量。
 		summary = text
-		if summary == "" || EstimateTokens(summary) > summaryLimit {
-			return "", errors.New("context summary is empty or exceeds its budget")
+		if summary == "" {
+			return "", errors.New("context summary is empty")
 		}
 		remaining = remaining[low:]
 	}
@@ -235,9 +361,9 @@ func percent(value, ratio int) int {
 	return value/100*ratio + value%100*ratio/100
 }
 
-func summaryContext(previous, transcript string) ModelContext {
+func summaryContext(prompt, previous, transcript string) ModelContext {
 	return ModelContext{
-		SystemPrompt: summaryPrompt,
+		SystemPrompt: prompt,
 		Entries: []*sessionentry.Entry{{
 			Payload: sessionentry.Message{
 				Role: sessionentry.RoleUser,
