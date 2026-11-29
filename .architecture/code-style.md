@@ -5,16 +5,16 @@
 
 ## 1. 背景与目标
 
-Praxis 的执行与历史按 Session、Run、Turn 和 Entry 组织，Task Queue 和 Subagent 围绕这套归属协作。代码设计需要进一步明确：规则在哪里实现，状态由谁修改，执行资源由谁释放，以及各对象如何协作。
+Praxis 的执行与历史按 Session、Run、Turn 和 Entry 组织，Subagent 围绕这套归属协作。代码设计需要进一步明确：规则在哪里实现，状态由谁修改，执行资源由谁释放，以及各对象如何协作。
 
 目标是让调用关系可以直接追踪，让状态和资源具有明确的所有者，同时控制抽象、类型数量和改动范围。
 
 基本方向：
 
 - Core 拥有领域规则、核心执行流程，以及相应的进程内状态和控制资源。
-- Coordinator 位于 `core/coordinator`，统一协调已加载会话的管理、输入路由、Session 队列与活动 Run 的交接。
-- Session 组织连续主历史、模型选择和会话规则；队列与 Main Run 占用按 Session 隔离，由 Coordinator 管理调度。
-- TaskQueue 封装队列行为，Run 统一拥有单次执行的信息和行为，并通过 `Execute` 直接调用 Loop；活动 Run 控制对象持有取消与完成等资源。
+- Coordinator 位于 `core/coordinator`，统一协调已加载会话、执行准入和活动 Run 的交接。
+- Session 组织连续主历史、审批覆盖和会话规则；Coordinator 按 Session 管理 Main Run 占用。
+- Run 统一拥有单次执行的信息和行为，并通过 `Execute` 直接调用 Loop；活动 Run 控制对象持有取消与完成等资源。
 - Entry、模型请求等共享事实类型位于 Core 公共模块，Run、Loop、Session 使用同一套记录类型。
 - Service 组织应用用例、配置协作和必要保存，通过 Core 的公开入口取得会话及控制执行。
 - Infrastructure 实现模型协议、文件系统、存储等具体技术能力。
@@ -27,39 +27,38 @@ Praxis 的执行与历史按 Session、Run、Turn 和 Entry 组织，Task Queue 
 | 位置 | 应承担的职责 | 责任边界 |
 | --- | --- | --- |
 | `core/session` | Session、连续历史、模型选择等领域模型及规则 | 历史归属、读取范围和会话规则由核心对象维护；每个 Session 只有一条主历史，不建立 Branch |
-| `core/task` | Task 数据，以及 FIFO、领取、暂停和恢复等队列行为 | Task 不保存执行配置；队列只存在内存，不推进 Run 状态或自行启动执行 |
-| `core/coordinator` | 会话加载与定位、输入路由、按 Session 隔离的队列调度、活动 Run 登记及控制交接 | 调用队列和 Run 的明确行为，不复制其状态规则，不展开模型、工具和存储实现细节 |
+| `core/coordinator` | 会话加载与定位、执行准入、活动 Run 登记及控制交接 | 调用 Run 的明确行为，不复制其状态规则，不展开模型、工具和存储实现细节 |
 | `core/entry` | Entry、内容块、Turn 和模型请求等共享事实类型 | 只表达事实数据和身份关联，不引用 Run、Loop 或 Session 执行对象；不携带 BranchID |
 | `internal/timing` | 通用计时记录与测量能力 | 供模型、工具和执行流程共享，不依附于 Run 模块 |
 | `core/event` | 公共通知数据、订阅分发及作用域绑定 | 不反向引用 Run 等执行对象，不承担事实持久化或业务推进 |
-| `core/agent/run` | 单次执行的身份、配置、状态、结果、统计、执行证据和完整执行入口 | Run 自身提供 `Execute`，组织准备、Loop 调用和收尾；不领取下一项 Task |
+| `core/agent/run` | 单次执行的身份、配置、状态、结果、统计、执行证据和完整执行入口 | Run 自身提供 `Execute`，组织准备、Loop 调用和收尾 |
 | `core/loop` | ReAct 多 Turn 推进、模型请求、工具调用及执行输入边界 | 通过所需接口协作，不依赖完整 Service 或 Coordinator |
 | `core/context` | 模型上下文选择、容量估算和压缩规则 | 从已接纳历史选择模型可见内容；负责压缩准入，不修改原始历史，不执行 Provider 重试 |
 | `core/provider` | Provider 中立的模型请求、流事件和停止语义 | 只表达一次请求尝试及其统一结果，不包含协议编码、工具执行或 Run 调度 |
 | `core/toolexecution` 等核心模块 | 工具授权、审批和执行控制的核心规则 | 具体文件操作、进程启动和外部协议由对应实现完成 |
 | `infra/providers` | 具体模型协议的请求编码、响应解码和流式资源管理 | 将协议细节转换为 Provider 中立事件；管理 HTTP 响应体和解码资源，不自行重试或压缩 |
 | `service/session` | Session 应用用例、配置协作和必要保存 | 通过 Core 入口取得会话，不持有会话注册表，不显式组织内部恢复，不替代核心会话规则 |
-| `repository` / `infra` | 存储契约及其实现、Provider、文件系统和具体工具 | Session 加载成功后返回可用对象；不决定 Task 调度、Run 完成条件或父子执行关系 |
+| `repository` / `infra` | 存储契约及其实现、Provider、文件系统和具体工具 | Session 加载成功后返回可用对象；不决定执行准入、Run 完成条件或父子执行关系 |
 | `bootstrap` | 创建共享依赖、选择实现并完成应用装配 | 将 Repo 加载、Provider、工具、事实提交和通知能力提供给 Core，不承载执行期间的业务决策 |
 | `wails` | 外部请求、已有接口返回、错误转换和前端通知适配 | 使用独立 DTO 完成输入校验和展示投影，不暴露内部 Run、凭据或控制资源，不复制核心规则和执行调度流程 |
 
-分层依据是实际职责。同一 Session 内的 Main Run 串行执行、输入排队和正常结束后的任务交接属于 Core 的执行规则；配置加载、应用用例中的外部能力协作可以由 Service 组织。状态转移、会话历史和队列行为仍由各自核心对象维护。
+分层依据是实际职责。同一 Session 内的 Main Run 准入与报告续跑属于核心执行规则；配置加载和应用用例由 Service 组织。状态转移与会话历史仍由各自核心对象维护。
 
 ### 2.2 对外入口与核心调用
 
 | 调用场景 | 入口与业务调用 |
 | --- | --- |
 | 加载、定位或关闭 Session | Service 调用 Core Coordinator 的会话入口 |
-| 提交消息、Task 排队及执行控制 | 应用入口调用 Core Coordinator，再由其协调队列与 Run |
+| 提交消息和执行控制 | 应用入口调用 Coordinator，由其负责 Run 准入与控制 |
 | 会话创建、删除、查询和列表 | Session 应用服务协调保存，涉及已加载对象时通过 Core 入口取得会话 |
 | Session 实际加载 | Core Coordinator 调用装配时提供的 Repo 加载能力，取得可用 Session 后登记 |
-| 单次 Run 的准备和执行 | Core Coordinator 从 Task 创建 Run 并提供本次依赖，调用 Run 的 `Execute` |
+| 单次 Run 的准备和执行 | Core Coordinator 从用户提交或终态报告创建 Run，并提供本次依赖，调用 Run 的 `Execute` |
 | ReAct 执行 | Run 的 `Execute` 直接调用 Loop，Loop 在各轮请求前调用 ContextBuilder |
 | 模型和工具调用 | Loop 和单次执行流程调用所需接口或函数，由装配时提供的实现完成 |
 | Provider 流式请求 | Loop 发起一次 Provider 尝试并消费统一事件；重试、请求事实和 Run 结果由 Core 执行流程处理 |
 | 执行事实提交 | Loop 和 Run 统一调用绑定的 `AppendEntry`，由存储实现完成 JSONL 写入 |
 
-Coordinator 的公开入口表达业务动作，例如 `SubmitMessage`、`EnqueueTask`、`StopRun`、`PauseQueue`、`ResumeQueue` 及必要查询。Main 的普通任务输入遵守架构文档确定的排队规则，执行中提交的输入用于后续 Run。调度检查、位置预留和完成交接保留为内部方法。
+Coordinator 的公开入口表达业务动作，例如 `StartRun`、`StopRun`。准入检查、位置预留和完成交接保留为内部方法。
 
 “Agent 调用能力”在代码中主要表现为 Loop 和工具执行路径调用所需接口。Agent 身份对象不需要持有完整 Service 或 Coordinator。
 
@@ -76,17 +75,17 @@ Core 内的依赖方向是 Run 调用 Loop，Run、Loop 和 Session 共同使用
 | 目录 | 主要文件或内容 |
 | --- | --- |
 | `core/session/` | `session.go`、历史读取和模型选择等会话规则 |
-| `core/task/` | `task.go`、`queue.go`，分别表达待执行输入和队列行为 |
 | `core/coordinator/` | 会话定位、输入接纳、任务调度和活动 Run 控制交接 |
 | `core/entry/` | Entry、具体事实载荷及持久化编码、消息与模型请求共用的内容块 |
 | `timing/` | 通用计时记录与测量能力 |
 | `core/agent/run/` | Run 的信息、状态规则、`Execute`、输入与结果接收，以及本次执行的收尾 |
 | `core/loop/` | ReAct、模型请求、工具调用和上下文构建的核心流程 |
-| `service/session/` | 会话应用用例、配置加载与保存协作 |
+| `service/session/` | 会话应用用例、执行提交与保存协作 |
+| `service/configuration/` | 应用配置加载、模型目录查询与重载发布 |
 | `repository/`、`infra/` | 存储契约、可用对象的加载实现及具体外部能力 |
 | `bootstrap/` | 依赖创建与能力绑定 |
 
-会话应用用例位于 `service/session`，核心规则位于 `core/session`。队列类型位于 `core/task`，其进程内实例由 Core Coordinator 按 Session 管理；会话领域对象不因此承担队列调度。
+会话应用用例位于 `service/session`,核心规则位于 `core/session`。
 
 ### 2.4 前端目录按功能语义组织
 
@@ -95,7 +94,7 @@ Core 内的依赖方向是 Run 调用 Loop，Run、Loop 和 Session 共同使用
 | 位置 | 职责 |
 | --- | --- |
 | `api/events.ts` | 事件类型、通道命名，以及按会话订阅通知 |
-| `api/sessions.ts`、`api/tasks.ts` 等 | 调用现有后端入口，按业务对象组织请求 |
+| `api/sessions.ts`、`api/commands.ts` 等 | 调用现有后端入口，按业务对象组织请求 |
 | `features/session/SessionPage.tsx` | 装配会话内的 Agent、对话、任务和运行展示 |
 | `features/session/sessionStore.ts` | 固定会话作用域的数据容器，保存会话、运行和历史数据并通知界面更新 |
 | `features/session/applySessionEvent.ts` | 将通知中的明确信息应用到状态，不推断后端执行规则 |
@@ -105,11 +104,10 @@ Core 内的依赖方向是 Run 调用 Loop，Run、Loop 和 Session 共同使用
 | `features/agent/output/` | 文本、思考、工具和协作卡片等展示组件 |
 | `features/run/streaming.ts` | 按 RunID、TurnID 合并和清理临时输出的纯函数 |
 | `features/run/useRunControl.ts` | 将停止指定 Run 等操作交给后端 |
-| `features/task/TaskComposer.tsx` | 编辑任务内容并提交 |
-| `features/task/useTaskSubmission.ts` | 任务提交请求、提交中状态与错误反馈 |
-| `features/task/TaskQueue.tsx`、`useTaskQueue.ts` | 队列展示，以及暂停、恢复和取消待办等操作 |
+| `features/agent/AgentTaskInput.tsx` | 编辑用户输入、选择模型并提交 |
+| `features/run/useRunSubmission.ts` | Run 提交请求、提交中状态与错误反馈 |
 
-Agent 信息、Run 控制和任务提交按各自语义命名。子代理的补充指令按具体行为组织，与普通 Task 提交分别表达。会话装配使用 Agent、Run、Task 模块提供的能力；共享数据通过必要参数传入，不让功能模块依赖整个页面状态对象。
+Agent 信息、Run 控制和任务提交按各自语义命名。子代理的补充指令按具体行为组织，与启动 Main Run 分别表达。会话装配使用 Agent 和 Run 模块提供的能力；共享数据通过必要参数传入，不让功能模块依赖整个页面状态对象。
 
 ### 2.5 Provider、上下文与流式资源边界
 
@@ -170,7 +168,7 @@ Anthropic 编码器将批量工具结果编码为同一条 user 消息，并合�
 
 ### 3.1 Session 属于 Core
 
-Session 的持久身份、主 Agent 身份、当前模型选择和连续历史属于核心模型。多个 Run 依次追加到同一主历史，子代理的独立历史关联所属父 Run。
+Session 的持久身份、主 Agent 身份、审批覆盖和连续历史属于核心模型。多个 Run 依次追加到同一主历史，子代理的独立历史关联所属父 Run。
 
 历史顺序由各自日志的追加位置确定，不为 Entry 定义通用的 `ParentID`，也不要求每条执行事实具有独立的历史节点 ID。请求、工具调用、报告和消息等确有引用需要的标识放入对应 Payload；Session 和所属 Run 的存储归属由绑定提交入口及必要存储元数据保留。
 
@@ -181,44 +179,41 @@ Service 通过 Core 取得会话，调用核心规则，并协调必要保存和
 | 内容 | 所有权 |
 | --- | --- |
 | Session 身份、主 Agent 身份和连续历史 | 核心会话模型 |
-| 当前模型选择 | Session 领域模型，按架构共识持久化 |
+| 当前模型选择 | 前端会话页，提交 Run 时传入 |
 | 已加载 Session 的唯一定位索引 | Core Coordinator 内的 `sessionRegistry` |
-| 已加载只读配置引用 | Core 协调范围内按 Session 保存，由配置用例提供和更新 |
-| Task Queue、主动暂停 | 队列封装对应行为，Core Coordinator 按 Session 管理实例并协调调度 |
-| 模型失效造成的启动阻塞 | Core Coordinator 的调度准入边界，与主动暂停分别表达 |
+| 应用当前配置 | 应用统一加载、校验与发布，Session 和 activeRun 不保存整套配置 |
 | 当前 Main Run 的占用与调度 | Core Coordinator 按 Session 维护 |
 | Run 身份、配置、状态、执行结果、时间和统计 | Run 统一维护，持久化事实通过 Entry 表达 |
 | 单次执行的取消、完成信号、审批唤醒 | 该次 `activeRun` 等明确的控制对象 |
 | 运行中输入、子代理结果接收和等待 | 所属 Run 的明确接收与控制边界 |
-| Subagent 执行句柄与取消收尾 | 创建它们的具体父 Run |
+| Subagent 执行句柄与取消收尾 | 会话范围内的子代理管理对象 |
 | Subagent 并发名额 | Core Coordinator 按 Session 协调预留和释放，收尾完成后释放 |
 
 区分持久化与运行状态，不等于必须各建一套同形模型。`context`、锁、channel 是资源和并发实现手段，不能仅凭使用这些类型就决定包归属；它们不进入持久化记录，具体放置位置由职责、生命周期和依赖方向决定。
 
-队列与配置引用的生命周期不依赖前端当前显示哪个 Session。切换查看对象只改变视图，后台 Session 继续执行。关闭 Session 时，Core Coordinator 协调其全部活动执行收尾，再释放登记和相应调度资源。
+会话执行与应用配置的生命周期不依赖前端当前显示哪个 Session。切换查看对象只改变视图，后台 Session 继续执行。关闭 Session 时，Core Coordinator 协调其全部活动执行收尾，再释放登记和相应调度资源；应用配置不随会话关闭释放。
 
-### 3.3 配置引用
+### 3.3 应用配置与执行时模型解析
 
-已加载配置按只读引用共享，Core 协调范围内按 Session 定位当前使用的引用。Run 启动时取得本次使用的引用，后续 Turn 保持稳定。Task 只保存待执行输入，不冻结另一份配置。不同 Session 使用独立模型选择，不要求复制整份配置目录和凭据。
+应用统一持有模型目录、凭据、模型路由、Agent 定义、工具启停和全局审批默认值。Session 持有审批覆盖与历史，模型选择由前端随执行输入提交。配置服务解析一次执行所需的模型与依赖，后续 Turn 使用相同模型参数。活动 Run 不保存整套应用配置。
 
-配置文件是模型目录、Provider 凭据、工具启停和审批默认值的唯一编辑来源。用户通过当前 Session 的 `/reload` 命令显式加载配置。Reload 只允许在目标 Session 没有活动 Run 时执行；开始后禁止用户输入和新 Task 入队，并清理未领取的待办。成功后目标 Session 使用新的只读内存快照，其他 Session 保持旧引用，已冻结 Run 不受影响。Reload 失败保留原配置引用，不发布成功的配置变更通知。
+配置文件是应用配置的唯一编辑来源，启动和全局 `/reload` 入口负责加载。任一会话仍有主、子 Run 时拒绝重载；加载期间拒绝新 Run。成功后发布全局模型目录与会话审批通知；失败保留当前配置。无论结果均解除重载准入限制。配置加载和存储 I/O 不持有协调器索引锁。
 
 ## 4. Coordinator、会话加载与调度边界
 
 ### 4.1 Coordinator 属于 Core
 
-Coordinator 位于 `core/coordinator`，集中实现会话定位、输入路由、同一 Session 内 Main Run 串行执行及队列交接等核心规则。它按 `SessionID` 和具体 `RunID` 定位目标，调用队列、Run 和装配时提供的能力完成协调。
+Coordinator 位于 `core/coordinator`，集中实现会话定位、执行准入与报告续跑。它按 `SessionID` 和具体 `RunID` 定位目标，调用 Run 和装配时提供的能力完成协调。
 
 职责分配：
 
-- Coordinator：统一已加载会话入口，接纳消息与调度命令，管理按 Session 隔离的队列和当前 Main Run 占用，协调停止与关闭。
-- TaskQueue：维护 FIFO、领取、取消待办、主动暂停和恢复等队列行为。
+- Coordinator：统一已加载会话入口，接纳提交与控制请求，管理按 Session 隔离的 Main Run 占用，协调停止与关闭。
 - 活动 Run 控制对象：持有一次执行的 Run 引用、取消资源、就绪与完成信号等控制资源。
 - Run：统一维护本次执行的信息和状态，准备执行，直接调用 Loop，完成必要收尾与终态提交。
 - Session 和 Run 核心对象：维护所属领域规则、状态推进和领域事实。
-- 父 Run：拥有其创建的子执行句柄、结果接收和收尾边界。
+- 会话：持有子执行句柄及已交付的待接纳报告。
 
-Coordinator 可以持有上述调度资源及引用，但不重复保存 Run 的状态、结果、统计或历史正文。队列和单次执行通过自己的行为入口协作，模型输出处理、工具细节和历史写入不集中到 Coordinator。
+Coordinator 可以持有上述调度资源及引用，但不重复保存 Run 的状态、结果、统计或历史正文。单次执行通过自己的行为入口协作，模型输出处理、工具细节和历史写入不集中到 Coordinator。
 
 ### 4.2 已加载会话与 Repo 加载契约
 
@@ -240,16 +235,11 @@ Repo 的 Session 加载入口以“成功后返回可用的核心 Session 对象
 
 Repo 加载方法由 `bootstrap` 绑定给 Core。并发加载、登记和释放在 Core 的明确边界内统一处理，索引锁不覆盖实际存储读取、配置加载或执行等待。
 
-### 4.3 Main Run 与队列的交接
+### 4.3 Main Run 的准入与收尾
 
-队列按 `SessionID` 定位。调度有两个主要触发入口：
+用户提交时检查会话是否空闲并预留 Main Run 位置；存在活动 Main Run 时拒绝提交。位置从准备阶段开始占用，慢速准备、模型、工具、存储和收尾等待在索引锁外执行。
 
-1. Task 入队后，没有当前 Main Run 且队列允许领取时，预留执行位置并启动一项。
-2. 当前 Main Run 正常结束并完成必要收尾后，释放占用，再按队列状态决定是否领取下一项。
-
-空闲检查、领取和位置预留具有明确的并发边界。位置从准备阶段开始占用，慢速准备、模型、工具、存储和收尾等待在索引锁外执行。
-
-Run 的 `Execute` 以本次执行及必要收尾为返回边界。正常返回时，Loop、必要的子代理收尾和终态保存已经处理完成；执行或保存失败明确返回错误。Coordinator 通过直接返回或明确完成回调接回控制权，释放本次占用并决定后续调度；Run 不自行领取下一项 Task。中断后的调度遵守明确的队列控制规则，不把中断当作正常完成。
+`Run.Execute` 完成 Loop、终态保存及必要收尾后返回。Coordinator 释放占用，并在满足准入条件时启动报告续跑；Run 不自行启动其他执行。
 
 ### 4.4 Coordinator 内部按流程拆文件
 
@@ -258,8 +248,6 @@ Run 的 `Execute` 以本次执行及必要收尾为返回边界。正常返回�
 | `coordinator.go` | 共享依赖、调度索引及整体关闭入口 |
 | `session_registry.go` | 私有 `sessionRegistry` 的登记、查找和移除 |
 | `session.go` | 会话加载、获取与关闭的协调入口 |
-| `task.go` | 消息和 Task 接纳、待办查询与取消、队列暂停和恢复 |
-| `schedule.go` | 调度检查、领取 Task、预留位置及准备下一项 |
 | `run.go` | 启动单次执行、接收结束结果和调度交接 |
 | `active_run.go` | `activeRun` 及本次执行的控制资源 |
 | `control.go` | 定位指定 Run 并提交停止等控制动作 |
@@ -276,24 +264,22 @@ Run 的 `Execute` 以本次执行及必要收尾为返回边界。正常返回�
 
 | 名称 | 适用职责 | 使用限制 |
 | --- | --- | --- |
-| `Session` | 会话的领域模型 | 维护身份、模型选择、连续历史及会话规则 |
+| `Session` | 会话的领域模型 | 维护身份、审批覆盖、连续历史及会话规则 |
 | `Coordinator` | Core 中的会话管理与执行调度协调 | 通过核心行为和绑定能力协作，不集中实现全部业务细节 |
 | `Run` | 一次执行的身份、配置、状态、结果、统计、执行证据及行为 | 作为唯一核心执行实体，通过 `Execute` 调用 Loop；持久化使用 Entry，控制资源由明确拥有者持有 |
-| `TaskQueue` | FIFO 待办、领取与队列控制 | 不表示 Run 的执行状态或自行推进执行 |
 | `sessionRegistry` | 已加载 Session 的定位索引 | 归 Core，仅维护登记引用，不展开加载、恢复或执行流程 |
 | `activeRun` | 从准备占用到完整收尾的一次活动执行控制 | 可以在 Run 尚未准备完成时存在；状态和结果仍由 Run 维护 |
-| `SessionBinding` | 外部调用与目标 Session 的必要绑定关系 | 不持有队列、配置或执行资源的生命周期；已有 SessionID 足以定位时不新增绑定对象 |
+| `SessionBinding` | 外部调用与目标 Session 的必要绑定关系 | 不持有配置或执行资源的生命周期；已有 SessionID 足以定位时不新增绑定对象 |
 | `RunHandle` | 外部只需停止、等待或定位执行时的窄句柄 | 不另持有一份执行状态；不强制设计为接口 |
 | `childRuns` | 父 Run 拥有的子执行集合及其收尾 | 集合复杂度需要封装时再抽取 |
 | `SubagentQuota` | Session 范围内的执行名额 | 简单计数可以留在协调边界内部，不额外建立全局服务 |
 
-`Controller` 适合确实存在的控制入口，`Scheduler` 适合独立的调度职责，`State` 适合状态值或投影，`Worker` 适合实际存在的工作执行者。按 Session 隔离队列不要求为每个会话另建控制器或调度器，名称也不应暗示尚未采用的并发模型。
+`Controller` 适合确实存在的控制入口，`Scheduler` 适合独立的调度职责，`State` 适合状态值或投影，`Worker` 适合实际存在的工作执行者。名称不应暗示并不存在的并发职责。
 
 如果某类型确实表达一个完整且清晰的运行环境，`Runtime` 可以保留；不为替换后缀引入更模糊的名称。
 
 ### 5.2 业务术语一致
 
-- `Task` 仅表示用户放入队列的待办，不用于命名 Run、执行日志或执行结果。
 - `Run` 表示一次完整 Loop，`Turn` 表示其中一次 ReAct 迭代，包含普通模型请求及其触发的审核、工具处理和结果接纳；实际模型调用由 ModelRequest 独立记录。
 - 日志、变量、方法与事件使用同一身份语义。Run 及其快照使用 `run`、`record` 或 `snapshot` 等准确名称，不命名为 `task`。
 - 日志区分 `run_id` 与 `task_id`，需要关联来源任务时使用 `source_task_id`；字段名与实际记录的身份一致。
@@ -333,16 +319,14 @@ starting / running / ending → ended + interrupted
 
 外部消息、子代理回调通过明确的接收入口提交数据和唤醒信号，不直接并发修改 Loop 上下文，不分别启动新的 Loop。Hook 不得修改已经冻结的工具参数。
 
-已接纳输入与执行完成使用同一个明确的并发边界：完成前处理已接纳的待交付指令，终结后拒绝对子代理继续输入。Main 的普通任务输入遵守业务架构的排队规则：执行中提交的输入进入目标 Session 的后续队列，不注入当前 Run。已接收的排队输入和子代理指令均不能丢弃。
+已接纳输入与执行完成使用同一个明确的并发边界：完成前处理已接纳的待交付指令，终结后拒绝对子代理继续输入。Main Run 活动时拒绝新的用户提交，不注入当前执行。
 
 输入用明确的业务类型表达，不建立承载全部业务的通用事件总线。是否共用一个输入结构，以实际消费和持久化语义为依据。
 
 ### 6.3 锁与资源靠近拥有者
 
 - Coordinator 的索引锁只保护查找、登记和释放，不包住模型、工具、存储、Hook 或回调调用。
-- Task Queue 只存在内存；暂停只阻止领取和启动，不持久化队列事实。
-- `/reload`、关闭 Session 或明确清理队列时，只清理尚未领取的待办；已开始的 Run 不属于队列。
-- Main Run 以 `completed` 正常结束且队列未暂停时自动启动下一项；主动 `interrupted` 不自动推进后续任务。
+- Main Run 准入与位置预留在同一并发边界内完成，配置重载期间不启动新 Run。
 - Subagent 名额检查与预留原子完成；取消已接收不等于名额已经释放。
 - `Locked` 后缀方法明确注明调用方应持有哪一把锁；不同锁的顺序必须清楚。
 - 需要串行提交的历史写入由历史拥有者处理，不借用全局索引锁串行化全部 I/O。
@@ -355,29 +339,28 @@ Context 用于取消、超时和请求范围，不承载业务状态。创建取
 ### 7.1 Main Run 的职责交接
 
 1. 外部消息或调度命令进入 Core Coordinator，定位目标 Session。
-2. Coordinator 按业务输入规则接纳消息或入队，并在允许启动时领取 Task、预留 Main Run 位置。
-3. 从 Task 创建 Run，固定本次配置并绑定所需能力，由 Run 提交用户输入和初始执行事实。
+2. Coordinator 校验准入并预留 Main Run 位置。
+3. 创建 Run，绑定本次所需依赖，由 Run 提交用户输入和初始执行事实。
 4. Run 的 `Execute` 直接调用 Loop；Loop 每轮读取已接纳历史，经 ContextBuilder 构建上下文，必要时压缩，再推进模型请求和工具执行，通过同一 `AppendEntry` 提交本轮事实。
-5. Run 处理结束原因，并取消、收尾仍活动的子代理。
+5. Run 处理本次结束原因，不取消会话中的独立子执行。
 6. Run 通过 `AppendEntry` 保存本次执行终态，完成必要收尾后返回。
-7. Coordinator 接收完成结果，释放占用并按队列状态决定下一项。
+7. Coordinator 接收完成结果，释放占用，并在满足准入条件时启动报告续跑。
 
-Session 管理会话身份、模型选择和连续历史；TaskQueue 封装待办行为；Run 完成本次执行；后续调度由 Core Coordinator 直接推进。Loop 不领取 Task，Coordinator 不逐条处理模型输出或维护 Turn 内部状态。Run 和 Loop 分别发布自身的运行通知，通知与事实提交保持独立。
+Coordinator 不逐条处理模型输出或维护 Turn 内部状态。Run 和 Loop 分别发布自身的运行通知，通知与事实提交保持独立。
 
 ### 7.2 子代理归属与完成回调
 
-Subagent 严格属于创建它的 Main Run，禁止递归创建 Subagent。原生工具通过已绑定父 Run 的执行能力完成启动和取消；Loop 不需要获得完整 Coordinator。
+Subagent 由 Session 持有，保留创建它的 Main Run 标识，不能递归创建 Subagent。原生工具通过绑定的执行能力协作；Loop 不需要持有 Coordinator。
 
 子代理启动异步返回身份。创建时冻结工具集合、工作目录和审批边界的权限快照；可以使用父 Run 的工作目录和已冻结配置，但不能发起人工审批、风险审核或请求额外权限。未获授权的工具不进入 Provider 工具描述，实际执行边界仍再次检查该快照。
 
 子执行结束并完成必要收尾后，统一完成出口依次完成：
 
 1. 保存子代理结束结果和历史。
-2. 将本次结果以 `yielded` 交付给绑定的父 Run 接收对象。
-3. 父 Run 保存收到的报告或结束信息，并由主动的等待或收集工具接纳为后续模型输入。
-4. 保存成功后唤醒等待；不按 Session 当前 Run 重新查找接收者，也不自动把正文注入 Main Agent 上下文。
+2. 向所属会话交付终态报告，保留子执行身份、ParentRunID 和原始 ParentCallID。
+3. 唤醒等待；报告由活动 Main Run 的后续回合接纳，或在空闲时触发报告续跑。
 
-完成结果关联子执行身份、ParentRunID 和原始 ParentCallID。父 Run 取消时立即取消其全部子 Run；子 Run 完整收尾前持续占用名额。每个 Session 最多 10 个活动子 Run，不建立额外的 Subagent 等待队列。
+停止 Main Run 不取消子 Run；关闭会话时停止全部主、子 Run。子 Run 完整收尾前持续占用名额。每个 Session 最多 10 个活动子 Run，不建立额外的等待队列。
 
 ### 7.3 原生等待与授权
 
@@ -418,7 +401,7 @@ Turn 开始和结束等运行通知由 Loop 的明确执行出口发布，依据
 
 持久化事实、内存已接纳结果和 UI 展示状态分别表达。写入失败不能显示为已成功保存，也不能因为内存还保留内容就继续正常执行。已经发生的文件修改或工具副作用不因日志失败重放。
 
-报告和完成结果通过 `AppendEntry` 保存成功后，才能作为新增输入交付或唤醒等待；子代理完成结果使用 `yielded` 语义主动交付给绑定的 Main Run。结果交付和等待唤醒属于明确的业务调用；核心提交、取消和调度不依赖可选 Hook 或 UI 事件订阅者。
+子 Run 保存终态后向会话交付报告，再由接纳报告的 Main Run 将其写入主历史。结果交付和等待唤醒属于明确的业务调用;核心提交、取消和调度不依赖可选 Hook 或 UI 事件订阅者。
 
 子代理与父 Run 的两侧日志不构成原子事务。真实写入错误应明确上报并停止相关执行，不增加回调自动重投、恢复队列或可靠消息投递协议。
 
@@ -439,7 +422,7 @@ Turn 开始和结束等运行通知由 Loop 的明确执行出口发布，依据
 
 ### 8.4 前端边界
 
-业务事件使用 RunID 和具体 Payload 表达通知，种类由 Payload 决定。队列等 Session 级事件不要求 RunID。事件定义只使用公共数据类型，发布者自行提供身份与结果，不由公共事件包读取完整 Run 对象。
+业务事件使用 RunID 和具体 Payload 表达通知，种类由 Payload 决定。标题、审批等 Session 级事件不要求 RunID。事件定义只使用公共数据类型，发布者自行提供身份与结果，不由公共事件包读取完整 Run 对象。
 
 SessionID 在发布函数与订阅通道上绑定。Coordinator 取得对应 Session 的发布函数，Run 再绑定自身 RunID，并将同一通知能力交给 Loop。Run 和 Loop 发布具体变化时，不反复组装完整归属信息。
 
@@ -447,7 +430,8 @@ Emitter 保持共享的进程内分发能力。其与 Wails 适配层之间保�
 
 | 通知范围 | 通道 |
 | --- | --- |
-| Session 内的 Run、工具、历史、配置和队列变化 | `praxis:session:<sessionId>` |
+| 全局模型目录与默认模型 | `praxis:configuration` |
+| Session 内的 Run、工具、历史和审批变化 | `praxis:session:<sessionId>` |
 
 Wails 根据作用域选择通道，统一传递 `kind`、可选的 `runId` 和 `data`。SessionID 由通道表达；事件载荷承担前端所需的数据传递职责，不另建同形的 Run 展示或查询模型，也不按事件种类逐个复制同形的传输类型。必要的展示字段筛选在明确边界完成，内部配置、控制资源和非展示内容不直接传给前端。
 
@@ -465,7 +449,7 @@ Wails 根据作用域选择通道，统一传递 `kind`、可选的 `runId` 和 
 
 首次打开或刷新时，前端先绑定作用域订阅，再取得并接纳当前完整状态，保留加载期间已经收到的新变化。初始状态可复用现有加载响应或使用初始化事件，具体初始化载荷、合并边界和事件清单按实际语义继续收敛。
 
-过期响应不能覆盖新的查询结果；后台 Session 的有效事件仍更新其所属状态。前端不根据零散布尔事件重新实现后端 Run 状态机、队列调度或 Reload 规则。
+过期响应不能覆盖新的查询结果；后台 Session 的有效事件仍更新其所属状态。前端不根据零散布尔事件重新实现后端 Run 状态机或重载规则。
 
 对外只传递接口和事件所需的数据，不直接暴露包含内部依赖及控制资源的完整 Run。Wails 使用独立 DTO 和投影函数，不让内部 RunRecord、凭据、取消句柄或推理续传状态直接穿过边界。API 层负责 wire 类型转换、响应形状校验和稳定错误码映射；`null` 表示明确不存在，空数组表示空集合，不使用空字符串同时表达缺失和真实为空。生成的 Wails 绑定通过工具重新生成，不手工修改。
 
@@ -489,7 +473,7 @@ Store 负责保存、读取和变更通知，事件处理函数负责接纳事�
 
 流式展示可以筛选普通迭代请求，但统一接收入口不因展示筛选而丢弃摘要、审核等模型请求和用量变化。
 
-订阅跟随已加载会话的数据生命周期管理，当前页面只选择展示对象。后台会话继续更新必要的运行、队列和用量信息；历史正文按需读取。会话用量接纳所属 Run 的更新，不依赖当前可见 Agent 或历史页。
+订阅跟随已加载会话的数据生命周期管理，当前页面只选择展示对象。后台会话继续更新必要的运行和用量信息；历史正文按需读取。会话用量接纳所属 Run 的更新，不依赖当前可见 Agent 或历史页。
 
 ### 8.6 前端操作 Hook 的接口与状态
 
@@ -523,12 +507,12 @@ Store 负责保存、读取和变更通知，事件处理函数负责接纳事�
 1. 根据真实调用梳理每个字段、规则和资源的拥有者，明确 Core、Service 和存储实现的依赖方向。
 2. 将 Coordinator 和唯一的 `sessionRegistry` 收敛到 Core；Service 通过 Core 加载和取得会话。
 3. 明确 Repo 加载成功即返回可用 Session 的契约，将内部记录读取、重建和恢复封装在加载实现内。
-4. 将 Task 和队列行为组织到 `core/task`，由 Coordinator 按 Session 管理队列和 Main Run 占用。
+4. Coordinator 按 Session 管理 Main Run 占用与准入。
 5. 共享事实和通用计时分别由 `internal/entry`、`internal/timing` 提供，不反向依赖 Run 或 Loop。
 6. 将本次执行的信息和行为统一到 Run，由 `Run.Execute` 直接调用 Loop，明确 Run 收尾与 Coordinator 后续调度的交接边界。
 7. 将 Loop 和 Run 的执行事实提交收敛到唯一的 `AppendEntry`，统一 Turn、模型请求、用量、计时和 Run 终态的保存语义，分别组织记录与通知调用。
 8. 将通知作用域绑定到发布函数与前端通道，前端按 Session 持有固定作用域 Store，按业务语义组织任务提交、运行控制、历史和流式处理模块。
-9. 核对完成回调、输入接纳、历史提交、配置更新、前端初始化及队列调度的直接调用关系，再按实际复杂度拆分文件。
+9. 核对完成回调、输入接纳、历史提交、配置更新、前端初始化及执行准入的直接调用关系，再按实际复杂度拆分文件。
 
 `activeRun`、窄句柄和子执行集合按实际需要使用；目录和文件划分服务于明确的状态、资源及调用边界，不要求建立完整的对象层级。
 

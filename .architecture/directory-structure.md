@@ -34,13 +34,14 @@ backend/
     ├── bootstrap/              # 启动与装配根：加载配置、打开存储、接线启动
     ├── service/                # 对外业务用例入口（供 wails/bindings 调用）
     │   ├── project/            # 项目创建与查询用例
-    │   └── session/            # 会话管理、配置与执行控制用例
+    │   ├── configuration/      # 应用配置加载、发布、重载与模型目录查询
+    │   └── session/            # 会话管理、执行启动与执行控制用例
     │
     ├── engine/                 # Agent 核心执行引擎（任务调度到执行收尾的主干链路）
-    │   ├── coordinator/        # 全局调度器：会话装卸、任务队列、主/子 Run 并发管理
-    │   ├── session/            # 会话对象：SessionInfo、配置快照、活跃上下文窗口与历史绑定
+    │   ├── coordinator/        # 会话装卸、执行准入与主/子 Run 并发管理
+    │   ├── session/            # 会话对象：SessionInfo、审批覆盖、活跃上下文窗口与历史绑定
     │   ├── run/                # 单次 Run 的准备、执行、结算与主/子代理协作
-    │   ├── loop/               # ReAct 多轮迭代、工具批次屏障与上下文压缩编排
+    │   ├── loop/               # ReAct 多轮迭代、授权工具目录、单轮准入、工具屏障与压缩编排
     │   ├── modelcall/          # 统一模型调用、重试、流收集与 ModelRequest 持久化
     │   ├── approval/           # 授权模式判定、AI 风险审核与人工审批等待
     │   ├── toolexecution/      # 工具参数解码、路径解析、调用执行与单调用取消
@@ -57,10 +58,10 @@ backend/
     │
     ├── tools/                  # 工具协议、注册目录、全部内置工具与输出边界
     │   ├── tool.go             # Tool 接口、ToolDefinition、ToolResult 与运行环境
-    │   ├── catalog.go          # 只读工具目录与受限子集裁剪
+    │   ├── tool_set.go         # 只读授权工具集合、排序枚举与委派校验，直接返回去重排序的工具实例
     │   ├── registry.go         # 工具注册表
     │   ├── function.go         # 声明式工具定义与类型化参数绑定
-    │   ├── list.go             # 本次 Run 的工具发现与按需加载
+    │   ├── list.go             # 发现与加载工具的静态定义、回调绑定、参数校验及结果编码
     │   ├── subagent.go         # 主/子代理协作工具
     │   ├── bash.go             # 命令执行
     │   ├── read_file.go        # 分段读取文件
@@ -76,8 +77,9 @@ backend/
     │
     ├── config/                 # 本地数据目录与配置文件加载
     │   ├── dataroot.go         # 数据根目录初始化与路径布局
-    │   ├── settings.go         # 全局审批配置加载
-    │   ├── models.go           # 模型目录与凭据配置加载
+    │   ├── settings.go         # 全局审批与代理配置加载
+    │   ├── common.go           # 配置错误、模型目录与凭据加载
+    │   ├── models.go           # 模型配置文档与边界校验
     │   ├── agents.go           # Agent 定义（AGENT.md）的加载与解析
     │   └── tools.go            # 工具启停配置加载
     │
@@ -90,7 +92,6 @@ backend/
     ├── timing/                 # 操作耗时测量与只读快照
     ├── context/                # 模型上下文选择、token 预算校准与摘要压缩算法
     ├── agent/                  # Agent 角色、定义与状态值类型
-    ├── task/                   # 待执行任务 Task 与内存 FIFO 队列 TaskQueue
     ├── project/                # Project 元数据模型与完整性校验
     ├── security/               # 审批模式 ApprovalMode、授权决定与风险评估结论
     ├── identity/               # 强类型领域标识
@@ -105,7 +106,7 @@ backend/
 
 ### 1. 大模型概念包 `internal/model/`
 - `model/` 严格限定为**大模型（LLM）领域**，只包含 `APIFormat`、`Choice`、`Option`、`CatalogEntry`、`Config`、`Catalog`、`ReasoningState`、`Usage`、`UsageTotals` 与 `ModelThinking`。
-- `model.Choice`（`ProviderID`、`ModelID`、`ReasoningLevel`）表达指向 `model.Catalog` 的模型与推理等级选择坐标，由 `model.Catalog`、`engine/session`、`event`、`storage`、`service/session` 及 `wails/bindings` 共用；“空选择继承默认模型”的规则归属 `engine/session`。
+- `model.Choice`（`ProviderID`、`ModelID`、`ReasoningLevel`）表达指向 `model.Catalog` 的模型与推理等级选择坐标，由模型目录、应用服务与 Wails 入口共用；前端以应用默认模型初始化会话页，并在启动 Run 时显式提交选择。
 - 不将 `Project`、`Task`、`Entry`、`ApprovalMode` 等非大模型概念放入 `model/`，避免术语歧义与包内封装边界退化。
 
 ### 2. 历史事实 `internal/entry/` 与操作计时 `internal/timing/`
@@ -114,10 +115,10 @@ backend/
 
 ### 3. 核心执行引擎 `internal/engine/`
 - 按并发所有权与生命周期划分子包，每个包维护清晰的锁边界与内部不变量：
-  - `engine/coordinator`：管理已加载会话索引、按会话隔离的任务队列与活动 Run 控制句柄，显式持有 `event.Emitter` 发布调度与配置变更事件。
-  - `engine/session`：承载会话元数据 `SessionInfo`、历史分页 `HistoryPage` 及运行期 `Session`（只读 `Configuration`、`AgentContext` 活跃窗口与 `AgentHistory` 绑定）。
+  - `engine/coordinator`：管理已加载会话索引与活动 Run 控制句柄，协调执行准入、报告续跑及配置重载门控。
+  - `engine/session`：承载会话元数据 `SessionInfo`、历史分页 `HistoryPage` 及运行期 `Session`（审批覆盖、`AgentContext` 活跃窗口与 `AgentHistory` 绑定）。
   - `engine/run`：管理单次 Run 的生命周期、进度统计、终态提交与父子代理协作。
-  - `engine/loop`：推进 ReAct 多轮迭代、只读并发/写串行工具屏障与 Turn 间压缩编排。
+  - `engine/loop`：推进 ReAct 多轮迭代、只读并发/写串行工具屏障与 Turn 间压缩编排；`run_tools.go` 在包内维护单一不可变的 `runTools`，保存排序后的授权工具及名称索引，预计算初始、延迟定义，本轮已加载延迟工具通过去重排序后的名称切片传入工具准入与目录展示。
   - `engine/modelcall`：封装单次逻辑模型请求的容量检查、重试（最多 4 次尝试）、流消费、`ModelRequest` 落盘与事件通知。
   - `engine/approval`：维护等待人工审批的活跃调用表，执行审批模式判定与模型风险审核。
   - `engine/toolexecution`：负责工具参数严格解码、项目路径规范化、调用执行、输出上限控制与单调用取消。
@@ -125,8 +126,8 @@ backend/
 
 ### 4. 外围能力模块 `provider/`、`tools/`、`config/`、`storage/`
 - `provider/`：聚合中立的 `Provider` 接口、统一流事件与各厂商协议适配器；只负责单次请求编解码与流资源释放，不承担重试、压缩或 Run 状态管理。
-- `tools/`：聚合 `Tool` 契约、目录注册表与内置工具；每项工具就近组织 JSON Schema、参数校验与执行实现。协作工具通过装配时传入的操作调用执行引擎，不反向依赖引擎包。
-- `config/`：集中负责本地数据目录布局与各类用户可编辑配置文件的边界校验和加载。
+- `tools/`：聚合 `Tool` 契约、注册表、只读工具集合与内置工具定义；每项工具就近组织 JSON Schema、参数校验与执行实现，不持有 Run 授权目录或 Turn 加载、准入状态。`list.go` 只通过调用方提供的列表和加载回调生成工具结果；系统名称通过注册表占位保留，执行实例由 Loop 绑定只读授权目录与本轮已加载名称。协作工具通过装配时传入的操作调用执行引擎，不反向依赖引擎包。
+- `config/`：负责本地数据目录布局与各类用户可编辑配置文件的边界校验和加载。`bootstrap` 将加载结果装配为 `configuration.Snapshot`；配置服务统一发布，新 Run 只取得已解析的执行依赖。
 - `storage/`：集中负责 SQLite 元数据读写、JSONL 追加日志与会话加载恢复，实现消费方声明的存储接口。
 
 ---
@@ -136,8 +137,8 @@ backend/
 所有包依赖必须形成无环单向图，严格遵守以下约束：
 
 ```text
-1. 基础概念包（identity / errorcode / pathutil / logging / model / entry / timing / context / agent / task / project / security）
-   --> 仅依赖标准库与更底层基础包；严禁依赖 engine/*、event、provider、tools（仅 entry 依赖工具标识类型）、config、storage、service、wails
+1. 基础概念包（identity / errorcode / pathutil / logging / model / entry / timing / context / agent / project / security）
+   --> 仅依赖标准库与更底层基础包；严禁依赖 engine/*、event、provider、tools（entry、context 仅消费工具标识类型）、config、storage、service、wails
 
 2. 外围能力包（provider / tools / config）与实时事件包（event）
    --> event 仅依赖基础概念包；外围能力包可依赖基础概念包及各自内部子包
@@ -164,6 +165,6 @@ backend/
 ```
 
 ### 关键防交叉守则
-- **`event/` 严禁导入任何 `engine/*` 包**：`event/` 被整个执行引擎普遍依赖，事件载荷只使用基础概念包中的值对象与只读事实类型（例如 `SessionConfigReloaded` 使用 `model.Choice` 与 `security.ApprovalMode`），杜绝通过事件层产生向上依赖或循环依赖。
+- **`event/` 严禁导入任何 `engine/*` 包**：`event/` 被整个执行引擎普遍依赖，事件载荷只使用基础概念包中的值对象与只读事实类型（例如 `ConfigurationUpdated` 使用 `model.Choice`，`SessionApprovalUpdated` 使用 `security.ApprovalMode`），杜绝通过事件层产生向上依赖或循环依赖。
 - **存储端口归消费方声明**：`engine/coordinator`、`service/project`、`service/session` 按各自真实使用的方法声明最小存储接口，`storage/` 提供实现并由 `bootstrap/` 注入，避免在引擎外部维护与核心双向互指的集中仓库接口包。
 - **`event.Emitter` 显式注入**：需要发布事件的引擎组件（包括 `engine/coordinator`）均通过自身依赖结构体显式持有 `*event.Emitter`，不穿透其他组件字段借道发送。接收方在启动时绑定，发布过程中不维护订阅列表。
