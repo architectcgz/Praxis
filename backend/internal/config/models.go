@@ -1,269 +1,253 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"praxis/internal/errorcode"
+	"net/http"
 	"praxis/internal/identity"
 	"praxis/internal/model"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
-const (
-	ErrInvalid    errorcode.Code = "configuration.invalid"
-	ErrReadFailed errorcode.Code = "configuration.read_failed"
-)
-
-// ConfigurationError 保留配置位置和原始原因；Detail 只能填写明确允许公开的说明，不能复制解析器原文。
-type ConfigurationError struct {
-	Path   string
-	Err    error
-	Detail string
+// ModelGroup 定义模型配置文件中的分组及展示名称。
+type ModelGroup struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"displayName"`
 }
 
-func (e *ConfigurationError) Error() string {
-	return fmt.Sprintf("configuration %q: %v", e.Path, e.Err)
+// Model 保存配置文件中的模型能力与推理等级，不包含运行时凭据。
+type Model struct {
+	ID                    string              `json:"id"`
+	DisplayName           string              `json:"displayName"`
+	GroupID               string              `json:"groupId"`
+	APIFormat             model.APIFormat     `json:"apiFormat"`
+	ContextWindow         int                 `json:"contextWindow"`
+	MaxOutputTokens       int                 `json:"maxOutputTokens"`
+	ReasoningLevels       []string            `json:"reasoningLevels,omitempty"`
+	DefaultReasoningLevel string              `json:"defaultReasoningLevel,omitempty"`
+	Thinking              model.ModelThinking `json:"thinking,omitzero"`
 }
 
-func (e *ConfigurationError) Unwrap() error { return e.Err }
-
-func (e *ConfigurationError) Is(target error) bool {
-	return target == errorcode.Code(e.ErrorCode())
+// ModelProvider 保存配置文件中的模型端点和模型目录；密钥由凭据文件独立管理。
+type ModelProvider struct {
+	ID          string  `json:"id"`
+	DisplayName string  `json:"displayName"`
+	BaseURL     string  `json:"baseUrl"`
+	Models      []Model `json:"models"`
 }
 
-func (e *ConfigurationError) ErrorCode() string {
-	if _, ok := errors.AsType[*os.PathError](e.Err); ok {
-		return ErrReadFailed.ErrorCode()
-	}
-	return ErrInvalid.ErrorCode()
+type ModelReference struct {
+	ProviderID string `json:"providerId"`
+	ModelID    string `json:"modelId"`
 }
 
-// PublicMessage 不回显配置值和解析器原文，凭据文件也遵守相同的公开边界。
-func (e *ConfigurationError) PublicMessage() string {
-	if e.ErrorCode() == ErrReadFailed.ErrorCode() {
-		return fmt.Sprintf("Cannot read configuration %q. Check that it exists and is accessible.", e.Path)
-	}
-	if syntax, ok := errors.AsType[*json.SyntaxError](e.Err); ok {
-		return fmt.Sprintf("Invalid configuration %q: invalid JSON at byte %d.", e.Path, syntax.Offset)
-	}
-	if mismatch, ok := errors.AsType[*json.UnmarshalTypeError](e.Err); ok {
-		return fmt.Sprintf("Invalid configuration %q: incorrect JSON value type at byte %d.", e.Path, mismatch.Offset)
-	}
-	if e.Detail != "" {
-		return fmt.Sprintf("Invalid configuration %q: %s", e.Path, e.Detail)
-	}
-	return fmt.Sprintf("Invalid configuration %q. Check the file format and field values; see the application log for details.", e.Path)
+// ModelDocument 描述 models.json 的完整文件结构，仅用于配置文件读写和目录构造。
+type ModelDocument struct {
+	Groups       []ModelGroup    `json:"groups"`
+	Providers    []ModelProvider `json:"providers"`
+	DefaultModel *ModelReference `json:"defaultModel,omitempty"`
 }
 
-// ProviderCredential 表示凭据文档中的一项 Provider 凭据。
-type ProviderCredential struct {
-	Type CredentialType `json:"type"`
-	Key  string         `json:"key"`
-}
-
-type CredentialType string
-
-const CredentialTypeAPIKey CredentialType = "api_key"
-
-// ProviderCredentials 将稳定的 Provider ID 映射到凭据。
-// 凭据与模型配置分开持久化，使 Provider 元数据的读取、编辑和共享不会暴露密钥。
-type ProviderCredentials map[string]ProviderCredential
-
-// CredentialSnapshot 只保存本次加载的凭据快照。
-type CredentialSnapshot struct {
-	keys map[string]string
-}
-
-func (s CredentialSnapshot) ProviderKey(providerID string) string {
-	return s.keys[providerID]
-}
-
-// ModelRegistry 保存本次只读加载的模型配置与凭据快照，供装配期构造只读目录。
-type ModelRegistry struct {
-	document    ModelDocument
-	credentials ProviderCredentials
-}
-
-// LoadModels 读取并校验模型配置与凭据文件，然后返回不可变快照。
-func LoadModels(modelsPath, credentialsPath string) (*ModelRegistry, error) {
-	document, err := readModelConfigFile(modelsPath)
+// validateModelDocument 在配置文件加载边界只读校验完整模型配置文档，不清洗字段或补默认值。
+func validateModelDocument(document ModelDocument) error {
+	groupsSeen, err := validateGroups(document.Groups)
 	if err != nil {
-		return nil, &ConfigurationError{
-			Path:   modelsPath,
-			Err:    err,
-			Detail: "Models must contain valid JSON with known fields and valid model definitions.",
-		}
+		return err
 	}
-	credentials, err := readCredentialsFile(credentialsPath)
-	if err != nil {
-		return nil, &ConfigurationError{
-			Path:   credentialsPath,
-			Err:    err,
-			Detail: "Credentials must be a JSON object of provider credentials containing only type and key fields.",
-		}
+	if err := validateProviders(document.Providers, groupsSeen); err != nil {
+		return err
 	}
-	credentials, err = validateCredentials(credentials)
-	if err != nil {
-		return nil, &ConfigurationError{
-			Path:   credentialsPath,
-			Err:    err,
-			Detail: "Provider IDs must be valid, credential type must be api_key and each key must be nonempty.",
-		}
-	}
-	return &ModelRegistry{
-		document:    document,
-		credentials: credentials,
-	}, nil
-}
-
-// Catalog 根据本次只读加载的配置构造按分组排序的只读模型目录。
-func (r *ModelRegistry) Catalog() *model.Catalog {
-	entries := make([]model.CatalogEntry, 0)
-	var defaultOption model.Option
-	ref := r.document.DefaultModel
-	for _, provider := range r.document.Providers {
-		for _, candidate := range provider.Models {
-			option := model.Option{
-				GroupID:               candidate.GroupID,
-				ProviderID:            provider.ID,
-				ModelID:               candidate.ID,
-				Label:                 candidate.DisplayName,
-				ProviderName:          provider.DisplayName,
-				ReasoningLevels:       candidate.ReasoningLevels,
-				DefaultReasoningLevel: candidate.DefaultReasoningLevel,
-			}
-			// 未指定默认值时按文件顺序选择，不受展示排序影响。
-			if (ref == nil && len(entries) == 0) || (ref != nil && ref.ProviderID == provider.ID && ref.ModelID == candidate.ID) {
-				defaultOption = option
-			}
-			entries = append(entries, model.CatalogEntry{
-				Option: option,
-				Config: model.Config{
-					ProviderID:      provider.ID,
-					ModelID:         candidate.ID,
-					ReasoningLevel:  candidate.DefaultReasoningLevel,
-					ReasoningLevels: candidate.ReasoningLevels,
-					Thinking:        candidate.Thinking,
-					APIFormat:       string(candidate.APIFormat),
-					ContextWindow:   candidate.ContextWindow,
-					MaxOutputTokens: candidate.MaxOutputTokens,
-					BaseURL:         provider.BaseURL,
-				},
+	if ref := document.DefaultModel; ref != nil {
+		found := slices.ContainsFunc(document.Providers, func(provider ModelProvider) bool {
+			return provider.ID == ref.ProviderID && slices.ContainsFunc(provider.Models, func(candidate Model) bool {
+				return candidate.ID == ref.ModelID
 			})
+		})
+		if !found {
+			return fmt.Errorf("models config: defaultModel references unknown model %q for provider %q", ref.ModelID, ref.ProviderID)
 		}
-	}
-	orderCatalogEntries(entries, r.document.Groups)
-	return model.NewCatalog(entries, defaultOption)
-}
-
-func orderCatalogEntries(entries []model.CatalogEntry, groups []ModelGroup) {
-	groupOrder := make(map[string]int, len(groups))
-	for index, group := range groups {
-		groupOrder[group.ID] = index
-	}
-	slices.SortStableFunc(entries, func(left, right model.CatalogEntry) int {
-		leftGroup, leftOK := groupOrder[left.Option.GroupID]
-		rightGroup, rightOK := groupOrder[right.Option.GroupID]
-		if leftOK && rightOK && leftGroup != rightGroup {
-			return leftGroup - rightGroup
-		}
-		if leftOK != rightOK {
-			if leftOK {
-				return -1
-			}
-			return 1
-		}
-		if left.Option.Label == right.Option.Label {
-			if left.Option.ProviderID == right.Option.ProviderID {
-				return strings.Compare(left.Option.ModelID, right.Option.ModelID)
-			}
-			return strings.Compare(left.Option.ProviderID, right.Option.ProviderID)
-		}
-		return strings.Compare(left.Option.Label, right.Option.Label)
-	})
-}
-
-// Credentials 生成本次配置中已启用 Provider 的只读凭据快照。
-func (r *ModelRegistry) Credentials() CredentialSnapshot {
-	keys := make(map[string]string, len(r.document.Providers))
-	for _, provider := range r.document.Providers {
-		credential, exists := r.credentials[provider.ID]
-		if exists && credential.Type == CredentialTypeAPIKey {
-			keys[provider.ID] = credential.Key
-		}
-	}
-	return CredentialSnapshot{keys: keys}
-}
-
-// readModelConfigFile 解码并只读校验持久化的 canonical 配置，不清洗或静默修复字段。
-func readModelConfigFile(path string) (ModelDocument, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return ModelDocument{}, fmt.Errorf("open models config: %w", err)
-	}
-	defer file.Close()
-	decoder := json.NewDecoder(file)
-	decoder.DisallowUnknownFields()
-	var document ModelDocument
-	if err := decoder.Decode(&document); err != nil {
-		return ModelDocument{}, fmt.Errorf("models config: invalid JSON: %w", err)
-	}
-	if err := ensureEOF(decoder); err != nil {
-		return ModelDocument{}, fmt.Errorf("models config: invalid JSON: %w", err)
-	}
-	if err := validateModelDocument(document); err != nil {
-		return ModelDocument{}, err
-	}
-	return document, nil
-}
-
-// readCredentialsFile 只读加载凭据文件，不创建目录或缺失文件。
-func readCredentialsFile(path string) (ProviderCredentials, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open auth config: %w", err)
-	}
-	defer file.Close()
-	decoder := json.NewDecoder(file)
-	decoder.DisallowUnknownFields()
-	document := ProviderCredentials{}
-	if err := decoder.Decode(&document); err != nil {
-		return nil, fmt.Errorf("auth config: invalid JSON: %w", err)
-	}
-	if err := ensureEOF(decoder); err != nil {
-		return nil, fmt.Errorf("auth config: invalid JSON: %w", err)
-	}
-	return document, nil
-}
-
-// validateCredentials 只读校验凭据身份，原样复制密钥，不裁剪内容。
-func validateCredentials(document ProviderCredentials) (ProviderCredentials, error) {
-	validated := make(ProviderCredentials, len(document))
-	for providerID, credential := range document {
-		if !identity.ValidConfigID(providerID) {
-			return nil, fmt.Errorf("auth config: invalid provider id %q", providerID)
-		}
-		if credential.Type != CredentialTypeAPIKey {
-			return nil, fmt.Errorf("auth config: provider %q: unsupported credential type %q", providerID, credential.Type)
-		}
-		if credential.Key == "" {
-			return nil, fmt.Errorf("auth config: provider %q: credential key is required", providerID)
-		}
-		validated[providerID] = credential
-	}
-	return validated, nil
-}
-
-func ensureEOF(decoder *json.Decoder) error {
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		if err != nil {
-			return fmt.Errorf("trailing data: %w", err)
-		}
-		return errors.New("trailing data")
 	}
 	return nil
+}
+
+func validateGroups(groups []ModelGroup) (map[string]struct{}, error) {
+	seen := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		if !identity.ValidConfigID(group.ID) {
+			return nil, fmt.Errorf("models config: invalid group id %q", group.ID)
+		}
+		if group.DisplayName == "" || !canonicalString(group.DisplayName) {
+			return nil, fmt.Errorf("models config: group %q display name is required", group.ID)
+		}
+		if _, exists := seen[group.ID]; exists {
+			return nil, fmt.Errorf("models config: duplicate group id %q", group.ID)
+		}
+		seen[group.ID] = struct{}{}
+	}
+	return seen, nil
+}
+
+func validateProviders(providers []ModelProvider, groupsSeen map[string]struct{}) error {
+	seen := make(map[string]struct{}, len(providers))
+	for _, provider := range providers {
+		if !identity.ValidConfigID(provider.ID) {
+			return fmt.Errorf("models config: invalid provider id %q", provider.ID)
+		}
+		if _, exists := seen[provider.ID]; exists {
+			return fmt.Errorf("models config: duplicate provider id %q", provider.ID)
+		}
+		seen[provider.ID] = struct{}{}
+		if provider.DisplayName == "" || !canonicalString(provider.DisplayName) {
+			return fmt.Errorf(
+				"models config: provider %q display name must be normalized and non-empty",
+				provider.ID,
+			)
+		}
+		if err := validateBaseURL(provider.BaseURL); err != nil {
+			return fmt.Errorf("models config: provider %q: %w", provider.ID, err)
+		}
+		if err := validateModels(provider, groupsSeen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateModels(provider ModelProvider, groupsSeen map[string]struct{}) error {
+	seen := make(map[string]struct{}, len(provider.Models))
+	for _, configured := range provider.Models {
+		if configured.ID == "" || !canonicalString(configured.ID) {
+			return fmt.Errorf("models config: provider %q model id is required", provider.ID)
+		}
+		if configured.DisplayName == "" || !canonicalString(configured.DisplayName) {
+			return fmt.Errorf(
+				"models config: model %q display name must be normalized and non-empty",
+				configured.ID,
+			)
+		}
+		if _, exists := groupsSeen[configured.GroupID]; !exists {
+			return fmt.Errorf(
+				"models config: model %q for provider %q references unknown group %q",
+				configured.ID,
+				provider.ID,
+				configured.GroupID,
+			)
+		}
+		if _, exists := seen[configured.ID]; exists {
+			return fmt.Errorf("models config: duplicate model %q for provider %q", configured.ID, provider.ID)
+		}
+		seen[configured.ID] = struct{}{}
+		if !configured.APIFormat.Valid() {
+			return fmt.Errorf(
+				"models config: model %q has unsupported API format %q",
+				configured.ID,
+				configured.APIFormat,
+			)
+		}
+		if err := validateCapabilities(configured); err != nil {
+			return fmt.Errorf("models config: model %q: %w", configured.ID, err)
+		}
+	}
+	return nil
+}
+
+func validateCapabilities(configured Model) error {
+	switch configured.Thinking.Mode {
+	case "", "adaptive":
+		if configured.Thinking.BudgetTokens != 0 {
+			return errors.New("thinking budget is only supported in enabled mode")
+		}
+	case "enabled":
+		if configured.Thinking.BudgetTokens < 1024 ||
+			configured.Thinking.BudgetTokens >= configured.MaxOutputTokens {
+			return errors.New("thinking budget must be at least 1024 and less than max output tokens")
+		}
+	default:
+		return errors.New("unsupported or non-canonical thinking mode")
+	}
+	if configured.APIFormat != model.APIFormatAnthropicMessages &&
+		configured.Thinking != (model.ModelThinking{}) {
+		return errors.New("thinking configuration requires anthropic_messages")
+	}
+	if configured.APIFormat == model.APIFormatAnthropicMessages {
+		for _, level := range configured.ReasoningLevels {
+			if !slices.Contains([]string{
+				"off",
+				"low",
+				"medium",
+				"high",
+				"xhigh",
+				"max",
+			}, level) {
+				return errors.New("unsupported Anthropic effort level")
+			}
+			if level == "off" && !configured.Thinking.SupportsDisabled {
+				return errors.New("off reasoning requires disabled thinking capability")
+			}
+		}
+	}
+	if err := validateReasoningLevels(configured.ReasoningLevels, configured.DefaultReasoningLevel); err != nil {
+		return err
+	}
+	if configured.ContextWindow <= 0 ||
+		configured.MaxOutputTokens <= 0 ||
+		configured.MaxOutputTokens >= configured.ContextWindow {
+		return errors.New("model capability limits are invalid")
+	}
+	return nil
+}
+
+func validateReasoningLevels(levels []string, defaultLevel string) error {
+	if len(levels) == 0 {
+		if defaultLevel != "" {
+			return errors.New("reasoning default requires levels")
+		}
+		return nil
+	}
+	seen := make(map[string]struct{}, len(levels))
+	for _, level := range levels {
+		if level == "" || !canonicalString(level) {
+			return errors.New("reasoning levels must be normalized and non-empty")
+		}
+		if _, exists := seen[level]; exists {
+			return fmt.Errorf("duplicate reasoning level %q", level)
+		}
+		seen[level] = struct{}{}
+	}
+	if !slices.Contains(levels, defaultLevel) {
+		return fmt.Errorf("reasoning default %q is not supported", defaultLevel)
+	}
+	return nil
+}
+
+// validateBaseURL 只读校验 canonical 端点；地址必须使用 HTTP 或 HTTPS，不能包含凭据、查询参数或片段。
+func validateBaseURL(value string) error {
+	if value == "" {
+		return errors.New("provider base URL is required")
+	}
+	if !canonicalString(value) || strings.HasSuffix(value, "/") {
+		return errors.New("provider base URL must be normalized")
+	}
+	parsed, err := http.NewRequest(http.MethodGet, value, nil)
+	if err != nil ||
+		parsed.URL == nil ||
+		parsed.URL.User != nil ||
+		parsed.URL.RawQuery != "" ||
+		parsed.URL.Fragment != "" {
+		return errors.New("provider base URL must be an absolute URL without credentials, query, or fragment")
+	}
+	if parsed.URL.Scheme != "http" && parsed.URL.Scheme != "https" || parsed.URL.Host == "" {
+		return errors.New("provider base URL must use http or https")
+	}
+	return nil
+}
+
+// canonicalString 只检查首尾空白，不构造清洗后的字符串。
+func canonicalString(value string) bool {
+	first, _ := utf8.DecodeRuneInString(value)
+	last, _ := utf8.DecodeLastRuneInString(value)
+	return !unicode.IsSpace(first) && !unicode.IsSpace(last)
 }
