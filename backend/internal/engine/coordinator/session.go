@@ -35,10 +35,10 @@ type SessionView struct {
 	PendingApprovals []approval.Approval
 }
 
-// loadSchedule 的调用方必须持有会话锁。
-func (s *Coordinator) loadSchedule(ctx context.Context, id identity.SessionID) (*sessionSchedule, error) {
+// loadSession 的调用方必须持有会话锁。
+func (s *Coordinator) loadSession(ctx context.Context, id identity.SessionID) (*sessionRuntime, error) {
 	s.mu.Lock()
-	existing := s.schedules[id]
+	existing := s.sessions[id]
 	closed := s.closed
 	closing := existing != nil && existing.closing
 	s.mu.Unlock()
@@ -58,6 +58,10 @@ func (s *Coordinator) loadSchedule(ctx context.Context, id identity.SessionID) (
 	if info.State != sessionmodel.SessionActive {
 		return nil, errorcode.ErrRequestConflict
 	}
+	project, err := s.projects.Get(ctx, info.ProjectID)
+	if err != nil {
+		return nil, errorcode.ErrStorage.Wrap(err)
+	}
 	config, err := s.loadConfig(ctx)
 	if err != nil {
 		return nil, err
@@ -67,10 +71,11 @@ func (s *Coordinator) loadSchedule(ctx context.Context, id identity.SessionID) (
 		return nil, err
 	}
 	owner.Configure(config, info.ModelChoice, info.ApprovalMode)
-	schedule := &sessionSchedule{
-		sessionID: id,
-		session:   owner,
-		subagents: runmodel.NewSubagents(),
+	runtime := &sessionRuntime{
+		sessionID:   id,
+		session:     owner,
+		projectPath: project.Path,
+		subagents:   runmodel.NewSubagents(),
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -80,9 +85,9 @@ func (s *Coordinator) loadSchedule(ctx context.Context, id identity.SessionID) (
 		_ = owner.Close(closeCtx)
 		return nil, errCoordinatorClosed
 	}
-	s.schedules[id] = schedule
+	s.sessions[id] = runtime
 	s.mu.Unlock()
-	return schedule, nil
+	return runtime, nil
 }
 
 func (s *Coordinator) SelectSession(ctx context.Context, id identity.SessionID) (SessionView, error) {
@@ -95,7 +100,7 @@ func (s *Coordinator) SelectSession(ctx context.Context, id identity.SessionID) 
 		return SessionView{}, err
 	}
 	defer unlock()
-	schedule, err := s.loadSchedule(ctx, id)
+	runtime, err := s.loadSession(ctx, id)
 	if err != nil {
 		return SessionView{}, err
 	}
@@ -107,21 +112,21 @@ func (s *Coordinator) SelectSession(ctx context.Context, id identity.SessionID) 
 	if err != nil {
 		return SessionView{}, err
 	}
-	config := schedule.session.Configuration()
+	config := runtime.session.Configuration()
 	s.mu.Lock()
-	paused, tasks := schedule.queue.Paused(), schedule.queue.List(0)
+	paused, tasks := runtime.queue.Paused(), runtime.queue.List(0)
 	s.mu.Unlock()
 	return SessionView{
 		QueuePaused: paused,
 		Session:     info,
 		Tasks:       tasks,
 		Models:      config.Models.ListModels(),
-		ModelChoice: schedule.session.Choice(),
+		ModelChoice: runtime.session.Choice(),
 		Approval: ApprovalSettings{
 			SessionID:     id,
 			GlobalMode:    config.GlobalApprovalMode,
 			SessionMode:   info.ApprovalMode,
-			EffectiveMode: schedule.session.ApprovalMode(),
+			EffectiveMode: runtime.session.ApprovalMode(),
 		},
 		PendingApprovals: pendingApprovals,
 	}, nil
@@ -132,18 +137,18 @@ func (s *Coordinator) releaseSession(ctx context.Context, id identity.SessionID)
 		return err
 	}
 	s.mu.Lock()
-	schedule := s.schedules[id]
-	if schedule != nil {
-		schedule.queue.Clear()
+	runtime := s.sessions[id]
+	if runtime != nil {
+		runtime.queue.Clear()
 	}
 	s.mu.Unlock()
-	if schedule == nil {
+	if runtime == nil {
 		return nil
 	}
-	err := schedule.session.Close(ctx)
+	err := runtime.session.Close(ctx)
 	if ctx.Err() == nil {
 		s.mu.Lock()
-		delete(s.schedules, id)
+		delete(s.sessions, id)
 		s.mu.Unlock()
 	}
 	return errors.Join(err, ctx.Err())
@@ -162,17 +167,17 @@ func (s *Coordinator) CloseSession(ctx context.Context, id identity.SessionID) e
 		return err
 	}
 	s.mu.Lock()
-	schedule := s.schedules[id]
+	runtime := s.sessions[id]
 	var active *activeRun
-	if schedule != nil {
-		schedule.closing = true
-		active = schedule.active
-		schedule.queue.Clear()
+	if runtime != nil {
+		runtime.closing = true
+		active = runtime.active
+		runtime.queue.Clear()
 	}
 	s.mu.Unlock()
 	unlock()
-	if schedule != nil {
-		schedule.subagents.CancelAll(context.Canceled)
+	if runtime != nil {
+		runtime.subagents.CancelAll(context.Canceled)
 	}
 	if active != nil {
 		active.cancel(context.Canceled)
@@ -182,8 +187,8 @@ func (s *Coordinator) CloseSession(ctx context.Context, id identity.SessionID) e
 			return ctx.Err()
 		}
 	}
-	if schedule != nil {
-		if err := schedule.subagents.Wait(ctx); err != nil {
+	if runtime != nil {
+		if err := runtime.subagents.Wait(ctx); err != nil {
 			return err
 		}
 	}
@@ -218,11 +223,11 @@ func (s *Coordinator) reloadIdleSession(ctx context.Context, id identity.Session
 	}
 	defer unlock()
 	s.mu.Lock()
-	schedule := s.schedules[id]
-	closing := schedule != nil && schedule.closing
-	busy := schedule != nil && (schedule.active != nil || schedule.subagents.Active())
+	runtime := s.sessions[id]
+	closing := runtime != nil && runtime.closing
+	busy := runtime != nil && (runtime.active != nil || runtime.subagents.Active())
 	s.mu.Unlock()
-	if schedule == nil {
+	if runtime == nil {
 		return event.Event{}, event.Event{}, errorcode.ErrNotFound
 	}
 	if closing {
@@ -245,10 +250,10 @@ func (s *Coordinator) reloadIdleSession(ctx context.Context, id identity.Session
 			return event.Event{}, event.Event{}, err
 		}
 	}
-	schedule.session.Configure(config, choice, info.ApprovalMode)
+	runtime.session.Configure(config, choice, info.ApprovalMode)
 	s.mu.Lock()
-	schedule.queue.Clear()
-	queueEvent := taskQueueEvent(schedule)
+	runtime.queue.Clear()
+	queueEvent := taskQueueEvent(runtime)
 	s.mu.Unlock()
 	reloadEvent := event.Event{
 		Source: event.EventSource{
@@ -257,10 +262,10 @@ func (s *Coordinator) reloadIdleSession(ctx context.Context, id identity.Session
 		},
 		Payload: event.SessionConfigReloaded{
 			Models:        config.Models.ListModels(),
-			ModelChoice:   schedule.session.Choice(),
+			ModelChoice:   runtime.session.Choice(),
 			GlobalMode:    config.GlobalApprovalMode,
 			SessionMode:   info.ApprovalMode,
-			EffectiveMode: schedule.session.ApprovalMode(),
+			EffectiveMode: runtime.session.ApprovalMode(),
 		},
 	}
 	return queueEvent, reloadEvent, nil
@@ -278,10 +283,10 @@ func (s *Coordinator) SetApprovalMode(ctx context.Context, id identity.SessionID
 	}
 	defer unlock()
 	s.mu.Lock()
-	schedule := s.schedules[id]
-	closing := schedule != nil && schedule.closing
+	runtime := s.sessions[id]
+	closing := runtime != nil && runtime.closing
 	s.mu.Unlock()
-	if schedule == nil {
+	if runtime == nil {
 		return ApprovalSettings{}, errorcode.ErrNotFound
 	}
 	if closing {
@@ -291,13 +296,13 @@ func (s *Coordinator) SetApprovalMode(ctx context.Context, id identity.SessionID
 	if err != nil {
 		return ApprovalSettings{}, err
 	}
-	schedule.session.SetApprovalMode(info.ApprovalMode)
-	config := schedule.session.Configuration()
+	runtime.session.SetApprovalMode(info.ApprovalMode)
+	config := runtime.session.Configuration()
 	return ApprovalSettings{
 		SessionID:     id,
 		GlobalMode:    config.GlobalApprovalMode,
 		SessionMode:   info.ApprovalMode,
-		EffectiveMode: schedule.session.ApprovalMode(),
+		EffectiveMode: runtime.session.ApprovalMode(),
 	}, nil
 }
 
@@ -312,10 +317,10 @@ func (s *Coordinator) SelectModel(ctx context.Context, sessionID identity.Sessio
 		return err
 	}
 	s.mu.Lock()
-	schedule := s.schedules[sessionID]
-	closing := schedule != nil && schedule.closing
+	runtime := s.sessions[sessionID]
+	closing := runtime != nil && runtime.closing
 	s.mu.Unlock()
-	if schedule == nil {
+	if runtime == nil {
 		unlock()
 		return errorcode.ErrNotFound
 	}
@@ -323,7 +328,7 @@ func (s *Coordinator) SelectModel(ctx context.Context, sessionID identity.Sessio
 		unlock()
 		return errorcode.ErrRequestConflict
 	}
-	owner := schedule.session
+	owner := runtime.session
 	if _, err := owner.Configuration().Models.Get(choice); err != nil {
 		unlock()
 		return err
@@ -346,14 +351,14 @@ func (s *Coordinator) AgentHistory(ctx context.Context, id identity.SessionID, a
 	}
 	defer s.running.Done()
 	s.mu.Lock()
-	schedule := s.schedules[id]
-	closing := schedule != nil && schedule.closing
+	runtime := s.sessions[id]
+	closing := runtime != nil && runtime.closing
 	s.mu.Unlock()
-	if schedule == nil {
+	if runtime == nil {
 		return sessionmodel.HistoryPage{}, errorcode.ErrNotFound
 	}
 	if closing {
 		return sessionmodel.HistoryPage{}, errorcode.ErrRequestConflict
 	}
-	return schedule.session.AgentPage(ctx, agentID, before, limit)
+	return runtime.session.AgentPage(ctx, agentID, before, limit)
 }

@@ -185,6 +185,9 @@ func (runTools *RunTools) Execute(ctx context.Context, call entry.ToolCall, appe
 		*path = filepath.Clean(*path)
 	}
 	prepared, err := t.Prepare(arguments, tools.Environment{
+		SessionID:       call.SessionID,
+		AgentID:         call.AgentID,
+		RunID:           call.RunID,
 		ProjectPath:     runTools.projectPath,
 		OutputDirectory: s.deps.Outputs.Directory(runTools.run.SessionID()),
 		CallID:          call.CallID,

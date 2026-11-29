@@ -110,20 +110,26 @@ func Open(ctx context.Context, root config.DataRoot, runtime config.Runtime, opt
 		_ = a.storage.Close(closeCtx)
 		_ = a.logger.Close()
 	}()
-	a.configuration, err = loadConfiguration(ctx, root, runtime, a.logger, options.Tools)
+	registry, err := buildToolRegistry(runtime.Tools, options.Tools)
 	if err != nil {
 		return nil, err
 	}
+	a.configuration = newConfiguration(registry, runtime.Model, a.logger)
 	emitter := event.NewEmitter(options.OnAgentEvent)
 	hooks, err := hook.NewDispatcher(options.Hooks...)
 	if err != nil {
 		return nil, err
 	}
-	coordinator := buildCoordinator(resources, func(ctx context.Context) (*session.Configuration, error) {
+	a.coordinator = buildCoordinator(resources, func(ctx context.Context) (*session.Configuration, error) {
 		return a.configuration.loadSessionConfiguration(ctx, root)
-	}, hooks, emitter, options.Runner, root.ToolOutput, runtime)
-	a.sessions = buildSessions(a.storage, coordinator)
-	a.coordinator = coordinator
+	}, registry, hooks, emitter, options.Runner, root.ToolOutput, runtime)
+	if err := registerSystemTools(registry, a.coordinator); err != nil {
+		return nil, err
+	}
+	if _, err := a.configuration.loadSessionConfiguration(ctx, root); err != nil {
+		return nil, err
+	}
+	a.sessions = buildSessions(a.storage, a.coordinator)
 	projects := projectservice.NewService(projectservice.Dependencies{
 		Projects:  a.storage.Projects,
 		Directory: storage.LocalDirectory{},

@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 )
@@ -11,6 +10,7 @@ type Function[Arguments any] struct {
 	Name         ToolName
 	Description  string
 	InputSchema  json.RawMessage
+	Role         AgentRole
 	IsReadOnly   bool
 	SkipApproval bool
 
@@ -24,8 +24,12 @@ func (t Function[Arguments]) Definition() ToolDefinition {
 	return ToolDefinition{
 		Name:        t.Name,
 		Description: t.Description,
-		InputSchema: bytes.Clone(t.InputSchema),
+		InputSchema: t.InputSchema,
 	}
+}
+
+func (t Function[Arguments]) AppliesTo(role AgentRole) bool {
+	return t.Role == AllAgents || t.Role == role
 }
 
 func (t Function[Arguments]) ReadOnly() bool { return t.IsReadOnly }

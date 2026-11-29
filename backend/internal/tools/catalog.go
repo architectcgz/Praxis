@@ -62,44 +62,15 @@ func (c *restrictedCatalog) Get(name ToolName) (Tool, bool) {
 }
 func (c *restrictedCatalog) List() []ToolDefinition { return c.definitions }
 
-// ComposeCatalog 将额外工具（如运行期协作工具）与基础业务工具目录组合为单一只读目录。
-func ComposeCatalog(base ToolCatalog, extras ...Tool) (ToolCatalog, error) {
-	baseDefinitions := base.List()
-	definitions := make([]ToolDefinition, len(baseDefinitions), len(baseDefinitions)+len(extras))
-	copy(definitions, baseDefinitions)
-	composed := &composedCatalog{
-		base:        base,
-		extras:      make(map[ToolName]Tool, len(extras)),
-		definitions: definitions,
+// ComposeCatalog 组合已经在注册边界校验过的业务工具和系统工具，发布后只读。
+func ComposeCatalog(base ToolCatalog, extras ...Tool) ToolCatalog {
+	definitions := base.List()
+	enabled := make(map[ToolName]Tool, len(definitions)+len(extras))
+	for _, definition := range definitions {
+		enabled[definition.Name], _ = base.Get(definition.Name)
 	}
 	for _, value := range extras {
-		definition := value.Definition()
-		if _, exists := base.Get(definition.Name); exists {
-			return nil, fmt.Errorf("tool name %s is reserved for native collaboration", definition.Name)
-		}
-		if _, duplicated := composed.extras[definition.Name]; duplicated {
-			return nil, fmt.Errorf("duplicate native tool name %s", definition.Name)
-		}
-		composed.extras[definition.Name] = value
-		composed.definitions = append(composed.definitions, definition)
+		enabled[value.Definition().Name] = value
 	}
-	slices.SortFunc(composed.definitions, func(a, b ToolDefinition) int {
-		return strings.Compare(string(a.Name), string(b.Name))
-	})
-	return composed, nil
+	return NewCatalog(enabled)
 }
-
-type composedCatalog struct {
-	base        ToolCatalog
-	extras      map[ToolName]Tool
-	definitions []ToolDefinition
-}
-
-func (c *composedCatalog) Get(name ToolName) (Tool, bool) {
-	if value, ok := c.extras[name]; ok {
-		return value, true
-	}
-	return c.base.Get(name)
-}
-
-func (c *composedCatalog) List() []ToolDefinition { return c.definitions }

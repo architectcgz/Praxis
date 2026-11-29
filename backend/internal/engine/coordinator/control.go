@@ -19,17 +19,17 @@ func (s *Coordinator) StopRun(ctx context.Context, sessionID identity.SessionID,
 		return err
 	}
 	s.mu.Lock()
-	schedule := s.schedules[sessionID]
-	if schedule == nil {
+	runtime := s.sessions[sessionID]
+	if runtime == nil {
 		s.mu.Unlock()
 		unlock()
 		return nil
 	}
-	active := schedule.active
+	active := runtime.active
 	if active == nil || active.run == nil || active.run.ID() != runID {
 		s.mu.Unlock()
 		unlock()
-		schedule.subagents.CancelSubagentRun(runID)
+		runtime.subagents.CancelSubagentRun(runID)
 		return nil
 	}
 	if active.run.TerminalSaved() {
@@ -37,8 +37,8 @@ func (s *Coordinator) StopRun(ctx context.Context, sessionID identity.SessionID,
 		unlock()
 		return nil
 	}
-	schedule.queue.Pause()
-	notification := taskQueueEvent(schedule)
+	runtime.queue.Pause()
+	notification := taskQueueEvent(runtime)
 	s.mu.Unlock()
 	active.cancel(errRunInterrupted)
 	unlock()

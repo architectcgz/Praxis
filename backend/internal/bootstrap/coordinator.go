@@ -16,7 +16,7 @@ import (
 	"praxis/internal/tools"
 )
 
-func buildCoordinator(resources storageResources, loadConfig func(context.Context) (*session.Configuration, error), hooks *hook.Dispatcher, emitter *event.Emitter, customRunner *loop.Runner, toolOutputDir string, runtime config.Runtime) *coordinator.Coordinator {
+func buildCoordinator(resources storageResources, loadConfig func(context.Context) (*session.Configuration, error), systemTools coordinator.SystemToolProvider, hooks *hook.Dispatcher, emitter *event.Emitter, customRunner *loop.Runner, toolOutputDir string, runtime config.Runtime) *coordinator.Coordinator {
 	runDeps := run.Dependencies{
 		HookDispatcher: hooks,
 		Logger:         resources.logger,
@@ -96,6 +96,7 @@ func buildCoordinator(resources storageResources, loadConfig func(context.Contex
 		HookDispatcher:    hooks,
 		Logger:            resources.logger,
 		Tools:             executor,
+		SystemTools:       systemTools,
 		Approvals:         approvals,
 		SessionRecords:    resources.storage.Sessions,
 		SessionLoader:     resources.storage.Sessions,

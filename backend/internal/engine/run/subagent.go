@@ -107,6 +107,17 @@ func (s *Subagents) AttachSubagent(handle SubagentHandle) {
 	s.children[handle.AgentID] = handle
 }
 
+// ActiveRun 按调用身份借用活跃子执行，终态交付后不再返回 Run 引用。
+func (s *Subagents) ActiveRun(agentID identity.AgentID, runID identity.RunID) *Run {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	child := s.children[agentID]
+	if child.Run == nil || child.Run.ID() != runID {
+		return nil
+	}
+	return child.Run
+}
+
 // ReleaseSubagent 移除已经清理完毕的准备失败占位。
 func (s *Subagents) ReleaseSubagent(id identity.AgentID) {
 	s.mu.Lock()

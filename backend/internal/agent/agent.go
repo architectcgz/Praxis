@@ -54,11 +54,6 @@ func (d AgentDefinitions) Delegate() AgentDefinition {
 	return d.byID[DefinitionDelegate]
 }
 
-func (d AgentDefinitions) Get(id identity.AgentDefinitionID) (AgentDefinition, bool) {
-	definition, ok := d.byID[id]
-	return definition, ok
-}
-
 func (d AgentDefinitions) List() []AgentDefinition {
 	return slices.Clone(d.all)
 }
@@ -74,7 +69,7 @@ func (d AgentDefinitions) Delegatable() []AgentDefinition {
 }
 
 func (d AgentDefinitions) DelegatableByID(id identity.AgentDefinitionID) (AgentDefinition, bool) {
-	definition, ok := d.Get(id)
+	definition, ok := d.byID[id]
 	if !ok || definition.ID == DefinitionPrimary {
 		return AgentDefinition{}, false
 	}

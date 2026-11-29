@@ -60,7 +60,7 @@ func NewToolError(code, message string) ToolResult {
 
 // Tool 提供输入类型和参数准备能力，资源访问约束由具体工具在副作用边界检查。
 type Tool interface {
-	// Definition 返回独立副本，InputSchema 不与工具内部共享可变数据。
+	// Definition 返回的 ToolDefinition 与 InputSchema 均为只读共享内容，调用方不得原地修改。
 	Definition() ToolDefinition
 	// NewArguments 根据工具业务规则提供默认值，返回独立的非 nil 结构体指针，供编排层解码显式输入。
 	NewArguments() any
@@ -68,8 +68,11 @@ type Tool interface {
 	Prepare(arguments any, environment Environment) (PreparedCall, error)
 }
 
-// Environment 是本次工具执行的文件访问范围与调用身份；临时输出目录只属于当前会话。
+// Environment 是本次工具执行的只读调用身份与文件访问范围；临时输出目录只属于当前会话。
 type Environment struct {
+	SessionID       identity.SessionID
+	AgentID         identity.AgentID
+	RunID           identity.RunID
 	ProjectPath     string
 	OutputDirectory string
 	CallID          string
@@ -94,6 +97,26 @@ type ToolCatalog interface {
 	List() []ToolDefinition
 	Get(ToolName) (Tool, bool)
 }
+
+// ToolKind 区分可配置、可委派的业务工具与不可配置、不可委派的内置系统工具，分类在注册时确定。
+type ToolKind uint8
+
+const (
+	BusinessTool ToolKind = iota
+	SystemTool
+)
+
+// AgentRole 区分工具适用的调用者角色，空值表示所有角色。
+type AgentRole string
+
+const (
+	AllAgents AgentRole = ""
+	MainAgent AgentRole = "main"
+	Subagent  AgentRole = "subagent"
+)
+
+// RolePolicy 声明工具适用范围；未声明的工具适用于所有角色。
+type RolePolicy interface{ AppliesTo(AgentRole) bool }
 
 // ReadOnlyTool 是工具实现对副作用边界的明确声明，未知扩展默认串行执行。
 type ReadOnlyTool interface{ ReadOnly() bool }

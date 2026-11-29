@@ -31,21 +31,13 @@ type proxyKey struct {
 	url             string
 }
 
-func loadConfiguration(ctx context.Context, root config.DataRoot, runtime config.Runtime, logger *logging.Logger, extensions []tools.Tool) (*configuration, error) {
-	registry, err := buildToolRegistry(runtime.Tools, extensions)
-	if err != nil {
-		return nil, err
-	}
-	loader := &configuration{
+func newConfiguration(registry *tools.ToolRegistry, runtime config.ModelRuntime, logger *logging.Logger) *configuration {
+	return &configuration{
 		registry: registry,
-		model:    runtime.Model,
+		model:    runtime,
 		logger:   logger,
 		clients:  make(map[proxyKey]*http.Client),
 	}
-	if _, err := loader.loadSessionConfiguration(ctx, root); err != nil {
-		return nil, err
-	}
-	return loader, nil
 }
 
 func (c *configuration) loadSessionConfiguration(ctx context.Context, root config.DataRoot) (*session.Configuration, error) {

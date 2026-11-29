@@ -52,11 +52,19 @@ func LoadTools(path string, registry *tools.ToolRegistry) (*tools.Catalog, error
 		}
 	}
 	for name, setting := range document.Tools {
-		if _, registered := registry.Get(name); !registered {
+		kind, registered := registry.Kind(name)
+		if !registered {
 			return nil, &ConfigurationError{
 				Path:   path,
 				Err:    fmt.Errorf("tool configuration refers to unregistered tool %q", name),
 				Detail: fmt.Sprintf("Tool %q is not registered.", name),
+			}
+		}
+		if kind == tools.SystemTool {
+			return nil, &ConfigurationError{
+				Path:   path,
+				Err:    fmt.Errorf("tool %q is a built-in system tool and cannot be configured", name),
+				Detail: fmt.Sprintf("Tool %q is a built-in system tool and cannot be configured in tools.json.", name),
 			}
 		}
 		if setting.Enabled == nil {
@@ -67,7 +75,7 @@ func LoadTools(path string, registry *tools.ToolRegistry) (*tools.Catalog, error
 			}
 		}
 	}
-	definitions := registry.List()
+	definitions := registry.ConfigurableTools()
 	enabled := make(map[tools.ToolName]tools.Tool, len(definitions))
 	for _, definition := range definitions {
 		setting, specified := document.Tools[definition.Name]

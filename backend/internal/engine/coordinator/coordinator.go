@@ -18,6 +18,7 @@ import (
 	"praxis/internal/project"
 	"praxis/internal/security"
 	"praxis/internal/task"
+	"praxis/internal/tools"
 	"slices"
 	"sync"
 	"time"
@@ -45,7 +46,13 @@ type SessionLoader interface {
 	Load(context.Context, identity.SessionID) (*sessionmodel.Session, error)
 }
 
+// SystemToolProvider 只提供按角色读取系统工具的能力，不暴露注册入口。
+type SystemToolProvider interface {
+	SystemTools(tools.AgentRole) []tools.Tool
+}
+
 type Config struct {
+	SystemTools       SystemToolProvider
 	Tools             *toolexecution.Executor
 	Approvals         *approval.Gate
 	LoadConfig        func(context.Context) (*sessionmodel.Configuration, error)
@@ -64,6 +71,7 @@ type Config struct {
 
 // Coordinator 统一拥有队列调度、执行忙闲状态和取消句柄。
 type Coordinator struct {
+	systemTools       SystemToolProvider
 	tools             *toolexecution.Executor
 	approvals         *approval.Gate
 	loadConfig        func(context.Context) (*sessionmodel.Configuration, error)
@@ -83,7 +91,7 @@ type Coordinator struct {
 	mu           sync.Mutex
 	closed       bool
 	sessionLocks map[identity.SessionID]*sessionLock
-	schedules    map[identity.SessionID]*sessionSchedule
+	sessions     map[identity.SessionID]*sessionRuntime
 	running      sync.WaitGroup
 }
 
@@ -139,10 +147,11 @@ func (s *Coordinator) releaseSessionLock(id identity.SessionID, lock *sessionLoc
 
 // activeRun 是会话持有的执行控制句柄，不提供运行状态查询。
 type activeRun struct {
-	run       *runmodel.Run // 在提交准备事实前登记，由 mu 保护。
-	onDone    func() error
-	session   *sessionmodel.Session
-	subagents *runmodel.Subagents
+	run         *runmodel.Run // 在提交准备事实前登记，由 mu 保护。
+	onDone      func() error
+	session     *sessionmodel.Session
+	projectPath string
+	subagents   *runmodel.Subagents
 
 	config *sessionmodel.Configuration
 	ctx    context.Context
@@ -150,19 +159,21 @@ type activeRun struct {
 	done   chan struct{}
 }
 
-func newActiveRun(ctx context.Context, session *sessionmodel.Session, subagents *runmodel.Subagents) *activeRun {
+func newActiveRun(ctx context.Context, session *sessionmodel.Session, projectPath string, subagents *runmodel.Subagents) *activeRun {
 	runCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	return &activeRun{
-		session:   session,
-		subagents: subagents,
-		ctx:       runCtx,
-		cancel:    cancel,
-		done:      make(chan struct{}),
+		session:     session,
+		projectPath: projectPath,
+		subagents:   subagents,
+		ctx:         runCtx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
 	}
 }
 
 func NewCoordinator(config Config) *Coordinator {
 	return &Coordinator{
+		systemTools:       config.SystemTools,
 		tools:             config.Tools,
 		approvals:         config.Approvals,
 		loadConfig:        config.LoadConfig,
@@ -172,7 +183,7 @@ func NewCoordinator(config Config) *Coordinator {
 		loop:              config.Loop,
 		emitter:           config.Emitter,
 		sessionLocks:      make(map[identity.SessionID]*sessionLock),
-		schedules:         make(map[identity.SessionID]*sessionSchedule),
+		sessions:          make(map[identity.SessionID]*sessionRuntime),
 		runDependencies:   config.RunDependencies,
 		hookDispatcher:    config.HookDispatcher,
 		logger:            config.Logger,
@@ -208,13 +219,13 @@ func (r *Coordinator) launchLocked(run *runmodel.Run, active *activeRun) error {
 func (r *Coordinator) Close(ctx context.Context) error {
 	r.mu.Lock()
 	r.closed = true
-	executions := make([]*activeRun, 0, len(r.schedules))
-	subagents := make([]*runmodel.Subagents, 0, len(r.schedules))
-	for _, schedule := range r.schedules {
-		if schedule.active != nil {
-			executions = append(executions, schedule.active)
+	executions := make([]*activeRun, 0, len(r.sessions))
+	subagents := make([]*runmodel.Subagents, 0, len(r.sessions))
+	for _, runtime := range r.sessions {
+		if runtime.active != nil {
+			executions = append(executions, runtime.active)
 		}
-		subagents = append(subagents, schedule.subagents)
+		subagents = append(subagents, runtime.subagents)
 	}
 	r.mu.Unlock()
 	for _, active := range executions {
@@ -228,7 +239,7 @@ func (r *Coordinator) Close(ctx context.Context) error {
 	select {
 	case <-done:
 		r.mu.Lock()
-		ids := slices.Collect(maps.Keys(r.schedules))
+		ids := slices.Collect(maps.Keys(r.sessions))
 		clear(r.sessionLocks)
 		r.mu.Unlock()
 		var closeErr error
@@ -244,11 +255,13 @@ func (r *Coordinator) Close(ctx context.Context) error {
 	}
 }
 
-type sessionSchedule struct {
-	sessionID identity.SessionID
-	session   *sessionmodel.Session
-	queue     task.TaskQueue
-	active    *activeRun
-	subagents *runmodel.Subagents
-	closing   bool
+// sessionRuntime 由协调器持有，存续于会话加载到释放之间。
+type sessionRuntime struct {
+	sessionID   identity.SessionID
+	session     *sessionmodel.Session
+	projectPath string // 加载时确定，会话打开期间主执行和子执行共用同一目录。
+	queue       task.TaskQueue
+	active      *activeRun
+	subagents   *runmodel.Subagents
+	closing     bool
 }

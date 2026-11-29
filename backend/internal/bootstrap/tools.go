@@ -1,10 +1,13 @@
 package bootstrap
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"praxis/internal/config"
+	"praxis/internal/engine/coordinator"
+	"praxis/internal/identity"
 	"praxis/internal/tools"
 	"runtime"
 )
@@ -32,6 +35,53 @@ func buildToolRegistry(policy config.ToolRuntime, extensions []tools.Tool) (*too
 		}
 	}
 	return registry, nil
+}
+
+func registerSystemTools(registry *tools.ToolRegistry, core *coordinator.Coordinator) error {
+	for _, candidate := range append(tools.SubagentTools(subagentRuntime{Coordinator: core}), tools.NewListTools()) {
+		if err := registry.RegisterSystem(candidate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// subagentRuntime 只投影工具需要的定义摘要和报告引用，其余协作能力直接使用协调器实现。
+type subagentRuntime struct {
+	*coordinator.Coordinator
+}
+
+func (r subagentRuntime) ListSubagentDefinitions(env tools.Environment) ([]tools.SubagentDefinition, error) {
+	definitions, err := r.Coordinator.ListSubagentDefinitions(env)
+	if err != nil {
+		return nil, err
+	}
+	summaries := make([]tools.SubagentDefinition, len(definitions))
+	for i, definition := range definitions {
+		summaries[i] = tools.SubagentDefinition{
+			ID:          definition.ID,
+			Name:        definition.Name,
+			Description: definition.Description,
+		}
+	}
+	return summaries, nil
+}
+
+func (r subagentRuntime) WaitSubagents(ctx context.Context, env tools.Environment, ids []identity.AgentID, all bool) ([]tools.SubagentReceipt, error) {
+	reports, err := r.Coordinator.WaitSubagents(ctx, env, ids, all)
+	if err != nil {
+		return nil, err
+	}
+	receipts := make([]tools.SubagentReceipt, len(reports))
+	for i, report := range reports {
+		receipts[i] = tools.SubagentReceipt{
+			ReportID: report.ReportID,
+			AgentID:  report.AgentID,
+			Outcome:  string(report.Outcome),
+			Final:    report.Final,
+		}
+	}
+	return receipts, nil
 }
 
 // findBash 只在装配时解析可执行路径；缺失不阻止启动，由实际调用报告。

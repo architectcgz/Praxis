@@ -25,9 +25,9 @@ func (s *Coordinator) SubmitTask(ctx context.Context, input task.Input) (SubmitR
 	}
 	defer s.running.Done()
 	s.mu.Lock()
-	schedule := s.schedules[input.SessionID]
+	runtime := s.sessions[input.SessionID]
 	closed := s.closed
-	closing := schedule != nil && schedule.closing
+	closing := runtime != nil && runtime.closing
 	s.mu.Unlock()
 	if closed {
 		return SubmitResult{}, errCoordinatorClosed
@@ -63,9 +63,9 @@ func (s *Coordinator) enqueueTask(ctx context.Context, input task.Input, task ta
 	}
 	defer unlock()
 	s.mu.Lock()
-	schedule := s.schedules[input.SessionID]
+	runtime := s.sessions[input.SessionID]
 	closed := s.closed
-	closing := schedule != nil && schedule.closing
+	closing := runtime != nil && runtime.closing
 	s.mu.Unlock()
 	if closed {
 		return SubmitResult{}, nil, errCoordinatorClosed
@@ -73,15 +73,15 @@ func (s *Coordinator) enqueueTask(ctx context.Context, input task.Input, task ta
 	if closing {
 		return SubmitResult{}, nil, errorcode.ErrRequestConflict
 	}
-	if schedule == nil {
-		schedule, err = s.loadSchedule(ctx, input.SessionID)
+	if runtime == nil {
+		runtime, err = s.loadSession(ctx, input.SessionID)
 		if err != nil {
 			return SubmitResult{}, nil, err
 		}
 	}
 	result := SubmitResult{Task: task}
 	s.mu.Lock()
-	for _, prior := range schedule.queue.List(0) {
+	for _, prior := range runtime.queue.List(0) {
 		if prior.ID == task.ID {
 			s.mu.Unlock()
 			if prior.Prompt != task.Prompt {
@@ -109,12 +109,12 @@ func (s *Coordinator) enqueueTask(ctx context.Context, input task.Input, task ta
 	if s.closed {
 		return SubmitResult{}, nil, errCoordinatorClosed
 	}
-	task, err = schedule.queue.Enqueue(task)
+	task, err = runtime.queue.Enqueue(task)
 	if err != nil {
 		return SubmitResult{}, nil, err
 	}
 	result.Task = task
-	return result, new(taskQueueEvent(schedule)), nil
+	return result, new(taskQueueEvent(runtime)), nil
 }
 
 func (s *Coordinator) CancelTask(ctx context.Context, sessionID identity.SessionID, id identity.TaskID) error {
@@ -127,15 +127,15 @@ func (s *Coordinator) CancelTask(ctx context.Context, sessionID identity.Session
 		return err
 	}
 	s.mu.Lock()
-	schedule := s.schedules[sessionID]
-	valid := schedule != nil && !schedule.closing
+	runtime := s.sessions[sessionID]
+	valid := runtime != nil && !runtime.closing
 	if !valid {
 		s.mu.Unlock()
 		unlock()
 		return errorcode.ErrRequestConflict
 	}
-	err = schedule.queue.Cancel(id)
-	notification := taskQueueEvent(schedule)
+	err = runtime.queue.Cancel(id)
+	notification := taskQueueEvent(runtime)
 	s.mu.Unlock()
 	unlock()
 	if err == nil {
@@ -162,9 +162,9 @@ func (s *Coordinator) changeQueue(ctx context.Context, id identity.SessionID, pa
 		return err
 	}
 	s.mu.Lock()
-	schedule := s.schedules[id]
-	closing := schedule != nil && schedule.closing
-	if schedule == nil {
+	runtime := s.sessions[id]
+	closing := runtime != nil && runtime.closing
+	if runtime == nil {
 		s.mu.Unlock()
 		unlock()
 		return errorcode.ErrNotFound
@@ -175,12 +175,12 @@ func (s *Coordinator) changeQueue(ctx context.Context, id identity.SessionID, pa
 		return errorcode.ErrRequestConflict
 	}
 	if pause {
-		schedule.queue.Pause()
+		runtime.queue.Pause()
 	} else {
-		schedule.queue.Resume()
+		runtime.queue.Resume()
 	}
-	notification := taskQueueEvent(schedule)
-	active := schedule.active
+	notification := taskQueueEvent(runtime)
+	active := runtime.active
 	s.mu.Unlock()
 	unlock()
 	s.emitter.Emit(notification)
@@ -201,15 +201,15 @@ func (s *Coordinator) changeQueue(ctx context.Context, id identity.SessionID, pa
 }
 
 // taskQueueEvent 在 mu 内取得一致的队列快照，通知在锁外发送。
-func taskQueueEvent(schedule *sessionSchedule) event.Event {
+func taskQueueEvent(runtime *sessionRuntime) event.Event {
 	return event.Event{
 		Source: event.EventSource{
-			AgentID:   identity.AgentID(schedule.sessionID),
-			SessionID: schedule.sessionID,
+			AgentID:   identity.AgentID(runtime.sessionID),
+			SessionID: runtime.sessionID,
 		},
 		Payload: event.TaskQueueChanged{
-			Tasks:  schedule.queue.List(0),
-			Paused: schedule.queue.Paused(),
+			Tasks:  runtime.queue.List(0),
+			Paused: runtime.queue.Paused(),
 		},
 	}
 }
