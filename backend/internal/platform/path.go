@@ -17,7 +17,8 @@ var (
 	ErrSymlinkNotAllowed = errors.New("symlink is not allowed")
 )
 
-// PathKey 生成跨平台路径等价键：Windows 统一盘符与大小写，Unix 保留原始大小写。
+// PathKey 将路径规范化为跨平台比较键，可用于路径等值比较或 map 判重（如项目目录去重、补丁目标去重）。
+// Windows 下先清理路径再转小写以消除盘符与大小写差异；Unix 下仅清理路径并保留原始大小写。
 func PathKey(path string) string {
 	cleaned := filepath.Clean(path)
 	if runtime.GOOS == "windows" {
@@ -39,9 +40,11 @@ func NormalizePathInRoot(root, rawPath string) (string, error) {
 	if filepath.IsAbs(unified) {
 		candidate = filepath.Clean(unified)
 	} else {
+		// 拒绝 Windows 盘符相对路径（如 C:foo），避免依赖当前盘符工作目录或被误拼进 root。
 		if filepath.VolumeName(unified) != "" {
 			return "", ErrInvalidPath
 		}
+		// 拒绝 Windows 无盘符根路径（如 \Windows 或 /etc/passwd），避免被 filepath.Join 静默拼入 root。
 		if runtime.GOOS == "windows" && unified[0] == filepath.Separator {
 			return "", ErrPathOutsideRoot
 		}
@@ -55,81 +58,9 @@ func NormalizePathInRoot(root, rawPath string) (string, error) {
 
 // ResolveInRoot 解析已存在目标的真实路径，拒绝符号链接并核验真实目标位于 root 子树内。
 func ResolveInRoot(root, targetPath string) (string, error) {
-	realRoot, candidate, err := anchorInRealRoot(root, targetPath)
-	if err != nil {
-		return "", err
-	}
-	info, err := os.Lstat(candidate)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", ErrPathNotFound
-		}
-		return "", fmt.Errorf("inspect target path: %w", err)
-	}
-	return verifyExistingInRoot(realRoot, candidate, info)
-}
-
-// ResolveCreatableInRoot 解析可新建目标的真实路径；目标不存在时沿父链核验最近已存在目录位于 root 子树内且无符号链接。
-func ResolveCreatableInRoot(root, targetPath string) (string, error) {
-	realRoot, candidate, err := anchorInRealRoot(root, targetPath)
-	if err != nil {
-		return "", err
-	}
-	info, err := os.Lstat(candidate)
-	if err == nil {
-		return verifyExistingInRoot(realRoot, candidate, info)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("inspect target path: %w", err)
-	}
-
-	cur := candidate
-	var missing []string
-	var ancestorInfo os.FileInfo
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", ErrPathOutsideRoot
-		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
-		stat, lerr := os.Lstat(cur)
-		if lerr == nil {
-			ancestorInfo = stat
-			break
-		}
-		if !errors.Is(lerr, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect ancestor path: %w", lerr)
-		}
-	}
-
-	realAncestor, err := verifyExistingInRoot(realRoot, cur, ancestorInfo)
-	if err != nil {
-		return "", err
-	}
-	if !ancestorInfo.IsDir() {
-		return "", ErrInvalidPath
-	}
-
-	parts := make([]string, 0, len(missing)+1)
-	parts = append(parts, realAncestor)
-	for i := len(missing) - 1; i >= 0; i-- {
-		if missing[i] == "" || missing[i] == "." || missing[i] == ".." {
-			return "", ErrInvalidPath
-		}
-		parts = append(parts, missing[i])
-	}
-	realTarget := filepath.Join(parts...)
-	if !isWithinRoot(realRoot, realTarget) {
-		return "", ErrPathOutsideRoot
-	}
-	return realTarget, nil
-}
-
-func anchorInRealRoot(root, targetPath string) (string, string, error) {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return "", "", fmt.Errorf("resolve allowed root: %w", err)
+		return "", fmt.Errorf("resolve allowed root: %w", err)
 	}
 	realRoot = filepath.Clean(realRoot)
 
@@ -143,15 +74,20 @@ func anchorInRealRoot(root, targetPath string) (string, string, error) {
 		}
 	}
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	return realRoot, candidate, nil
-}
 
-func verifyExistingInRoot(realRoot, candidate string, info os.FileInfo) (string, error) {
+	info, err := os.Lstat(candidate)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", ErrPathNotFound
+		}
+		return "", fmt.Errorf("inspect target path: %w", err)
+	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return "", ErrSymlinkNotAllowed
 	}
+
 	realTarget, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
 		return "", fmt.Errorf("resolve target symlinks: %w", err)
@@ -166,7 +102,10 @@ func verifyExistingInRoot(realRoot, candidate string, info os.FileInfo) (string,
 	return realTarget, nil
 }
 
+// isWithinRoot 判断 candidate 是否位于 root 目录内（含 root 本身）。
+// 通过 filepath.Rel 按路径段判断，避免 strings.HasPrefix 把 /workspace/app2 误判在 /workspace/app 内。
 func isWithinRoot(root, candidate string) bool {
+	// Windows 先比对卷名（忽略大小写，如 E: 与 e: 视为同一卷），拦截跨盘符（E: vs C:）或 UNC（\\server\share）。
 	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.VolumeName(root), filepath.VolumeName(candidate)) {
 		return false
 	}
@@ -174,8 +113,9 @@ func isWithinRoot(root, candidate string) bool {
 	if err != nil || rel == ".." {
 		return false
 	}
+	// 仅拦截以 ".." + 分隔符开头的越界路径（如 ../app2），放行目录内合法名称（如 ..foo）。
 	if len(rel) > 2 && rel[0] == '.' && rel[1] == '.' && rel[2] == filepath.Separator {
 		return false
 	}
-	return !filepath.IsAbs(rel) && filepath.VolumeName(rel) == ""
+	return true
 }
