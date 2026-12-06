@@ -21,7 +21,7 @@ export function SessionEmptyState({ sessionsCount, projectsCount = 0, onOpenProj
                     {!hasProjects ? '绑定项目目录，开始编排任务' : hasExistingSessions ? '选择或新建会话' : '在项目中新建会话'}
                 </h1>
                 <p className="session-empty-description">
-                    以本地项目目录为执行边界，由主代理持续推进任务、受控调用工具，并委派上下文隔离的子代理协同完成工作。
+                    以本地项目目录为执行边界，由主代理推进任务并受控调用工具，同时可委派上下文隔离的只读子代理并行分析并汇总结果。
                 </p>
             </div>
 
@@ -31,9 +31,9 @@ export function SessionEmptyState({ sessionsCount, projectsCount = 0, onOpenProj
                         <GitBranch size={18} strokeWidth={1.8} />
                     </div>
                     <div className="session-empty-feature-content">
-                        <h2 className="session-empty-feature-title">主从代理分工</h2>
+                        <h2 className="session-empty-feature-title">最小权限子代理协作</h2>
                         <p className="session-empty-feature-text">
-                            主代理拆解任务并委派子代理并行处理，子代理上下文独立并在完成后交付汇报。
+                            主代理拆解任务并委派只读子代理并行处理，子代理上下文独立且随主任务同步收尾。
                         </p>
                     </div>
                 </div>
@@ -43,9 +43,9 @@ export function SessionEmptyState({ sessionsCount, projectsCount = 0, onOpenProj
                         <ShieldCheck size={18} strokeWidth={1.8} />
                     </div>
                     <div className="session-empty-feature-content">
-                        <h2 className="session-empty-feature-title">授权与审批闸口</h2>
+                        <h2 className="session-empty-feature-title">主代理分级审批闸口</h2>
                         <p className="session-empty-feature-text">
-                            文件补丁与终端命令按 ask / auto / yolo 策略执行，高风险操作固定在输入区上方确认。
+                            文件补丁与终端命令按 ask / auto / bypass 策略执行，高风险操作以冻结全文固定在输入区上方确认。
                         </p>
                     </div>
                 </div>
@@ -55,9 +55,9 @@ export function SessionEmptyState({ sessionsCount, projectsCount = 0, onOpenProj
                         <ListOrdered size={18} strokeWidth={1.8} />
                     </div>
                     <div className="session-empty-feature-content">
-                        <h2 className="session-empty-feature-title">单次执行与连续日志</h2>
+                        <h2 className="session-empty-feature-title">全量历史与消耗统计</h2>
                         <p className="session-empty-feature-text">
-                            每次执行一个输入，历史、耗时与 Token 用量按条目落盘；全部执行结束后可用 /reload 重载配置。
+                            对话、工具操作与累计消耗按物理偏移可靠落盘；本地配置文件修改后重启应用生效。
                         </p>
                     </div>
                 </div>
@@ -77,7 +77,7 @@ export function SessionEmptyState({ sessionsCount, projectsCount = 0, onOpenProj
                         <span className="session-empty-sep" aria-hidden="true">·</span>
                         <span>会话内输入</span>
                         <kbd className="session-empty-kbd">/</kbd>
-                        <span>可执行 /new 与 /reload</span>
+                        <span>可使用 /new 快捷新建会话</span>
                     </div>
                 )}
             </div>

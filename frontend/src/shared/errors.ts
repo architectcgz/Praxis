@@ -1,60 +1,21 @@
-import { API_ERROR_CODES, BindingUnavailableError, isApiErrorCode, parseApiError, type ApiErrorCode } from '../api'
+import { AppError, type ErrorCode } from '../api'
 
-export function describeError(error: unknown): { message: string; code?: ApiErrorCode } {
-    if (error instanceof BindingUnavailableError) {
-        return { message: '桌面连接不可用，请在桌面应用中重试。' }
-    }
-    const parsed = parseApiError(error)
-    if (parsed) {
-        return {
-            message: parsed.message || readableApiError(parsed.code),
-            code: isApiErrorCode(parsed.code) ? parsed.code : undefined,
-        }
-    }
-    return { message: '操作未完成。' }
+export function isAppError(error: unknown): error is AppError {
+    return error instanceof AppError
 }
 
-export function readableError(error: unknown) {
-    return describeError(error).message
+export function hasErrorCode(error: unknown, code: ErrorCode): boolean {
+    return isAppError(error) && error.code === code
 }
 
-function readableApiError(code: string) {
-    switch (code) {
-        case API_ERROR_CODES.invalidRequest:
-            return '请求格式无效。'
-        case API_ERROR_CODES.requestCanceled:
-            return '请求已取消。'
-        case API_ERROR_CODES.requestTimeout:
-            return '请求超时，请稍后重试。'
-        case API_ERROR_CODES.startupFailed:
-            return '应用启动失败，请检查应用日志，处理后重新启动。'
-        case API_ERROR_CODES.configurationInvalid:
-            return '配置内容无效，请检查配置文件的格式和字段。'
-        case API_ERROR_CODES.configurationReadFailed:
-            return '无法读取配置，请检查文件是否存在以及访问权限。'
-        case API_ERROR_CODES.projectInvalid:
-            return '项目名称、目录或状态无效。'
-        case API_ERROR_CODES.modelNotConfigured:
-            return '发送前请先配置 Provider 和 Model。'
-        case API_ERROR_CODES.validation:
-            return '请求参数无效。'
-        case API_ERROR_CODES.notFound:
-            return '找不到请求的资源。'
-        case API_ERROR_CODES.agentExecuting:
-            return '代理正在执行中，请等待当前任务完成。'
-        case API_ERROR_CODES.requestConflict:
-            return '请求冲突，请刷新后重试。'
-        case API_ERROR_CODES.runContract:
-            return '执行契约无效。'
-        case API_ERROR_CODES.runStorage:
-            return '执行状态保存失败。'
-        case API_ERROR_CODES.runProvider:
-            return '模型 Provider 无法完成请求。'
-        case API_ERROR_CODES.bindingUnavailable:
-            return '请求的桌面能力不可用。'
-        case API_ERROR_CODES.internal:
-            return 'Praxis 因内部错误无法完成操作。'
-        default:
-            return '操作未完成。'
+/** 将任意未知异常安全归一为 AppError，绝不透传底层未脱敏错误文本。 */
+export function toAppError(error: unknown): AppError {
+    if (error instanceof AppError) {
+        return error
     }
+    return new AppError('generic.internal_error')
+}
+
+export function readableError(error: unknown): string {
+    return toAppError(error).message
 }

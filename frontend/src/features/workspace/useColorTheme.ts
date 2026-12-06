@@ -1,32 +1,63 @@
 import { useCallback, useEffect, useEffectEvent, useState } from 'react'
-import { applyColorTheme, readRememberedTheme, rememberColorTheme, resolveColorTheme, systemColorTheme, type ColorTheme } from './themePreference'
+import {
+    applyColorTheme,
+    readThemePreference,
+    resolveColorTheme,
+    systemColorTheme,
+    writeThemePreference,
+    type ColorTheme,
+    type ThemePreference,
+} from './themePreference'
 
-/** 管理工作区配色：显式选择后固定，未选择时跟随系统外观变化。 */
-export function useColorTheme() {
-    const [theme, setTheme] = useState<ColorTheme>(resolveColorTheme)
+export type ColorThemeController = {
+    preference: ThemePreference
+    resolvedTheme: ColorTheme
+    setPreference: (next: ThemePreference) => void
+    cycleTheme: () => void
+}
+
+const THEME_CYCLE: readonly ThemePreference[] = ['light', 'dark', 'system']
+
+/** 管理浅色 / 深色 / 跟随系统三态主题偏好，并实时响应 prefers-color-scheme 变化。 */
+export function useColorTheme(): ColorThemeController {
+    const [preference, setPreferenceState] = useState<ThemePreference>(readThemePreference)
+    const [systemTheme, setSystemTheme] = useState<ColorTheme>(systemColorTheme)
+
+    const resolvedTheme: ColorTheme = preference === 'system' ? systemTheme : resolveColorTheme(preference)
 
     useEffect(() => {
-        applyColorTheme(theme)
-    }, [theme])
+        applyColorTheme(resolvedTheme)
+    }, [resolvedTheme])
 
-    const followSystem = useEffectEvent(() => {
-        // 用户显式选择过主题后不再被系统外观改写。
-        if (readRememberedTheme()) return
-        setTheme(systemColorTheme())
+    const handleSystemChange = useEffectEvent(() => {
+        setSystemTheme(systemColorTheme())
     })
 
     useEffect(() => {
         const query = window.matchMedia('(prefers-color-scheme: dark)')
-        const onChange = () => followSystem()
-        query.addEventListener('change', onChange)
-        return () => query.removeEventListener('change', onChange)
+        const listener = () => handleSystemChange()
+        query.addEventListener('change', listener)
+        return () => query.removeEventListener('change', listener)
     }, [])
 
-    const toggleTheme = useCallback(() => {
-        const next: ColorTheme = theme === 'dark' ? 'light' : 'dark'
-        rememberColorTheme(next)
-        setTheme(next)
-    }, [theme])
+    const setPreference = useCallback((next: ThemePreference) => {
+        writeThemePreference(next)
+        setPreferenceState(next)
+    }, [])
 
-    return { theme, toggleTheme }
+    const cycleTheme = useCallback(() => {
+        setPreferenceState((current) => {
+            const index = THEME_CYCLE.indexOf(current)
+            const next = THEME_CYCLE[(index + 1) % THEME_CYCLE.length]
+            writeThemePreference(next)
+            return next
+        })
+    }, [])
+
+    return {
+        preference,
+        resolvedTheme,
+        setPreference,
+        cycleTheme,
+    }
 }

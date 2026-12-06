@@ -1,41 +1,35 @@
-import { useState, type SubmitEvent } from 'react'
-import { FolderOpen, X } from 'lucide-react'
-import { Overlay } from '../../components/ui'
-import { createProject, selectProjectPath } from '../../api'
+import { useId, useState, type SubmitEvent } from 'react'
+import { FolderOpen } from 'lucide-react'
+import { ModalDialog } from '../../components/ui'
+import { createProject, pickProjectDirectory, type Project } from '../../api'
 import { readableError } from '../../shared/errors'
 
-type NewProjectDialogProps = {
-    bridgeAvailable: boolean
-    onCreated: (projectID: string) => void
+export type NewProjectDialogProps = {
+    onCreated: (project: Project) => void
     onClose: () => void
 }
 
-export function NewProjectDialog({
-    bridgeAvailable,
-    onCreated,
-    onClose,
-}: NewProjectDialogProps) {
+/** 本地项目注册弹窗：支持原生目录选择或手填路径，失败（如重复路径或无效目录）保留表单内容并高亮原因。 */
+export function NewProjectDialog({ onCreated, onClose }: NewProjectDialogProps) {
+    const nameID = useId()
+    const pathID = useId()
     const [projectName, setProjectName] = useState('')
     const [projectPath, setProjectPath] = useState('')
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
 
-    const close = () => {
-        if (!busy) {
-            onClose()
-        }
-    }
-
     const chooseProjectPath = async () => {
-        if (busy || !bridgeAvailable) {
-            return
-        }
+        if (busy) return
         setBusy(true)
         setError('')
         try {
-            const selectedPath = await selectProjectPath()
+            const selectedPath = await pickProjectDirectory()
             if (selectedPath) {
                 setProjectPath(selectedPath)
+                if (!projectName.trim()) {
+                    const folderName = selectedPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop()
+                    if (folderName) setProjectName(folderName)
+                }
             }
         } catch (err) {
             setError(readableError(err))
@@ -48,18 +42,12 @@ export function NewProjectDialog({
         event.preventDefault()
         const name = projectName.trim()
         const path = projectPath.trim()
-        if (!name || !path || busy || !bridgeAvailable) {
-            return
-        }
+        if (!name || !path || busy) return
         setBusy(true)
         setError('')
         try {
-            const created = await createProject({
-                projectId: crypto.randomUUID(),
-                projectName: name,
-                path,
-            })
-            onCreated(created.projectId)
+            const created = await createProject({ name, path })
+            onCreated(created)
             onClose()
         } catch (err) {
             setError(readableError(err))
@@ -69,75 +57,61 @@ export function NewProjectDialog({
     }
 
     return (
-        <Overlay labelledBy="new-project-title" onClose={close}>
-            <section
-                className="project-dialog"
-            >
-                <div className="dialog-heading">
-                    <div>
-                        <span className="section-label">项目</span>
-                        <h2 id="new-project-title">新建项目</h2>
-                    </div>
-                    <button
-                        className="icon-button dialog-close"
-                        type="button"
-                        title="关闭"
-                        aria-label="关闭新建项目对话框"
-                        onClick={close}
-                        disabled={busy}
-                    >
-                        <X size={16} strokeWidth={1.8} aria-hidden="true" />
-                    </button>
-                </div>
-                {error && (
-                    <div className="dialog-error" role="alert">
-                        <span>{error}</span>
-                    </div>
-                )}
-                <form className="project-form" onSubmit={(event) => void submit(event)}>
-                    <label htmlFor="project-name">项目名称</label>
+        <ModalDialog
+            category="项目管理"
+            title="注册本地项目"
+            closeLabel="关闭注册项目对话框"
+            busy={busy}
+            error={error}
+            onClose={onClose}
+        >
+            <form className="project-form" onSubmit={(event) => void submit(event)}>
+                <label htmlFor={nameID}>项目名称</label>
+                <input
+                    id={nameID}
+                    value={projectName}
+                    onChange={(event) => setProjectName(event.target.value)}
+                    placeholder="例如：Praxis"
+                    autoComplete="off"
+                    autoFocus
+                    required
+                    disabled={busy}
+                />
+                <label htmlFor={pathID}>本地项目目录路径</label>
+                <div className="project-path-control">
                     <input
-                        id="project-name"
-                        value={projectName}
-                        onChange={(event) => setProjectName(event.target.value)}
-                        placeholder="my-project"
+                        id={pathID}
+                        value={projectPath}
+                        onChange={(event) => setProjectPath(event.target.value)}
+                        placeholder="例如：E:\Projects\my-project"
                         autoComplete="off"
-                        autoFocus
                         required
                         disabled={busy}
                     />
-                    <label htmlFor="project-path">项目路径</label>
-                    <div className="project-path-control">
-                        <input
-                            id="project-path"
-                            value={projectPath}
-                            onChange={(event) => setProjectPath(event.target.value)}
-                            placeholder="C:\\Projects\\my-project"
-                            autoComplete="off"
-                            required
-                            disabled={busy}
-                        />
-                        <button
-                            className="path-picker-button"
-                            type="button"
-                            title="打开系统目录选择器"
-                            onClick={() => void chooseProjectPath()}
-                            disabled={busy || !bridgeAvailable}
-                        >
-                            <FolderOpen size={16} strokeWidth={1.8} aria-hidden="true" />
-                            <span>选择目录</span>
-                        </button>
-                    </div>
-                    <div className="modal-actions">
-                        <button className="modal-secondary" type="button" onClick={close} disabled={busy}>
-                            取消
-                        </button>
-                        <button className="modal-primary" type="submit" disabled={busy || !projectName.trim() || !projectPath.trim() || !bridgeAvailable}>
-                            {busy ? '创建中...' : '创建项目'}
-                        </button>
-                    </div>
-                </form>
-            </section>
-        </Overlay>
+                    <button
+                        className="path-picker-button"
+                        type="button"
+                        title="打开系统目录选择器"
+                        onClick={() => void chooseProjectPath()}
+                        disabled={busy}
+                    >
+                        <FolderOpen size={16} strokeWidth={1.8} aria-hidden="true" />
+                        <span>选择目录</span>
+                    </button>
+                </div>
+                <div className="modal-actions">
+                    <button className="modal-secondary" type="button" onClick={onClose} disabled={busy}>
+                        取消
+                    </button>
+                    <button
+                        className="modal-primary"
+                        type="submit"
+                        disabled={busy || !projectName.trim() || !projectPath.trim()}
+                    >
+                        {busy ? '注册中…' : '创建项目'}
+                    </button>
+                </div>
+            </form>
+        </ModalDialog>
     )
 }

@@ -1317,3 +1317,181 @@ button.handoff-agent-pill:hover {
         animation: none;
     }
 }
+
+/* =====================================================================
+   新版执行汇总、未确认落盘警示、转存路径与主代理审批风险提示
+   ===================================================================== */
+.entry-run-summary {
+    display: grid;
+    gap: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--panel-sub);
+    font-size: var(--font-size-meta);
+}
+
+.entry-run-summary.is-failed {
+    border-color: var(--danger-line);
+    background: var(--danger-soft);
+}
+
+.entry-run-summary-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+}
+
+.entry-run-summary-left,
+.entry-run-summary-right {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.entry-run-summary-metrics,
+.entry-run-summary-time {
+    color: var(--muted);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+}
+
+.entry-run-summary-error {
+    margin-top: 0;
+}
+
+.uncommitted-exit-banner {
+    align-items: flex-start;
+    padding: 12px 14px;
+    border-color: var(--danger-line);
+    background: var(--danger-soft);
+}
+
+.uncommitted-exit-copy {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+}
+
+.uncommitted-exit-copy strong {
+    color: var(--danger);
+    font-size: var(--font-size-ui);
+}
+
+.uncommitted-exit-copy p {
+    margin: 0;
+    color: var(--danger-ink);
+    font-size: var(--font-size-meta);
+}
+
+.handoff-wait-bundle {
+    display: grid;
+    gap: 8px;
+}
+
+.handoff-strip.is-warn {
+    border-style: solid;
+    border-color: var(--warn-line);
+    background: var(--warn-soft);
+}
+
+.output-spill-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--inst-line);
+    background: var(--inst-bg-2);
+}
+
+.output-spill-copy {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+}
+
+.output-spill-path {
+    color: var(--inst-ink);
+    font-family: var(--mono);
+    font-size: var(--font-size-meta);
+    overflow-wrap: anywhere;
+}
+
+.output-spill-error {
+    color: var(--danger);
+    font-size: var(--font-size-meta);
+}
+
+.markdown-path-link {
+    display: inline;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--accent-line);
+    cursor: pointer;
+}
+
+.markdown-path-link:hover {
+    color: var(--accent-ink);
+}
+
+.approval-gate-risk-hint {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--warn-line);
+    border-radius: var(--radius-control);
+    background: var(--paper-strong);
+    color: var(--ink);
+    font-size: var(--font-size-meta);
+}
+
+.approval-gate-risk-hint > svg {
+    flex: none;
+    margin-top: 2px;
+    color: var(--warn);
+}
+
+.approval-gate-risk-hint strong {
+    display: block;
+    color: var(--warn-ink);
+    font-weight: 650;
+}
+
+.approval-gate-risk-hint p {
+    margin: 2px 0 0;
+    color: var(--muted);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.approval-gate-sandbox-note {
+    margin: 6px 0 0;
+    color: var(--warn-ink);
+    font-size: var(--font-size-meta);
+}
+
+.approval-gate-patch-preview {
+    margin-top: 8px;
+    max-height: 280px;
+    overflow: auto;
+}
+
+.approval-gate-patch-file + .approval-gate-patch-file {
+    border-top: 1px solid var(--inst-line);
+}
+
+.instrument-foot-warn {
+    color: var(--warn-ink);
+    font-weight: 650;
+}

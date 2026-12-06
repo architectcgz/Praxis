@@ -1,66 +1,99 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useState, type SubmitEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { CircleAlert, FolderOpen, Globe, Layers, LoaderCircle, Settings2, X } from 'lucide-react'
-import { Overlay } from '../../components/ui'
+import { AlertTriangle, CircleAlert, FolderOpen, Layers, LoaderCircle, RefreshCw, X } from 'lucide-react'
+import { ConfirmDialog, Drawer } from '../../components/ui'
+import type { AppError } from '../../api'
+import { EditProjectDialog } from '../project/EditProjectDialog'
 import { NewProjectDialog } from '../project/NewProjectDialog'
-import { ProjectsPanel } from '../project/ProjectsPanel'
 import { ProjectOverview } from '../project/ProjectOverview'
-import { groupSessions } from '../project/projectGroups'
+import { ProjectsPanel } from '../project/ProjectsPanel'
+import { buildProjectGroups } from '../project/projectGroups'
 import type { ProjectGroup } from '../project/types'
 import { SessionPanel } from '../session/SessionPanel'
-import { SettingsPanel } from '../setting/SettingsPanel'
-import { useProjectWorkspace } from './useProjectWorkspace'
 import { SessionWorkspace, type SessionPageControls } from './SessionWorkspace'
+import { useProjectWorkspace } from './useProjectWorkspace'
 import { WorkspaceHeader, type WorkspaceSessionTab } from './WorkspaceHeader'
-import { WorkspaceRail, type WorkspacePage } from './WorkspaceRail'
+import { WorkspaceRail } from './WorkspaceRail'
+
+function setRecordEntry<T>(record: Record<string, T>, key: string, value: T): Record<string, T> {
+    const next: Record<string, T> = Object.assign({}, record)
+    next[key] = value
+    return next
+}
+
+function deleteRecordEntry<T>(record: Record<string, T>, key: string): Record<string, T> {
+    const next: Record<string, T> = Object.assign({}, record)
+    delete next[key]
+    return next
+}
 
 export function ProjectWorkspace() {
     const workspace = useProjectWorkspace()
+    const { data } = workspace
+    const { projectCatalog, sessionCatalog } = data
     const [lookupID, setLookupID] = useState('')
     const [searchOpen, setSearchOpen] = useState(false)
-    const [projectOpen, setProjectOpen] = useState(false)
-    const [navigationOpen, setNavigationOpen] = useState(() => window.innerWidth > 900)
+    const [newProjectOpen, setNewProjectOpen] = useState(false)
+    const [editingProject, setEditingProject] = useState<ProjectGroup | null>(null)
+    const [confirmCloseSessionId, setConfirmCloseSessionId] = useState('')
+    const [confirmDeleteProject, setConfirmDeleteProject] = useState<ProjectGroup | null>(null)
     const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({})
-    const [page, setPage] = useState<WorkspacePage>('session')
-    const [selectedProjectID, setSelectedProjectID] = useState('')
     const [pageControls, setPageControls] = useState<Record<string, SessionPageControls>>({})
-    const [closingSessionID, setClosingSessionID] = useState('')
 
-    const activePage = pageControls[workspace.selectedSessionID]
-    const projectGroups = useMemo(() => groupSessions(workspace.sessions, workspace.projects), [workspace.sessions, workspace.projects])
-    const activeProject = page === 'project'
-        ? projectGroups.find((item) => item.id === selectedProjectID)
-        : projectGroups.find((item) => item.sessions.some((session) => session.id === workspace.selectedSessionID))
+    const allProjectGroups = useMemo(
+        () => buildProjectGroups(projectCatalog.projects, sessionCatalog.sessions, ''),
+        [projectCatalog.projects, sessionCatalog.sessions],
+    )
+    const filteredProjectGroups = useMemo(
+        () => buildProjectGroups(projectCatalog.projects, sessionCatalog.sessions, searchOpen ? lookupID : ''),
+        [projectCatalog.projects, sessionCatalog.sessions, searchOpen, lookupID],
+    )
 
-    const sessionProjectNameMap = useMemo(() => {
-        const map = new Map<string, string>()
-        for (const group of projectGroups) {
+    const sessionProjectMap = useMemo(() => {
+        const map = new Map<string, { projectId: string; projectName: string }>()
+        for (const group of allProjectGroups) {
             for (const session of group.sessions) {
-                map.set(session.id, group.name)
+                map.set(session.id, { projectId: group.id, projectName: group.name })
             }
         }
         return map
-    }, [projectGroups])
+    }, [allProjectGroups])
 
-    const sessionTabs: WorkspaceSessionTab[] = useMemo(() => workspace.openedSessionIDs.map((id) => {
+    const activePage = pageControls[workspace.activeSessionId]
+    const activeProject = workspace.activeView === 'project'
+        ? allProjectGroups.find((item) => item.id === workspace.selectedProjectId)
+        : allProjectGroups.find((item) => item.sessions.some((session) => session.id === workspace.activeSessionId))
+
+    const sessionTabs: WorkspaceSessionTab[] = useMemo(() => workspace.openSessionIds.map((id) => {
         const controls = pageControls[id]
-        const title = controls?.title || workspace.sessions.find((item) => item.id === id)?.title || '未命名会话'
+        const catalogSession = sessionCatalog.sessions.find((item) => item.id === id)
+        const title = controls?.title || catalogSession?.title || '未命名会话'
+        const projectId = controls?.projectID || catalogSession?.projectId || ''
+        const closing = workspace.closingSessionIds.has(id)
+        const projectDeleting = Boolean(projectId && projectCatalog.deletingProjectIds.has(projectId))
         return {
             id,
             title,
             status: controls?.status || 'idle',
-            busy: Boolean(controls?.busy),
+            closing,
+            disabled: closing || projectDeleting,
         }
-    }), [workspace.openedSessionIDs, workspace.sessions, pageControls])
+    }), [
+        workspace.openSessionIds,
+        sessionCatalog.sessions,
+        workspace.closingSessionIds,
+        projectCatalog.deletingProjectIds,
+        pageControls,
+    ])
 
     const onPageState = useCallback((id: string, controls: SessionPageControls) => {
-        setPageControls((current) => ({ ...current, [id]: controls }))
+        setPageControls((current) => setRecordEntry(current, id, controls))
     }, [])
 
     const handleGlobalKeyDown = useEffectEvent((event: KeyboardEvent) => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
             event.preventDefault()
-            setNavigationOpen((open) => !open)
+            workspace.toggleNavigation()
         }
     })
 
@@ -69,258 +102,266 @@ export function ProjectWorkspace() {
         return () => window.removeEventListener('keydown', handleGlobalKeyDown)
     }, [])
 
-    const collapseOnNarrow = () => {
-        if (window.innerWidth <= 768) setNavigationOpen(false)
+    const selectProject = (project: ProjectGroup) => {
+        workspace.clearError()
+        workspace.setSelectedProjectId(project.id)
+        workspace.setActiveView('project')
+        setCollapsedProjects((current) => (current[project.id] ? setRecordEntry(current, project.id, false) : current))
+        if (workspace.isNarrow) workspace.setDrawerOpen(false)
     }
 
-    const selectSession = (id: string) => {
-        collapseOnNarrow()
-        setPage('session')
-        workspace.selectSession(id)
-    }
-    const openWorkbench = () => {
-        setPage('session')
-    }
-    const openWorld = () => {
-        setPage('world')
-    }
-    const openSettings = () => {
-        setProjectOpen(false)
-        setPage('settings')
-    }
-    const openSession = (project: ProjectGroup) => {
-        collapseOnNarrow()
+    const handleCreateSession = (project: ProjectGroup) => {
+        if (project.state === 'archived' || projectCatalog.deletingProjectIds.has(project.id)) return
         workspace.clearError()
-        setPage('session')
-        setSelectedProjectID(project.id)
+        workspace.setSelectedProjectId(project.id)
         void workspace.createNewSession(project.id)
     }
-    const selectProject = (project: ProjectGroup) => {
-        collapseOnNarrow()
-        workspace.clearError()
-        setPage('project')
-        setSelectedProjectID(project.id)
-        setCollapsedProjects((current) => current[project.id] ? { ...current, [project.id]: false } : current)
-    }
-    const loadSession = (event: SubmitEvent<HTMLFormElement>) => {
+
+    const handleLookupSubmit = (event: SubmitEvent<HTMLFormElement>) => {
         event.preventDefault()
-        if (lookupID.trim() && workspace.bridgeAvailable) {
-            selectSession(lookupID.trim())
-            setSearchOpen(false)
-        }
-    }
-    const closePage = async () => {
-        const id = closingSessionID
-        const controls = pageControls[id]
-        if (controls && !await controls.close()) {
-            selectSession(id)
-            setClosingSessionID('')
-            return
-        }
-        workspace.clearSelectedSession(id)
-        setPageControls((current) => {
-            const next = { ...current }
-            delete next[id]
-            return next
-        })
-        setClosingSessionID('')
-    }
-    const deleteSession = async (id: string) => {
-        const removed = await workspace.deleteSession(id)
-        if (removed) {
-            setPageControls((current) => {
-                const next = { ...current }
-                delete next[id]
-                return next
-            })
-        }
-        return removed
+        const trimmed = lookupID.trim()
+        if (!trimmed) return
+        workspace.openOrActivateSession(trimmed)
+        setSearchOpen(false)
     }
 
-    if (workspace.workspaceLoading) {
+    const confirmCloseSession = async () => {
+        const id = confirmCloseSessionId
+        if (!id || workspace.closingSessionIds.has(id)) return
+        const controls = pageControls[id]
+        workspace.markSessionClosing(id, true)
+        try {
+            if (controls) {
+                const closed = await controls.close()
+                if (!closed) {
+                    workspace.openOrActivateSession(id)
+                    setConfirmCloseSessionId('')
+                    return
+                }
+            }
+            workspace.unloadSessions(new Set([id]))
+            setPageControls((current) => deleteRecordEntry(current, id))
+            setConfirmCloseSessionId('')
+        } finally {
+            workspace.markSessionClosing(id, false)
+        }
+    }
+
+    const confirmDeleteProjectAction = async () => {
+        const target = confirmDeleteProject
+        if (!target || projectCatalog.deletingProjectIds.has(target.id)) return
+        const removed = await workspace.deleteProjectCascade(target.id)
+        if (removed) {
+            setConfirmDeleteProject(null)
+        }
+    }
+
+    if (data.initialLoading) {
         return (
             <main className="workspace-loading" role="status" aria-busy="true">
                 <LoaderCircle size={20} className="is-spinning" aria-hidden="true" />
-                <span>正在加载 Praxis</span>
+                <span>正在加载 Praxis 工作区</span>
             </main>
         )
     }
 
-    const hasTabs = workspace.openedSessionIDs.length > 0
-    const selectedProject: ProjectGroup = projectGroups.find((item) => item.id === selectedProjectID)
-        || { id: selectedProjectID, name: '项目', path: '', sessions: [] }
+    const hasTabs = workspace.openSessionIds.length > 0
+    const selectedProject = allProjectGroups.find((item) => item.id === workspace.selectedProjectId)
+    const closingTargetControls = confirmCloseSessionId ? pageControls[confirmCloseSessionId] : undefined
+    const closingTargetBusy = Boolean(confirmCloseSessionId && workspace.closingSessionIds.has(confirmCloseSessionId))
+    const deletingTargetBusy = Boolean(confirmDeleteProject && projectCatalog.deletingProjectIds.has(confirmDeleteProject.id))
+    const bannerHost = document.getElementById('root') ?? document.body
+
+    const projectsPanelNode = (
+        <ProjectsPanel
+            projectGroups={filteredProjectGroups}
+            invalidProjects={projectCatalog.invalidProjects}
+            projectsLoading={projectCatalog.loading}
+            projectsLoaded={projectCatalog.loaded}
+            projectsError={projectCatalog.error}
+            sessionsCount={sessionCatalog.sessions.length}
+            selectedSessionID={workspace.activeView === 'session' ? workspace.activeSessionId : ''}
+            selectedProjectID={workspace.activeView === 'project' ? workspace.selectedProjectId : ''}
+            activeProjectID={workspace.activeView === 'session' ? (activeProject?.id ?? '') : ''}
+            closingSessionIds={workspace.closingSessionIds}
+            deletingProjectIds={projectCatalog.deletingProjectIds}
+            lookupID={lookupID}
+            searchOpen={searchOpen}
+            collapsedProjects={collapsedProjects}
+            busy={workspace.busy}
+            actionsDisabled={Boolean(data.startupError)}
+            onLookupChange={setLookupID}
+            onLoadSession={handleLookupSubmit}
+            onToggleSearch={() => setSearchOpen((open) => !open)}
+            onRetryCatalog={() => void data.refreshCatalog()}
+            onOpenProject={() => { workspace.clearError(); setNewProjectOpen(true) }}
+            onEditProject={(project) => setEditingProject(project)}
+            onRequestDeleteProject={(project) => setConfirmDeleteProject(project)}
+            onOpenSession={handleCreateSession}
+            onDeleteSession={workspace.deleteSession}
+            onRenameSession={workspace.renameSession}
+            onRevealSessionFile={workspace.revealSessionLog}
+            onSelectProject={selectProject}
+            onSelectSession={workspace.openOrActivateSession}
+            onToggleProject={(id) => setCollapsedProjects((current) => setRecordEntry(current, id, !current[id]))}
+            onCloseNavigation={workspace.closeNavigation}
+            onInnerModalChange={workspace.isNarrow ? workspace.setDrawerInnerModalOpen : undefined}
+        />
+    )
 
     return (
-        <div className={`app-shell${navigationOpen ? ' is-sidebar-open' : ''}`}>
+        <div className={`app-shell${!workspace.isNarrow && workspace.navigationOpen ? ' is-sidebar-open' : ''}`}>
             <WorkspaceRail
-                activePage={page}
-                navigationOpen={navigationOpen}
-                onToggleNavigation={() => setNavigationOpen((open) => !open)}
-                onOpenWorkbench={openWorkbench}
-                onOpenWorld={openWorld}
-                onOpenSettings={openSettings}
+                navigationOpen={workspace.navigationOpen}
+                canCreateProject={!data.startupError}
+                onToggleNavigation={workspace.toggleNavigation}
+                onOpenNewProject={() => { workspace.clearError(); setNewProjectOpen(true) }}
             />
 
-            {navigationOpen && (
+            {!workspace.isNarrow && workspace.navigationOpen && (
                 <div className="workspace-sidebar-pane">
-                    <ProjectsPanel
-                        projectGroups={projectGroups}
-                        sessionsCount={workspace.sessions.length}
-                        selectedSessionID={page === 'session' ? workspace.selectedSessionID : ''}
-                        selectedProjectID={page === 'project' ? selectedProjectID : ''}
-                        activeProjectID={page === 'session' ? activeProject?.id || '' : ''}
-                        lookupID={lookupID}
-                        searchOpen={searchOpen}
-                        collapsedProjects={collapsedProjects}
-                        busy={workspace.busy}
-                        bridgeAvailable={workspace.bridgeAvailable}
-                        onLookupChange={setLookupID}
-                        onLoadSession={loadSession}
-                        onToggleSearch={() => setSearchOpen((open) => !open)}
-                        onOpenProject={() => { workspace.clearError(); setProjectOpen(true) }}
-                        onOpenSession={openSession}
-                        onDeleteSession={deleteSession}
-                        onRenameSession={workspace.renameSession}
-                        onRevealSessionFile={workspace.revealSessionFile}
-                        onSelectProject={selectProject}
-                        onSelectSession={selectSession}
-                        onToggleProject={(id) => setCollapsedProjects((current) => ({ ...current, [id]: !current[id] }))}
-                        onCloseNavigation={() => setNavigationOpen(false)}
-                    />
+                    {projectsPanelNode}
                 </div>
+            )}
+
+            {workspace.isNarrow && workspace.drawerOpen && (
+                <Drawer
+                    labelledBy="workspace-navigation-title"
+                    onClose={() => workspace.setDrawerOpen(false)}
+                >
+                    {projectsPanelNode}
+                </Drawer>
             )}
 
             <div className="workspace-main">
                 <WorkspaceHeader
-                    activePage={page}
-                    selectedSessionID={workspace.selectedSessionID}
+                    activeView={workspace.activeView}
+                    selectedSessionID={workspace.activeSessionId}
                     tabs={sessionTabs}
                     projectName={activeProject?.name}
-                    navigationOpen={navigationOpen}
+                    isNarrow={workspace.isNarrow}
+                    navigationOpen={workspace.navigationOpen}
                     busy={workspace.busy || Boolean(activePage?.busy)}
-                    refreshing={workspace.refreshing || Boolean(activePage?.refreshing)}
-                    subagentSummary={page === 'session' ? activePage?.subagentSummary : undefined}
-                    onSelectSession={selectSession}
-                    onRequestCloseSession={setClosingSessionID}
-                    onToggleNavigation={() => setNavigationOpen((open) => !open)}
-                    onOpenOverview={page === 'session' ? activePage?.openOverview : undefined}
+                    refreshing={data.refreshing}
+                    canRefresh={!data.startupError}
+                    subagentSummary={workspace.activeView === 'session' ? activePage?.subagentSummary : undefined}
+                    onSelectSession={workspace.openOrActivateSession}
+                    onRequestCloseSession={(id) => {
+                        if (!workspace.closingSessionIds.has(id)) setConfirmCloseSessionId(id)
+                    }}
+                    onToggleNavigation={workspace.toggleNavigation}
+                    onRefreshCatalog={() => void data.refreshCatalog()}
+                    onOpenOverview={workspace.activeView === 'session' ? activePage?.openOverview : undefined}
                 />
 
                 <div className="workspace-stage-body">
-                    {workspace.openedSessionIDs.map((id) => (
-                        <SessionWorkspace
-                            key={id}
-                            sessionID={id}
-                            models={workspace.models}
-                            defaultModel={workspace.defaultModel}
-                            title={workspace.sessions.find((item) => item.id === id)?.title}
-                            projectName={sessionProjectNameMap.get(id)}
-                            active={page === 'session' && workspace.selectedSessionID === id}
-                            sessionsCount={workspace.sessions.length}
-                            projectsCount={projectGroups.length}
-                            modalOpen={projectOpen || Boolean(closingSessionID)}
-                            onOpenProject={() => { workspace.clearError(); setProjectOpen(true) }}
-                            createNewSession={workspace.createNewSession}
-                            onOpenSettings={openSettings}
-                            onStateChange={onPageState}
-                        />
-                    ))}
-
-                    {(page !== 'session' || !hasTabs) && (
+                    {data.startupError ? (
                         <div className="workbench-sheets">
                             <main className="main-panel workbench-sheet">
-                                {page === 'settings' ? (
-                                    <>
-                                        <div className="workbench-sheet-head">
-                                            <div className="workbench-sheet-head-left">
-                                                <Settings2 size={15} strokeWidth={1.85} aria-hidden="true" />
-                                                <strong className="workbench-sheet-title" id="settings-title">配置概览</strong>
-                                                <span className="workbench-sheet-subtitle">本地配置文件是模型目录、凭据、工具启停和审批默认值的唯一来源</span>
-                                            </div>
-                                            <div className="workbench-sheet-head-right">
-                                                <span className="settings-status-badge">全局应用配置</span>
-                                            </div>
-                                        </div>
-                                        <SettingsPanel models={workspace.models} />
-                                    </>
-                                ) : page === 'project' ? (
-                                    <>
-                                        <div className="workbench-sheet-head">
-                                            <div className="workbench-sheet-head-left">
-                                                <FolderOpen size={15} strokeWidth={1.85} aria-hidden="true" />
-                                                <strong className="workbench-sheet-title">{selectedProject.name}</strong>
-                                                <span className="workbench-sheet-subtitle">项目概览</span>
-                                            </div>
-                                            <div className="workbench-sheet-head-right">
-                                                <span className="workbench-sheet-meta">{selectedProject.sessions.length} 个会话</span>
-                                            </div>
-                                        </div>
-                                        <ProjectOverview
-                                            project={selectedProject}
-                                            selectedSessionID={workspace.selectedSessionID}
-                                            openedSessionIDs={workspace.openedSessionIDs}
-                                            onSelectSession={selectSession}
-                                            onOpenSession={openSession}
-                                        />
-                                    </>
-                                ) : page === 'world' ? (
-                                    <>
-                                        <div className="workbench-sheet-head">
-                                            <div className="workbench-sheet-head-left">
-                                                <Globe size={15} strokeWidth={1.85} aria-hidden="true" />
-                                                <strong className="workbench-sheet-title">共生推演世界</strong>
-                                                <span className="workbench-sheet-subtitle">独立多 Agent 演化情景</span>
-                                            </div>
-                                            <div className="workbench-sheet-head-right">
-                                                <span className="workbench-sheet-meta">独立页面</span>
-                                            </div>
-                                        </div>
-                                        <section className="world-stage-placeholder" aria-label="独立世界推演页">
-                                            <div className="world-stage-placeholder-icon" aria-hidden="true">
-                                                <Globe size={24} strokeWidth={1.7} />
-                                            </div>
-                                            <h2>共生推演世界</h2>
-                                            <p>独立于工作台的多 Agent 共生世界页面，用于呈现多个上下文隔离的代理在共享环境中持续交互并推动世界状态演化。</p>
-                                            <button className="session-empty-cta" type="button" onClick={openWorkbench}>
-                                                <Layers size={15} strokeWidth={1.9} aria-hidden="true" />
-                                                <span>返回工作台</span>
-                                            </button>
-                                        </section>
-                                    </>
-                                ) : (
-                                    <>
-                                        <div className="workbench-sheet-head">
-                                            <div className="workbench-sheet-head-left">
-                                                <Layers size={15} strokeWidth={1.85} aria-hidden="true" />
-                                                <strong className="workbench-sheet-title">工作台</strong>
-                                                <span className="workbench-sheet-subtitle">多 Agent 协同工作区</span>
-                                            </div>
-                                            <div className="workbench-sheet-head-right">
-                                                <span className="workbench-sheet-meta">
-                                                    {projectGroups.length} 个项目 · {workspace.sessions.length} 个会话
-                                                </span>
-                                            </div>
-                                        </div>
-                                        <SessionPanel
-                                            loading={false}
-                                            hasSession={false}
-                                            sessionsCount={workspace.sessions.length}
-                                            projectsCount={projectGroups.length}
-                                            onOpenProject={() => { workspace.clearError(); setProjectOpen(true) }}
-                                        />
-                                    </>
-                                )}
+                                <StartupFailureGuide
+                                    error={data.startupError}
+                                    onRetry={() => {
+                                        void data.retryRuntimeCatalog()
+                                        void data.refreshCatalog()
+                                    }}
+                                />
                             </main>
                         </div>
+                    ) : (
+                        <>
+                            {workspace.openSessionIds.map((id) => {
+                                const meta = sessionProjectMap.get(id)
+                                const projectId = meta?.projectId ?? pageControls[id]?.projectID ?? ''
+                                const sessionDisabled = workspace.closingSessionIds.has(id)
+                                    || Boolean(projectId && projectCatalog.deletingProjectIds.has(projectId))
+                                return (
+                                    <SessionWorkspace
+                                        key={id}
+                                        sessionID={id}
+                                        projectID={projectId}
+                                        title={sessionCatalog.sessions.find((item) => item.id === id)?.title}
+                                        projectName={meta?.projectName}
+                                        catalog={data.catalog}
+                                        active={workspace.activeView === 'session' && workspace.activeSessionId === id}
+                                        disabled={sessionDisabled}
+                                        sessionsCount={sessionCatalog.sessions.length}
+                                        projectsCount={allProjectGroups.length}
+                                        onOpenProject={() => { workspace.clearError(); setNewProjectOpen(true) }}
+                                        createNewSession={workspace.createNewSession}
+                                        onStateChange={onPageState}
+                                    />
+                                )
+                            })}
+
+                            {(workspace.activeView !== 'session' || !hasTabs) && (
+                                <div className="workbench-sheets">
+                                    <main className="main-panel workbench-sheet">
+                                        {workspace.activeView === 'project' && selectedProject ? (
+                                            <>
+                                                <div className="workbench-sheet-head">
+                                                    <div className="workbench-sheet-head-left">
+                                                        <FolderOpen size={15} strokeWidth={1.85} aria-hidden="true" />
+                                                        <strong className="workbench-sheet-title">{selectedProject.name}</strong>
+                                                        <span className="workbench-sheet-subtitle">项目概览</span>
+                                                    </div>
+                                                    <div className="workbench-sheet-head-right">
+                                                        <span className="workbench-sheet-meta">{selectedProject.sessions.length} 个会话</span>
+                                                    </div>
+                                                </div>
+                                                <ProjectOverview
+                                                    project={selectedProject}
+                                                    selectedSessionID={workspace.activeSessionId}
+                                                    openedSessionIDs={workspace.openSessionIds}
+                                                    closingSessionIds={workspace.closingSessionIds}
+                                                    deleting={projectCatalog.deletingProjectIds.has(selectedProject.id)}
+                                                    busy={workspace.busy}
+                                                    onSelectSession={workspace.openOrActivateSession}
+                                                    onOpenSession={handleCreateSession}
+                                                    onEditProject={(project) => setEditingProject(project)}
+                                                    onRequestDeleteProject={(project) => setConfirmDeleteProject(project)}
+                                                />
+                                            </>
+                                        ) : (
+                                            <>
+                                                <div className="workbench-sheet-head">
+                                                    <div className="workbench-sheet-head-left">
+                                                        <Layers size={15} strokeWidth={1.85} aria-hidden="true" />
+                                                        <strong className="workbench-sheet-title">工作台</strong>
+                                                        <span className="workbench-sheet-subtitle">本地多 Agent 协作工作区</span>
+                                                    </div>
+                                                    <div className="workbench-sheet-head-right">
+                                                        <span className="workbench-sheet-meta">
+                                                            {allProjectGroups.length} 个项目 · {sessionCatalog.sessions.length} 个会话
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                                {data.catalog && data.catalog.providers.length === 0 && (
+                                                    <div className="empty-catalog-notice" role="status">
+                                                        尚未在 <code>.praxis/config/models.json</code> 与 <code>auth.json</code> 中配置可用模型，请在本地补全模型与凭据后重启 Praxis。
+                                                    </div>
+                                                )}
+                                                <SessionPanel
+                                                    loading={false}
+                                                    hasSession={false}
+                                                    sessionsCount={sessionCatalog.sessions.length}
+                                                    projectsCount={allProjectGroups.length}
+                                                    onOpenProject={() => { workspace.clearError(); setNewProjectOpen(true) }}
+                                                />
+                                            </>
+                                        )}
+                                    </main>
+                                </div>
+                            )}
+                        </>
                     )}
                 </div>
             </div>
 
-            {workspace.error && createPortal(
+            {workspace.errorMessage && createPortal(
                 <div className="error-banner" role="alert" aria-atomic="true">
                     <span className="error-banner-message">
                         <CircleAlert size={18} aria-hidden="true" />
-                        <span>{workspace.error}</span>
+                        <span>{workspace.errorMessage}</span>
                     </span>
                     <button
                         className="icon-button error-banner-close"
@@ -332,46 +373,108 @@ export function ProjectWorkspace() {
                         <X size={15} strokeWidth={1.8} aria-hidden="true" />
                     </button>
                 </div>,
-                document.body,
+                bannerHost,
             )}
 
-            {projectOpen && (
+            {newProjectOpen && (
                 <NewProjectDialog
-                    bridgeAvailable={workspace.bridgeAvailable}
-                    onCreated={(id) => { void workspace.refreshCatalog(true); setSelectedProjectID(id); setPage('project') }}
-                    onClose={() => setProjectOpen(false)}
+                    onCreated={(project) => {
+                        void data.refreshCatalog()
+                        workspace.setSelectedProjectId(project.id)
+                        workspace.setActiveView('project')
+                    }}
+                    onClose={() => setNewProjectOpen(false)}
                 />
             )}
 
-            {closingSessionID && (
-                <Overlay
-                    labelledBy="close-session-page-title"
-                    onClose={() => { if (!pageControls[closingSessionID]?.busy) setClosingSessionID('') }}
-                >
-                    <section className="session-close-dialog">
-                        <h2 id="close-session-page-title">关闭会话页？</h2>
-                        <p>将停止此会话的全部执行，未发送的草稿会丢失。已保存的会话历史仍然保留。</p>
-                        <div className="session-close-actions">
-                            <button
-                                type="button"
-                                className="modal-secondary"
-                                disabled={pageControls[closingSessionID]?.busy}
-                                onClick={() => setClosingSessionID('')}
-                            >
-                                取消
-                            </button>
-                            <button
-                                type="button"
-                                className="modal-primary modal-danger"
-                                disabled={pageControls[closingSessionID]?.busy}
-                                onClick={() => void closePage()}
-                            >
-                                结束执行并关闭
-                            </button>
-                        </div>
-                    </section>
-                </Overlay>
+            {editingProject && (
+                <EditProjectDialog
+                    project={editingProject}
+                    onSave={async (projectId, req) => {
+                        const updated = await projectCatalog.editProject(projectId, req)
+                        void data.refreshCatalog()
+                        return updated
+                    }}
+                    onClose={() => setEditingProject(null)}
+                />
             )}
+
+            {confirmCloseSessionId && (
+                <ConfirmDialog
+                    category="会话操作"
+                    title="关闭会话页签？"
+                    closeLabel="关闭确认对话框"
+                    confirmLabel={closingTargetBusy ? '正在关闭…' : closingTargetControls?.activeRun ? '停止任务并关闭' : '确认关闭'}
+                    danger
+                    busy={closingTargetBusy}
+                    onConfirm={() => void confirmCloseSession()}
+                    onClose={() => setConfirmCloseSessionId('')}
+                >
+                    <p>
+                        {closingTargetControls?.activeRun
+                            ? '该会话当前有正在运行的主/子代理任务。确认关闭将立即停止本会话内的全部任务，未发送草稿将丢失，但已落盘的历史记录仍完整保留，后续可随时重新打开。'
+                            : '确认关闭该会话页签吗？未发送的草稿会丢失，已保存的历史记录会完整保留，不影响其他打开的会话。'}
+                    </p>
+                </ConfirmDialog>
+            )}
+
+            {confirmDeleteProject && (
+                <ConfirmDialog
+                    category="项目管理"
+                    title={`删除项目“${confirmDeleteProject.name}”？`}
+                    closeLabel="关闭删除项目确认对话框"
+                    confirmLabel={deletingTargetBusy ? '正在停运并删除…' : '确认删除项目'}
+                    danger
+                    busy={deletingTargetBusy}
+                    onConfirm={() => void confirmDeleteProjectAction()}
+                    onClose={() => setConfirmDeleteProject(null)}
+                >
+                    <p>
+                        此操作将立即停止该项目下所有运行中的主/子代理任务，并永久删除该项目的全部会话元数据与历史日志文件（共 {confirmDeleteProject.sessions.length} 个会话）。
+                    </p>
+                    <p className="delete-project-safety-note">
+                        安全承诺：删除项目<strong>绝不会修改或删除</strong>您的本机代码目录 <code>{confirmDeleteProject.path}</code>。
+                    </p>
+                </ConfirmDialog>
+            )}
+        </div>
+    )
+}
+
+function StartupFailureGuide({ error, onRetry }: { error: AppError; onRetry: () => void }) {
+    const path = typeof error.params?.path === 'string' ? error.params.path : ''
+    const field = typeof error.params?.field === 'string' ? error.params.field : ''
+    const reason = typeof error.params?.reason === 'string' ? error.params.reason : ''
+
+    return (
+        <div className="scroll-region">
+            <section className="page startup-failure-guide" role="alert" aria-labelledby="startup-failure-title">
+                <div className="startup-failure-head">
+                    <AlertTriangle size={22} strokeWidth={1.8} aria-hidden="true" />
+                    <div>
+                        <span className="section-label">启动期配置检查失败</span>
+                        <h1 id="startup-failure-title">本地配置需要修复后重启</h1>
+                    </div>
+                </div>
+                <p className="startup-failure-message">{error.message}</p>
+                {(path || field || reason) && (
+                    <dl className="startup-failure-details">
+                        {path && <div><dt>涉及文件</dt><dd><code>{path}</code></dd></div>}
+                        {field && <div><dt>涉及字段</dt><dd><code>{field}</code></dd></div>}
+                        {reason && <div><dt>原因标识</dt><dd><code>{reason}</code></dd></div>}
+                        <div><dt>错误码</dt><dd><code>{error.code}</code></dd></div>
+                    </dl>
+                )}
+                <p className="startup-failure-hint">
+                    Praxis 将本地 <code>.praxis/config/</code> 配置文件作为唯一真相源（不在界面内编辑配置）。请依据上述定位修正配置文件并重启应用，完整底层诊断日志位于 <code>.praxis/praxis.log</code>。
+                </p>
+                <div className="startup-failure-actions">
+                    <button className="quiet-button" type="button" onClick={onRetry}>
+                        <RefreshCw size={14} strokeWidth={1.9} aria-hidden="true" />
+                        <span>重新检测状态</span>
+                    </button>
+                </div>
+            </section>
         </div>
     )
 }

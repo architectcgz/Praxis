@@ -1,35 +1,36 @@
-import { Folder, Globe, Layers, Moon, Settings, Sun } from 'lucide-react'
+import { Folder, FolderPlus, Monitor, Moon, Sun } from 'lucide-react'
 import { useColorTheme } from './useColorTheme'
+import type { ThemePreference } from './themePreference'
 
-export type WorkspacePage = 'project' | 'session' | 'settings' | 'world'
-
-type WorkspaceRailProps = {
-    activePage: WorkspacePage
+export type WorkspaceRailProps = {
     navigationOpen: boolean
+    canCreateProject: boolean
     onToggleNavigation: () => void
-    onOpenWorkbench: () => void
-    onOpenWorld: () => void
-    onOpenSettings: () => void
+    onOpenNewProject: () => void
 }
 
-/** F2 左侧 52px 常驻功能导轨：统一锚定同层项目目录开关、工作台、世界页、设置与主题切换。 */
+const themeLabels: Record<ThemePreference, string> = {
+    light: '主题：白昼薄雾（点击切换为深空暮色）',
+    dark: '主题：深空暮色（点击切换为跟随系统）',
+    system: '主题：跟随系统（点击切换为白昼薄雾）',
+}
+
+/** 精简左侧功能导轨：仅保留真实能力入口（项目目录开关、注册项目、浅/深/跟随系统三态主题切换），无空占位页。 */
 export function WorkspaceRail({
-    activePage,
     navigationOpen,
+    canCreateProject,
     onToggleNavigation,
-    onOpenWorkbench,
-    onOpenWorld,
-    onOpenSettings,
+    onOpenNewProject,
 }: WorkspaceRailProps) {
-    const { theme, toggleTheme } = useColorTheme()
-    const nextThemeLabel = theme === 'dark' ? '切换到白昼薄雾主题' : '切换到深空暮色主题'
+    const { preference, cycleTheme } = useColorTheme()
+    const themeLabel = themeLabels[preference]
 
     return (
         <aside className="app-rail" aria-label="工作区主导航">
             <div className="rail-logo" aria-hidden="true">P</div>
 
             <button
-                className={`rail-btn ${activePage === 'project' ? 'is-active' : navigationOpen ? 'is-open' : ''}`}
+                className={`rail-btn ${navigationOpen ? 'is-open' : ''}`}
                 type="button"
                 title={navigationOpen ? '收起项目目录 (Ctrl+K)' : '展开项目目录 (Ctrl+K)'}
                 aria-label={navigationOpen ? '收起项目目录' : '展开项目目录'}
@@ -41,52 +42,31 @@ export function WorkspaceRail({
             </button>
 
             <button
-                className={`rail-btn ${activePage === 'session' ? 'is-active' : ''}`}
+                className="rail-btn"
                 type="button"
-                title="工作台"
-                aria-label="工作台"
-                aria-current={activePage === 'session' ? 'page' : undefined}
-                onClick={onOpenWorkbench}
+                title="注册本地项目"
+                aria-label="注册本地项目"
+                disabled={!canCreateProject}
+                onClick={onOpenNewProject}
             >
-                <Layers size={17} strokeWidth={1.8} aria-hidden="true" />
-            </button>
-
-            <button
-                className={`rail-btn ${activePage === 'world' ? 'is-active' : ''}`}
-                type="button"
-                title="共生推演世界"
-                aria-label="共生推演世界"
-                aria-current={activePage === 'world' ? 'page' : undefined}
-                onClick={onOpenWorld}
-            >
-                <Globe size={17} strokeWidth={1.8} aria-hidden="true" />
+                <FolderPlus size={17} strokeWidth={1.8} aria-hidden="true" />
             </button>
 
             <div className="rail-spacer" />
             <div className="rail-sep" aria-hidden="true" />
 
             <button
-                className={`rail-btn ${activePage === 'settings' ? 'is-active' : ''}`}
-                type="button"
-                title="工作区设置"
-                aria-label="工作区设置"
-                aria-current={activePage === 'settings' ? 'page' : undefined}
-                onClick={onOpenSettings}
-            >
-                <Settings size={17} strokeWidth={1.8} aria-hidden="true" />
-            </button>
-
-            <button
                 className="rail-btn"
                 type="button"
-                title={nextThemeLabel}
-                aria-label={nextThemeLabel}
-                aria-pressed={theme === 'dark'}
-                onClick={toggleTheme}
+                title={themeLabel}
+                aria-label={themeLabel}
+                onClick={cycleTheme}
             >
-                {theme === 'dark'
+                {preference === 'light'
                     ? <Sun size={17} strokeWidth={1.8} aria-hidden="true" />
-                    : <Moon size={17} strokeWidth={1.8} aria-hidden="true" />}
+                    : preference === 'dark'
+                        ? <Moon size={17} strokeWidth={1.8} aria-hidden="true" />
+                        : <Monitor size={17} strokeWidth={1.8} aria-hidden="true" />}
             </button>
         </aside>
     )

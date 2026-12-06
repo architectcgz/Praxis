@@ -1,69 +1,278 @@
 import { Events } from '@wailsio/runtime'
-import type { Timing } from '../../bindings/praxis/wails/bindings'
-import { isBindingAvailable } from './bindings'
-import type { AgentView, HistoryMessage, ModelRequestActivity, RunOutcome } from './agents'
-import type { RawToolApproval } from './commands'
-import type { SessionApprovalMode } from './sessions'
+import '../../bindings/events'
+import type { SessionEventEnvelope } from '../../bindings/praxis/wails/bindings'
+import type {
+    AgentState,
+    AgentTotals,
+    ApprovalMode,
+    Failure,
+    HistoryEntry,
+    ModelChoice,
+    RunOutcome,
+    RunStats,
+    Timing,
+    Usage,
+} from '../../bindings/praxis/core'
+import type { ModelRequestStage } from './agents'
 
-type RunData = {
-    entries_appended: { messages: HistoryMessage[] }
-    run_started: { startedAt: string }
-    run_ending: Record<string, never>
-    agent_state_changed: { state: AgentView['state'] }
-    run_ended: {
-        startedAt?: string
-        endedAt: string
-        state: AgentView['state']
-        outcome: RunOutcome
-        iterations: number
-        toolCalls: number
-        failureCode?: string
-        failureMessage?: string
+export type { SessionEventEnvelope } from '../../bindings/praxis/wails/bindings'
+
+export const SESSION_EVENT_NAME = 'praxis:session_event'
+
+/**
+ * 后端经单一静态事件通道 praxis:session_event 推送的全部 20 种业务事件，
+ * 严格对齐 contract-events 线缆 JSON 契约。
+ */
+export type SessionEvent =
+    // 分组 A：会话元数据事件（2 种）
+    | {
+        kind: 'session_title_changed'
+        data: { title: string; updatedAt: string }
     }
-    subagent_started: { name: string; createdAt: string; messages: HistoryMessage[]; parentAgentId: string; parentRunId: string; callId: string }
-    subagent_released: Record<string, never>
-    error: { message: string }
-}
-type TurnData = {
-    turn_started: Record<string, never>
-    turn_completed: Record<string, never>
-    turn_failed: Record<string, never>
-    turn_interrupted: Record<string, never>
-    text_delta: { text: string }
-    thinking_delta: { text: string }
-    tool_call: { callId: string; name: string; arguments: unknown }
-    tool_started: { callId: string; timing?: Timing }
-    tool_approval_required: RawToolApproval
-    tool_approval_resolved: { callId: string }
-    tool_result: { callId: string; result: string; isError: boolean; timing?: Timing }
-}
-type RunSource = { agentId: string; runId: string }
-type RequestEventKind = 'model_request_started' | 'model_request_completed' | 'model_request_failed' | 'model_request_interrupted'
-export type RequestEvent = {
-    [K in RequestEventKind]: RunSource & { kind: K; turnId?: string; data: ModelRequestActivity }
-}[RequestEventKind]
+    | {
+        kind: 'session_approval_updated'
+        data: { globalMode: ApprovalMode; sessionMode?: ApprovalMode | null; effectiveMode: ApprovalMode }
+    }
+    // 分组 B：已持久化历史交付事件（1 种）
+    | {
+        kind: 'history_appended'
+        agentId: string
+        runId?: string
+        data: { entries: HistoryEntry[] }
+    }
+    // 分组 C：Run 生命周期与 Agent 状态事件（4 种）
+    | {
+        kind: 'run_started'
+        agentId: string
+        runId: string
+        data: { startedAt: string }
+    }
+    | {
+        kind: 'run_ended'
+        agentId: string
+        runId: string
+        data: {
+            startedAt: string
+            endedAt: string
+            durationMs: number
+            state: AgentState
+            outcome: RunOutcome
+            error?: Failure
+            run: RunStats
+            total: AgentTotals
+        }
+    }
+    | {
+        kind: 'run_exited_uncommitted'
+        agentId: string
+        runId: string
+        data: {
+            state: AgentState
+            error: Failure
+        }
+    }
+    | {
+        kind: 'agent_state_changed'
+        agentId: string
+        runId: string
+        data: { state: AgentState }
+    }
+    // 分组 D：子代理协作事件（2 种）
+    | {
+        kind: 'subagent_started'
+        agentId: string
+        runId: string
+        data: {
+            name: string
+            definitionId: string
+            createdAt: string
+            parentAgentId: string
+            parentRunId: string
+            callId: string
+            initialHistory: HistoryEntry[]
+        }
+    }
+    | {
+        kind: 'subagent_released'
+        agentId: string
+        runId: string
+        data: Record<string, never>
+    }
+    // 分组 E：运行期流式活动与主代理审批事件（11 种）
+    | {
+        kind: 'turn_started'
+        agentId: string
+        runId: string
+        turnId: string
+        data: Record<string, never>
+    }
+    | {
+        kind: 'turn_ended'
+        agentId: string
+        runId: string
+        turnId: string
+        data: { status: 'completed' | 'failed' | 'interrupted' }
+    }
+    | {
+        kind: 'model_request_started'
+        agentId: string
+        runId: string
+        turnId?: string
+        data: {
+            requestId: string
+            stage: ModelRequestStage
+            retryCount: number
+            model: ModelChoice
+            startedAt: string
+        }
+    }
+    | {
+        kind: 'model_request_ended'
+        agentId: string
+        runId: string
+        turnId?: string
+        data: {
+            requestId: string
+            stage: ModelRequestStage
+            status: 'completed' | 'failed' | 'interrupted'
+            retryCount: number
+            timing?: Timing
+            usage?: Usage
+            error?: Failure
+        }
+    }
+    | {
+        kind: 'text_delta'
+        agentId: string
+        runId: string
+        turnId: string
+        data: { text: string }
+    }
+    | {
+        kind: 'thinking_delta'
+        agentId: string
+        runId: string
+        turnId: string
+        data: { text: string }
+    }
+    | {
+        kind: 'tool_call'
+        agentId: string
+        runId: string
+        turnId: string
+        data: { callId: string; name: string; input: string }
+    }
+    | {
+        kind: 'tool_started'
+        agentId: string
+        runId: string
+        turnId: string
+        data: { callId: string; timing: Timing }
+    }
+    | {
+        kind: 'tool_approval_required'
+        agentId: string
+        runId: string
+        turnId: string
+        data: {
+            callId: string
+            name: string
+            input: string
+            action: ApprovalMode
+            riskVerdict?: string
+            aiRiskReason?: string
+        }
+    }
+    | {
+        kind: 'tool_approval_resolved'
+        agentId: string
+        runId: string
+        turnId: string
+        data: { callId: string }
+    }
+    | {
+        kind: 'tool_result'
+        agentId: string
+        runId: string
+        turnId: string
+        data: {
+            callId: string
+            name: string
+            text: string
+            error?: Failure
+            timing?: Timing
+        }
+    }
 
-export function isRequestEvent(event: AgentEvent): event is RequestEvent {
-    switch (event.kind) {
-        case 'model_request_started':
-        case 'model_request_completed':
-        case 'model_request_failed':
-        case 'model_request_interrupted':
-            return true
-        default:
-            return false
+export type SessionEventListener = (event: SessionEvent) => void
+
+const listenersBySession = new Map<string, Set<SessionEventListener>>()
+let unsubscribeGlobal: (() => void) | null = null
+
+function dispatchSessionEnvelope(envelope: SessionEventEnvelope | undefined): void {
+    if (
+        !envelope
+        || typeof envelope !== 'object'
+        || typeof envelope.sessionId !== 'string'
+        || !envelope.sessionId
+        || typeof envelope.kind !== 'string'
+    ) {
+        return
+    }
+    const listeners = listenersBySession.get(envelope.sessionId)
+    if (!listeners || listeners.size === 0) {
+        return
+    }
+    const event = envelope as unknown as SessionEvent
+    for (const subscriber of Array.from(listeners)) {
+        try {
+            subscriber(event)
+        } catch (err) {
+            console.error('会话事件订阅回调异常。', err)
+        }
     }
 }
 
-/** Session 身份已绑定到通道，运行事件按 Agent 身份路由。 */
-export type AgentEvent =
-    | { [K in keyof RunData]: RunSource & { kind: K; data: RunData[K] } }[keyof RunData]
-    | { [K in keyof TurnData]: RunSource & { kind: K; turnId: string; data: TurnData[K] } }[keyof TurnData]
-    | RequestEvent
-    | { kind: 'session_approval_updated'; data: { approvalMode: SessionApprovalMode } }
-    | { kind: 'session_title_changed'; data: { title: string; updatedAt: string } }
+function ensureGlobalSubscription(): void {
+    if (unsubscribeGlobal) {
+        return
+    }
+    unsubscribeGlobal = Events.On(SESSION_EVENT_NAME, (notification) => {
+        dispatchSessionEnvelope(notification?.data as SessionEventEnvelope | undefined)
+    })
+}
 
-export function subscribeAgentEvents(sessionId: string, listener: (event: AgentEvent) => void) {
-    if (!isBindingAvailable()) return () => { }
-    return Events.On(`praxis:session:${sessionId}`, (notification) => listener(notification.data as AgentEvent))
+/**
+ * 单点监听静态强类型事件 praxis:session_event 并按 sessionId 维护引用计数路由：
+ * 首位订阅建立全局监听，末位退订幂等注销全局监听，兼容 React 19 Strict Mode 双次挂载/卸载。
+ */
+export function subscribeSessionEvents(sessionId: string, listener: SessionEventListener): () => void {
+    if (!sessionId) {
+        return () => {}
+    }
+
+    let listeners = listenersBySession.get(sessionId)
+    if (!listeners) {
+        listeners = new Set<SessionEventListener>()
+        listenersBySession.set(sessionId, listeners)
+    }
+    listeners.add(listener)
+    ensureGlobalSubscription()
+
+    let active = true
+    return () => {
+        if (!active) return
+        active = false
+        const current = listenersBySession.get(sessionId)
+        if (!current) return
+        current.delete(listener)
+        if (current.size === 0) {
+            listenersBySession.delete(sessionId)
+        }
+        if (listenersBySession.size === 0 && unsubscribeGlobal) {
+            const unsub = unsubscribeGlobal
+            unsubscribeGlobal = null
+            unsub()
+        }
+    }
 }

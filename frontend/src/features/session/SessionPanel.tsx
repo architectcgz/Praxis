@@ -1,9 +1,12 @@
 import type { ReactNode } from 'react'
-import { LoaderCircle } from 'lucide-react'
+import type { AppError } from '../../api'
+import { AsyncStateView, type AsyncViewState } from '../../components/ui'
 import { SessionEmptyState } from './SessionEmptyState'
 
-type SessionPanelProps = {
+export type SessionPanelProps = {
     loading: boolean
+    error?: AppError | null
+    onRetry?: () => void
     hasSession: boolean
     sessionsCount: number
     projectsCount?: number
@@ -11,24 +14,48 @@ type SessionPanelProps = {
     children?: ReactNode
 }
 
-/** 管理 Session 页面外壳、加载态与空状态。 */
-export function SessionPanel({ loading, hasSession, sessionsCount, projectsCount = 0, onOpenProject, children }: SessionPanelProps) {
-    if (!hasSession) {
-        if (loading) {
-            return <section className="session-loading" role="status" aria-busy="true"><LoaderCircle size={18} className="is-spinning" aria-hidden="true" /><span>正在加载会话</span></section>
-        }
-        return (
-            <div className="scroll-region">
-                <section className="page session-empty-state">
-                    <SessionEmptyState sessionsCount={sessionsCount} projectsCount={projectsCount} onOpenProject={onOpenProject} />
-                </section>
-            </div>
-        )
+/** 会话视图外壳：经 AsyncStateView 明确区分加载中、加载失败+就地重试（含损坏/不兼容版本保护）、空工作区与已打开内容。 */
+export function SessionPanel({
+    loading,
+    error,
+    onRetry,
+    hasSession,
+    sessionsCount,
+    projectsCount = 0,
+    onOpenProject,
+    children,
+}: SessionPanelProps) {
+    if (hasSession) {
+        return <section className="session-panel">{children}</section>
     }
 
-    return (
-        <section className="session-panel">
-            {children}
-        </section>
-    )
+    const viewState: AsyncViewState = loading
+        ? {
+            status: 'loading',
+            label: '正在打开会话并恢复历史',
+        }
+        : error
+            ? {
+                status: 'error',
+                error,
+                title: '无法打开会话',
+                onRetry,
+                retryLabel: '重新打开会话',
+            }
+            : {
+                status: 'empty',
+                content: (
+                    <div className="scroll-region">
+                        <section className="page session-empty-state">
+                            <SessionEmptyState
+                                sessionsCount={sessionsCount}
+                                projectsCount={projectsCount}
+                                onOpenProject={onOpenProject}
+                            />
+                        </section>
+                    </div>
+                ),
+            }
+
+    return <AsyncStateView state={viewState} />
 }

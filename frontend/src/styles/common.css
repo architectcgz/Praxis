@@ -174,6 +174,74 @@
     animation: praxis-spin var(--motion-duration-spinner) linear var(--motion-iteration-count);
 }
 
+/* =====================================================================
+   异步四态视图（加载中 / 真实为空 / 加载失败+就地重试）
+   ===================================================================== */
+.async-state {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 28px 20px;
+    color: var(--muted);
+    font-size: var(--font-size-ui);
+    text-align: center;
+}
+
+.async-state.is-compact {
+    padding: 14px 12px;
+    gap: 8px;
+}
+
+.async-state-loading {
+    flex-direction: row;
+    gap: 8px;
+}
+
+.async-state-error {
+    max-width: 520px;
+    margin: auto;
+    padding: 16px 18px;
+    border: 1px solid var(--danger-line);
+    border-radius: var(--radius-card);
+    background: var(--danger-soft);
+    color: var(--danger-ink);
+    text-align: left;
+    align-items: flex-start;
+}
+
+.async-state-error.is-compact {
+    max-width: none;
+    margin: 8px;
+    padding: 12px;
+}
+
+.async-state-error-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--danger);
+    font-size: var(--font-size-ui);
+}
+
+.async-state-error-message {
+    margin: 0;
+    color: var(--danger-ink);
+    font-size: var(--font-size-meta);
+    line-height: var(--line-height-meta);
+    overflow-wrap: anywhere;
+}
+
+.async-state-retry {
+    margin-top: 2px;
+}
+
+.async-state-empty {
+    width: 100%;
+}
+
 @media (max-width: 460px) {
     .error-banner {
         align-items: stretch;

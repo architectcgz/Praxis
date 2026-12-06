@@ -1,11 +1,12 @@
-import { Children, isValidElement, memo, useDeferredValue, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
+import { Children, createContext, isValidElement, memo, useContext, useDeferredValue, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import { AlignLeft, ChevronRight, Code2 } from 'lucide-react'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { openExternalURL } from '../../../api/externalLinks'
 import { readableError } from '../../../shared/errors'
-import { parseMessageLink } from './messageLinks'
+import { handleMessageLink, parseMessageLink } from './messageLinks'
 import { CopyIconButton } from './CopyIconButton'
+
+const MarkdownSessionContext = createContext<string | undefined>(undefined)
 
 const markdownPlugins = [remarkGfm]
 const markdownComponents: Components = {
@@ -35,18 +36,36 @@ const codeLanguageLabels: Record<string, string> = {
     yml: 'YAML',
 }
 
-export const MessageMarkdown = memo(function MessageMarkdown({ content, streaming = false }: { content: string; streaming?: boolean }) {
+export const MessageMarkdown = memo(function MessageMarkdown({
+    content,
+    streaming = false,
+    sessionId,
+}: {
+    content: string
+    streaming?: boolean
+    sessionId?: string
+}) {
     const deferredContent = useDeferredValue(content)
-    // 流式事件同步到达时复用已渲染内容，Markdown 解析不能阻塞计时和输入；落盘内容立即展示。
-    return <MarkdownContent content={streaming ? deferredContent : content} />
+    const contentNode = <MarkdownContent content={streaming ? deferredContent : content} />
+    if (sessionId) {
+        return <MarkdownSessionContext value={sessionId}>{contentNode}</MarkdownSessionContext>
+    }
+    return contentNode
 })
 
 const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
     return (
         <div className="message-markdown">
-            <ReactMarkdown components={markdownComponents} remarkPlugins={markdownPlugins} skipHtml urlTransform={(url, key) => (
-                key === 'href' ? parseMessageLink(url).kind === 'blocked' ? '' : url : defaultUrlTransform(url)
-            )}>
+            <ReactMarkdown
+                components={markdownComponents}
+                remarkPlugins={markdownPlugins}
+                skipHtml
+                urlTransform={(url, key) => (
+                    key === 'href'
+                        ? (parseMessageLink(url).kind === 'blocked' ? '' : url)
+                        : defaultUrlTransform(url)
+                )}
+            >
                 {content}
             </ReactMarkdown>
         </div>
@@ -54,23 +73,58 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
 })
 
 function MessageLink({ href = '', children, title }: ComponentPropsWithoutRef<'a'>) {
+    const sessionId = useContext(MarkdownSessionContext)
     const [error, setError] = useState('')
     const link = parseMessageLink(href)
-    const openExternal = async (url: string) => {
+
+    const openLink = async (target: string, kind: 'external' | 'path') => {
         setError('')
         try {
-            await openExternalURL(url)
+            await handleMessageLink(target, kind, sessionId)
         } catch (reason) {
-            setError(`打开链接失败：${readableError(reason)}`)
+            setError(`打开失败：${readableError(reason)}`)
         }
     }
-    if (link.kind === 'file') return <code title={link.path}>{children}</code>
-    if (link.kind === 'external') {
-        return <><a href={link.url} target="_blank" rel="noopener noreferrer" title={title || '在浏览器中打开'}
-            onClick={(event) => { event.preventDefault(); void openExternal(link.url) }}>{children}</a>
-            {error && <span role="alert">（{error}，可再次点击链接重试）</span>}
-        </>
+
+    if (link.kind === 'path') {
+        if (sessionId) {
+            return (
+                <>
+                    <button
+                        type="button"
+                        className="markdown-path-link"
+                        title={title || `在文件管理器中定位：${link.path}`}
+                        onClick={() => void openLink(link.path, 'path')}
+                    >
+                        <code>{children}</code>
+                    </button>
+                    {error && <span role="alert">（{error}）</span>}
+                </>
+            )
+        }
+        return <code title={link.path}>{children}</code>
     }
+
+    if (link.kind === 'external') {
+        return (
+            <>
+                <a
+                    href={link.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={title || '在浏览器中打开'}
+                    onClick={(event) => {
+                        event.preventDefault()
+                        void openLink(link.url, 'external')
+                    }}
+                >
+                    {children}
+                </a>
+                {error && <span role="alert">（{error}，可再次点击重试）</span>}
+            </>
+        )
+    }
+
     return <span>{children}</span>
 }
 
@@ -146,14 +200,14 @@ export function isDiffContent(content: string, className?: string) {
 
 function hasDiffLines(lines: string[], className?: string) {
     return /language-(diff|patch)\b/i.test(className || '') || lines.some((line) => (
-        line.startsWith('diff --git ') ||
-        line.startsWith('@@ ') ||
-        line.startsWith('*** Begin Patch') ||
-        line.startsWith('*** Add File') ||
-        line.startsWith('*** Update File') ||
-        line.startsWith('*** Delete File') ||
-        line.startsWith('+++ ') ||
-        line.startsWith('--- ')
+        line.startsWith('diff --git ')
+        || line.startsWith('@@ ')
+        || line.startsWith('*** Begin Patch')
+        || line.startsWith('*** Add File')
+        || line.startsWith('*** Update File')
+        || line.startsWith('*** Delete File')
+        || line.startsWith('+++ ')
+        || line.startsWith('--- ')
     ))
 }
 

@@ -1,39 +1,69 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { reloadConfig } from '../../api'
 import { readableError } from '../../shared/errors'
 
 export const WORKSPACE_COMMANDS = [
     { name: '/new', description: '在当前项目中新建会话' },
-    { name: '/reload', description: '重新加载应用配置，需先结束全部主、子执行' },
 ] as const
 
-type Options = {
+export type WorkspaceCommandOptions = {
     projectID: string
     createNewSession: (projectID: string) => Promise<boolean>
     setInput: (value: string) => void
 }
-export function useWorkspaceCommands({ projectID, createNewSession, setInput }: Options) {
+
+/** 处理会话输入框快捷命令（仅保留真实能力 /new，无运行期配置热重载）。 */
+export function useWorkspaceCommands({ projectID, createNewSession, setInput }: WorkspaceCommandOptions) {
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
     const [commandNotice, setCommandNotice] = useState('')
-    const pending = useRef(false)
-    const generation = useRef(0)
-    useEffect(() => () => { generation.current += 1 }, [])
+    const pendingRef = useRef(false)
+    const generationRef = useRef(0)
+
+    useEffect(() => () => {
+        generationRef.current += 1
+    }, [])
+
     const clearCommandNotice = useCallback(() => setCommandNotice(''), [])
-    const runCommand = useCallback(async (command: string) => {
-        if (pending.current) return false
-        if (!WORKSPACE_COMMANDS.some((item) => item.name === command)) { setError(`未知命令：${command}`); return false }
-        pending.current = true
-        const request = ++generation.current
-        setBusy(true); setError(''); setCommandNotice('')
-        try {
-            if (command === '/new') return await createNewSession(projectID)
-            await reloadConfig()
-            if (request === generation.current) { setInput(''); setCommandNotice('应用配置已重新加载，所有会话已更新') }
-            return true
-        } catch (reason) { if (request === generation.current) setError(readableError(reason)); return false }
-        finally { pending.current = false; if (request === generation.current) setBusy(false) }
-    }, [createNewSession, projectID, setInput])
     const clearError = useCallback(() => setError(''), [])
+
+    const runCommand = useCallback(async (command: string): Promise<boolean> => {
+        if (pendingRef.current) return false
+        const normalized = command.trim()
+        if (!WORKSPACE_COMMANDS.some((item) => item.name === normalized)) {
+            setError(`不支持的快捷命令：${normalized}`)
+            return false
+        }
+        pendingRef.current = true
+        const request = ++generationRef.current
+        setBusy(true)
+        setError('')
+        setCommandNotice('')
+        try {
+            if (normalized === '/new') {
+                if (!projectID) {
+                    setError('当前会话未关联可新建会话的项目。')
+                    return false
+                }
+                const created = await createNewSession(projectID)
+                if (created && generationRef.current === request) {
+                    setInput('')
+                    setCommandNotice('已在当前项目中新建会话')
+                }
+                return created
+            }
+            return false
+        } catch (reason) {
+            if (generationRef.current === request) {
+                setError(readableError(reason))
+            }
+            return false
+        } finally {
+            pendingRef.current = false
+            if (generationRef.current === request) {
+                setBusy(false)
+            }
+        }
+    }, [createNewSession, projectID, setInput])
+
     return { busy, error, clearError, runCommand, commandNotice, clearCommandNotice }
 }

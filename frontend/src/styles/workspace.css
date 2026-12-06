@@ -1,13 +1,12 @@
-/* Workspace 样式统一入口，顺序体现公共布局、功能样式及响应式的层叠关系。 */
+/* Workspace 样式统一入口，严守 base -> layout -> navigation -> common -> features -> dialogs -> theme -> responsive 确定性层叠顺序。 */
 @import './workspace/base.css';
 @import './workspace/layout.css';
 @import './workspace/navigation.css';
 
-/* 公共控件与功能样式。 */
+/* 公共控件与业务功能样式。 */
 @import './common.css';
 @import '../features/project/styles.css';
 @import '../features/agent/styles.css';
-@import '../features/setting/styles.css';
 @import '../features/workspace/styles.css';
 
 @import './workspace/dialogs.css';

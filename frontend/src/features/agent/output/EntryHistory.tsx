@@ -1,141 +1,99 @@
-import { memo } from 'react'
-import { ChevronDown, CircleAlert } from 'lucide-react'
-import type { HistoryMessage, ModelRequestActivity } from '../../../api'
-import type { RequestActivities } from '../history/entries'
-import type { StreamingOutput } from '../types'
+import { memo, useMemo } from 'react'
+import { AsyncStateView } from '../../../components/ui'
+import type { AppError, HistoryEntry } from '../../../api'
+import type { AgentStreamingOutput, StreamingSegment } from '../../run/streaming'
+import { buildConversationBlocks } from '../history/entries'
 import { EntryView } from './EntryView'
-import type { AgentDirectory } from './HandoffViews'
-import { MessageMarkdown } from './MarkdownViews'
-import { MessageTiming } from './MessageTiming'
-import type { PairedToolResult } from './ToolCallViews'
+import type { AgentDirectory } from '../types'
 
-function toolCallKey(runId?: string, callId?: string): string {
-    return `${runId || ''}:${callId || ''}`
+type StreamingToolSegment = Extract<StreamingSegment, { kind: 'tool' }>
+
+export type EntryHistoryProps = {
+    entries: readonly HistoryEntry[]
+    agentName: string
+    agentDirectory?: AgentDirectory
+    sessionId?: string
+    activeRunId?: string
+    streamingOutput: AgentStreamingOutput | null
+    hasEarlier: boolean
+    historyLoading: boolean
+    historyError: AppError | null
+    onLoadEarlier: () => void
+    onRetryHistory: () => void
+    onOpenSubagent?: (id: string) => void
 }
 
-type RequestFailureRow = { request: ModelRequestActivity; result: NonNullable<ModelRequestActivity['result']> }
-type HistoryItem = { message: HistoryMessage } | RequestFailureRow
-const itemTime = (item: HistoryItem) => ('message' in item ? item.message : item.request).createdAt
+/** 渲染顶部向上翻页控制、局部失败重试与按 offset 排序分组的全部持久化历史条目。 */
+export const EntryHistory = memo(function EntryHistory({
+    entries,
+    agentName,
+    agentDirectory,
+    sessionId,
+    activeRunId,
+    streamingOutput,
+    hasEarlier,
+    historyLoading,
+    historyError,
+    onLoadEarlier,
+    onRetryHistory,
+    onOpenSubagent,
+}: EntryHistoryProps) {
+    const blocks = useMemo(() => buildConversationBlocks(entries), [entries])
 
-/** 配对工具回执，并将失败的请求活动插入相应位置。 */
-export function buildEntryHistory(entries: HistoryMessage[], requests: RequestActivities) {
-    const assistantTurns = new Set<string>()
-    const errorRuns = new Set<string>()
-    const toolResultsByCall = new Map<string, PairedToolResult>()
-    const visibleCallKeys = new Set<string>()
-
-    for (const item of entries) {
-        if (item.role === 'assistant' && item.kind === 'message') {
-            assistantTurns.add(JSON.stringify([item.runId, item.turnId]))
-            for (const block of item.content) {
-                if (block.kind === 'tool_call' && block.callId) visibleCallKeys.add(toolCallKey(item.runId, block.callId))
-            }
-        }
-        if (item.role === 'tool') {
-            for (const block of item.content) {
-                if (block.kind === 'tool_result' && block.callId) {
-                    toolResultsByCall.set(toolCallKey(item.runId, block.callId), {
-                        text: block.text || '',
-                        isError: block.isError,
-                        timing: block.timing || item.timing,
-                    })
+    const liveToolsByCallId = useMemo(() => {
+        const map = new Map<string, StreamingToolSegment>()
+        if (!streamingOutput) return map
+        for (const turn of streamingOutput.turns) {
+            for (const segment of turn.segments) {
+                if (segment.kind === 'tool' && segment.callId) {
+                    map.set(segment.callId, segment)
                 }
             }
         }
-    }
+        return map
+    }, [streamingOutput])
 
-    const visible: HistoryItem[] = entries
-        .filter((item) => item.role !== 'tool' || item.content.some((block) =>
-            block.kind === 'tool_result' && (!block.callId || !visibleCallKeys.has(toolCallKey(item.runId, block.callId)))))
-        .map((message) => ({ message }))
-    for (const request of requests.values()) {
-        const result = request.result
-        if (result?.status === 'failed' || result?.status === 'interrupted') {
-            visible.push({ request, result })
-            if (result.error) errorRuns.add(request.runId)
-        }
-    }
-    visible.sort((left, right) => Date.parse(itemTime(left)) - Date.parse(itemTime(right)))
-
-    let groupStart = 0
-    const rows = visible.map((row, index) => {
-        if ('request' in row) return row
-        const item = row.message
-        const continuation = sameAssistantRun(visible[index - 1], row)
-        const hasContinuation = sameAssistantRun(row, visible[index + 1])
-        if (!continuation) groupStart = index
-        const copyContent = hasContinuation ? '' : visible.slice(groupStart, index + 1)
-            .map((entry) => 'message' in entry ? entry.message.content.filter((block) => block.kind === 'text').map((block) => block.text || '').join('') : '')
-            .filter(Boolean).join('\n\n')
-        const pairedResults = item.role === 'assistant' && item.kind === 'message'
-            ? Object.fromEntries(
-                item.content.flatMap((block) => {
-                    if (block.kind !== 'tool_call' || !block.callId) return []
-                    const matched = toolResultsByCall.get(toolCallKey(item.runId, block.callId))
-                    return matched ? [[block.callId, matched] as const] : []
-                }),
-            )
-            : undefined
-        return { message: item, continuation, hasContinuation, copyContent, pairedResults }
-    })
-    return { rows, assistantTurns, errorRuns }
-}
-
-export const EntryHistory = memo(function EntryHistory({ rows, requests, agentName, agentDirectory, streamingOutput, onOpenSubagent }: {
-    rows: ReturnType<typeof buildEntryHistory>['rows']
-    requests: RequestActivities
-    agentName: string
-    agentDirectory?: AgentDirectory
-    streamingOutput: StreamingOutput | null
-    onOpenSubagent: (id: string) => void
-}) {
-    return rows.map((row) => {
-        if ('request' in row) return <RequestFailure {...row} key={`request:${row.request.requestId}`} />
-        const { message, continuation, hasContinuation, copyContent, pairedResults } = row
-        return <EntryView
-            key={message.id}
-            agentName={agentName}
-            agentDirectory={agentDirectory}
-            item={message}
-            usage={message.requestId ? requests.get(message.requestId)?.result?.usage : undefined}
-            events={streamingOutput && streamingOutput.runId === message.runId ? streamingOutput.turns.find((turn) => turn.turnId === message.turnId)?.events : undefined}
-            pairedResults={pairedResults}
-            continuation={continuation}
-            hasContinuation={hasContinuation}
-            copyContent={copyContent}
-            onOpenSubagent={onOpenSubagent}
-        />
-    })
+    return (
+        <>
+            {hasEarlier && (
+                <div className="thread-top-slot">
+                    <button
+                        className="quiet-button"
+                        type="button"
+                        disabled={historyLoading}
+                        onClick={onLoadEarlier}
+                        aria-busy={historyLoading}
+                    >
+                        {historyLoading ? '正在加载更早历史…' : '加载更早历史'}
+                    </button>
+                </div>
+            )}
+            {historyError && (
+                <div className="thread-top-slot">
+                    <AsyncStateView
+                        compact
+                        state={{
+                            status: 'error',
+                            title: '加载历史失败',
+                            error: historyError,
+                            onRetry: onRetryHistory,
+                            retryLabel: '重试加载',
+                        }}
+                    />
+                </div>
+            )}
+            {blocks.map((block) => (
+                <EntryView
+                    key={block.offset}
+                    block={block}
+                    agentName={agentName}
+                    agentDirectory={agentDirectory}
+                    sessionId={sessionId}
+                    activeRunId={activeRunId}
+                    liveToolsByCallId={liveToolsByCallId}
+                    onOpenSubagent={onOpenSubagent}
+                />
+            ))}
+        </>
+    )
 })
-
-const requestKindLabels = {
-    iteration: '模型迭代',
-    risk_review: '风险审核',
-    summary: '上下文摘要',
-}
-
-function RequestFailure({ request, result }: RequestFailureRow) {
-    const status = result.status === 'interrupted' ? '已中断' : '失败'
-    return <details className="message entry-model-request">
-        <summary className="entry-model-request-summary">
-            <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
-            <span className="entry-model-request-title">{requestKindLabels[request.requestKind]}{status} · 第 {request.retryCount + 1} 次尝试</span>
-            <MessageTiming record={request.timing} usage={result.usage} />
-            <ChevronDown className="entry-model-request-chevron" size={14} aria-hidden="true" />
-        </summary>
-        <div className="entry-model-request-body">
-            {result.error && <div className="message-error-box" role="alert"><CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" /><span>{result.error}</span></div>}
-            {result.partial && <div className="entry-model-request-partial">
-                <span className="entry-section-kicker">本次请求的部分输出</span>
-                <MessageMarkdown content={result.partial} />
-            </div>}
-        </div>
-    </details>
-}
-
-function sameAssistantRun(left?: HistoryItem, right?: HistoryItem): boolean {
-    if (!left || !right || !('message' in left) || !('message' in right)) return false
-    const a = left.message
-    const b = right.message
-    return a.kind === 'message' && b.kind === 'message' && a.role === 'assistant' && b.role === 'assistant' && a.runId === b.runId
-}

@@ -1,71 +1,85 @@
 import { useSyncExternalStore, type ReactNode } from 'react'
-import { LoaderCircle } from 'lucide-react'
-import type { HistoryMessage, AgentView, ToolApproval } from '../../api'
-import type { AgentOutputSource } from '../session/sessionStore'
+import { AsyncStateView } from '../../components/ui'
+import type { PendingApproval } from '../../api'
+import type { AgentHistory, AgentOutputSource, ApprovalResolutionState, SessionAgent, SessionStore } from '../session/sessionStore'
 import { AgentConversation } from './AgentConversation'
-import type { AgentDirectory } from './output/HandoffViews'
-import type { RequestActivities } from './history/entries'
+import { ToolApprovalsProvider } from './ToolApprovals'
+import type { AgentDirectory } from './types'
 
-type AgentSessionPanelProps = {
+export type AgentSessionPanelProps = {
+    store: SessionStore
     submissionRevision: number
-    loading: boolean
-    agent: AgentView
+    agent: SessionAgent
+    history?: AgentHistory
     agentDirectory?: AgentDirectory
-    entries: HistoryMessage[]
-    requests: RequestActivities
-    pendingApprovals: ToolApproval[]
+    pendingApprovals: PendingApproval[]
+    approvalStates: Record<string, ApprovalResolutionState>
     outputStore: AgentOutputSource
     onOpenSubagent: (id: string) => void
-    entriesError: string
-    hasEarlier: boolean
-    historyLoading: boolean
     onLoadEarlier: () => Promise<void>
     onRetryHistory: () => Promise<void>
     busy: boolean
+    disabled?: boolean
     composer: ReactNode
 }
 
-/** 局部订阅流式输出，确保高频文本增量不触发工作区壳层重渲染。 */
+/** 主代理面板：仅局部订阅高频流式输出，挂载唯一主代理审批闸口与对话流。 */
 export function AgentSessionPanel({
+    store,
     submissionRevision,
-    loading,
     agent,
+    history,
     agentDirectory,
-    entries,
-    requests,
     pendingApprovals,
+    approvalStates,
     outputStore,
     onOpenSubagent,
-    entriesError,
-    hasEarlier,
-    historyLoading,
     onLoadEarlier,
     onRetryHistory,
     busy,
+    disabled = false,
     composer,
 }: AgentSessionPanelProps) {
     const { streamingOutputs } = useSyncExternalStore(outputStore.subscribeOutput, outputStore.getOutput)
-    if (loading) {
-        return <div className="agent-loading" aria-busy="true"><LoaderCircle size={18} className="is-spinning" aria-hidden="true" /><span>加载对话中</span></div>
+
+    if (!history || history.status === 'loading') {
+        return <AsyncStateView state={{ status: 'loading', label: '加载对话历史中' }} />
     }
+    if (history.status === 'error') {
+        return (
+            <AsyncStateView
+                state={{
+                    status: 'error',
+                    title: '无法加载对话历史',
+                    error: history.error,
+                    onRetry: () => void onRetryHistory(),
+                    retryLabel: '重试加载',
+                }}
+            />
+        )
+    }
+
     return (
-        <AgentConversation
-            key={`${agent.SessionID}:${agent.ID}`}
-            submissionRevision={submissionRevision}
-            agent={agent}
-            agentDirectory={agentDirectory}
-            entries={entries}
-            requests={requests}
+        <ToolApprovalsProvider
+            store={store}
             pendingApprovals={pendingApprovals}
-            onOpenSubagent={onOpenSubagent}
-            streamingOutput={streamingOutputs[agent.ID] || null}
-            entriesError={entriesError}
-            hasEarlier={hasEarlier}
-            historyLoading={historyLoading}
-            onLoadEarlier={onLoadEarlier}
-            onRetryHistory={onRetryHistory}
-            busy={busy}
-            composer={composer}
-        />
+            approvalStates={approvalStates}
+            disabled={disabled}
+        >
+            <AgentConversation
+                key={`${agent.sessionId}:${agent.id}`}
+                submissionRevision={submissionRevision}
+                agent={agent}
+                history={history}
+                agentDirectory={agentDirectory}
+                streamingOutput={streamingOutputs[agent.id] || null}
+                showApprovalGate
+                busy={busy}
+                onOpenSubagent={onOpenSubagent}
+                onLoadEarlier={onLoadEarlier}
+                onRetryHistory={onRetryHistory}
+                composer={composer}
+            />
+        </ToolApprovalsProvider>
     )
 }

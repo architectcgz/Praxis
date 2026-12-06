@@ -1,188 +1,318 @@
 import { memo, type ReactNode } from 'react'
-import { Archive, ChevronDown } from 'lucide-react'
-import type { AgentEvent, HistoryMessage, MessageBlock, ModelUsage } from '../../../api'
-import { DurationLabel } from '../../timing/DurationLabel'
-import { AgentDirectiveCard, isHandoffTool, parseSubagentReport, SubagentReportCard, type AgentDirectory } from './HandoffViews'
-import { MessageMarkdown } from './MarkdownViews'
+import { Archive, CheckCircle2, ChevronDown, CircleAlert, CornerDownRight, Flag } from 'lucide-react'
+import {
+    formatRunFailure,
+    type ContentBlock,
+    type ModelErrorHistoryEntry,
+    type RunSummaryHistoryEntry,
+    type SummaryHistoryEntry,
+    type ToolCallContentBlock,
+} from '../../../api'
+import type { StreamingSegment } from '../../run/streaming'
+import { formatDuration } from '../../timing/timing'
+import type { ConversationBlock } from '../history/entries'
+import { formatUsageSummary } from '../modelUsage'
+import type { AgentDirectory } from '../types'
 import { CopyIconButton } from './CopyIconButton'
-import { ThinkingDetails } from './ThinkingDetails'
-import { ToolCallBlock, ToolResultBlock, type PairedToolResult } from './ToolCallViews'
+import { MessageMarkdown } from './MarkdownViews'
 import { MessageTiming } from './MessageTiming'
+import { OutputStatus } from './OutputStatus'
+import { ThinkingDetails } from './ThinkingDetails'
+import { ToolPanelGroup, type ToolPanelItem } from './tools'
 
+type StreamingToolSegment = Extract<StreamingSegment, { kind: 'tool' }>
+
+const stageLabels: Record<ModelErrorHistoryEntry['stage'], string> = {
+    iteration: '模型迭代',
+    summary: '上下文摘要',
+    risk_review: '自动风险审核',
+}
+
+/** 分派 4 类持久化历史记录（message / summary / error / run_summary），每项绑定 data-entry-offset 供翻页锚点保活。 */
 export const EntryView = memo(function EntryView({
+    block,
     agentName,
     agentDirectory,
-    item,
-    events = [],
-    pairedResults,
-    usage,
-    continuation = false,
-    hasContinuation = false,
-    copyContent,
+    sessionId,
+    activeRunId,
+    liveToolsByCallId,
     onOpenSubagent,
 }: {
+    block: ConversationBlock
     agentName: string
     agentDirectory?: AgentDirectory
-    item: HistoryMessage
-    events?: AgentEvent[]
-    pairedResults?: Record<string, PairedToolResult>
-    usage?: ModelUsage
-    continuation?: boolean
-    hasContinuation?: boolean
-    copyContent?: string
-    onOpenSubagent: (id: string) => void
+    sessionId?: string
+    activeRunId?: string
+    liveToolsByCallId?: ReadonlyMap<string, StreamingToolSegment>
+    onOpenSubagent?: (id: string) => void
 }) {
-    const message = item
-    const content = message.content.filter((block) => block.kind === 'text').map((block) => block.text || '').join('')
-    const messageBlocks = message.content
-    const resultBlocks = messageBlocks.filter((block) => block.kind === 'tool_result')
-    if (message.role === 'tool') {
-        return (
-            <article className="message message-tool">
-                <div className="message-meta">
-                    <strong>工具输出</strong>
-                    <time dateTime={message.createdAt} title={message.createdAt}>{formatMessageTime(message.createdAt)}</time>
-                </div>
-                <div className="acts">
-                    {resultBlocks.map((block, index) => (
-                        <ToolResultBlock
-                            block={block}
-                            runId={message.runId || ''}
-                            timing={block.timing || message.timing}
-                            agentDirectory={agentDirectory}
-                            onOpenSubagent={onOpenSubagent}
-                            key={`${block.callId}-${index}`}
-                        />
-                    ))}
-                </div>
-            </article>
-        )
+    if (block.kind === 'summary') {
+        return <SummaryEntryCard entry={block.entry} sessionId={sessionId} />
+    }
+    if (block.kind === 'error') {
+        return <ModelErrorEntryCard entry={block.entry} sessionId={sessionId} />
+    }
+    if (block.kind === 'run_summary') {
+        return <RunSummaryEntryCard entry={block.entry} />
     }
 
-    if (message.kind === 'summary') {
-        return (
-            <article className="message entry-system-card entry-summary-card">
-                <details className="entry-summary-details">
-                    <summary className="entry-system-head">
-                        <Archive size={14} strokeWidth={1.8} aria-hidden="true" />
-                        <strong>上下文摘要</strong>
-                        <span className="entry-system-badge">已压缩早期历史</span>
-                        <time dateTime={message.createdAt} title={message.createdAt}>{formatMessageTime(message.createdAt)}</time>
-                        <DurationLabel record={message.timing} label="" compact />
-                        <ChevronDown className="entry-summary-chevron" size={14} aria-hidden="true" />
-                    </summary>
-                    <div className="entry-summary-body">
-                        {content ? <MessageMarkdown content={content} /> : <p className="output-muted">摘要内容为空</p>}
-                    </div>
-                </details>
-            </article>
-        )
-    }
+    const message = block.entry
+    const textContent = message.content
+        .filter((item) => item.kind === 'text')
+        .map((item) => item.text)
+        .join('')
 
-    // 代理间交接消息（子代理回传报告 / 子代理收到的主代理委派与指令）独立于用户气泡渲染。
-    if (message.role === 'user' && message.authorKind === 'agent') {
-        const formattedTime = formatMessageTime(message.createdAt)
-        const parsedReport = parseSubagentReport(content)
-        if (parsedReport) {
-            return (
-                <SubagentReportCard
-                    report={parsedReport}
-                    createdAt={message.createdAt}
-                    formattedTime={formattedTime}
-                    agentDirectory={agentDirectory}
-                    onOpenSubagent={onOpenSubagent}
-                />
-            )
-        }
-        return <AgentDirectiveCard content={content} createdAt={message.createdAt} formattedTime={formattedTime} />
+    // 子代理初始委派任务指令独立渲染，绝不伪装为人类用户右置气泡。
+    if (message.role === 'user' && message.origin === 'directive') {
+        return (
+            <AgentDirectiveCard
+                offset={block.offset}
+                content={textContent}
+                createdAt={message.at}
+                formattedTime={formatMessageTime(message.at)}
+                sessionId={sessionId}
+            />
+        )
     }
 
     const messageRole = message.role
     const messageClass = messageRole === 'assistant' || messageRole === 'user' ? messageRole : 'unknown'
-    let author = '未知来源'
-    if (messageRole === 'assistant') author = agentName
-    if (messageRole === 'user') author = '你'
-    const contentToCopy = copyContent ?? content
-    const segments = messageRole === 'assistant' ? groupAssistantBlocks(messageBlocks) : []
+    const author = messageRole === 'assistant' ? agentName : messageRole === 'user' ? '你' : '未知来源'
+    const segments = messageRole === 'assistant' ? groupAssistantBlocks(message.content) : []
+
     return (
-        <article className={`message message-${messageClass}${hasContinuation ? ' message-continued' : ''}`}>
-            {!continuation && (
+        <article
+            className={`message message-${messageClass}${block.hasContinuation ? ' message-continued' : ''}`}
+            data-entry-offset={block.offset}
+        >
+            {!block.continuation && (
                 <div className="message-meta">
                     <strong>{author}</strong>
-                    <time dateTime={message.createdAt} title={message.createdAt}>{formatMessageTime(message.createdAt)}</time>
+                    <time dateTime={message.at} title={message.at}>{formatMessageTime(message.at)}</time>
                 </div>
             )}
             {messageRole === 'assistant' ? (
                 <>
                     {segments.length > 0 ? segments.map((segment) => {
-                        if (segment.kind === 'thinking') return <ThinkingDetails content={segment.text} key={segment.key} />
-                        if (segment.kind === 'text') return <MessageMarkdown content={segment.text} key={segment.key} />
-                        if (segment.kind === 'handoff') {
-                            return (
-                                <div className="handoff-slot" key={segment.key}>
-                                    <ToolCallBlock
-                                        block={segment.block}
-                                        runId={message.runId || ''}
-                                        events={events}
-                                        pairedResult={segment.block.callId ? pairedResults?.[segment.block.callId] : undefined}
-                                        agentDirectory={agentDirectory}
-                                        onOpenSubagent={onOpenSubagent}
-                                    />
-                                </div>
-                            )
+                        if (segment.kind === 'thinking') {
+                            return <ThinkingDetails content={segment.text} key={segment.key} />
                         }
-                        // 连续普通工具调用合并进同一张方案 A 统一细线账本。
+                        if (segment.kind === 'text') {
+                            return <MessageMarkdown content={segment.text} sessionId={sessionId} key={segment.key} />
+                        }
+                        const toolItems: ToolPanelItem[] = segment.blocks.map((toolBlock, index) => {
+                            const pairedResult = block.pairedResults?.[toolBlock.callId]
+                            const liveTool = liveToolsByCallId?.get(toolBlock.callId)
+                            return {
+                                key: `${toolBlock.callId}-${index}`,
+                                callId: toolBlock.callId,
+                                name: toolBlock.name,
+                                input: toolBlock.input,
+                                resultText: liveTool?.result ? liveTool.result.text : pairedResult?.text,
+                                resultError: liveTool?.result ? liveTool.result.error : pairedResult?.error,
+                                timing: liveTool?.result?.timing ?? liveTool?.startedTiming ?? pairedResult?.timing,
+                                pendingStatus: liveTool?.awaitingApproval
+                                    ? 'awaiting_approval'
+                                    : liveTool?.startedTiming
+                                        ? 'running'
+                                        : activeRunId
+                                            ? 'queued'
+                                            : 'unknown',
+                            }
+                        })
                         return (
-                            <div className="acts" key={segment.key}>
-                                {segment.blocks.map((block, index) => (
-                                    <ToolCallBlock
-                                        block={block}
-                                        runId={message.runId || ''}
-                                        events={events}
-                                        pairedResult={block.callId ? pairedResults?.[block.callId] : undefined}
-                                        agentDirectory={agentDirectory}
-                                        onOpenSubagent={onOpenSubagent}
-                                        key={`${block.callId}-${index}`}
-                                    />
-                                ))}
-                            </div>
+                            <ToolPanelGroup
+                                key={segment.key}
+                                items={toolItems}
+                                runId={activeRunId}
+                                sessionId={sessionId}
+                                agentDirectory={agentDirectory}
+                                onOpenSubagent={onOpenSubagent}
+                            />
                         )
-                    }) : content && <MessageMarkdown content={content} />}
+                    }) : textContent && <MessageMarkdown content={textContent} sessionId={sessionId} />}
                 </>
-            ) : content && <p>{content}</p>}
-            <MessageActions content={hasContinuation ? '' : contentToCopy}>
-                {messageRole === 'assistant' && <MessageTiming usage={usage} record={message.timing} />}
+            ) : textContent && <p>{textContent}</p>}
+            <MessageActions content={block.hasContinuation ? '' : block.copyContent}>
+                {messageRole === 'assistant' && <MessageTiming usage={message.usage} record={message.timing} />}
             </MessageActions>
         </article>
     )
 })
 
+/** 子代理初始收到的主代理委派任务卡片（origin === "directive"），与人类用户气泡清晰区分。 */
+function AgentDirectiveCard({
+    offset,
+    content,
+    createdAt,
+    formattedTime,
+    sessionId,
+}: {
+    offset: number
+    content: string
+    createdAt: string
+    formattedTime: string
+    sessionId?: string
+}) {
+    return (
+        <article className="message handoff-message" data-entry-offset={offset}>
+            <div className="handoff-card is-directive">
+                <div className="handoff-head">
+                    <div className="handoff-route">
+                        <span className="handoff-pill is-accent">
+                            <CornerDownRight size={12} strokeWidth={1.9} aria-hidden="true" />
+                            <span>来自主代理的委派</span>
+                        </span>
+                    </div>
+                    <div className="handoff-actions">
+                        <time className="handoff-time" dateTime={createdAt} title={createdAt}>{formattedTime}</time>
+                        {content && (
+                            <CopyIconButton
+                                className="message-copy-button"
+                                copiedLabel="委派内容已复制"
+                                label="复制委派内容"
+                                getText={() => content}
+                            />
+                        )}
+                    </div>
+                </div>
+                <div className="handoff-body">
+                    {content
+                        ? <MessageMarkdown content={content} sessionId={sessionId} />
+                        : <p className="output-muted">无委派正文</p>}
+                </div>
+            </div>
+        </article>
+    )
+}
+
+function SummaryEntryCard({ entry, sessionId }: { entry: SummaryHistoryEntry; sessionId?: string }) {
+    return (
+        <article className="message entry-system-card entry-summary-card" data-entry-offset={entry.offset}>
+            <details className="entry-summary-details">
+                <summary className="entry-system-head">
+                    <Archive size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <strong>上下文摘要</strong>
+                    <span className="entry-system-badge">已压缩早期历史</span>
+                    <time dateTime={entry.at} title={entry.at}>{formatMessageTime(entry.at)}</time>
+                    <MessageTiming record={entry.timing} usage={entry.usage} />
+                    <ChevronDown className="entry-summary-chevron" size={14} aria-hidden="true" />
+                </summary>
+                <div className="entry-summary-body">
+                    {entry.text
+                        ? <MessageMarkdown content={entry.text} sessionId={sessionId} />
+                        : <p className="output-muted">摘要内容为空</p>}
+                </div>
+            </details>
+        </article>
+    )
+}
+
+function ModelErrorEntryCard({ entry, sessionId }: { entry: ModelErrorHistoryEntry; sessionId?: string }) {
+    const statusLabel = entry.status === 'interrupted' ? '已中断' : '失败'
+    const partialText = (entry.partial ?? [])
+        .filter((block) => block.kind === 'text')
+        .map((block) => block.text)
+        .join('')
+    const partialThinking = (entry.partial ?? [])
+        .filter((block) => block.kind === 'thinking')
+        .map((block) => block.text)
+        .join('')
+
+    return (
+        <details className="message entry-model-request" data-entry-offset={entry.offset}>
+            <summary className="entry-model-request-summary">
+                <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
+                <span className="entry-model-request-title">
+                    {stageLabels[entry.stage]}{statusLabel} · 第 {entry.retryCount + 1} 次尝试
+                </span>
+                <MessageTiming record={entry.timing} usage={entry.usage} />
+                <ChevronDown className="entry-model-request-chevron" size={14} aria-hidden="true" />
+            </summary>
+            <div className="entry-model-request-body">
+                <div className="message-error-box" role="alert">
+                    <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <span>{formatRunFailure(entry.error)}</span>
+                </div>
+                {partialThinking && <ThinkingDetails content={partialThinking} />}
+                {partialText && (
+                    <div className="entry-model-request-partial">
+                        <span className="entry-section-kicker">本次请求的部分输出</span>
+                        <MessageMarkdown content={partialText} sessionId={sessionId} />
+                    </div>
+                )}
+            </div>
+        </details>
+    )
+}
+
+function RunSummaryEntryCard({ entry }: { entry: RunSummaryHistoryEntry }) {
+    const outcomeStatus = entry.outcome === 'completed'
+        ? 'completed'
+        : entry.outcome === 'interrupted'
+            ? 'cancelled'
+            : 'failed'
+    const outcomeLabel = entry.outcome === 'completed'
+        ? '执行完成'
+        : entry.outcome === 'interrupted'
+            ? '已中止'
+            : '执行失败'
+    const formattedUsage = formatUsageSummary(entry.run.usage, entry.run.modelRequests, '本次执行累计用量')
+
+    return (
+        <article className={`message entry-run-summary is-${entry.outcome}`} data-entry-offset={entry.offset}>
+            <div className="entry-run-summary-bar">
+                <div className="entry-run-summary-left">
+                    {entry.outcome === 'completed'
+                        ? <CheckCircle2 size={13} strokeWidth={1.9} aria-hidden="true" />
+                        : <Flag size={13} strokeWidth={1.9} aria-hidden="true" />}
+                    <OutputStatus status={outcomeStatus} label={outcomeLabel} />
+                    <span className="entry-run-summary-metrics">
+                        {entry.run.turns} 轮 · {entry.run.modelRequests} 次请求 · {entry.run.toolCalls} 次工具
+                    </span>
+                </div>
+                <div className="entry-run-summary-right">
+                    <span className="operation-duration">{formatDuration(entry.durationMs)}</span>
+                    {formattedUsage.labels.length > 0 && (
+                        <span className="operation-token-usage" title={formattedUsage.details}>
+                            {formattedUsage.labels.map((label) => <span key={label}>{label}</span>)}
+                        </span>
+                    )}
+                    <time className="entry-run-summary-time" dateTime={entry.at} title={entry.at}>
+                        {formatMessageTime(entry.at)}
+                    </time>
+                </div>
+            </div>
+            {entry.error && (
+                <div className="message-error-box entry-run-summary-error" role="alert">
+                    <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <span>{formatRunFailure(entry.error)}</span>
+                </div>
+            )}
+        </article>
+    )
+}
+
 type AssistantSegment =
     | { key: string; kind: 'thinking'; text: string }
     | { key: string; kind: 'text'; text: string }
-    | { key: string; kind: 'handoff'; block: MessageBlock }
-    | { key: string; kind: 'tools'; blocks: MessageBlock[] }
+    | { key: string; kind: 'tools'; blocks: ToolCallContentBlock[] }
 
-/** 相邻的普通工具调用归入同一张统一细线账本，代理交接工具独立呈现以保持清晰层级。 */
-function groupAssistantBlocks(blocks: MessageBlock[]): AssistantSegment[] {
+function groupAssistantBlocks(blocks: ContentBlock[]): AssistantSegment[] {
     const segments: AssistantSegment[] = []
     blocks.forEach((block, index) => {
         if (block.kind === 'thinking') {
-            if (block.text?.trim()) segments.push({ key: `thinking-${index}`, kind: 'thinking', text: block.text })
+            if (block.text.trim()) segments.push({ key: `thinking-${index}`, kind: 'thinking', text: block.text })
             return
         }
         if (block.kind === 'text') {
-            if (block.text?.trim()) segments.push({ key: `text-${index}`, kind: 'text', text: block.text })
+            if (block.text.trim()) segments.push({ key: `text-${index}`, kind: 'text', text: block.text })
             return
         }
         if (block.kind !== 'tool_call') return
-        if (isHandoffTool(block.name)) {
-            segments.push({ key: `handoff-${block.callId || index}`, kind: 'handoff', block })
-            return
-        }
         const last = segments[segments.length - 1]
         if (last?.kind === 'tools') {
-            segments[segments.length - 1] = { ...last, blocks: [...last.blocks, block] }
+            segments[segments.length - 1] = { key: last.key, kind: 'tools', blocks: last.blocks.concat(block) }
             return
         }
         segments.push({ key: `tools-${index}`, kind: 'tools', blocks: [block] })
@@ -208,11 +338,9 @@ function MessageActions({ content, children }: { content: string; children?: Rea
 
 let dateFormatter: Intl.DateTimeFormat | null = null
 
-function formatMessageTime(value: string) {
+function formatMessageTime(value: string): string {
     const date = new Date(value)
-    if (Number.isNaN(date.getTime())) {
-        return '未知时间'
-    }
+    if (Number.isNaN(date.getTime())) return '未知时间'
     if (!dateFormatter) {
         dateFormatter = new Intl.DateTimeFormat(undefined, {
             year: 'numeric',

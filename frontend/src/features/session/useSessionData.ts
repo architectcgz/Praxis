@@ -1,41 +1,80 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { closeSession, selectSession, subscribeAgentEvents } from '../../api'
+import { closeSession, openSession, subscribeSessionEvents, type AppError, type OpenedSession } from '../../api'
+import { toAppError } from '../../shared/errors'
 import type { SessionStore } from './sessionStore'
 
-/** 先订阅再请求初始快照，保留加载期间到达的通知。 */
-export function useSessionData(store: SessionStore) {
+export type SessionDataController = {
+    loading: boolean
+    error: AppError | null
+    closing: boolean
+    reload: () => Promise<void>
+    releaseSession: () => Promise<boolean>
+}
+
+/**
+ * 编排单会话完整生命周期：
+ * 先经去重单通道订阅 -> beginLoad 开启事件缓冲 -> openSession 冷加载 -> initialize 装载并重放缓冲 -> 卸载退订。
+ */
+export function useSessionData(store: SessionStore): SessionDataController {
     const [loading, setLoading] = useState(true)
-    const [error, setError] = useState<unknown>()
+    const [error, setError] = useState<AppError | null>(null)
     const [closing, setClosing] = useState(false)
-    const request = useRef(0)
-    const pendingLoad = useRef<Promise<unknown>>(Promise.resolve())
+    const requestRef = useRef(0)
+    const pendingOpenRef = useRef<Promise<OpenedSession> | null>(null)
+
     const loadSession = useCallback(async () => {
+        const requestId = ++requestRef.current
         store.beginLoad()
-        const id = ++request.current
         setLoading(true)
-        setError(undefined)
+        setError(null)
         try {
-            const pending = selectSession(store.sessionId)
-            pendingLoad.current = pending
-            const value = await pending
-            if (request.current === id) store.initialize(value)
+            const pending = openSession(store.sessionId)
+            pendingOpenRef.current = pending
+            const opened = await pending
+            if (requestRef.current === requestId) {
+                store.initialize(opened)
+            }
         } catch (reason) {
-            if (request.current === id) setError(() => reason)
-        } finally { if (request.current === id) setLoading(false) }
+            if (requestRef.current === requestId) {
+                const appErr = toAppError(reason)
+                store.failLoad(appErr)
+                setError(appErr)
+            }
+        } finally {
+            if (requestRef.current === requestId) {
+                setLoading(false)
+            }
+        }
     }, [store])
+
     useEffect(() => {
-        const unsubscribe = subscribeAgentEvents(store.sessionId, store.receive)
+        const unsubscribe = subscribeSessionEvents(store.sessionId, store.receive)
         void loadSession()
-        return () => { request.current += 1; unsubscribe() }
+        return () => {
+            requestRef.current += 1
+            unsubscribe()
+        }
     }, [store, loadSession])
-    const releaseSession = useCallback(async () => {
+
+    const releaseSession = useCallback(async (): Promise<boolean> => {
         setClosing(true)
         try {
-            await pendingLoad.current.catch(() => undefined)
+            await pendingOpenRef.current?.catch(() => undefined)
             await closeSession(store.sessionId)
             return true
-        } catch (reason) { setError(() => reason); return false }
-        finally { setClosing(false) }
+        } catch (reason) {
+            setError(toAppError(reason))
+            return false
+        } finally {
+            setClosing(false)
+        }
     }, [store])
-    return { sessionLoading: loading, sessionError: error, closing, releaseSession }
+
+    return {
+        loading,
+        error,
+        closing,
+        reload: loadSession,
+        releaseSession,
+    }
 }

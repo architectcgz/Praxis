@@ -1,9 +1,9 @@
-/* 减少动效时同步禁用视觉过渡，布局断点由 responsive.css 拥有。 */
-
+/* 减少动效下的主题视觉过渡降级，依赖 :root 可继承动效 token。 */
 @media (prefers-reduced-motion: reduce) {
-    *,
-    *::before,
-    *::after {
-        transition-duration: 0s !important;
+    .is-spinning,
+    .status .dot.live,
+    .deck-dot.is-live,
+    .session-tab-dot.is-executing {
+        animation: none;
     }
 }

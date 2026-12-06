@@ -1,33 +1,55 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { stopRun } from '../../api'
-import { readableError } from '../../shared/errors'
+import { stopRun, type AppError } from '../../api'
+import { toAppError } from '../../shared/errors'
 
-/** 按选中 Run 提交停止请求，执行状态由后端更新。 */
-export function useRunControl(sessionId: string, runId: string | undefined) {
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState('')
-    const generation = useRef(0)
-    const pending = useRef(false)
+export type RunControlController = {
+    stoppingAgentIds: ReadonlySet<string>
+    error: AppError | null
+    clearError: () => void
+    stop: (agentId: string, runId: string | undefined) => Promise<boolean>
+    isStopping: (agentId: string) => boolean
+}
+
+/** 按 (sessionId, agentId, runId) 精确发起主停或独立停子，维护单 Agent 维度的防连点标记。 */
+export function useRunControl(sessionId: string): RunControlController {
+    const [stoppingAgentIds, setStoppingAgentIds] = useState<ReadonlySet<string>>(() => new Set())
+    const [error, setError] = useState<AppError | null>(null)
+    const pendingRef = useRef(new Set<string>())
+    const mountedRef = useRef(true)
+
     useEffect(() => {
-        generation.current += 1
-        setError('')
-        return () => { generation.current += 1 }
-    }, [sessionId, runId])
-    const stop = useCallback(async () => {
-        if (!runId || pending.current) return
-        const request = ++generation.current
-        pending.current = true
-        setBusy(true)
-        setError('')
-        try {
-            await stopRun({ sessionId, runId })
-        } catch (reason) {
-            if (request === generation.current) setError(readableError(reason))
-        } finally {
-            pending.current = false
-            setBusy(false)
+        mountedRef.current = true
+        const pending = pendingRef.current
+        return () => {
+            mountedRef.current = false
+            pending.clear()
         }
-    }, [sessionId, runId])
-    const clearError = useCallback(() => setError(''), [])
-    return { stop, busy, error, clearError }
+    }, [sessionId])
+
+    const clearError = useCallback(() => setError(null), [])
+
+    const stop = useCallback(async (agentId: string, runId: string | undefined): Promise<boolean> => {
+        if (!agentId || !runId || pendingRef.current.has(agentId)) return false
+        pendingRef.current.add(agentId)
+        setStoppingAgentIds(new Set(pendingRef.current))
+        setError(null)
+        try {
+            await stopRun(sessionId, agentId, runId)
+            return true
+        } catch (reason) {
+            if (mountedRef.current) {
+                setError(toAppError(reason))
+            }
+            return false
+        } finally {
+            pendingRef.current.delete(agentId)
+            if (mountedRef.current) {
+                setStoppingAgentIds(new Set(pendingRef.current))
+            }
+        }
+    }, [sessionId])
+
+    const isStopping = useCallback((agentId: string) => stoppingAgentIds.has(agentId), [stoppingAgentIds])
+
+    return { stoppingAgentIds, error, clearError, stop, isStopping }
 }

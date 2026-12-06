@@ -1,53 +1,106 @@
+import type { CancellablePromise } from '@wailsio/runtime'
 import type {
-    HistoryMessage as GeneratedHistoryMessage,
-    HistoryPage as GeneratedHistoryPage,
-    MessageBlock,
-    ModelRequestActivity as GeneratedModelRequestActivity,
-    ModelRequestResult as GeneratedModelRequestResult,
-    ModelUsage as GeneratedModelUsage,
+    AgentTotals,
+    ContentBlock,
+    HistoryEntry,
+    RunStats,
+    UsageTotals,
+} from '../../bindings/praxis/core'
+import {
+    RunBindings,
+    SessionBindings,
+    type ApprovalDecision,
+    type HistoryPage,
+    type StartRunResult,
+    type SubmitUserInputRequest,
 } from '../../bindings/praxis/wails/bindings'
-import { getAgentBinding } from './bindings'
+import { callBinding } from './bindings'
 
-export type { MessageBlock }
-export type HistoryMessage = Omit<GeneratedHistoryMessage, 'content'> & { content: MessageBlock[] }
-export type ModelUsage = { [Key in keyof GeneratedModelUsage]: NonNullable<GeneratedModelUsage[Key]> }
-export type ModelRequestResult = Omit<GeneratedModelRequestResult, 'status' | 'usage'> & {
-    status: 'completed' | 'failed' | 'interrupted'
-    usage?: ModelUsage
-}
-export type ModelRequestActivity = Omit<GeneratedModelRequestActivity, 'requestKind' | 'result'> & {
-    requestKind: 'iteration' | 'summary' | 'risk_review'
-    result?: ModelRequestResult
-}
-export type HistoryPage = Omit<GeneratedHistoryPage, 'messages' | 'requests'> & {
-    messages: HistoryMessage[]
-    requests: ModelRequestActivity[]
-}
-export type RunOutcome = 'completed' | 'yielded' | 'failed' | 'interrupted'
+export type {
+    AgentRole,
+    AgentState,
+    AgentTotals,
+    ContentBlock,
+    HistoryEntry,
+    ModelChoice,
+    RunOutcome,
+    RunStats,
+    Timing,
+    Usage,
+    UsageTotals,
+} from '../../bindings/praxis/core'
 
-export type AgentView = {
-    ID: string
-    SessionID: string
-    Kind: 'main' | 'subagent'
-    createdAt?: string
-    name: string
-    state: 'unknown' | 'idle' | 'executing' | 'waiting' | 'interrupted' | 'failed'
-    runId?: string
-    runStartedAt?: string
-    runEndedAt?: string
-    runOutcome?: RunOutcome
-    runFailure?: string
-    runIterations?: number
-    runToolCalls?: number
+export type {
+    AgentSnapshot,
+    ApprovalDecision,
+    HistoryPage,
+    PendingApproval,
+    StartRunResult,
+    SubmitUserInputRequest,
+} from '../../bindings/praxis/wails/bindings'
+
+export type ModelRequestStage = 'iteration' | 'summary' | 'risk_review'
+
+export type TextContentBlock = ContentBlock & { kind: 'text' }
+export type ThinkingContentBlock = ContentBlock & { kind: 'thinking' }
+export type ToolCallContentBlock = ContentBlock & { kind: 'tool_call' }
+export type ToolResultContentBlock = ContentBlock & { kind: 'tool_result' }
+
+export type MessageHistoryEntry = HistoryEntry & { kind: 'message' }
+export type SummaryHistoryEntry = HistoryEntry & { kind: 'summary' }
+export type ModelErrorHistoryEntry = HistoryEntry & { kind: 'error'; stage: ModelRequestStage }
+export type RunSummaryHistoryEntry = HistoryEntry & { kind: 'run_summary' }
+
+export const EMPTY_USAGE_TOTALS: UsageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheCreationInputTokens: 0,
+    reportedRequests: 0,
+    inputReports: 0,
+    outputReports: 0,
+    cacheReadReports: 0,
+    cacheCreationReports: 0,
 }
 
-export function activeRunId(agent?: AgentView | null) {
-    return agent?.runEndedAt ? undefined : agent?.runId
+export const EMPTY_RUN_STATS: RunStats = {
+    turns: 0,
+    modelRequests: 0,
+    toolCalls: 0,
+    usage: EMPTY_USAGE_TOTALS,
 }
 
-export type { AgentEvent } from './events'
-export { subscribeAgentEvents } from './events'
+export const EMPTY_AGENT_TOTALS: AgentTotals = {
+    runs: 0,
+    turns: 0,
+    modelRequests: 0,
+    toolCalls: 0,
+    usage: EMPTY_USAGE_TOTALS,
+}
 
-export function listAgentHistory(sessionId: string, agentId: string, before: number | null = null): Promise<HistoryPage> {
-    return getAgentBinding().ListAgentHistory({ sessionId, agentId, before, limit: 50 }) as Promise<HistoryPage>
+const DEFAULT_HISTORY_LIMIT = 50
+
+export function readHistoryPage(
+    sessionId: string,
+    agentId: string,
+    before?: number | null,
+    limit = DEFAULT_HISTORY_LIMIT,
+): CancellablePromise<HistoryPage> {
+    return callBinding(() => SessionBindings.ReadHistoryPage(sessionId, agentId, before ?? null, limit)).then((page) => ({
+        entries: page.entries ?? [],
+        hasMore: Boolean(page.hasMore),
+        nextCursor: page.nextCursor ?? null,
+    }))
+}
+
+export function submitUserInput(req: SubmitUserInputRequest): CancellablePromise<StartRunResult> {
+    return callBinding(() => RunBindings.SubmitUserInput(req))
+}
+
+export function stopRun(sessionId: string, agentId: string, runId: string): CancellablePromise<void> {
+    return callBinding(() => RunBindings.StopRun(sessionId, agentId, runId))
+}
+
+export function resolveApproval(decision: ApprovalDecision): CancellablePromise<void> {
+    return callBinding(() => RunBindings.ResolveApproval(decision))
 }

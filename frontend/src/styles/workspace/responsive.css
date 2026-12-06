@@ -1,4 +1,4 @@
-/* 工作区断点集中定义，在中小视口保留 F2 规整框架与同层项目目录可读性。 */
+/* 工作区断点与可继承减少动效规则。 */
 @media (max-width: 1140px) {
     .workbench-sheet.main-sheet .workbench-footer-hint {
         display: none;
@@ -24,6 +24,17 @@
 
     .workbench-sheet.main-sheet .workbench-footer-hint {
         display: inline;
+    }
+}
+
+/* 860px 窄窗抽屉断点：与 ProjectWorkspace 的 matchMedia('(max-width: 860px)') 严格同步。 */
+@media (max-width: 860px) {
+    .app-shell.is-sidebar-open {
+        grid-template-columns: var(--rail-width) minmax(0, 1fr);
+    }
+
+    .workspace-sidebar-pane {
+        display: none;
     }
 }
 
@@ -71,9 +82,19 @@
         padding: 12px;
     }
 
-    .project-dialog {
+    .modal-backdrop.drawer-backdrop {
+        align-items: stretch;
+        padding: 0;
+    }
+
+    .modal-dialog {
         max-height: calc(100dvh - 24px);
         padding: 20px;
+    }
+
+    .dialog-error {
+        align-items: stretch;
+        flex-direction: column;
     }
 
     .modal-actions {
@@ -91,18 +112,12 @@
     }
 }
 
+/* 减少动效偏好：通过可继承动效 token 平滑降级。 */
 @media (prefers-reduced-motion: reduce) {
     :root {
-        --motion-duration: 0ms;
-        --motion-duration-emphasized: 0ms;
-        --motion-duration-spinner: 0ms;
+        --motion-duration: 0.01ms;
+        --motion-duration-emphasized: 0.01ms;
+        --motion-duration-spinner: 0.01ms;
         --motion-iteration-count: 1;
-    }
-
-    *,
-    *::before,
-    *::after {
-        animation-duration: 0.01ms !important;
-        animation-iteration-count: 1 !important;
     }
 }

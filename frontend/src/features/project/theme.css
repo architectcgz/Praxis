@@ -89,28 +89,6 @@
     font-size: var(--font-size-meta);
 }
 
-.dialog-error {
-    border: 1px solid var(--danger-line);
-    border-radius: var(--radius-control);
-    background: var(--danger-soft);
-    color: var(--danger);
-    font-size: var(--font-size-meta);
-    line-height: 1.45;
-}
-
-.dialog-error-action {
-    border: 1px solid var(--danger-line);
-    border-radius: var(--radius-chip);
-    background: transparent;
-    color: var(--danger);
-    font-size: var(--font-size-meta);
-    font-weight: 650;
-}
-
-.dialog-error-action:hover:not(:disabled) {
-    background: var(--fill-soft);
-}
-
 .project-form label {
     color: var(--muted);
     font-size: var(--font-size-meta);
@@ -135,8 +113,4 @@
     border-color: var(--line-strong);
     background: var(--fill);
     color: var(--ink);
-}
-
-.session-dialog-message {
-    color: var(--muted);
 }

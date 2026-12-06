@@ -2,135 +2,175 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, CircleAlert, X } from 'lucide-react'
 import { Toast } from '../../components/ui'
-import { activeRunId, API_ERROR_CODES } from '../../api'
+import type { ModelCatalog } from '../../api'
 import { AgentSessionPanel } from '../agent/AgentSessionPanel'
 import { AgentTaskInput } from '../agent/AgentTaskInput'
-import { formatCompactCount, formatUsageDetails } from '../agent/modelUsage'
-import type { AgentDirectory } from '../agent/output/HandoffViews'
+import { formatUsageSummary } from '../agent/modelUsage'
+import type { AgentDirectory } from '../agent/types'
 import { SubagentDeck } from '../agent/SubagentDeck'
 import { SessionPanel } from '../session/SessionPanel'
+import { useSessionPage, type SubagentProgressSummary } from './useSessionPage'
 import { WORKSPACE_COMMANDS } from './useWorkspaceCommands'
-import { useSessionPage, type SessionPageOptions, type SubagentProgressSummary } from './useSessionPage'
 
-export type SessionPageControls = Pick<
-    ReturnType<typeof useSessionPage>,
-    'busy' | 'refreshing' | 'close' | 'status'
-> & {
+export type SessionPageControls = {
     title: string
+    projectID: string
+    busy: boolean
+    activeRun: boolean
+    status: string
     subagentSummary: SubagentProgressSummary
+    close: () => Promise<boolean>
     openOverview: () => void
 }
 
-type Props = SessionPageOptions & {
-    active: boolean
+export type SessionWorkspaceProps = {
+    sessionID: string
+    projectID?: string
+    title?: string
     projectName?: string
+    catalog: ModelCatalog | null
+    active: boolean
+    disabled: boolean
     sessionsCount: number
     projectsCount: number
-    modalOpen: boolean
     onOpenProject: () => void
-    onOpenSettings: () => void
+    createNewSession: (projectID: string) => Promise<boolean>
     onStateChange: (id: string, controls: SessionPageControls) => void
 }
 
-/** 隐藏页面只改变展示，保留其 Hook、输入草稿和事件订阅；工作台采用全幅规整单/双面板结构与 T2 齐平底栏。 */
+/**
+ * 单会话页签保活容器：
+ * - 非活动页签通过 hidden={!active} 保持挂载，保活独立 SessionStore、草稿、模型选择与后台实时事件同步；
+ * - 错误横幅与 Toast 均渲染在 #root 内，受 Overlay 的 #root inert 完整焦点隔离。
+ */
 export function SessionWorkspace({
-    active,
+    sessionID,
+    projectID,
+    title,
     projectName,
+    catalog,
+    active,
+    disabled,
     sessionsCount,
     projectsCount,
-    modalOpen,
     onOpenProject,
-    onOpenSettings,
+    createNewSession,
     onStateChange,
-    ...options
-}: Props) {
-    const page = useSessionPage(options)
+}: SessionWorkspaceProps) {
+    const page = useSessionPage({
+        sessionID,
+        projectID,
+        title,
+        catalog,
+        disabled,
+        createNewSession,
+    })
     const inputRef = useRef<HTMLTextAreaElement>(null)
     const [deckCollapsed, setDeckCollapsed] = useState(false)
-    const { busy, refreshing, close, status, subagentSummary, selectAgent, loadedSession } = page
-    const title = loadedSession?.info.title || options.title || ''
-    const sessionID = options.sessionID
 
-    const subagents = useMemo(
-        () => page.agents.filter((item) => item.Kind === 'subagent'),
-        [page.agents],
-    )
+    const { agent, taskInput, busy, close, status, subagentSummary, mainActive, effectiveProjectID } = page
+    const { selectAgent, primaryAgent, primaryAgentId } = agent
+    const effectiveTitle = agent.session?.title || title || ''
+
     const agentDirectory = useMemo<AgentDirectory>(
-        () => Object.fromEntries(page.agents.map((item) => [
-            item.ID,
-            { name: item.name, active: item.state === 'executing' || item.state === 'waiting' },
+        () => Object.fromEntries(agent.agents.map((item) => [
+            item.id,
+            { name: item.name, active: Boolean(item.run.activeRunId) || item.run.status === 'executing' || item.run.status === 'waiting' },
         ])),
-        [page.agents],
+        [agent.agents],
     )
-    const hasSubagents = subagents.length > 0
+
+    const hasSubagents = agent.subagents.length > 0
     const showDeck = hasSubagents && !deckCollapsed
-    const rightView: 'overview' | string = page.selectedAgentID && page.selectedAgentID !== sessionID
-        ? page.selectedAgentID
+    const rightView: 'overview' | string = agent.selectedAgentId && agent.selectedAgentId !== primaryAgentId
+        ? agent.selectedAgentId
         : 'overview'
 
     const openOverview = useCallback(() => {
         setDeckCollapsed(false)
-        selectAgent(sessionID)
-    }, [selectAgent, sessionID])
+        if (primaryAgentId) selectAgent(primaryAgentId)
+    }, [primaryAgentId, selectAgent])
 
     const openSubagent = useCallback((id: string) => {
-        if (id === sessionID) {
+        if (!id || id === primaryAgentId) {
             openOverview()
             return
         }
         setDeckCollapsed(false)
         selectAgent(id)
-    }, [openOverview, selectAgent, sessionID])
+    }, [openOverview, primaryAgentId, selectAgent])
 
     const closeDeck = useCallback(() => {
         setDeckCollapsed(true)
-        selectAgent(sessionID)
-    }, [selectAgent, sessionID])
+        if (primaryAgentId) selectAgent(primaryAgentId)
+    }, [primaryAgentId, selectAgent])
 
     useEffect(() => {
         onStateChange(sessionID, {
-            title,
+            title: effectiveTitle,
+            projectID: effectiveProjectID,
             busy,
-            refreshing,
-            close,
+            activeRun: mainActive || subagentSummary.live > 0,
             status,
             subagentSummary,
+            close,
             openOverview,
         })
-    }, [sessionID, title, busy, refreshing, close, status, subagentSummary, openOverview, onStateChange])
+    }, [
+        sessionID,
+        effectiveTitle,
+        effectiveProjectID,
+        busy,
+        mainActive,
+        status,
+        subagentSummary,
+        close,
+        openOverview,
+        onStateChange,
+    ])
 
-    const mainActive = Boolean(activeRunId(loadedSession?.mainAgent))
-    const sessionUsageDetails = page.sessionUsage.hasUsage
-        ? formatUsageDetails(page.sessionUsage, '会话总计用量（主代理 + 全部子代理）')
-        : ''
+    const sessionUsage = useMemo(
+        () => formatUsageSummary(
+            agent.sessionTotals.usage,
+            agent.sessionTotals.modelRequests,
+            '会话全量累计用量（主代理 + 全部子代理）',
+        ),
+        [agent.sessionTotals.modelRequests, agent.sessionTotals.usage],
+    )
+
+    const bannerHost = document.getElementById('root') ?? document.body
+    const hasLoadedSession = Boolean(agent.session && primaryAgent)
 
     return (
         <div className="session-workspace" hidden={!active}>
-            {active && page.error && createPortal(
-                <div className="error-banner" role="alert" aria-atomic="true" inert={modalOpen}>
+            {active && page.bannerError && createPortal(
+                <div className="error-banner" role="alert" aria-atomic="true">
                     <span className="error-banner-message">
                         <CircleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
-                        <span>{page.error}</span>
+                        <span>{page.bannerError}</span>
                     </span>
                     <div className="error-banner-actions">
-                        {page.errorCode === API_ERROR_CODES.modelNotConfigured && (
-                            <button className="error-banner-action" type="button" onClick={onOpenSettings}>打开设置</button>
-                        )}
-                        <button className="icon-button error-banner-close" type="button" title="关闭提示" aria-label="关闭错误提示" onClick={page.clearError}>
+                        <button
+                            className="icon-button error-banner-close"
+                            type="button"
+                            title="关闭提示"
+                            aria-label="关闭错误提示"
+                            onClick={page.clearError}
+                        >
                             <X size={15} strokeWidth={1.8} aria-hidden="true" />
                         </button>
                     </div>
                 </div>,
-                document.body,
+                bannerHost,
             )}
 
             <div className="workbench-sheets">
                 <main className={`main-panel workbench-sheet ${showDeck ? 'main-sheet' : ''}`}>
-                    {loadedSession && (
+                    {hasLoadedSession && primaryAgent && (
                         <div className="workbench-sheet-head">
                             <div className="workbench-sheet-head-left">
                                 <span className={`deck-dot ${mainActive ? 'is-live' : 'is-done'}`} aria-hidden="true" />
-                                <strong className="workbench-sheet-title">{loadedSession.mainAgent.name || 'Main Agent'}</strong>
+                                <strong className="workbench-sheet-title">{primaryAgent.name || 'Main Agent'}</strong>
                                 <span className="workbench-sheet-subtitle">主对话与任务编排</span>
                             </div>
                             <div className="workbench-sheet-head-right">
@@ -138,7 +178,7 @@ export function SessionWorkspace({
                                 {hasSubagents && !showDeck && (
                                     <button className="quiet-button workbench-reopen-deck" type="button" onClick={openOverview}>
                                         <Activity size={13} strokeWidth={1.9} aria-hidden="true" />
-                                        <span>展开总览 ({subagentSummary.done}/{subagentSummary.total})</span>
+                                        <span>展开子代理总览 ({subagentSummary.done}/{subagentSummary.total})</span>
                                     </button>
                                 )}
                             </div>
@@ -147,46 +187,49 @@ export function SessionWorkspace({
 
                     <SessionPanel
                         loading={page.sessionLoading}
-                        hasSession={loadedSession !== null}
+                        error={page.sessionError ?? agent.loadError}
+                        onRetry={() => void page.reloadSession()}
+                        hasSession={hasLoadedSession}
                         sessionsCount={sessionsCount}
                         projectsCount={projectsCount}
                         onOpenProject={onOpenProject}
                     >
-                        {loadedSession && (
+                        {hasLoadedSession && primaryAgent && (
                             <AgentSessionPanel
+                                store={page.store}
                                 submissionRevision={page.submissionRevision}
-                                loading={page.mainLoading}
-                                agent={loadedSession.mainAgent}
+                                agent={primaryAgent}
+                                history={agent.primaryHistory}
                                 agentDirectory={agentDirectory}
-                                entries={page.mainEntries}
-                                requests={page.mainRequests}
-                                pendingApprovals={page.pendingApprovals}
-                                outputStore={page.outputStore}
+                                pendingApprovals={agent.pendingApprovals}
+                                approvalStates={agent.approvalStates}
+                                outputStore={agent.outputStore}
                                 onOpenSubagent={openSubagent}
-                                entriesError={page.mainEntriesError}
-                                hasEarlier={page.mainHasEarlier}
-                                historyLoading={page.mainHistoryLoading}
-                                onLoadEarlier={page.loadMainEarlier}
-                                onRetryHistory={page.retryMainHistory}
+                                onLoadEarlier={agent.loadPrimaryEarlier}
+                                onRetryHistory={agent.retryPrimaryHistory}
                                 busy={page.busy}
+                                disabled={disabled}
                                 composer={(
                                     <AgentTaskInput
                                         inputRef={inputRef}
-                                        sessionId={loadedSession.info.id}
-                                        approvalMode={page.approvalMode}
-                                        onApprovalModeSaved={page.updateApprovalMode}
+                                        sessionId={sessionID}
+                                        approvalState={agent.approvalState}
+                                        onChangeApprovalMode={page.changeApprovalMode}
                                         active={mainActive}
-                                        input={page.input}
-                                        setInput={page.setInput}
-                                        models={page.models}
-                                        selectedProviderID={page.selectedProviderID}
-                                        selectedModelID={page.selectedModelID}
-                                        reasoning={page.reasoning}
+                                        input={taskInput.input}
+                                        setInput={taskInput.setInput}
+                                        catalog={catalog}
+                                        models={taskInput.models}
+                                        selectedProviderID={taskInput.selectedProviderID}
+                                        selectedModelID={taskInput.selectedModelID}
+                                        reasoning={taskInput.reasoning}
                                         busy={page.busy}
+                                        disabled={disabled}
+                                        stopping={page.mainStopping}
                                         onSend={() => void page.submitInput()}
                                         onStop={() => void page.stopMain()}
-                                        onModelChange={page.selectModel}
-                                        onReasoningChange={page.selectReasoning}
+                                        onModelChange={taskInput.selectModel}
+                                        onReasoningChange={taskInput.selectReasoning}
                                         commands={WORKSPACE_COMMANDS}
                                         onCommand={page.runCommand}
                                     />
@@ -195,18 +238,18 @@ export function SessionWorkspace({
                         )}
                     </SessionPanel>
 
-                    {loadedSession && (
+                    {hasLoadedSession && (
                         <footer className="workbench-sheet-footer">
                             <span className="workbench-footer-hint">
                                 Enter 发送 · Shift+Enter 换行
                             </span>
-                            {page.sessionUsage.hasUsage && (
-                                <div className="usage-inline" title={sessionUsageDetails} aria-label={sessionUsageDetails}>
-                                    <span>会话总计 <strong>{formatCompactCount(page.sessionUsage.totalTokens)}</strong></span>
-                                    {page.sessionUsage.hasInput && <span>输入 {formatCompactCount(page.sessionUsage.inputTokens)}</span>}
-                                    {page.sessionUsage.hasOutput && <span>输出 {formatCompactCount(page.sessionUsage.outputTokens)}</span>}
-                                    {page.sessionUsage.cacheRate !== null && (
-                                        <span className="usage-cache-rate">缓存 {page.sessionUsage.cacheRate}%</span>
+                            {agent.sessionTotals.modelRequests > 0 && (
+                                <div className="usage-inline" title={sessionUsage.details} aria-label={sessionUsage.details}>
+                                    <span>会话总计 <strong>{sessionUsage.totalLabel}</strong></span>
+                                    <span>输入 {sessionUsage.inputLabel}</span>
+                                    <span>输出 {sessionUsage.outputLabel}</span>
+                                    {sessionUsage.cacheRate !== null && (
+                                        <span className="usage-cache-rate">缓存 {sessionUsage.cacheRate}%</span>
                                     )}
                                 </div>
                             )}
@@ -214,35 +257,28 @@ export function SessionWorkspace({
                     )}
                 </main>
 
-                {showDeck && loadedSession && (
+                {showDeck && hasLoadedSession && (
                     <SubagentDeck
-                        subagents={subagents}
+                        subagents={agent.subagents}
+                        historyByAgentId={agent.historyByAgentId}
                         agentDirectory={agentDirectory}
                         activeView={rightView}
-                        inspectedSubagent={page.subagent}
-                        inspectedEntries={page.subagentEntries}
-                        inspectedRequests={page.subagentRequests}
-                        pendingApprovals={page.pendingApprovals}
-                        inspectedLoading={page.subagentLoading}
-                        inspectedHistoryLoading={page.subagentHistoryLoading}
-                        inspectedHasEarlier={page.subagentHasEarlier}
-                        inspectedEntriesError={page.subagentEntriesError}
-                        agentEntries={page.agentEntries}
-                        agentUsages={page.agentUsages}
-                        outputStore={page.outputStore}
-                        busy={page.busy}
-                        modalOpen={modalOpen}
+                        inspectedSubagent={agent.inspectedSubagent}
+                        inspectedHistory={agent.inspectedHistory}
+                        outputStore={agent.outputStore}
+                        stoppingAgentIds={page.stoppingAgentIds}
+                        disabled={disabled}
                         onSelectOverview={openOverview}
                         onSelectSubagent={openSubagent}
                         onCloseDeck={closeDeck}
-                        onStopSubagent={() => void page.stopSubagent()}
-                        onLoadEarlier={page.loadSubagentEarlier}
-                        onRetryHistory={page.retrySubagentHistory}
+                        onStopSubagent={(agentId, runId) => void page.stopSubagent(agentId, runId)}
+                        onLoadEarlier={agent.loadSubagentEarlier}
+                        onRetryHistory={agent.retrySubagentHistory}
                     />
                 )}
             </div>
 
-            {active && <Toast message={page.error ? '' : page.commandNotice} onDismiss={page.clearCommandNotice} />}
+            {active && <Toast message={page.bannerError ? '' : page.commandNotice} onDismiss={page.clearCommandNotice} />}
         </div>
     )
 }

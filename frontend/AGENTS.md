@@ -169,4 +169,4 @@ src/
 ## 验证
 
 - `npm run lint` 检查 Rules of Hooks 和完整依赖；`npm run check` 依次执行 lint 和生产构建。
-- 修改 Wails binding 签名后，在 `backend/` 执行 `go run -tags bindings .` 重新生成绑定，再执行前端检查；不手工编辑生成的 `wailsjs/` 文件。
+- 修改 Go 侧 Wails binding 签名或事件注册后，在 `backend/` 执行 `wails3 generate bindings -ts -i -d ../frontend/bindings`（或 `task bindings`）重新生成 `frontend/bindings/`，再执行前端检查；严禁手工编辑 `frontend/bindings/`，严禁在 `frontend/src/api/` 手拼 `Call.ByName` / `Call.Call({ methodName })` 字符串调用或手抄与 Go 重复的平行 DTO。

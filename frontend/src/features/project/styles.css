@@ -124,23 +124,6 @@
     margin-top: 3px;
 }
 
-.dialog-error {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-top: 16px;
-    padding: 10px 12px;
-}
-
-.dialog-error-action {
-    display: inline-flex;
-    min-height: var(--control-height-compact);
-    flex: 0 0 auto;
-    align-items: center;
-    padding: 0 10px;
-}
-
 .project-form {
     display: grid;
     gap: 9px;
@@ -172,15 +155,6 @@
     transform: scale(0.98);
 }
 
-.session-dialog {
-    width: min(100%, 420px);
-}
-
-.session-dialog-message {
-    margin: 20px 0 0;
-    line-height: 1.6;
-}
-
 .project-overview {
     /* 与主栏其他内容列共用宽度契约，横向留白由可用宽度兜底。 */
     width: min(var(--page-width, 920px), calc(100% - 48px));
@@ -204,13 +178,141 @@
     }
 }
 
-@media (max-width: 460px) {
-    .dialog-error {
-        align-items: stretch;
-        flex-direction: column;
-    }
+/* =====================================================================
+   单项目损坏隔离、归档/删除状态徽章与项目概览操作
+   ===================================================================== */
+.invalid-projects-banner {
+    margin: 8px 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--danger-line);
+    border-radius: var(--radius-card);
+    background: var(--danger-soft);
+    color: var(--danger-ink);
+    font-size: var(--font-size-meta);
+}
 
-    .dialog-error-action {
-        align-self: flex-start;
-    }
+.invalid-projects-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--danger);
+    font-weight: 650;
+}
+
+.invalid-projects-list {
+    margin: 6px 0 0;
+    padding-left: 16px;
+    display: grid;
+    gap: 6px;
+}
+
+.invalid-projects-list li {
+    display: grid;
+    gap: 2px;
+}
+
+.invalid-projects-list code {
+    font-family: var(--mono);
+    overflow-wrap: anywhere;
+}
+
+.project-state-chip {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 5px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-chip);
+    background: var(--panel-sub);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    vertical-align: middle;
+}
+
+.project-state-chip.is-danger {
+    border-color: var(--danger-line);
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
+.project-section.is-deleting,
+.session-row.is-disabled {
+    opacity: 0.65;
+}
+
+.project-overview-kicker-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.project-overview-state-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-chip);
+    font-size: var(--font-size-meta);
+    font-weight: 600;
+}
+
+.project-overview-state-badge.is-active {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+}
+
+.project-overview-state-badge.is-archived {
+    background: var(--panel-sub);
+    color: var(--muted);
+}
+
+.project-overview-state-badge.is-deleting {
+    border-color: var(--danger-line);
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
+.project-overview-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.project-overview-delete {
+    border-color: var(--danger-line);
+    color: var(--danger);
+}
+
+.project-overview-delete:hover:not(:disabled) {
+    background: var(--danger-soft);
+    color: var(--danger-ink);
+}
+
+.project-overview-notice {
+    margin-top: 12px;
+    padding: 10px 14px;
+    border: 1px solid var(--warn-line);
+    border-radius: var(--radius-card);
+    background: var(--warn-soft);
+    color: var(--warn-ink);
+    font-size: var(--font-size-meta);
+}
+
+.project-form select {
+    height: var(--control-height);
+    padding: 0 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-control);
+    background: var(--paper-strong);
+    color: var(--ink);
+    font: inherit;
+}
+
+.project-form .input-readonly {
+    background: var(--panel-sub);
+    color: var(--muted);
+    font-family: var(--mono);
 }

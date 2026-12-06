@@ -1,56 +1,82 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { API_ERROR_CODES, startRun, type ModelSelection } from '../../api'
-import { describeError } from '../../shared/errors'
+import { AppError, submitUserInput, type ModelChoice } from '../../api'
+import { toAppError } from '../../shared/errors'
+import type { SessionStore } from '../session/sessionStore'
 
-type Options = {
-    sessionID: string
-    input: string
-    modelSelection: ModelSelection
-    mainActive: boolean
-    setInput: (value: string) => void
+export type RunSubmissionOptions = {
+    disabled?: boolean
 }
 
-/** 请求身份按会话、正文和模型选择复用，失败重试不改变同一输入的提交身份。 */
-export function useRunSubmission({ sessionID, input, modelSelection, mainActive, setInput }: Options) {
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState<ReturnType<typeof describeError>>()
-    const pending = useRef(false)
-    const generation = useRef(0)
-    const submission = useRef<{ key: string; id: string } | null>(null)
-    useEffect(() => () => { generation.current += 1 }, [])
+export type RunSubmissionController = {
+    submitting: boolean
+    error: AppError | null
+    clearError: () => void
+    submit: (modelChoice: ModelChoice | null) => Promise<boolean>
+}
 
-    const submitRun = useCallback(async () => {
-        if (!input.trim() || mainActive || pending.current) return false
-        if (!modelSelection.providerId || !modelSelection.modelId) {
-            setError({
-                message: '请先选择 Provider 和模型；没有可用模型时，请打开设置检查本地配置。',
-                code: API_ERROR_CODES.modelNotConfigured,
-            })
+/**
+ * 任务提交控制：
+ * - 同步 ref 锁防连点重复 RPC；
+ * - 提交成功后立即经 store.acceptRunStart 采纳 runId 消除事件空窗并清空草稿；
+ * - 忙态（agent.executing）或任何提交失败均 100% 保留草稿。
+ */
+export function useRunSubmission(
+    store: SessionStore,
+    options: RunSubmissionOptions = {},
+): RunSubmissionController {
+    const [submitting, setSubmitting] = useState(false)
+    const [error, setError] = useState<AppError | null>(null)
+    const pendingRef = useRef(false)
+    const generationRef = useRef(0)
+
+    useEffect(() => () => {
+        generationRef.current += 1
+    }, [])
+
+    const clearError = useCallback(() => setError(null), [])
+
+    const submit = useCallback(async (modelChoice: ModelChoice | null): Promise<boolean> => {
+        if (options.disabled || pendingRef.current) return false
+        const snapshot = store.getData()
+        const text = snapshot.draft
+        if (!text.trim()) return false
+
+        const primaryAgent = snapshot.agentsById[snapshot.primaryAgentId]
+        if (primaryAgent?.run.activeRunId) {
+            setError(new AppError('agent.executing'))
             return false
         }
-        pending.current = true
-        const request = ++generation.current
-        setBusy(true)
-        setError(undefined)
+        if (!modelChoice?.providerId || !modelChoice?.modelId) {
+            setError(new AppError('model.not_configured'))
+            return false
+        }
+
+        pendingRef.current = true
+        const request = ++generationRef.current
+        setSubmitting(true)
+        setError(null)
         try {
-            const key = JSON.stringify([sessionID, input, modelSelection.providerId, modelSelection.modelId, modelSelection.reasoningLevel])
-            if (submission.current?.key !== key) submission.current = { key, id: crypto.randomUUID() }
-            await startRun({ sessionId: sessionID, submissionId: submission.current.id, prompt: input, ...modelSelection })
-            if (request !== generation.current) return false
-            submission.current = null
-            setInput('')
+            const started = await submitUserInput({
+                sessionId: store.sessionId,
+                text,
+                model: modelChoice,
+            })
+            if (generationRef.current !== request) return false
+            store.acceptRunStart(snapshot.primaryAgentId, started.runId, started.startedAt)
+            store.setDraft('')
             return true
         } catch (reason) {
-            if (request === generation.current) {
-                setError(describeError(reason))
+            if (generationRef.current === request) {
+                setError(toAppError(reason))
             }
             return false
         } finally {
-            pending.current = false
-            if (request === generation.current) setBusy(false)
+            pendingRef.current = false
+            if (generationRef.current === request) {
+                setSubmitting(false)
+            }
         }
-    }, [input, mainActive, modelSelection, sessionID, setInput])
+    }, [options.disabled, store])
 
-    const clearError = useCallback(() => setError(undefined), [])
-    return { busy, error, clearError, submitRun }
+    return { submitting, error, clearError, submit }
 }

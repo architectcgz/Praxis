@@ -1,9 +1,19 @@
-import { Browser } from '@wailsio/runtime'
-import { isBindingAvailable } from './bindings'
+import { CancellablePromise } from '@wailsio/runtime'
+import { SystemBindings } from '../../bindings/praxis/wails/bindings'
+import { callBinding } from './bindings'
+import { AppError } from './errors'
 
-/** 网页链接交给系统浏览器；非桌面环境使用新标签页，始终不替换当前会话页面。 */
-export async function openExternalURL(url: string): Promise<void> {
-    if (!/^https?:\/\//i.test(url)) return
-    if (isBindingAvailable()) await Browser.OpenURL(url)
-    else window.open(url, '_blank', 'noopener,noreferrer')
+/** 前置校验 http/https 协议后经 SystemBindings.OpenExternalURL 交由系统浏览器安全打开。 */
+export function openExternalURL(rawUrl: string): CancellablePromise<void> {
+    const trimmed = rawUrl.trim()
+    let parsed: URL
+    try {
+        parsed = new URL(trimmed)
+    } catch {
+        return CancellablePromise.reject(new AppError('invalid_request', { field: 'url' }))
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
+        return CancellablePromise.reject(new AppError('invalid_request', { field: 'url' }))
+    }
+    return callBinding(() => SystemBindings.OpenExternalURL(parsed.href))
 }

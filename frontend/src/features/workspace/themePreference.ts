@@ -1,35 +1,41 @@
-const rememberedThemeKey = 'praxis.color-theme'
+const THEME_PREFERENCE_KEY = 'praxis.color-theme'
 
 export type ColorTheme = 'light' | 'dark'
+export type ThemePreference = 'light' | 'dark' | 'system'
 
-/** 读取用户显式选择过的主题；未选择过时返回空串，由调用方决定回退策略。 */
-export function readRememberedTheme(): ColorTheme | '' {
+export function readThemePreference(): ThemePreference {
     try {
-        const value = window.localStorage.getItem(rememberedThemeKey)
-        return value === 'light' || value === 'dark' ? value : ''
+        const value = window.localStorage.getItem(THEME_PREFERENCE_KEY)
+        if (value === 'light' || value === 'dark' || value === 'system') {
+            return value
+        }
     } catch {
-        return ''
+        // 受限 webview 或隐私模式下忽略存储异常。
+    }
+    return 'system'
+}
+
+export function writeThemePreference(preference: ThemePreference): void {
+    try {
+        if (preference === 'system') {
+            window.localStorage.removeItem(THEME_PREFERENCE_KEY)
+        } else {
+            window.localStorage.setItem(THEME_PREFERENCE_KEY, preference)
+        }
+    } catch {
+        // 忽略存储写入异常。
     }
 }
 
-export function rememberColorTheme(theme: ColorTheme) {
-    try {
-        window.localStorage.setItem(rememberedThemeKey, theme)
-    } catch {
-        // localStorage 在浏览器预览和 Wails webview 中可能不可用。
-    }
-}
-
-/** 未显式选择过主题时跟随系统外观。 */
 export function systemColorTheme(): ColorTheme {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
-export function resolveColorTheme(): ColorTheme {
-    return readRememberedTheme() || systemColorTheme()
+export function resolveColorTheme(preference: ThemePreference): ColorTheme {
+    return preference === 'system' ? systemColorTheme() : preference
 }
 
 /** 主题只体现在 <html data-theme> 上，CSS 按该属性切换同名令牌取值。 */
-export function applyColorTheme(theme: ColorTheme) {
+export function applyColorTheme(theme: ColorTheme): void {
     document.documentElement.dataset.theme = theme
 }

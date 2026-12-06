@@ -1,132 +1,151 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
     createSession,
-    deleteSession as deleteSessionAPI,
-    renameSession as renameSessionAPI,
-    revealSessionFile as revealSessionFileAPI,
+    deleteSession as deleteSessionApi,
+    revealSessionMainLog,
+    updateSession,
+    type AppError,
+    type ApprovalMode,
+    type Session,
 } from '../../api'
-import { readableError } from '../../shared/errors'
+import { toAppError } from '../../shared/errors'
 
-type SessionCommandContext = {
-    bridgeAvailable: boolean
-    selectedSessionID: string
-    refreshCatalog: (manual?: boolean) => Promise<void>
-    clearSelectedSession: (id: string) => void
-    selectSession: (id: string) => void
-    updateSessionTitle: (id: string, title: string) => void
+export type SessionCommandDeps = {
+    onSessionCreated: (session: Session) => Promise<void> | void
+    onSessionDeleted: (sessionId: string) => Promise<void> | void
+    onSessionRenamed: (session: Session) => void
 }
 
-/** 创建或管理 Session，并在完成后同步工作区选中状态。 */
+export type SessionCommands = {
+    busy: boolean
+    error: AppError | null
+    clearError: () => void
+    createNewSession: (projectId: string, title?: string) => Promise<Session | null>
+    renameSession: (projectId: string, sessionId: string, expectedTitle: string, nextTitle: string) => Promise<Session | null>
+    setSessionApprovalMode: (projectId: string, sessionId: string, mode: ApprovalMode | null) => Promise<Session | null>
+    deleteSession: (projectId: string, sessionId: string) => Promise<boolean>
+    revealSessionLog: (sessionId: string) => Promise<boolean>
+}
+
+/** 封装会话新建、带 expectedTitle 条件改名、审批模式覆盖、删除与定位主日志。 */
 export function useSessionCommands({
-    bridgeAvailable,
-    selectedSessionID,
-    refreshCatalog,
-    clearSelectedSession,
-    selectSession,
-    updateSessionTitle,
-}: SessionCommandContext) {
+    onSessionCreated,
+    onSessionDeleted,
+    onSessionRenamed,
+}: SessionCommandDeps): SessionCommands {
     const [busy, setBusy] = useState(false)
-    const [error, setError] = useState('')
-    const clearError = useCallback(() => setError(''), [])
-    const viewRequestRef = useRef(0)
-    const pending = useRef(false)
-    useEffect(() => { viewRequestRef.current += 1; return () => { viewRequestRef.current += 1 } }, [selectedSessionID])
-    const createNewSession = useCallback(async (projectID: string) => {
-        if (pending.current || !projectID || !bridgeAvailable) {
-            return false
-        }
-        const viewRequestID = viewRequestRef.current
-        pending.current = true
+    const [error, setError] = useState<AppError | null>(null)
+    const pendingRef = useRef(false)
+    const mountedRef = useRef(true)
+
+    useEffect(() => {
+        mountedRef.current = true
+        return () => { mountedRef.current = false }
+    }, [])
+
+    const clearError = useCallback(() => setError(null), [])
+
+    const createNewSession = useCallback(async (projectId: string, title = ''): Promise<Session | null> => {
+        if (pendingRef.current || !projectId) return null
+        pendingRef.current = true
         setBusy(true)
-        setError('')
+        setError(null)
         try {
-            const created = await createSession({
-                sessionId: crypto.randomUUID(),
-                projectId: projectID,
+            const created = await createSession(projectId, title)
+            await onSessionCreated(created)
+            return created
+        } catch (reason) {
+            if (mountedRef.current) setError(toAppError(reason))
+            return null
+        } finally {
+            pendingRef.current = false
+            if (mountedRef.current) setBusy(false)
+        }
+    }, [onSessionCreated])
+
+    const renameSession = useCallback(async (
+        projectId: string,
+        sessionId: string,
+        expectedTitle: string,
+        nextTitle: string,
+    ): Promise<Session | null> => {
+        if (pendingRef.current || !projectId || !sessionId) return null
+        pendingRef.current = true
+        setBusy(true)
+        setError(null)
+        try {
+            const updated = await updateSession(projectId, sessionId, {
+                expectedTitle,
+                title: nextTitle,
             })
-            await refreshCatalog()
-            if (viewRequestRef.current === viewRequestID) {
-                selectSession(created.sessionId)
-            }
-            return true
-        } catch (err) {
-            if (viewRequestRef.current === viewRequestID) {
-                setError(readableError(err))
-            }
-            return false
+            onSessionRenamed(updated)
+            return updated
+        } catch (reason) {
+            if (mountedRef.current) setError(toAppError(reason))
+            return null
         } finally {
-            pending.current = false
-            setBusy(false)
+            pendingRef.current = false
+            if (mountedRef.current) setBusy(false)
         }
-    }, [bridgeAvailable, refreshCatalog, selectSession])
+    }, [onSessionRenamed])
 
-    const deleteSession = useCallback(async (sessionID: string) => {
-        if (pending.current || !sessionID || !bridgeAvailable) {
-            return false
-        }
-        const viewRequestID = viewRequestRef.current
-        pending.current = true
-        setBusy(true)
-        setError('')
+    const setSessionApprovalMode = useCallback(async (
+        projectId: string,
+        sessionId: string,
+        mode: ApprovalMode | null,
+    ): Promise<Session | null> => {
+        if (!projectId || !sessionId) return null
+        setError(null)
         try {
-            await deleteSessionAPI(sessionID)
-            clearSelectedSession(sessionID)
-            await refreshCatalog()
-            return true
-        } catch (err) {
-            if (viewRequestRef.current === viewRequestID) {
-                setError(readableError(err))
-            }
-            return false
-        } finally {
-            pending.current = false
-            setBusy(false)
+            return await updateSession(projectId, sessionId, {
+                setApprovalMode: true,
+                approvalMode: mode,
+            })
+        } catch (reason) {
+            const appErr = toAppError(reason)
+            if (mountedRef.current) setError(appErr)
+            throw appErr
         }
-    }, [bridgeAvailable, refreshCatalog, clearSelectedSession])
+    }, [])
 
-    const renameSession = useCallback(async (sessionID: string, title: string) => {
-        if (pending.current || !sessionID || !bridgeAvailable) {
-            return false
-        }
-        const viewRequestID = viewRequestRef.current
-        pending.current = true
+    const deleteSession = useCallback(async (projectId: string, sessionId: string): Promise<boolean> => {
+        if (pendingRef.current || !projectId || !sessionId) return false
+        pendingRef.current = true
         setBusy(true)
-        setError('')
+        setError(null)
         try {
-            await renameSessionAPI(sessionID, title)
-            if (viewRequestRef.current === viewRequestID) updateSessionTitle(sessionID, title)
-            await refreshCatalog()
+            await deleteSessionApi(projectId, sessionId)
+            await onSessionDeleted(sessionId)
             return true
-        } catch (err) {
-            if (viewRequestRef.current === viewRequestID) {
-                setError(readableError(err))
-            }
+        } catch (reason) {
+            if (mountedRef.current) setError(toAppError(reason))
             return false
         } finally {
-            pending.current = false
-            setBusy(false)
+            pendingRef.current = false
+            if (mountedRef.current) setBusy(false)
         }
-    }, [bridgeAvailable, refreshCatalog, updateSessionTitle])
+    }, [onSessionDeleted])
 
-    const revealSessionFile = useCallback(async (sessionID: string) => {
-        if (pending.current || !sessionID || !bridgeAvailable) return false
-        const viewRequestID = viewRequestRef.current
-        pending.current = true
-        setBusy(true)
-        setError('')
+    const revealSessionLog = useCallback(async (sessionId: string): Promise<boolean> => {
+        if (!sessionId) return false
+        setError(null)
         try {
-            await revealSessionFileAPI(sessionID)
+            await revealSessionMainLog(sessionId)
             return true
-        } catch (err) {
-            if (viewRequestRef.current === viewRequestID) {
-                setError(readableError(err))
-            }
+        } catch (reason) {
+            if (mountedRef.current) setError(toAppError(reason))
             return false
-        } finally {
-            pending.current = false
-            setBusy(false)
         }
-    }, [bridgeAvailable])
+    }, [])
 
-    return { createNewSession, deleteSession, renameSession, revealSessionFile, busy, error, clearError }
+    return {
+        busy,
+        error,
+        clearError,
+        createNewSession,
+        renameSession,
+        setSessionApprovalMode,
+        deleteSession,
+        revealSessionLog,
+    }
 }

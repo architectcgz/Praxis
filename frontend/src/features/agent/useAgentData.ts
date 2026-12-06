@@ -1,117 +1,162 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { listAgentHistory, type HistoryMessage, type ModelOption, type ModelSelection, type ToolApproval } from '../../api'
-import { readableError } from '../../shared/errors'
-import { entryUsage, type SessionStore } from '../session/sessionStore'
-import type { RequestActivities } from './history/entries'
-import { mergeUsageTotals, type UsageTotals } from './modelUsage'
-import { useAgentTaskInput } from './useAgentTaskInput'
+import { readHistoryPage, type AgentTotals } from '../../api'
+import { toAppError } from '../../shared/errors'
+import {
+    canLoadEarlierHistory,
+    needsInitialHistoryLoad,
+    type AgentHistory,
+    type SessionAgent,
+    type SessionStore,
+} from '../session/sessionStore'
+import { aggregateSessionTotals, combineAgentTotals } from './modelUsage'
 
-const emptyEntries: HistoryMessage[] = []
-const emptyRequests: RequestActivities = new Map()
-const emptyApprovals: ToolApproval[] = []
+const DEFAULT_PAGE_SIZE = 50
 
-/** 主代理与被检视子代理各自独立分页，用量按 Agent 独立汇总并合成会话总计。 */
-export function useAgentData({ store, models, defaultModel }: { store: SessionStore; models: ModelOption[]; defaultModel: ModelSelection }) {
-    const requests = useRef(new Map<string, number>())
+/**
+ * 专注单 Agent 数据域：
+ * 管理按物理 offset 向上翻页、点选历史子代理按需懒加载首屏、局部失败重试、单 Agent 请求代次与全量用量汇总；
+ * 不代管输入框草稿或模型选择器状态。
+ */
+export function useAgentData(store: SessionStore) {
+    const requestGenRef = useRef(new Map<string, number>())
     const data = useSyncExternalStore(store.subscribeData, store.getData)
-    const mainEntry = data.byId[store.sessionId]
-    // 会话元数据和主代理条目在同一快照发布。
-    const loadedSession = data.session ? { info: data.session, mainAgent: mainEntry.agent } : null
-    const subagentEntry = data.selectedId !== store.sessionId ? data.byId[data.selectedId] : undefined
-    const approvalMode = data.session?.approvalMode ?? null
-    const pendingApprovals = data.session?.pendingApprovals ?? emptyApprovals
-    const taskInput = useAgentTaskInput(models, defaultModel)
 
-    const loadHistory = useCallback(async (id: string, older = false) => {
-        const current = store.getData().byId[id]
-        if (!current || current.loading || (older && !current.page?.hasMore)) return
-        const request = (requests.current.get(id) || 0) + 1
-        requests.current.set(id, request)
-        store.startLoading(id)
-        const belongs = () => requests.current.get(id) === request
+    const primaryAgent: SessionAgent | null = data.primaryAgentId
+        ? (data.agentsById[data.primaryAgentId] ?? null)
+        : null
+    const primaryHistory: AgentHistory | undefined = data.primaryAgentId
+        ? data.historyByAgentId[data.primaryAgentId]
+        : undefined
+    const inspectedSubagent: SessionAgent | null = data.selectedAgentId && data.selectedAgentId !== data.primaryAgentId
+        ? (data.agentsById[data.selectedAgentId] ?? null)
+        : null
+    const inspectedHistory: AgentHistory | undefined = inspectedSubagent
+        ? data.historyByAgentId[inspectedSubagent.id]
+        : undefined
+
+    const loadAgentPage = useCallback(async (agentId: string, older: boolean) => {
+        const snapshot = store.getData()
+        if (!snapshot.agentsById[agentId]) return
+        const currentHistory = snapshot.historyByAgentId[agentId]
+        const isLoading = currentHistory?.status === 'loading'
+            || (currentHistory?.status === 'ready' && currentHistory.loadingEarlier)
+        if (isLoading) return
+        if (older && !canLoadEarlierHistory(currentHistory)) return
+
+        const gen = (requestGenRef.current.get(agentId) ?? 0) + 1
+        requestGenRef.current.set(agentId, gen)
+        store.beginHistoryLoad(agentId)
+
         try {
-            const page = await listAgentHistory(store.sessionId, id, older ? current.page?.nextCursor : null)
-            if (belongs()) store.loaded(id, page)
+            const cursor = older && currentHistory?.status === 'ready' ? currentHistory.nextCursor : null
+            const page = await readHistoryPage(store.sessionId, agentId, cursor, DEFAULT_PAGE_SIZE)
+            if (requestGenRef.current.get(agentId) === gen) {
+                store.mergeHistoryPage(agentId, page)
+            }
         } catch (reason) {
-            if (belongs()) store.failed(id, readableError(reason))
+            if (requestGenRef.current.get(agentId) === gen) {
+                store.failHistoryLoad(agentId, toAppError(reason))
+            }
         }
     }, [store])
 
-    const loadMainEarlier = useCallback(() => loadHistory(store.sessionId, true), [store, loadHistory])
-    const retryMainHistory = useCallback(() => {
-        const current = store.getData().byId[store.sessionId]
-        return loadHistory(store.sessionId, current?.page?.hasMore ?? false)
-    }, [store, loadHistory])
+    const loadPrimaryEarlier = useCallback(async () => {
+        const id = store.getData().primaryAgentId
+        if (!id) return
+        await loadAgentPage(id, true)
+    }, [loadAgentPage, store])
 
-    const loadSubagentEarlier = useCallback(() => {
-        const id = store.getSelectedAgentID()
-        if (id === store.sessionId) return Promise.resolve()
-        return loadHistory(id, true)
-    }, [store, loadHistory])
+    const retryPrimaryHistory = useCallback(async () => {
+        const current = store.getData()
+        const id = current.primaryAgentId
+        if (!id) return
+        await loadAgentPage(id, canLoadEarlierHistory(current.historyByAgentId[id]))
+    }, [loadAgentPage, store])
 
-    const retrySubagentHistory = useCallback(() => {
-        const id = store.getSelectedAgentID()
-        if (id === store.sessionId) return Promise.resolve()
-        return loadHistory(id, store.getData().byId[id]?.page?.hasMore ?? false)
-    }, [store, loadHistory])
+    const loadSubagentEarlier = useCallback(async () => {
+        const current = store.getData()
+        const id = current.selectedAgentId
+        if (!id || id === current.primaryAgentId) return
+        await loadAgentPage(id, true)
+    }, [loadAgentPage, store])
 
-    const selected = data.byId[data.selectedId]
-    const needsHistory = Boolean(selected && !selected.page && !selected.loading && !selected.error)
-    const selectedId = data.selectedId
+    const retrySubagentHistory = useCallback(async () => {
+        const current = store.getData()
+        const id = current.selectedAgentId
+        if (!id || id === current.primaryAgentId) return
+        await loadAgentPage(id, canLoadEarlierHistory(current.historyByAgentId[id]))
+    }, [loadAgentPage, store])
+
+    // 点选尚未加载正文的历史子代理时，触发单次按需懒加载首屏。
+    const selectedId = data.selectedAgentId
+    const selectedNeedsInitialLoad = Boolean(
+        inspectedSubagent && needsInitialHistoryLoad(data.historyByAgentId[inspectedSubagent.id]),
+    )
+
     useEffect(() => {
-        if (needsHistory) void loadHistory(selectedId)
-    }, [loadHistory, needsHistory, selectedId])
+        if (selectedNeedsInitialLoad && selectedId) {
+            void loadAgentPage(selectedId, false)
+        }
+    }, [loadAgentPage, selectedId, selectedNeedsInitialLoad])
 
     useEffect(() => {
-        const pending = requests.current
-        return () => pending.clear()
+        const map = requestGenRef.current
+        return () => {
+            map.clear()
+        }
     }, [])
 
-    const agents = useMemo(() => data.ids.map((id) => data.byId[id].agent), [data.ids, data.byId])
-    const agentEntries = useMemo(
-        () => Object.fromEntries(data.ids.filter((id) => data.byId[id].page || data.byId[id].entries.length).map((id) => [id, data.byId[id].entries])),
-        [data.ids, data.byId],
+    const agents = useMemo(
+        () => data.agentIds.map((id) => data.agentsById[id]).filter((item): item is SessionAgent => Boolean(item)),
+        [data.agentIds, data.agentsById],
     )
-    const agentUsages = useMemo<Record<string, UsageTotals>>(
-        () => Object.fromEntries(data.ids.map((id) => [id, entryUsage(data.byId[id])])),
-        [data.ids, data.byId],
+
+    const subagents = useMemo(
+        () => agents.filter((item) => item.role === 'subagent'),
+        [agents],
     )
-    const sessionUsage = useMemo(
-        () => mergeUsageTotals(Object.values(agentUsages)),
-        [agentUsages],
+
+    const agentTotalsById = useMemo<Record<string, AgentTotals>>(
+        () => Object.fromEntries(agents.map((item) => [item.id, combineAgentTotals(item.stats.baseTotal, item.stats.activeRunProgress)])),
+        [agents],
     )
-    const outputStore = useMemo(() => ({ subscribeOutput: store.subscribeOutput, getOutput: store.getOutput }), [store])
+
+    const sessionTotals = useMemo(
+        () => aggregateSessionTotals(Object.values(agentTotalsById)),
+        [agentTotalsById],
+    )
+
+    const outputStore = useMemo(
+        () => ({ getOutput: store.getOutput, subscribeOutput: store.subscribeOutput }),
+        [store],
+    )
 
     return {
-        ...taskInput,
-        models,
-        approvalMode,
-        updateApprovalMode: store.updateApprovalMode,
-        pendingApprovals,
+        session: data.session,
+        draft: data.draft,
+        modelSelection: data.modelSelection,
+        loadStatus: data.loadStatus,
+        loadError: data.loadError,
+        primaryAgentId: data.primaryAgentId,
+        primaryAgent,
+        primaryHistory,
+        selectedAgentId: data.selectedAgentId,
+        inspectedSubagent,
+        inspectedHistory,
         agents,
-        agentEntries,
-        agentUsages,
-        sessionUsage,
-        loadedSession,
-        mainLoading: Boolean(mainEntry?.loading && !mainEntry.entries.length),
-        mainHistoryLoading: mainEntry?.loading ?? false,
-        mainHasEarlier: mainEntry?.page?.hasMore ?? false,
-        mainEntries: mainEntry?.entries ?? emptyEntries,
-        mainRequests: mainEntry?.requests ?? emptyRequests,
-        mainEntriesError: mainEntry?.error || '',
-        loadMainEarlier,
-        retryMainHistory,
-        subagent: subagentEntry?.agent || null,
-        subagentLoading: Boolean(subagentEntry?.loading && !subagentEntry.entries.length),
-        subagentHistoryLoading: subagentEntry?.loading ?? false,
-        subagentHasEarlier: subagentEntry?.page?.hasMore ?? false,
-        subagentEntries: subagentEntry?.entries ?? emptyEntries,
-        subagentRequests: subagentEntry?.requests ?? emptyRequests,
-        subagentEntriesError: subagentEntry?.error || '',
+        subagents,
+        historyByAgentId: data.historyByAgentId,
+        approvalState: data.approval,
+        pendingApprovals: data.pendingApprovals,
+        approvalStates: data.approvalStates,
+        agentTotalsById,
+        sessionTotals,
+        outputStore,
+        selectAgent: store.selectAgent,
+        updateApprovalState: store.updateApprovalState,
+        loadPrimaryEarlier,
+        retryPrimaryHistory,
         loadSubagentEarlier,
         retrySubagentHistory,
-        selectedAgentID: data.selectedId,
-        outputStore,
-        selectAgent: store.select,
     }
 }

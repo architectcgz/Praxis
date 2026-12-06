@@ -1,16 +1,35 @@
-/* 模态框的颜色与材质：实色纸白 + 细描边 + 柔和浮层阴影，不使用背景模糊。 */
+/* 模态框与抽屉的颜色与材质：实色纸白 + 细描边 + 柔和浮层阴影，不使用背景模糊。 */
 .modal-backdrop {
     background: var(--overlay);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
 }
 
-.project-dialog {
+.drawer-pane {
+    border-right: 1px solid var(--line-strong);
+    background: var(--chrome-bg);
+    box-shadow: var(--shadow-modal);
+}
+
+.modal-dialog {
     border: 1px solid var(--line-strong);
     background: var(--paper-strong);
     box-shadow: var(--shadow-modal);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
+}
+
+.dialog-error {
+    border: 1px solid var(--danger-line);
+    border-radius: var(--radius-control);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: var(--font-size-meta);
+    line-height: 1.45;
+}
+
+.modal-dialog-body {
+    color: var(--muted);
 }
 
 .modal-secondary {

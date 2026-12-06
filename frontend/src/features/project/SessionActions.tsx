@@ -1,24 +1,42 @@
-import { useId, useLayoutEffect, useRef, useState, type SubmitEvent } from 'react'
-import { Ellipsis, FolderOpen, Pencil, Trash2, X } from 'lucide-react'
-import { Overlay } from '../../components/ui'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type SubmitEvent } from 'react'
+import { Ellipsis, FolderOpen, Pencil, Trash2 } from 'lucide-react'
+import { ConfirmDialog, ModalDialog } from '../../components/ui'
 import { sessionMenuPlacement } from './sessionMenuPlacement'
 
-type SessionActionsProps = {
+export type SessionActionsProps = {
     title: string
     busy: boolean
     disabled: boolean
     onDelete: () => Promise<boolean>
-    onRename: (title: string) => Promise<boolean>
+    onRename: (expectedTitle: string, nextTitle: string) => Promise<boolean>
     onRevealFile: () => Promise<boolean>
+    onModalOpenChange?: (open: boolean) => void
 }
 
-/** 会话行拥有操作菜单及确认弹窗；实际命令和失败展示由工作区回调负责。 */
-export function SessionActions({ title, busy, disabled, onDelete, onRename, onRevealFile }: SessionActionsProps) {
+/** 会话项操作菜单：提供带 expectedTitle 的条件重命名、定位主日志与二次确认删除。 */
+export function SessionActions({
+    title,
+    busy,
+    disabled,
+    onDelete,
+    onRename,
+    onRevealFile,
+    onModalOpenChange,
+}: SessionActionsProps) {
     const menuID = useId()
     const [open, setOpen] = useState(false)
     const [dialog, setDialog] = useState<'delete' | 'rename' | null>(null)
     const menuRef = useRef<HTMLDivElement>(null)
     const triggerRef = useRef<HTMLButtonElement>(null)
+
+    useEffect(() => {
+        if (!onModalOpenChange) return
+        const isOpen = dialog !== null
+        onModalOpenChange(isOpen)
+        return () => {
+            if (isOpen) onModalOpenChange(false)
+        }
+    }, [dialog, onModalOpenChange])
 
     useLayoutEffect(() => {
         const menu = menuRef.current
@@ -26,6 +44,7 @@ export function SessionActions({ title, busy, disabled, onDelete, onRename, onRe
         const scroll = anchor?.closest<HTMLElement>('.scroll-region')
         const trigger = triggerRef.current
         if (!open || !menu || !anchor || !scroll || !trigger) return
+
         const closeMenu = (restoreFocus = false) => {
             if (restoreFocus) trigger.focus({ preventScroll: true })
             setOpen(false)
@@ -34,11 +53,16 @@ export function SessionActions({ title, busy, disabled, onDelete, onRename, onRe
             closeMenu()
             return
         }
+
         const updatePlacement = () => {
             const rect = scroll.getBoundingClientRect()
             const top = Math.max(0, rect.top + scroll.clientTop)
             const bottom = Math.min(window.innerHeight, rect.top + scroll.clientTop + scroll.clientHeight)
-            const placement = sessionMenuPlacement(anchor.getBoundingClientRect(), { top, bottom }, menu.scrollHeight + menu.offsetHeight - menu.clientHeight)
+            const placement = sessionMenuPlacement(
+                anchor.getBoundingClientRect(),
+                { top, bottom },
+                menu.scrollHeight + menu.offsetHeight - menu.clientHeight,
+            )
             if (scroll.clientWidth === 0 || !placement) {
                 closeMenu()
                 return
@@ -47,9 +71,10 @@ export function SessionActions({ title, busy, disabled, onDelete, onRename, onRe
             menu.style.maxHeight = `${placement.maxHeight}px`
             menu.style.visibility = 'visible'
         }
-        // 定位在首次绘制前完成，菜单不扩张侧栏的滚动范围。
+
         updatePlacement()
         menu.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true })
+
         const closeOnOutsidePress = (event: PointerEvent) => {
             if (event.target instanceof Node && !anchor.contains(event.target)) closeMenu()
         }
@@ -78,6 +103,7 @@ export function SessionActions({ title, busy, disabled, onDelete, onRename, onRe
                 items[next].focus()
             }
         }
+
         const observer = new ResizeObserver(updatePlacement)
         observer.observe(scroll)
         scroll.addEventListener('scroll', closeOnScroll)
@@ -97,130 +123,154 @@ export function SessionActions({ title, busy, disabled, onDelete, onRename, onRe
         triggerRef.current?.focus({ preventScroll: true })
         setOpen(false)
     }
-    return <>
-        <div className="session-row-actions" onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
-        }}>
-            <button
-                ref={triggerRef}
-                className="icon-button session-menu-trigger"
-                type="button"
-                title="会话操作"
-                aria-label={`打开会话 ${title || '未命名会话'} 操作`}
-                aria-haspopup="menu"
-                aria-expanded={open}
-                aria-controls={open ? menuID : undefined}
-                onClick={() => setOpen((current) => !current)}
-                onKeyDown={(event) => {
-                    if (event.key === 'ArrowDown') {
-                        event.preventDefault()
-                        event.stopPropagation()
-                        setOpen(true)
-                        if (open) menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
-                    }
-                }}
-                disabled={disabled}
-            >
-                <Ellipsis size={15} strokeWidth={1.8} aria-hidden="true" />
-            </button>
-            {open && <div className="session-actions-menu" role="menu" aria-label="会话操作" id={menuID} ref={menuRef}>
-                <button type="button" role="menuitem" tabIndex={-1} className="session-action" onClick={() => { closeMenu(); setDialog('rename') }}>
-                    <Pencil size={14} strokeWidth={1.8} aria-hidden="true" /><span>重命名会话</span>
-                </button>
-                <button type="button" role="menuitem" tabIndex={-1} className="session-action" onClick={() => { closeMenu(); void onRevealFile() }}>
-                    <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" /><span>打开所在位置</span>
-                </button>
-                <button type="button" role="menuitem" tabIndex={-1} className="session-action-danger" onClick={() => { closeMenu(); setDialog('delete') }}>
-                    <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" /><span>删除会话</span>
-                </button>
-            </div>}
-        </div>
-        {dialog === 'delete' && <DeleteSessionDialog
-            title={title || '未命名会话'}
-            busy={busy}
-            onClose={() => setDialog(null)}
-            onConfirm={() => { setDialog(null); return onDelete() }}
-        />}
-        {dialog === 'rename' && <RenameSessionDialog
-            initialTitle={title}
-            busy={busy}
-            onClose={() => setDialog(null)}
-            onSubmit={async (title) => {
-                if (await onRename(title)) setDialog(null)
-            }}
-        />}
-    </>
-}
 
-type DeleteSessionDialogProps = {
-    title: string
-    busy: boolean
-    onClose: () => void
-    onConfirm: () => Promise<boolean>
-}
-
-function DeleteSessionDialog({ title, busy, onClose, onConfirm }: DeleteSessionDialogProps) {
-    const titleID = useId()
-    const messageID = useId()
     return (
-        <Overlay labelledBy={titleID} onClose={() => { if (!busy) onClose() }}>
-            <section className="project-dialog session-dialog" aria-describedby={messageID}>
-                <div className="dialog-heading">
-                    <div>
-                        <span className="section-label">会话操作</span>
-                        <h2 id={titleID}>删除会话</h2>
+        <>
+            <div
+                className="session-row-actions"
+                onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+                }}
+            >
+                <button
+                    ref={triggerRef}
+                    className="icon-button session-menu-trigger"
+                    type="button"
+                    title="会话操作"
+                    aria-label={`打开会话 ${title || '未命名会话'} 操作`}
+                    aria-haspopup="menu"
+                    aria-expanded={open}
+                    aria-controls={open ? menuID : undefined}
+                    onClick={() => setOpen((current) => !current)}
+                    onKeyDown={(event) => {
+                        if (event.key === 'ArrowDown') {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            setOpen(true)
+                            if (open) menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
+                        }
+                    }}
+                    disabled={disabled}
+                >
+                    <Ellipsis size={15} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+                {open && (
+                    <div className="session-actions-menu" role="menu" aria-label="会话操作" id={menuID} ref={menuRef}>
+                        <button
+                            type="button"
+                            role="menuitem"
+                            tabIndex={-1}
+                            className="session-action"
+                            onClick={() => { closeMenu(); setDialog('rename') }}
+                        >
+                            <Pencil size={14} strokeWidth={1.8} aria-hidden="true" />
+                            <span>重命名会话</span>
+                        </button>
+                        <button
+                            type="button"
+                            role="menuitem"
+                            tabIndex={-1}
+                            className="session-action"
+                            onClick={() => { closeMenu(); void onRevealFile() }}
+                        >
+                            <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
+                            <span>定位主日志文件</span>
+                        </button>
+                        <button
+                            type="button"
+                            role="menuitem"
+                            tabIndex={-1}
+                            className="session-action-danger"
+                            onClick={() => { closeMenu(); setDialog('delete') }}
+                        >
+                            <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
+                            <span>删除会话</span>
+                        </button>
                     </div>
-                    <button className="icon-button dialog-close" type="button" title="关闭" aria-label="关闭删除会话对话框" onClick={onClose} disabled={busy}>
-                        <X size={16} strokeWidth={1.8} aria-hidden="true" />
-                    </button>
-                </div>
-                <p className="session-dialog-message" id={messageID}>确定删除会话“{title}”吗？此操作不可恢复。</p>
-                <div className="modal-actions">
-                    <button className="modal-secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
-                    <button className="modal-primary modal-danger" type="button" onClick={() => void onConfirm()} disabled={busy}>删除会话</button>
-                </div>
-            </section>
-        </Overlay>
+                )}
+            </div>
+
+            {dialog === 'delete' && (
+                <ConfirmDialog
+                    category="会话操作"
+                    title="删除会话"
+                    closeLabel="关闭删除会话对话框"
+                    confirmLabel={busy ? '删除中…' : '彻底删除'}
+                    danger
+                    busy={busy}
+                    onClose={() => setDialog(null)}
+                    onConfirm={() => {
+                        void onDelete().then((ok) => {
+                            if (ok) setDialog(null)
+                        })
+                    }}
+                >
+                    <p>
+                        确定彻底删除会话“{title || '未命名会话'}”吗？正在执行的任务会被立即停止，所有对话与子代理历史均会被永久删除且不可恢复。
+                    </p>
+                </ConfirmDialog>
+            )}
+            {dialog === 'rename' && (
+                <RenameSessionDialog
+                    initialTitle={title}
+                    busy={busy}
+                    onClose={() => setDialog(null)}
+                    onSubmit={async (nextTitle) => {
+                        if (await onRename(title, nextTitle)) setDialog(null)
+                    }}
+                />
+            )}
+        </>
     )
 }
 
-type RenameSessionDialogProps = {
+function RenameSessionDialog({
+    initialTitle,
+    busy,
+    onClose,
+    onSubmit,
+}: {
     initialTitle: string
     busy: boolean
     onClose: () => void
     onSubmit: (title: string) => Promise<void>
-}
-
-function RenameSessionDialog({ initialTitle, busy, onClose, onSubmit }: RenameSessionDialogProps) {
+}) {
     const [title, setTitle] = useState(initialTitle)
-    const titleID = useId()
     const inputID = useId()
     const normalizedTitle = title.trim()
+
     const submit = (event: SubmitEvent<HTMLFormElement>) => {
         event.preventDefault()
         if (!busy && normalizedTitle) void onSubmit(normalizedTitle)
     }
+
     return (
-        <Overlay labelledBy={titleID} onClose={() => { if (!busy) onClose() }}>
-            <section className="project-dialog session-dialog">
-                <div className="dialog-heading">
-                    <div>
-                        <span className="section-label">会话操作</span>
-                        <h2 id={titleID}>重命名会话</h2>
-                    </div>
-                    <button className="icon-button dialog-close" type="button" title="关闭" aria-label="关闭重命名会话对话框" onClick={onClose} disabled={busy}>
-                        <X size={16} strokeWidth={1.8} aria-hidden="true" />
+        <ModalDialog
+            category="会话操作"
+            title="重命名会话"
+            closeLabel="关闭重命名会话对话框"
+            size="compact"
+            busy={busy}
+            onClose={onClose}
+        >
+            <form className="project-form" onSubmit={submit}>
+                <label htmlFor={inputID}>会话名称</label>
+                <input
+                    id={inputID}
+                    value={title}
+                    onChange={(event) => setTitle(event.target.value)}
+                    autoComplete="off"
+                    autoFocus
+                    required
+                    disabled={busy}
+                />
+                <div className="modal-actions">
+                    <button className="modal-secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
+                    <button className="modal-primary" type="submit" disabled={busy || !normalizedTitle}>
+                        {busy ? '保存中…' : '保存'}
                     </button>
                 </div>
-                <form className="project-form" onSubmit={submit}>
-                    <label htmlFor={inputID}>会话名称</label>
-                    <input id={inputID} value={title} onChange={(event) => setTitle(event.target.value)} autoComplete="off" autoFocus required disabled={busy} />
-                    <div className="modal-actions">
-                        <button className="modal-secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
-                        <button className="modal-primary" type="submit" disabled={busy || !normalizedTitle}>保存</button>
-                    </div>
-                </form>
-            </section>
-        </Overlay>
+            </form>
+        </ModalDialog>
     )
 }

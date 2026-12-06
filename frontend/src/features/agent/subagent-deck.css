@@ -835,3 +835,43 @@
         display: none;
     }
 }
+
+/* 纯监控子代理名册行（支持独立停子与按需懒加载标注） */
+.deck-tl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0;
+}
+
+.deck-tl-row-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 10px 14px;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.deck-tl-row.is-compact .deck-tl-row-main {
+    padding: 8px 14px;
+}
+
+.deck-row-stop {
+    margin-right: 12px;
+    flex: none;
+}
+
+.deck-tl-lazy-tag {
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-chip);
+    background: var(--panel-sub);
+    color: var(--faint);
+    font-size: 11px;
+    line-height: 18px;
+}

@@ -1,163 +1,340 @@
-import { mergeMessages, mergeRequests, type RequestActivities } from '../agent/history/entries'
-import { emptyUsageTotals, summarizeRequestsUsage, type UsageTotals } from '../agent/modelUsage'
 import {
-    activeRunId,
-    type AgentView,
-    type HistoryMessage,
+    EMPTY_AGENT_TOTALS,
+    EMPTY_RUN_STATS,
+    type AppError,
     type HistoryPage,
-    type SessionApprovalMode,
-    type SessionSnapshot,
+    type ModelChoice,
+    type OpenedSession,
+    type SessionApprovalState,
+    type SessionEvent,
 } from '../../api'
-import type { AgentEvent } from '../../api/events'
-import type { StreamingOutputs } from '../agent/types'
-import { applySessionEvent, clearHistory } from './applySessionEvent'
+import {
+    applySessionEvent,
+    approvalKey,
+    evictInactiveSubagentHistory,
+    mergeHistoryEntriesByOffset,
+    patchAgentRun,
+    patchAgentStats,
+    patchReadyHistory,
+    patchSessionAgent,
+    patchSessionData,
+    setRecordEntry,
+    withSessionApprovalMode,
+    withSessionTitle,
+    type AgentHistory,
+    type ReadyAgentHistory,
+    type SessionAgent,
+    type SessionData,
+    type SessionOutput,
+} from './applySessionEvent'
 
-export type AgentEntry = {
-    agent: AgentView
-    entries: HistoryMessage[]
-    requests: RequestActivities
-    archivedUsage?: UsageTotals
-    page?: Pick<HistoryPage, 'hasMore' | 'nextCursor'>
-    loading: boolean
-    error: string
-}
+export type {
+    AgentHistory,
+    AgentRunState,
+    AgentStats,
+    ApprovalResolutionState,
+    ReadyAgentHistory,
+    SessionAgent,
+    SessionData,
+    SessionLoadStatus,
+    SessionOutput,
+} from './applySessionEvent'
+export {
+    approvalKey,
+    canLoadEarlierHistory,
+    mergeHistoryEntriesByOffset,
+    needsInitialHistoryLoad,
+} from './applySessionEvent'
 
-/** 优先读取当前已加载请求的用量；已释放正文的子代理回退到归档的轻量统计。 */
-export function entryUsage(entry?: AgentEntry): UsageTotals {
-    if (!entry) return emptyUsageTotals
-    if (entry.requests.size > 0) return summarizeRequestsUsage(entry.requests)
-    return entry.archivedUsage ?? emptyUsageTotals
-}
-export type SessionData = {
-    session: Omit<SessionSnapshot, 'history'> | null
-    selectedId: string
-    ids: string[]
-    byId: Record<string, AgentEntry>
-    endedRuns: ReadonlySet<string>
-}
-export type SessionOutput = { streamingOutputs: StreamingOutputs }
-
-/** 每个页面实例固定绑定一个 Session；普通数据和文本增量分别通知。 */
+/**
+ * 多会话完全隔离的双通道内存状态仓库：
+ * - data 通道承载低频业务快照（元数据、名册与运行态、独立分页历史容器、审批、草稿、模型选择）；
+ * - output 通道仅承载高频实时流增量，隔绝外层外壳、侧栏与页签栏重渲染。
+ */
 export function createSessionStore(sessionId: string) {
     let data: SessionData = {
+        sessionId,
+        loadStatus: 'idle',
+        loadError: null,
         session: null,
-        selectedId: sessionId,
-        ids: [],
-        byId: {},
+        primaryAgentId: '',
+        selectedAgentId: '',
+        agentIds: [],
+        agentsById: {},
+        historyByAgentId: {},
+        approval: null,
+        pendingApprovals: [],
+        approvalStates: {},
+        draft: '',
+        modelSelection: null,
         endedRuns: new Set(),
     }
     let output: SessionOutput = { streamingOutputs: {} }
-    let buffered: AgentEvent[] = []
+    let buffered: SessionEvent[] = []
     let initialized = false
+
     const dataListeners = new Set<() => void>()
     const outputListeners = new Set<() => void>()
-    const emitData = () => dataListeners.forEach((listener) => listener())
-    const emitOutput = () => outputListeners.forEach((listener) => listener())
 
-    const apply = (event: AgentEvent) => {
-        const next = applySessionEvent(sessionId, data, output, event)
-        data = next.data
-        output = next.output
-    }
-    const receive = (event: AgentEvent) => {
-        if (!initialized) {
-            buffered.push(event)
-            return
+    const emitData = () => {
+        for (const listener of Array.from(dataListeners)) {
+            listener()
         }
-        const previousData = data
-        const previousOutput = output
-        apply(event)
-        if (data !== previousData) emitData()
-        if (output !== previousOutput) emitOutput()
     }
-    const updateEntry = (id: string, update: (current: AgentEntry) => AgentEntry) => {
-        const current = data.byId[id]
-        if (!current) return
-        const updated = update(current)
-        if (updated === current) return
-        data = { ...data, byId: { ...data.byId, [id]: updated } }
+
+    const emitOutput = () => {
+        for (const listener of Array.from(outputListeners)) {
+            listener()
+        }
+    }
+
+    const updateHistory = (agentId: string, updater: (current: AgentHistory | undefined) => AgentHistory) => {
+        if (!data.agentsById[agentId]) return
+        const current = data.historyByAgentId[agentId]
+        const next = updater(current)
+        if (next === current) return
+        data = patchSessionData(data, {
+            historyByAgentId: setRecordEntry(data.historyByAgentId, agentId, next),
+        })
         emitData()
     }
+
+    const apply = (event: SessionEvent) => {
+        const result = applySessionEvent(sessionId, data, output, event)
+        data = result.data
+        output = result.output
+    }
+
     return {
         sessionId,
-        getData: () => data,
-        getOutput: () => output,
-        getSelectedAgentID: () => data.selectedId,
-        subscribeData(listener: () => void) { dataListeners.add(listener); return () => { dataListeners.delete(listener) } },
-        subscribeOutput(listener: () => void) { outputListeners.add(listener); return () => { outputListeners.delete(listener) } },
-        receive,
-        beginLoad() { initialized = false },
-        initialize({ history, ...session }: SessionSnapshot) {
-            data = {
-                ...data,
-                selectedId: sessionId,
-                endedRuns: new Set(),
-                session,
-                ids: [sessionId],
-                byId: {
-                    [sessionId]: {
-                        ...historyAgent(sessionId, sessionId),
-                        entries: history.messages,
-                        requests: mergeRequests(new Map(), history.requests),
-                        page: { hasMore: history.hasMore, nextCursor: history.nextCursor },
-                    },
-                },
-            }
-            initialized = true
-            const previousOutput = output
-            for (const event of buffered) apply(event)
-            buffered = []
-            emitData()
-            if (output !== previousOutput) emitOutput()
+        getData(): SessionData {
+            return data
         },
-        select(id: string) {
-            if (id === data.selectedId) return
-            const previous = data.byId[data.selectedId]
-            const byId = { ...data.byId }
-            if (previous?.agent.Kind === 'subagent' && !activeRunId(previous.agent)) {
-                byId[data.selectedId] = clearHistory(previous)
-            }
-            byId[id] ??= historyAgent(sessionId, id)
-            data = { ...data, selectedId: id, byId }
-            emitData()
+        getOutput(): SessionOutput {
+            return output
         },
-        startLoading(id: string) { updateEntry(id, (current) => ({ ...current, loading: true, error: '' })) },
-        failed(id: string, error: string) {
-            updateEntry(id, (current) => current.loading ? { ...current, loading: false, error } : current)
+        subscribeData(listener: () => void): () => void {
+            dataListeners.add(listener)
+            return () => { dataListeners.delete(listener) }
         },
-        loaded(id: string, page: HistoryPage) {
-            updateEntry(id, (current) => current.loading ? {
-                ...current,
-                entries: mergeMessages(page.messages, current.entries),
-                requests: mergeRequests(current.requests, page.requests),
-                page: { hasMore: page.hasMore, nextCursor: page.nextCursor },
-                loading: false,
-                error: '',
-            } : current)
+        subscribeOutput(listener: () => void): () => void {
+            outputListeners.add(listener)
+            return () => { outputListeners.delete(listener) }
         },
-        updateTitle(title: string) {
-            if (data.session) {
-                data = { ...data, session: { ...data.session, title } }
-                emitData()
-            }
-        },
-        updateApprovalMode(approvalMode: SessionApprovalMode) {
-            if (data.session) {
-                data = { ...data, session: { ...data.session, approvalMode } }
-                emitData()
-            }
-        },
-    }
-}
 
-function historyAgent(sessionId: string, agentId: string): AgentEntry {
-    const main = agentId === sessionId
-    return {
-        agent: {
-            ID: agentId, SessionID: sessionId, Kind: main ? 'main' : 'subagent',
-            name: main ? '主代理' : '子代理', state: 'unknown',
+        beginLoad(): void {
+            initialized = false
+            buffered = []
+            data = patchSessionData(data, { loadStatus: 'loading', loadError: null })
+            emitData()
         },
-        entries: [], requests: new Map(), loading: false, error: '',
+
+        initialize(opened: OpenedSession): void {
+            const agentsById: Record<string, SessionAgent> = {}
+            const agentIds: string[] = []
+            for (const snapshot of opened.agents) {
+                const isPrimary = snapshot.role === 'primary'
+                agentsById[snapshot.id] = {
+                    id: snapshot.id,
+                    sessionId: snapshot.sessionId,
+                    role: snapshot.role,
+                    name: snapshot.name || (isPrimary ? 'Main Agent' : '子代理'),
+                    definitionId: snapshot.definitionId || (isPrimary ? 'primary' : 'delegate'),
+                    parentAgentId: snapshot.parentAgentId,
+                    createdAt: snapshot.createdAt,
+                    run: {
+                        status: snapshot.state,
+                        activeRunId: snapshot.activeRunId || undefined,
+                        startedAt: snapshot.runStartedAt || undefined,
+                        lastOutcome: snapshot.lastOutcome,
+                        lastError: snapshot.lastError,
+                        uncommittedExit: null,
+                    },
+                    stats: {
+                        baseTotal: snapshot.baseTotal ?? EMPTY_AGENT_TOTALS,
+                        activeRunProgress: snapshot.activeRunProgress ?? EMPTY_RUN_STATS,
+                    },
+                }
+                agentIds.push(snapshot.id)
+            }
+            const primaryAgentId = opened.primaryAgentId
+                || agentIds.find((id) => agentsById[id]?.role === 'primary')
+                || agentIds[0]
+                || ''
+
+            const historyByAgentId: Record<string, AgentHistory> = {}
+            if (primaryAgentId) {
+                historyByAgentId[primaryAgentId] = {
+                    status: 'ready',
+                    entries: mergeHistoryEntriesByOffset([], opened.primaryHistory.entries),
+                    hasMore: opened.primaryHistory.hasMore,
+                    nextCursor: opened.primaryHistory.nextCursor,
+                    loadingEarlier: false,
+                    earlierError: null,
+                }
+            }
+
+            // 仅接纳归属主代理的挂起审批。
+            const primaryPendingApprovals = (opened.pendingApprovals ?? []).filter(
+                (item) => item.agentId === primaryAgentId,
+            )
+
+            data = patchSessionData(data, {
+                loadStatus: 'ready',
+                loadError: null,
+                session: opened.session,
+                primaryAgentId,
+                selectedAgentId: data.selectedAgentId && agentsById[data.selectedAgentId]
+                    ? data.selectedAgentId
+                    : primaryAgentId,
+                agentIds,
+                agentsById,
+                historyByAgentId,
+                approval: opened.approval,
+                pendingApprovals: primaryPendingApprovals,
+                approvalStates: {},
+                endedRuns: new Set(),
+            })
+            output = { streamingOutputs: {} }
+            initialized = true
+
+            const prevOutput = output
+            const queued = buffered
+            buffered = []
+            for (const event of queued) {
+                apply(event)
+            }
+            emitData()
+            if (output !== prevOutput) emitOutput()
+        },
+
+        failLoad(error: AppError): void {
+            initialized = false
+            buffered = []
+            data = patchSessionData(data, {
+                loadStatus: 'error',
+                loadError: error,
+            })
+            emitData()
+        },
+
+        receive(event: SessionEvent): void {
+            if (!initialized) {
+                buffered.push(event)
+                return
+            }
+            const prevData = data
+            const prevOutput = output
+            apply(event)
+            if (data !== prevData) emitData()
+            if (output !== prevOutput) emitOutput()
+        },
+
+        /** 提交回执返回瞬间即时采纳 runId，消除提交后到 run_started 之间的事件空窗。 */
+        acceptRunStart(agentId: string, runId: string, startedAt: string): void {
+            if (!agentId || !runId || data.endedRuns.has(runId)) return
+            const current = data.agentsById[agentId]
+            if (!current || current.run.activeRunId === runId) return
+            const nextAgent = patchSessionAgent(current, {
+                run: patchAgentRun(current.run, {
+                    status: 'executing',
+                    activeRunId: runId,
+                    startedAt,
+                    uncommittedExit: null,
+                }),
+                stats: patchAgentStats(current.stats, {
+                    activeRunProgress: EMPTY_RUN_STATS,
+                }),
+            })
+            data = patchSessionData(data, {
+                agentsById: setRecordEntry(data.agentsById, agentId, nextAgent),
+            })
+            emitData()
+        },
+
+        beginHistoryLoad(agentId: string): void {
+            updateHistory(agentId, (current) => (
+                current?.status === 'ready'
+                    ? patchReadyHistory(current, { loadingEarlier: true, earlierError: null })
+                    : { status: 'loading' }
+            ))
+        },
+
+        mergeHistoryPage(agentId: string, page: HistoryPage): void {
+            updateHistory(agentId, (current): ReadyAgentHistory => ({
+                status: 'ready',
+                entries: mergeHistoryEntriesByOffset(
+                    current?.status === 'ready' ? current.entries : [],
+                    page.entries,
+                ),
+                hasMore: page.hasMore,
+                nextCursor: page.nextCursor,
+                loadingEarlier: false,
+                earlierError: null,
+            }))
+        },
+
+        failHistoryLoad(agentId: string, error: AppError): void {
+            updateHistory(agentId, (current) => (
+                current?.status === 'ready'
+                    ? patchReadyHistory(current, { loadingEarlier: false, earlierError: error })
+                    : { status: 'error', error }
+            ))
+        },
+
+        selectAgent(agentId: string): void {
+            if (!agentId || agentId === data.selectedAgentId || !data.agentsById[agentId]) return
+            const prevId = data.selectedAgentId
+            const historyByAgentId = evictInactiveSubagentHistory(data, prevId)
+            data = patchSessionData(data, { selectedAgentId: agentId, historyByAgentId })
+            emitData()
+        },
+
+        setDraft(text: string): void {
+            if (text === data.draft) return
+            data = patchSessionData(data, { draft: text })
+            emitData()
+        },
+
+        setModelSelection(choice: ModelChoice | null): void {
+            const current = data.modelSelection
+            if (
+                current?.providerId === choice?.providerId
+                && current?.modelId === choice?.modelId
+                && (current?.reasoningLevel ?? '') === (choice?.reasoningLevel ?? '')
+            ) {
+                return
+            }
+            data = patchSessionData(data, { modelSelection: choice })
+            emitData()
+        },
+
+        setApprovalResolving(runId: string, callId: string, resolving: boolean, error?: AppError): void {
+            const key = approvalKey(runId, callId)
+            data = patchSessionData(data, {
+                approvalStates: setRecordEntry(data.approvalStates, key, { resolving, error }),
+            })
+            emitData()
+        },
+
+        updateTitle(title: string, updatedAt?: string): void {
+            if (!data.session) return
+            if (data.session.title === title && (!updatedAt || data.session.updatedAt === updatedAt)) return
+            data = patchSessionData(data, {
+                session: withSessionTitle(data.session, title, updatedAt),
+            })
+            emitData()
+        },
+
+        updateApprovalState(approval: SessionApprovalState): void {
+            data = patchSessionData(data, {
+                approval,
+                session: data.session
+                    ? withSessionApprovalMode(data.session, approval.sessionMode ?? null)
+                    : data.session,
+            })
+            emitData()
+        },
     }
 }
 

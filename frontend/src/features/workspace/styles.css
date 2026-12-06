@@ -277,28 +277,100 @@
     line-height: var(--line-height-body);
 }
 
-.session-close-dialog {
-    width: min(420px, 100%);
-    padding: 24px;
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-float);
-    background: var(--paper-strong);
-    box-shadow: var(--shadow-modal);
+/* =====================================================================
+   启动配置故障引导、空模型目录提示与级联删除安全说明
+   ===================================================================== */
+.startup-failure-guide {
+    display: grid;
+    gap: 14px;
+    padding: 32px 24px;
 }
 
-.session-close-dialog h2 {
-    margin: 0 0 12px;
-    font-size: var(--font-size-heading);
-}
-
-.session-close-dialog p {
-    color: var(--muted);
-    line-height: var(--line-height-body);
-}
-
-.session-close-actions {
+.startup-failure-head {
     display: flex;
-    justify-content: flex-end;
+    align-items: flex-start;
+    gap: 12px;
+    color: var(--danger);
+}
+
+.startup-failure-head h1 {
+    margin: 4px 0 0;
+    font-size: var(--font-size-title);
+}
+
+.startup-failure-message {
+    margin: 0;
+    padding: 12px 14px;
+    border: 1px solid var(--danger-line);
+    border-radius: var(--radius-card);
+    background: var(--danger-soft);
+    color: var(--danger-ink);
+    font-size: var(--font-size-ui);
+    line-height: 1.6;
+}
+
+.startup-failure-details {
+    display: grid;
     gap: 8px;
-    margin-top: 20px;
+    margin: 0;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--panel-sub);
+    font-size: var(--font-size-meta);
+}
+
+.startup-failure-details > div {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: 8px;
+}
+
+.startup-failure-details dt {
+    color: var(--muted);
+    font-weight: 600;
+}
+
+.startup-failure-details dd {
+    margin: 0;
+    color: var(--ink);
+    font-family: var(--mono);
+    overflow-wrap: anywhere;
+}
+
+.startup-failure-hint {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--font-size-ui);
+    line-height: 1.65;
+}
+
+.startup-failure-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.empty-catalog-notice {
+    margin: 12px 16px 0;
+    padding: 10px 14px;
+    border: 1px solid var(--warn-line);
+    border-radius: var(--radius-card);
+    background: var(--warn-soft);
+    color: var(--warn-ink);
+    font-size: var(--font-size-meta);
+}
+
+.delete-project-safety-note {
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--accent-line);
+    border-radius: var(--radius-control);
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-size: var(--font-size-meta);
+}
+
+.topbar-menu-button,
+.topbar-refresh-btn {
+    flex: none;
 }

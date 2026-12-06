@@ -1,51 +1,22 @@
-import { Events } from '@wailsio/runtime'
-import type { ModelCatalogResponse } from '../../bindings/praxis/wails/bindings'
-import { getConfigurationBinding, isBindingAvailable } from './bindings'
+import type { CancellablePromise } from '@wailsio/runtime'
+import type { ModelOption } from '../../bindings/praxis/core'
+import {
+    ModelBindings,
+    type ModelCatalog,
+    type RuntimeCatalog,
+} from '../../bindings/praxis/wails/bindings'
+import { callBinding } from './bindings'
 
-export type ModelOption = {
-    providerId: string
-    modelId: string
-    label: string
-    providerName: string
-    reasoningLevels: string[]
-    defaultReasoningLevel: string
+export type { ModelOption } from '../../bindings/praxis/core'
+export type { ModelCatalog, ProviderCatalogGroup, RuntimeCatalog } from '../../bindings/praxis/wails/bindings'
+
+/** 读取启动期只读模型分组目录与全局默认审批模式；若启动配置损坏，经 callBinding 抛出结构化 AppError。 */
+export function getRuntimeCatalog(): CancellablePromise<RuntimeCatalog> {
+    return callBinding(() => ModelBindings.GetRuntimeCatalog())
 }
 
-export type ModelSelection = { providerId: string; modelId: string; reasoningLevel: string }
-export type ModelCatalog = { models: ModelOption[]; defaultModel: ModelSelection }
-
-export async function getModels(): Promise<ModelCatalog> {
-    const catalog = await getConfigurationBinding().GetModels()
-    return { models: normalizeModelOptions(catalog.models), defaultModel: catalog.defaultModel }
-}
-
-export function subscribeConfigurationEvents(listener: (catalog: ModelCatalog) => void) {
-    if (!isBindingAvailable()) return () => { }
-    return Events.On('praxis:configuration', (notification) => {
-        const catalog = notification.data as ModelCatalogResponse
-        listener({ models: normalizeModelOptions(catalog.models), defaultModel: catalog.defaultModel })
-    })
-}
-
-export function reloadConfig() {
-    return getConfigurationBinding().Reload()
-}
-
-function normalizeModelOptions(value: readonly {
-    providerId: string
-    modelId: string
-    label: string
-    providerName: string
-    reasoningLevels?: string[] | null
-    defaultReasoningLevel?: string | null
-}[] | null | undefined): ModelOption[] {
-    if (!value) return []
-    return value.map((model) => ({
-        providerId: model.providerId,
-        modelId: model.modelId,
-        label: model.label,
-        providerName: model.providerName,
-        reasoningLevels: model.reasoningLevels ?? [],
-        defaultReasoningLevel: model.defaultReasoningLevel ?? '',
-    }))
+/** 展平全部可选模型列表，供模型选择器与默认回退计算使用。 */
+export function flattenCatalogModels(catalog: ModelCatalog | null): ModelOption[] {
+    if (!catalog) return []
+    return catalog.providers.flatMap((provider) => provider.models)
 }

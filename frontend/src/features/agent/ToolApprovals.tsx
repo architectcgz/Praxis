@@ -1,99 +1,171 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
-import { AlertCircle, Check, LoaderCircle, ShieldAlert, X } from 'lucide-react'
-import { approveToolCall, denyToolCall, type ToolApproval } from '../../api'
-import { readableError } from '../../shared/errors'
+import { createContext, useCallback, useContext, useMemo, type ReactNode } from 'react'
+import { AlertCircle, Check, Info, LoaderCircle, ShieldAlert, X } from 'lucide-react'
+import {
+    resolveApproval,
+    type PendingApproval,
+} from '../../api'
+import { toAppError } from '../../shared/errors'
+import { approvalKey, type ApprovalResolutionState, type SessionStore } from '../session/sessionStore'
+import { formatRawJsonText } from './output/tools/definition'
+import { resolveToolCall } from './output/tools/registry'
 
-type ApprovalState = {
-    pendingApprovals: ToolApproval[]
-    busy: string
-    decisionError: string
-    decide: (pendingApproval: ToolApproval, approve: boolean) => Promise<void>
+type ApprovalContextValue = {
+    pendingApprovals: PendingApproval[]
+    approvalStates: Record<string, ApprovalResolutionState>
+    disabled: boolean
+    decide: (pending: PendingApproval, approved: boolean) => Promise<void>
 }
 
-const ToolApprovalsContext = createContext<ApprovalState | null>(null)
+const ToolApprovalsContext = createContext<ApprovalContextValue | null>(null)
 
-/** 待审批列表由会话初始快照与实时事件推送维护，此处只承载审批决策提交。 */
-export function ToolApprovalsProvider({ pendingApprovals, children }: { pendingApprovals: ToolApproval[]; children: ReactNode }) {
-    const [busy, setBusy] = useState('')
-    const [decisionError, setDecisionError] = useState('')
-    const decide = useCallback(async (pendingApproval: ToolApproval, approve: boolean) => {
-        setBusy(pendingApproval.callId)
-        setDecisionError('')
+/** 仅用于主代理：待审批列表与单条防连点状态统一由 SessionStore 维护，此 Provider 负责裁决提交。 */
+export function ToolApprovalsProvider({
+    store,
+    pendingApprovals,
+    approvalStates,
+    disabled = false,
+    children,
+}: {
+    store: SessionStore
+    pendingApprovals: PendingApproval[]
+    approvalStates: Record<string, ApprovalResolutionState>
+    disabled?: boolean
+    children: ReactNode
+}) {
+    const decide = useCallback(async (pending: PendingApproval, approved: boolean) => {
+        if (disabled) return
+        const key = approvalKey(pending.runId, pending.callId)
+        if (store.getData().approvalStates[key]?.resolving) return
+        store.setApprovalResolving(pending.runId, pending.callId, true)
         try {
-            if (approve) await approveToolCall(pendingApproval)
-            else await denyToolCall(pendingApproval)
-        } catch (err) { setDecisionError(readableError(err)) }
-        finally { setBusy('') }
-    }, [])
-    const value = useMemo(() => ({ pendingApprovals, busy, decisionError, decide }), [pendingApprovals, busy, decisionError, decide])
+            await resolveApproval({
+                sessionId: pending.sessionId,
+                agentId: pending.agentId,
+                runId: pending.runId,
+                callId: pending.callId,
+                approved,
+            })
+            store.setApprovalResolving(pending.runId, pending.callId, false)
+        } catch (reason) {
+            store.setApprovalResolving(pending.runId, pending.callId, false, toAppError(reason))
+        }
+    }, [disabled, store])
+
+    const value = useMemo<ApprovalContextValue>(
+        () => ({ pendingApprovals, approvalStates, disabled, decide }),
+        [pendingApprovals, approvalStates, disabled, decide],
+    )
     return <ToolApprovalsContext value={value}>{children}</ToolApprovalsContext>
 }
 
-/** 按执行与调用身份关联审核，供活动账本读取后端冻结的参数。 */
+/** 供活动账本按 (runId, callId) 匹配主代理待审批项，读取后端冻结原文参数。 */
 export function useToolApproval(runId: string, callId?: string) {
-    const approvals = useContext(ToolApprovalsContext)
-    return approvals ? { ...approvals, pendingApproval: approvals.pendingApprovals.find((pendingApproval) => pendingApproval.runId === runId && pendingApproval.callId === callId) } : null
+    const ctx = useContext(ToolApprovalsContext)
+    if (!ctx) return null
+    const pendingApproval = runId && callId
+        ? ctx.pendingApprovals.find((item) => item.runId === runId && item.callId === callId)
+        : undefined
+    return { pendingApproval }
 }
 
-/** 读取当前 Provider 作用域内的审批列表与决策动作，供总览面板就地审批复用。 */
-export function useToolApprovals() {
-    return useContext(ToolApprovalsContext)
-}
-
-/** 审批决定只在输入区上方的闸口处理，提交失败单独展示。 */
+/** 仅主代理输入区上方的唯一审批闸口：完整展示冻结命令/补丁差异与纯文本 AI 风险提示。 */
 export function ApprovalGate() {
-    const approvals = useContext(ToolApprovalsContext)
-    const pending = approvals?.pendingApprovals[0]
-    if (!approvals || (!pending && !approvals.decisionError)) return null
-    const total = approvals.pendingApprovals.length
-    const busy = Boolean(pending && approvals.busy === pending.callId)
-    const disabled = approvals.busy !== ''
-    const path = pending?.arguments.path
-    const summary = pending?.name === 'bash' ? pending.arguments.command : path
-    const readRange = pending?.name === 'read_file' && (pending.arguments.offset !== undefined || pending.arguments.limit !== undefined)
-        ? [pending.arguments.offset !== undefined ? `起始行 ${pending.arguments.offset}` : '', pending.arguments.limit !== undefined ? `最多 ${pending.arguments.limit} 行` : ''].filter(Boolean).join(' · ')
-        : ''
-    return <section className="approval-gate" aria-label="当前执行的审批" aria-busy={busy}>
-        <div className="approval-gate-box">
-            <div className="approval-gate-head">
-                <ShieldAlert size={13} aria-hidden="true" />
-                <strong>{pending ? '需要批准' : '当前执行的审批'}</strong>
-                <span className="approval-gate-note" title={summary}>{summary}</span>
-                {total > 1 && <span className="approval-gate-count">{1} / {total}</span>}
+    const ctx = useContext(ToolApprovalsContext)
+    const pending = ctx?.pendingApprovals[0]
+    if (!ctx || !pending) return null
+
+    const total = ctx.pendingApprovals.length
+    const key = approvalKey(pending.runId, pending.callId)
+    const state = ctx.approvalStates[key]
+    const resolving = Boolean(state?.resolving)
+    const buttonsDisabled = ctx.disabled || resolving
+    const errorMessage = state?.error?.message ?? ''
+
+    const resolved = resolveToolCall(
+        { name: pending.name, input: pending.input },
+        undefined,
+        'awaiting_approval',
+    )
+    const approvalDetails = resolved.getApprovalDetails()
+    const customPreview = resolved.renderApprovalPreview()
+    const summary = resolved.summary || pending.name
+
+    return (
+        <section className="approval-gate" aria-label="主代理工具审批" aria-busy={resolving}>
+            <div className="approval-gate-box">
+                <div className="approval-gate-head">
+                    <ShieldAlert size={14} aria-hidden="true" />
+                    <strong>需要人工确认</strong>
+                    <span className="approval-gate-note" title={summary}>{summary}</span>
+                    {total > 1 && <span className="approval-gate-count">1 / {total}</span>}
+                </div>
+
+                <dl className="approval-gate-details">
+                    <div><dt>工具</dt><dd><code>{pending.name}</code></dd></div>
+                    {approvalDetails.map((detail) => (
+                        <div key={detail.label}>
+                            <dt>{detail.label}</dt>
+                            <dd>{detail.value}</dd>
+                        </div>
+                    ))}
+                    <div>
+                        <dt>触发原因</dt>
+                        <dd>{pending.action === 'auto' ? '自动风险评估不确定，已升级人工确认' : '当前策略要求人工逐项确认'}</dd>
+                    </div>
+                </dl>
+
+                {pending.aiRiskReason && (
+                    <div className="approval-gate-risk-hint" role="note">
+                        <Info size={13} strokeWidth={1.8} aria-hidden="true" />
+                        <div>
+                            <strong>AI 风险提示（仅供参考）</strong>
+                            <p>{pending.aiRiskReason}</p>
+                        </div>
+                    </div>
+                )}
+
+                {customPreview ?? (
+                    <pre className="instrument approval-gate-preview" aria-label="待执行冻结参数">
+                        {formatRawJsonText(pending.input) || pending.input}
+                    </pre>
+                )}
+
+                {errorMessage && (
+                    <p className="approval-gate-error" role="alert">
+                        <AlertCircle size={13} aria-hidden="true" />
+                        <span>裁决失败：{errorMessage}</span>
+                    </p>
+                )}
+
+                <div className="approval-gate-foot">
+                    <span className="approval-gate-hint" role="status">
+                        {resolving ? (
+                            <>
+                                <LoaderCircle className="is-spinning" size={13} aria-hidden="true" />
+                                <span>正在提交裁决…</span>
+                            </>
+                        ) : '仅授权本次调用（冻结参数不可修改）'}
+                    </span>
+                    <button
+                        className="approval-gate-deny"
+                        type="button"
+                        disabled={buttonsDisabled}
+                        onClick={() => void ctx.decide(pending, false)}
+                    >
+                        <X size={13} aria-hidden="true" />
+                        <span>拒绝</span>
+                    </button>
+                    <button
+                        className="approval-gate-approve"
+                        type="button"
+                        disabled={buttonsDisabled}
+                        onClick={() => void ctx.decide(pending, true)}
+                    >
+                        <Check size={13} aria-hidden="true" />
+                        <span>批准执行</span>
+                    </button>
+                </div>
             </div>
-            {pending && <dl className="approval-gate-details">
-                <div><dt>工具</dt><dd><code>{pending.name}</code></dd></div>
-                {path && <div><dt>操作路径</dt><dd><code>{path}</code></dd></div>}
-                {readRange && <div><dt>读取范围</dt><dd>{readRange}</dd></div>}
-                <div><dt>命中规则</dt><dd>{pending.ruleId === 'default' ? '项目或全局默认' : pending.ruleId}</dd></div>
-                <div><dt>处理方式</dt><dd>{pending.action === 'auto' ? '模型不确定，转人工' : '必须人工确认'}</dd></div>
-                {pending.riskVerdict && <div><dt>模型审核</dt><dd>{pending.riskReason || pending.riskVerdict}</dd></div>}
-            </dl>}
-            {pending?.name === 'bash' && (
-                <pre className="instrument approval-gate-preview" aria-label="待执行完整命令">
-                    <span className="output-command-prompt" aria-hidden="true">$</span>
-                    {pending.arguments.command}
-                </pre>
-            )}
-            {pending?.name === 'apply_patch' && pending.arguments.patch && (
-                <pre className="instrument approval-gate-preview" aria-label="待执行补丁预览">
-                    {pending.arguments.patch}
-                </pre>
-            )}
-            {approvals.decisionError && <p className="approval-gate-error" role="alert">
-                <AlertCircle size={13} aria-hidden="true" /><span>审核提交失败：{approvals.decisionError}</span>
-            </p>}
-            {pending && <div className="approval-gate-foot">
-                <span className="approval-gate-hint" role="status">
-                    {busy ? <><LoaderCircle className="is-spinning" size={13} aria-hidden="true" />正在提交审核…</> : '仅授权本次调用'}
-                </span>
-                <button className="approval-gate-deny" type="button" disabled={disabled} onClick={() => void approvals.decide(pending, false)}>
-                    <X size={13} aria-hidden="true" />拒绝
-                </button>
-                <button className="approval-gate-approve" type="button" disabled={disabled} onClick={() => void approvals.decide(pending, true)}>
-                    <Check size={13} aria-hidden="true" />批准执行
-                </button>
-            </div>}
-        </div>
-    </section>
+        </section>
+    )
 }

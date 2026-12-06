@@ -1,30 +1,51 @@
-export type MessageLink = { kind: 'file'; path: string } | { kind: 'external'; url: string } | { kind: 'blocked' }
+import { openExternalURL, revealPath } from '../../../api'
 
-/** 解析 Markdown 链接：文件只交给预览，网页只交给外部浏览器；不允许脚本和自定义协议。 */
+export type MessageLink =
+    | { kind: 'path'; path: string }
+    | { kind: 'external'; url: string }
+    | { kind: 'blocked' }
+
+/** 解析 Markdown 链接：仅放行 http/https 外部链接或安全项目路径，拦截危险协议与控制字符。 */
 export function parseMessageLink(href: string, basePath = ''): MessageLink {
     const value = href.trim()
-    if (!value || value.startsWith('#') || /[\u0000-\u001f\u007f]/.test(value)) return { kind: 'blocked' }
+    if (!value || value.startsWith('#') || /[\u0000-\u001f\u007f]/.test(value)) {
+        return { kind: 'blocked' }
+    }
     try {
         if (/^https?:\/\//i.test(value) || value.startsWith('//')) {
             const url = new URL(value.startsWith('//') ? `https:${value}` : value)
+            if (!url.host) return { kind: 'blocked' }
             return { kind: 'external', url: url.href }
         }
-        let path: string
-        if (/^file:/i.test(value)) {
-            const url = new URL(value)
-            if (url.hostname && url.hostname !== 'localhost') return { kind: 'blocked' }
-            path = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i, '$1')
-        } else {
-            path = decodeURIComponent(value.split(/[?#]/, 1)[0])
-            if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return { kind: 'blocked' }
+        // 严禁 file://、javascript:、data:、vbscript: 等协议直接触发。
+        if (/^[a-z][a-z\d+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) {
+            return { kind: 'blocked' }
         }
-        if (!path || /[\u0000-\u001f\u007f]/.test(path) || /^[\\/]{2}/.test(path)) return { kind: 'blocked' }
+        let path = decodeURIComponent(value.split(/[?#]/, 1)[0])
+        if (!path || /[\u0000-\u001f\u007f]/.test(path) || /^[\\/]{2}/.test(path)) {
+            return { kind: 'blocked' }
+        }
         path = path.replace(/\\/g, '/')
         if (basePath && !path.startsWith('/') && !/^[a-z]:\//i.test(path)) {
             path = basePath.slice(0, basePath.lastIndexOf('/') + 1) + path
         }
-        return { kind: 'file', path }
+        return { kind: 'path', path }
     } catch {
         return { kind: 'blocked' }
+    }
+}
+
+/** 安全分派消息正文链接：外部链接走 openExternalURL，项目内路径走 revealPath(sessionId, path)。 */
+export async function handleMessageLink(
+    href: string,
+    kind: 'external' | 'path',
+    sessionId?: string,
+): Promise<void> {
+    if (kind === 'external') {
+        await openExternalURL(href)
+        return
+    }
+    if (sessionId) {
+        await revealPath(sessionId, href)
     }
 }

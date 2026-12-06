@@ -1,10 +1,19 @@
-import type { AgentEvent } from '../../api'
+import type { Failure, Timing } from '../../api'
+import type { AgentStreamingOutput, StreamingOutputs, StreamingSegment, StreamingTurn } from '../run/streaming'
+import type { AgentHistory, ReadyAgentHistory, SessionAgent } from '../session/sessionStore'
 
-/** 单次执行的临时输出，持久化条目回填后移除。 */
-export type StreamingOutput = {
-    runId: string
-    turns: { turnId: string; events: AgentEvent[] }[]
-    error: string
+export type { AgentHistory, AgentStreamingOutput, ReadyAgentHistory, SessionAgent, StreamingOutputs, StreamingSegment, StreamingTurn }
+
+export type PairedToolResult = {
+    text: string
+    error?: Failure
+    timing?: Timing
+    loadedTools?: string[]
 }
 
-export type StreamingOutputs = Record<string, StreamingOutput>
+export type AgentDirectoryEntry = {
+    name: string
+    active: boolean
+}
+
+export type AgentDirectory = Record<string, AgentDirectoryEntry>
