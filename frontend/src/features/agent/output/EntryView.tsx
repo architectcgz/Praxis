@@ -6,7 +6,6 @@ import {
     type ModelErrorHistoryEntry,
     type RunSummaryHistoryEntry,
     type SummaryHistoryEntry,
-    type ToolCallContentBlock,
 } from '../../../api'
 import type { StreamingSegment } from '../../run/streaming'
 import { formatDuration } from '../../timing/timing'
@@ -296,7 +295,7 @@ function RunSummaryEntryCard({ entry }: { entry: RunSummaryHistoryEntry }) {
 type AssistantSegment =
     | { key: string; kind: 'thinking'; text: string }
     | { key: string; kind: 'text'; text: string }
-    | { key: string; kind: 'tools'; blocks: ToolCallContentBlock[] }
+    | { key: string; kind: 'tools'; blocks: ContentBlock[] }
 
 function groupAssistantBlocks(blocks: ContentBlock[]): AssistantSegment[] {
     const segments: AssistantSegment[] = []

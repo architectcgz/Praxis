@@ -1,7 +1,6 @@
 import type { CancellablePromise } from '@wailsio/runtime'
 import type {
     AgentTotals,
-    ContentBlock,
     HistoryEntry,
     RunStats,
     UsageTotals,
@@ -40,11 +39,6 @@ export type {
 } from '../../bindings/praxis/wails/bindings'
 
 export type ModelRequestStage = 'iteration' | 'summary' | 'risk_review'
-
-export type TextContentBlock = ContentBlock & { kind: 'text' }
-export type ThinkingContentBlock = ContentBlock & { kind: 'thinking' }
-export type ToolCallContentBlock = ContentBlock & { kind: 'tool_call' }
-export type ToolResultContentBlock = ContentBlock & { kind: 'tool_result' }
 
 export type MessageHistoryEntry = HistoryEntry & { kind: 'message' }
 export type SummaryHistoryEntry = HistoryEntry & { kind: 'summary' }
