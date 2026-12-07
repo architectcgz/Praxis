@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, CircleAlert, X } from 'lucide-react'
-import { Toast } from '../../components/ui'
+import { ErrorBoundary, RenderFallback, Toast } from '../../components/ui'
 import type { ModelCatalog } from '../../api'
 import { AgentSessionPanel } from '../agent/AgentSessionPanel'
 import { AgentTaskInput } from '../agent/AgentTaskInput'
@@ -258,23 +258,44 @@ export function SessionWorkspace({
                 </main>
 
                 {showDeck && hasLoadedSession && (
-                    <SubagentDeck
-                        subagents={agent.subagents}
-                        historyByAgentId={agent.historyByAgentId}
-                        agentDirectory={agentDirectory}
-                        activeView={rightView}
-                        inspectedSubagent={agent.inspectedSubagent}
-                        inspectedHistory={agent.inspectedHistory}
-                        outputStore={agent.outputStore}
-                        stoppingAgentIds={page.stoppingAgentIds}
-                        disabled={disabled}
-                        onSelectOverview={openOverview}
-                        onSelectSubagent={openSubagent}
-                        onCloseDeck={closeDeck}
-                        onStopSubagent={(agentId, runId) => void page.stopSubagent(agentId, runId)}
-                        onLoadEarlier={agent.loadSubagentEarlier}
-                        onRetryHistory={agent.retrySubagentHistory}
-                    />
+                    <ErrorBoundary
+                        resetKeys={[rightView]}
+                        onError={(error, info) => {
+                            console.error('子代理面板渲染失败。', { sessionId: sessionID, view: rightView }, error, info)
+                        }}
+                        fallback={({ reset }) => (
+                            <aside className="workbench-sheet right-sheet subagent-deck" aria-label="子代理协作总览与只读详情">
+                                <RenderFallback
+                                    title="子代理面板显示异常"
+                                    description="子代理视图发生意外的界面渲染异常，不影响左侧主对话与任务输入。"
+                                    onRetry={reset}
+                                    extraActions={(
+                                        <button className="quiet-button" type="button" onClick={closeDeck}>
+                                            <span>收起面板</span>
+                                        </button>
+                                    )}
+                                />
+                            </aside>
+                        )}
+                    >
+                        <SubagentDeck
+                            subagents={agent.subagents}
+                            historyByAgentId={agent.historyByAgentId}
+                            agentDirectory={agentDirectory}
+                            activeView={rightView}
+                            inspectedSubagent={agent.inspectedSubagent}
+                            inspectedHistory={agent.inspectedHistory}
+                            outputStore={agent.outputStore}
+                            stoppingAgentIds={page.stoppingAgentIds}
+                            disabled={disabled}
+                            onSelectOverview={openOverview}
+                            onSelectSubagent={openSubagent}
+                            onCloseDeck={closeDeck}
+                            onStopSubagent={(agentId, runId) => void page.stopSubagent(agentId, runId)}
+                            onLoadEarlier={agent.loadSubagentEarlier}
+                            onRetryHistory={agent.retrySubagentHistory}
+                        />
+                    </ErrorBoundary>
                 )}
             </div>
 

@@ -1,5 +1,5 @@
 import { memo, useMemo } from 'react'
-import { AsyncStateView } from '../../../components/ui'
+import { AsyncStateView, ErrorBoundary, RenderFallback } from '../../../components/ui'
 import type { AppError, HistoryEntry } from '../../../api'
 import type { AgentStreamingOutput, StreamingSegment } from '../../run/streaming'
 import { buildConversationBlocks } from '../history/entries'
@@ -83,16 +83,33 @@ export const EntryHistory = memo(function EntryHistory({
                 </div>
             )}
             {blocks.map((block) => (
-                <EntryView
+                <ErrorBoundary
                     key={block.offset}
-                    block={block}
-                    agentName={agentName}
-                    agentDirectory={agentDirectory}
-                    sessionId={sessionId}
-                    activeRunId={activeRunId}
-                    liveToolsByCallId={liveToolsByCallId}
-                    onOpenSubagent={onOpenSubagent}
-                />
+                    resetKeys={[sessionId, block.offset]}
+                    onError={(error, info) => {
+                        console.error('历史记录条目渲染失败。', { sessionId, offset: block.offset }, error, info)
+                    }}
+                    fallback={({ reset }) => (
+                        <article className="message" data-entry-offset={block.offset}>
+                            <RenderFallback
+                                compact
+                                title="该条内容显示异常"
+                                description="这条对话记录发生意外的界面渲染异常，其余内容不受影响。"
+                                onRetry={reset}
+                            />
+                        </article>
+                    )}
+                >
+                    <EntryView
+                        block={block}
+                        agentName={agentName}
+                        agentDirectory={agentDirectory}
+                        sessionId={sessionId}
+                        activeRunId={activeRunId}
+                        liveToolsByCallId={liveToolsByCallId}
+                        onOpenSubagent={onOpenSubagent}
+                    />
+                </ErrorBoundary>
             ))}
         </>
     )

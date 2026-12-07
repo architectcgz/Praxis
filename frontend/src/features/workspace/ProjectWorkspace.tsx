@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useState, type SubmitEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { AlertTriangle, CircleAlert, FolderOpen, Layers, LoaderCircle, RefreshCw, X } from 'lucide-react'
-import { ConfirmDialog, Drawer } from '../../components/ui'
+import { ConfirmDialog, Drawer, ErrorBoundary, RenderFallback } from '../../components/ui'
 import type { AppError } from '../../api'
 import { EditProjectDialog } from '../project/EditProjectDialog'
 import { NewProjectDialog } from '../project/NewProjectDialog'
@@ -272,24 +272,59 @@ export function ProjectWorkspace() {
                             {workspace.openSessionIds.map((id) => {
                                 const meta = sessionProjectMap.get(id)
                                 const projectId = meta?.projectId ?? pageControls[id]?.projectID ?? ''
+                                const sessionActive = workspace.activeView === 'session' && workspace.activeSessionId === id
                                 const sessionDisabled = workspace.closingSessionIds.has(id)
                                     || Boolean(projectId && projectCatalog.deletingProjectIds.has(projectId))
                                 return (
-                                    <SessionWorkspace
+                                    <ErrorBoundary
                                         key={id}
-                                        sessionID={id}
-                                        projectID={projectId}
-                                        title={sessionCatalog.sessions.find((item) => item.id === id)?.title}
-                                        projectName={meta?.projectName}
-                                        catalog={data.catalog}
-                                        active={workspace.activeView === 'session' && workspace.activeSessionId === id}
-                                        disabled={sessionDisabled}
-                                        sessionsCount={sessionCatalog.sessions.length}
-                                        projectsCount={allProjectGroups.length}
-                                        onOpenProject={() => { workspace.clearError(); setNewProjectOpen(true) }}
-                                        createNewSession={workspace.createNewSession}
-                                        onStateChange={onPageState}
-                                    />
+                                        resetKeys={[id]}
+                                        onError={(error, info) => {
+                                            console.error('会话页签渲染失败。', { sessionId: id }, error, info)
+                                        }}
+                                        fallback={({ reset }) => (
+                                            <div className="session-workspace" hidden={!sessionActive}>
+                                                <div className="workbench-sheets">
+                                                    <main className="main-panel workbench-sheet">
+                                                        <RenderFallback
+                                                            title="当前会话显示异常"
+                                                            description="该会话视图发生意外的界面渲染异常，其他已打开的会话不受影响。你可以先重试，或关闭此页签后再重新打开。"
+                                                            onRetry={reset}
+                                                            extraActions={(
+                                                                <button
+                                                                    className="quiet-button"
+                                                                    type="button"
+                                                                    disabled={sessionDisabled}
+                                                                    onClick={() => {
+                                                                        if (!workspace.closingSessionIds.has(id)) {
+                                                                            setConfirmCloseSessionId(id)
+                                                                        }
+                                                                    }}
+                                                                >
+                                                                    <span>关闭页签</span>
+                                                                </button>
+                                                            )}
+                                                        />
+                                                    </main>
+                                                </div>
+                                            </div>
+                                        )}
+                                    >
+                                        <SessionWorkspace
+                                            sessionID={id}
+                                            projectID={projectId}
+                                            title={sessionCatalog.sessions.find((item) => item.id === id)?.title}
+                                            projectName={meta?.projectName}
+                                            catalog={data.catalog}
+                                            active={sessionActive}
+                                            disabled={sessionDisabled}
+                                            sessionsCount={sessionCatalog.sessions.length}
+                                            projectsCount={allProjectGroups.length}
+                                            onOpenProject={() => { workspace.clearError(); setNewProjectOpen(true) }}
+                                            createNewSession={workspace.createNewSession}
+                                            onStateChange={onPageState}
+                                        />
+                                    </ErrorBoundary>
                                 )
                             })}
 

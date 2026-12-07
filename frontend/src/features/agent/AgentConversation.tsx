@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, Bot, MessageSquare } from 'lucide-react'
+import { ErrorBoundary, RenderFallback } from '../../components/ui'
 import type { AgentStreamingOutput } from '../run/streaming'
 import type { ReadyAgentHistory, SessionAgent } from '../session/sessionStore'
 import { ApprovalGate } from './ToolApprovals'
@@ -207,19 +208,41 @@ export function AgentConversation({
                     )}
 
                     {streamingOutput?.turns.map((turn, index) => (
-                        <StreamingTurnView
+                        <ErrorBoundary
                             key={`${streamingOutput.runId}:${turn.turnId}`}
-                            agentName={agent.name}
-                            agentDirectory={agentDirectory}
-                            runId={streamingOutput.runId}
-                            turn={turn}
-                            runStartedAt={agent.run.activeRunId === streamingOutput.runId ? agent.run.startedAt : undefined}
-                            active={active && index === streamingOutput.turns.length - 1}
-                            sessionId={agent.sessionId}
-                            continuation={index > 0}
-                            hasContinuation={index < streamingOutput.turns.length - 1}
-                            onOpenSubagent={onOpenSubagent}
-                        />
+                            resetKeys={[streamingOutput.runId, turn.turnId]}
+                            onError={(error, info) => {
+                                console.error(
+                                    '实时输出回合渲染失败。',
+                                    { sessionId: agent.sessionId, runId: streamingOutput.runId, turnId: turn.turnId },
+                                    error,
+                                    info,
+                                )
+                            }}
+                            fallback={({ reset }) => (
+                                <article className="message">
+                                    <RenderFallback
+                                        compact
+                                        title="当前实时输出显示异常"
+                                        description="本轮实时输出发生意外的界面渲染异常，历史记录与任务输入不受影响。"
+                                        onRetry={reset}
+                                    />
+                                </article>
+                            )}
+                        >
+                            <StreamingTurnView
+                                agentName={agent.name}
+                                agentDirectory={agentDirectory}
+                                runId={streamingOutput.runId}
+                                turn={turn}
+                                runStartedAt={agent.run.activeRunId === streamingOutput.runId ? agent.run.startedAt : undefined}
+                                active={active && index === streamingOutput.turns.length - 1}
+                                sessionId={agent.sessionId}
+                                continuation={index > 0}
+                                hasContinuation={index < streamingOutput.turns.length - 1}
+                                onOpenSubagent={onOpenSubagent}
+                            />
+                        </ErrorBoundary>
                     ))}
 
                     {waitingForOutput && (

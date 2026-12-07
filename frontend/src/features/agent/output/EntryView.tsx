@@ -1,5 +1,6 @@
 import { memo, type ReactNode } from 'react'
 import { Archive, CheckCircle2, ChevronDown, CircleAlert, CornerDownRight, Flag } from 'lucide-react'
+import { DateTime } from '../../../components/ui'
 import {
     formatRunFailure,
     type ContentBlock,
@@ -68,7 +69,6 @@ export const EntryView = memo(function EntryView({
                 offset={block.offset}
                 content={textContent}
                 createdAt={message.at}
-                formattedTime={formatMessageTime(message.at)}
                 sessionId={sessionId}
             />
         )
@@ -87,7 +87,7 @@ export const EntryView = memo(function EntryView({
             {!block.continuation && (
                 <div className="message-meta">
                     <strong>{author}</strong>
-                    <time dateTime={message.at} title={message.at}>{formatMessageTime(message.at)}</time>
+                    <DateTime value={message.at} fallback="未知时间" />
                 </div>
             )}
             {messageRole === 'assistant' ? (
@@ -144,13 +144,11 @@ function AgentDirectiveCard({
     offset,
     content,
     createdAt,
-    formattedTime,
     sessionId,
 }: {
     offset: number
     content: string
     createdAt: string
-    formattedTime: string
     sessionId?: string
 }) {
     return (
@@ -164,7 +162,7 @@ function AgentDirectiveCard({
                         </span>
                     </div>
                     <div className="handoff-actions">
-                        <time className="handoff-time" dateTime={createdAt} title={createdAt}>{formattedTime}</time>
+                        <DateTime value={createdAt} className="handoff-time" fallback="未知时间" />
                         {content && (
                             <CopyIconButton
                                 className="message-copy-button"
@@ -193,7 +191,7 @@ function SummaryEntryCard({ entry, sessionId }: { entry: SummaryHistoryEntry; se
                     <Archive size={14} strokeWidth={1.8} aria-hidden="true" />
                     <strong>上下文摘要</strong>
                     <span className="entry-system-badge">已压缩早期历史</span>
-                    <time dateTime={entry.at} title={entry.at}>{formatMessageTime(entry.at)}</time>
+                    <DateTime value={entry.at} fallback="未知时间" />
                     <MessageTiming record={entry.timing} usage={entry.usage} />
                     <ChevronDown className="entry-summary-chevron" size={14} aria-hidden="true" />
                 </summary>
@@ -277,9 +275,7 @@ function RunSummaryEntryCard({ entry }: { entry: RunSummaryHistoryEntry }) {
                             {formattedUsage.labels.map((label) => <span key={label}>{label}</span>)}
                         </span>
                     )}
-                    <time className="entry-run-summary-time" dateTime={entry.at} title={entry.at}>
-                        {formatMessageTime(entry.at)}
-                    </time>
+                    <DateTime value={entry.at} className="entry-run-summary-time" fallback="未知时间" />
                 </div>
             </div>
             {entry.error && (
@@ -333,22 +329,4 @@ function MessageActions({ content, children }: { content: string; children?: Rea
             )}
         </div>
     )
-}
-
-let dateFormatter: Intl.DateTimeFormat | null = null
-
-function formatMessageTime(value: string): string {
-    const date = new Date(value)
-    if (Number.isNaN(date.getTime())) return '未知时间'
-    if (!dateFormatter) {
-        dateFormatter = new Intl.DateTimeFormat(undefined, {
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-        })
-    }
-    return dateFormatter.format(date)
 }

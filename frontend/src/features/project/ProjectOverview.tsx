@@ -1,4 +1,5 @@
 import { CalendarClock, FolderOpen, MessageSquare, MessageSquarePlus, Pencil, Trash2 } from 'lucide-react'
+import { DateTime } from '../../components/ui'
 import { CopyIconButton } from '../agent/output/CopyIconButton'
 import type { ProjectGroup } from './types'
 
@@ -105,7 +106,7 @@ export function ProjectOverview({
 
                 <div className="project-overview-stats" aria-label="项目统计">
                     <div><strong>{project.sessions.length}</strong><span>个会话</span></div>
-                    <div><strong>{latestSession ? formatDate(latestSession.updatedAt) : '暂无'}</strong><span>最近活动</span></div>
+                    <div><strong><DateTime value={latestSession?.updatedAt} format="date" fallback="暂无" /></strong><span>最近活动</span></div>
                 </div>
 
                 <section className="project-overview-section" aria-labelledby="project-sessions-title">
@@ -130,7 +131,7 @@ export function ProjectOverview({
                                     >
                                         <span className="project-overview-session-copy">
                                             <strong>{session.title || '未命名会话'}</strong>
-                                            <small>{formatDate(session.updatedAt)} · <code>{session.id}</code></small>
+                                            <small><DateTime value={session.updatedAt} format="date" fallback="暂无" /> · <code>{session.id}</code></small>
                                         </span>
                                         {openedSet.has(session.id) && <span className="project-overview-session-open">已打开</span>}
                                         <CalendarClock size={16} strokeWidth={1.8} aria-hidden="true" />
@@ -145,10 +146,4 @@ export function ProjectOverview({
             </section>
         </div>
     )
-}
-
-function formatDate(value: string) {
-    const date = new Date(value)
-    if (Number.isNaN(date.getTime())) return '暂无'
-    return new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' }).format(date)
 }

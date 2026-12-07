@@ -1,14 +1,24 @@
-/* 应用错误边界的回退页面样式。
-   错误回退可能发生在样式令牌可用之前，因此这里只使用令牌与少量结构值。 */
+/* 应用顶层防白屏回退页面样式。
+   自包含按钮与基础回退取值，不依赖 workspace.css，避免工作区样式异常时影响恢复操作。 */
 .app-error-state {
     display: grid;
-    grid-template-columns: 40px minmax(0, 1fr) 32px;
-    gap: 14px;
-    align-items: start;
-    max-width: 720px;
+    place-items: center;
     min-height: 100dvh;
-    margin: 0 auto;
-    padding: 72px 24px 48px;
+    padding: 48px 20px;
+    background: var(--canvas, #e7ebef);
+    color: var(--ink, #12161d);
+}
+
+.app-error-card {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+    width: min(100%, 560px);
+    padding: 24px;
+    border: 1px solid var(--danger-line, rgba(184, 46, 38, 0.25));
+    border-radius: var(--radius-card, 10px);
+    background: var(--paper-strong, #ffffff);
 }
 
 .app-error-icon {
@@ -16,21 +26,78 @@
     width: 40px;
     height: 40px;
     place-items: center;
-    border-radius: var(--radius-card);
-    background: var(--danger-soft);
-    color: var(--danger);
+    border-radius: var(--radius-card, 10px);
+    background: var(--danger-soft, rgba(184, 46, 38, 0.095));
+    color: var(--danger, #b8332a);
 }
 
-.app-error-state h1 {
+.app-error-body {
+    min-width: 0;
+}
+
+.app-error-body h1 {
     margin: 0;
-    font-size: var(--font-size-title);
+    color: var(--ink, #12161d);
+    font-size: var(--font-size-title, 22px);
+    font-weight: 650;
+    line-height: 1.25;
 }
 
-.app-error-state p {
+.app-error-body p {
     margin: 8px 0 0;
-    color: var(--muted);
+    color: var(--muted, #4b5565);
+    font-size: var(--font-size-ui, 13.5px);
+    line-height: 1.6;
+}
+
+.app-error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 16px;
 }
 
 .app-error-reload {
-    margin-top: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: var(--control-height, 32px);
+    padding: 0 14px;
+    border: 1px solid var(--line-strong, rgba(16, 24, 40, 0.15));
+    border-radius: var(--radius-control, 8px);
+    background: var(--fill, rgba(16, 24, 40, 0.048));
+    color: var(--ink, #12161d);
+    font: inherit;
+    font-size: var(--font-size-meta, 12px);
+    font-weight: 650;
+    cursor: pointer;
+    transition: background-color var(--motion-duration, 150ms) var(--ease-standard, ease);
+}
+
+.app-error-reload:hover {
+    background: var(--fill-strong, rgba(16, 24, 40, 0.088));
+}
+
+.app-error-reload:focus-visible {
+    outline: var(--focus-ring, 2px solid #0f6b54);
+    outline-offset: var(--focus-ring-offset, 2px);
+}
+
+@media (max-width: 460px) {
+    .app-error-card {
+        grid-template-columns: minmax(0, 1fr);
+        padding: 18px;
+    }
+
+    .app-error-reload {
+        min-height: 36px;
+        width: 100%;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .app-error-reload {
+        transition: none;
+    }
 }

@@ -242,6 +242,82 @@
     width: 100%;
 }
 
+/* =====================================================================
+   局部渲染异常降级视图（隔离单个页签、面板或单条输出崩溃）
+   ===================================================================== */
+.render-fallback {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    min-height: 0;
+    padding: 24px 20px;
+}
+
+.render-fallback.is-compact {
+    display: block;
+    flex: none;
+    padding: 0;
+}
+
+.render-fallback-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    width: min(100%, 480px);
+    padding: 16px 18px;
+    border: 1px solid var(--danger-line);
+    border-radius: var(--radius-card);
+    background: var(--danger-soft);
+    color: var(--danger-ink);
+}
+
+.render-fallback.is-compact .render-fallback-card {
+    width: 100%;
+    padding: 12px 14px;
+    gap: 6px;
+}
+
+.render-fallback-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--danger);
+    font-size: var(--font-size-ui);
+}
+
+.render-fallback-head > svg {
+    flex: none;
+}
+
+.render-fallback-description {
+    margin: 0;
+    color: var(--danger-ink);
+    font-size: var(--font-size-meta);
+    line-height: var(--line-height-meta);
+    overflow-wrap: anywhere;
+}
+
+.render-fallback-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 4px;
+}
+
+.render-fallback-actions .render-fallback-reload {
+    border-color: var(--line-strong);
+    background: transparent;
+    color: var(--ink);
+}
+
+.render-fallback-actions .render-fallback-reload:hover:not(:disabled) {
+    background: var(--fill-soft);
+}
+
 @media (max-width: 460px) {
     .error-banner {
         align-items: stretch;

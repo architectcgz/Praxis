@@ -1,50 +1,50 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react'
+import type { ErrorInfo, ReactNode } from 'react'
 import { RefreshCw, TriangleAlert } from 'lucide-react'
+import { ErrorBoundary } from '../components/ui'
 import './error-boundary.css'
 
-type WorkspaceErrorBoundaryProps = {
+export type WorkspaceErrorBoundaryProps = {
     children: ReactNode
 }
 
-type WorkspaceErrorBoundaryState = {
-    failed: boolean
+function handleAppRenderError(error: Error, info: ErrorInfo) {
+    console.error('应用顶层渲染失败。', error, info)
 }
 
-// 当边界契约发生回归时，统一提供可恢复的错误界面。
-export class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProps, WorkspaceErrorBoundaryState> {
-    state: WorkspaceErrorBoundaryState = { failed: false }
-
-    static getDerivedStateFromError(): WorkspaceErrorBoundaryState {
-        return { failed: true }
-    }
-
-    componentDidCatch(error: Error, info: ErrorInfo) {
-        console.error('工作区渲染失败。', error, info)
-    }
-
-    render() {
-        if (!this.state.failed) {
-            return this.props.children
-        }
-        return (
-            <main className="app-error-state" role="alert">
+function AppCrashFallback() {
+    return (
+        <main className="app-error-state" role="alert">
+            <section className="app-error-card">
                 <span className="app-error-icon" aria-hidden="true">
                     <TriangleAlert size={22} strokeWidth={1.8} />
                 </span>
-                <div>
-                    <h1>工作区暂不可用</h1>
-                    <p>Praxis 无法渲染工作区，请检查配置后重新加载。</p>
+                <div className="app-error-body">
+                    <h1>应用界面暂时无法显示</h1>
+                    <p>Praxis 发生意外的界面渲染异常，请刷新页面以恢复工作区。</p>
+                    <div className="app-error-actions">
+                        <button
+                            className="app-error-reload"
+                            type="button"
+                            onClick={() => window.location.reload()}
+                        >
+                            <RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />
+                            <span>刷新页面</span>
+                        </button>
+                    </div>
                 </div>
-                <button
-                    className="icon-button app-error-reload"
-                    type="button"
-                    title="重新加载工作区"
-                    aria-label="重新加载工作区"
-                    onClick={() => window.location.reload()}
-                >
-                    <RefreshCw size={17} strokeWidth={1.9} aria-hidden="true" />
-                </button>
-            </main>
-        )
-    }
+            </section>
+        </main>
+    )
+}
+
+/** 应用最外层防白屏兜底边界：仅在未被局部边界拦截的顶层渲染崩溃时接管窗口。 */
+export function WorkspaceErrorBoundary({ children }: WorkspaceErrorBoundaryProps) {
+    return (
+        <ErrorBoundary
+            onError={handleAppRenderError}
+            fallback={<AppCrashFallback />}
+        >
+            {children}
+        </ErrorBoundary>
+    )
 }
