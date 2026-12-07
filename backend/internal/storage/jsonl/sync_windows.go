@@ -2,5 +2,13 @@
 
 package jsonl
 
-// Windows 不提供 Unix 目录 fsync，目录初始化和尾行备份不额外同步目录。
-func syncDirectory(string) error { return nil }
+import "os"
+
+func syncFile(file *os.File) error {
+	return file.Sync()
+}
+
+// Windows 不支持对目录句柄调用 fsync，目录元数据同步按平台约定为空操作。
+func syncDir(string) error {
+	return nil
+}

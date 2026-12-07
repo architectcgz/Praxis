@@ -7,10 +7,14 @@ import (
 	"os"
 )
 
-func syncDirectory(path string) error {
-	file, err := os.Open(path)
+func syncFile(file *os.File) error {
+	return file.Sync()
+}
+
+func syncDir(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	return errors.Join(file.Sync(), file.Close())
+	return errors.Join(dir.Sync(), dir.Close())
 }

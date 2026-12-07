@@ -1,4 +1,4 @@
-// Package jsonl 提供不解释业务载荷的逐行日志文件读写。
+// Package jsonl 提供零业务语义的字节行追加、O(1) 尾行修复与 64 KiB 块缓冲反向读取原语。
 package jsonl
 
 import (
@@ -10,319 +10,714 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
-	"sync"
+
+	"praxis/core"
 )
 
-const reverseScanBlockSize = 64 * 1024
+const readBlockSize = 64 * 1024
 
-// Position 定位一条包含换行符的完整记录，不承载业务身份。
-type Position struct {
+var errFileClosed = errors.New("jsonl file is closed")
+
+// Line 表示日志文件中的一条完整物理字节行（正常落盘行以 '\n' 结尾；仅首行末尾缺换行时可能不含 '\n'）。
+type Line struct {
 	Offset int64
 	Length int64
+	Data   []byte
 }
 
-// Record 是反向扫描得到的一条完整物理记录。
-type Record struct {
-	Position
-	Data []byte
+// HasTrailingNewline 判断当前行数据是否以 '\n' 结尾。
+func (l Line) HasTrailingNewline() bool {
+	return len(l.Data) > 0 && l.Data[len(l.Data)-1] == '\n'
 }
 
-func CheckRegularFile(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("log must be a regular file")
-	}
-	return nil
-}
-
-// Create 建立空日志，不覆盖已有文件；成功返回不保证断电持久化。
+// Create 以不覆盖方式建立 0 字节空日志文件。
 func Create(ctx context.Context, path string) error {
-	if err := ctx.Err(); err != nil {
+	if err := contextError(ctx); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+		return core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("create jsonl directory for %s: %w", path, err),
+		)
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("create log %s: %w", path, err)
+		return core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("create jsonl file %s: %w", path, err),
+		)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("create log %s: %w", path, err)
+		return core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("close created jsonl file %s: %w", path, err),
+		)
 	}
 	return nil
 }
 
-var errWriterClosed = errors.New("JSONL writer is closed")
-
-// Writer 使用互斥锁串行化同一日志文件的追加、刷盘、读取与关闭。
-type Writer struct {
-	mu       sync.Mutex
+// File 封装单个 JSONL 文件的追加、刷盘、读取与关闭句柄，本身非并发安全，由上层调用方统一串行化访问。
+type File struct {
+	path     string
 	file     *os.File
+	size     int64
 	closed   bool
 	closeErr error
-	fatalErr error
+	broken   error
 }
 
-// OpenWriter 打开已经创建的 JSONL 文件并返回专属 Writer。
-func OpenWriter(ctx context.Context, path string) (*Writer, error) {
-	if err := ctx.Err(); err != nil {
+// Open 校验普通文件后以读写模式打开已存在的 JSONL 文件，不修改文件内容。
+// 若需修复崩溃尾部半行，由调用方在校验文件头合法后显式调用 RecoverTail。
+func Open(ctx context.Context, path string) (*File, error) {
+	file, size, err := openFile(ctx, path, os.O_RDWR)
+	if err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open log %s: %w", path, err)
-	}
-	return &Writer{file: file}, nil
+	return &File{
+		path: path,
+		file: file,
+		size: size,
+	}, nil
 }
 
-func appendRecord(file *os.File, data []byte) (Position, error) {
-	if len(data) == 0 || data[len(data)-1] != '\n' {
-		return Position{}, errors.New("JSONL record must end with newline")
+// Size 返回当前文件句柄记录的总字节长度。
+func (f *File) Size() int64 {
+	return f.size
+}
+
+// Append 追加写入单条完整字节行（不强制刷盘）；调用方须保证 line 为单行且以 '\n' 结尾。
+func (f *File) Append(ctx context.Context, line []byte) (Line, error) {
+	return f.appendSingle(ctx, line, false)
+}
+
+// AppendAndSync 追加写入单条完整字节行并立即同步刷盘；调用方须保证 line 为单行且以 '\n' 结尾。
+func (f *File) AppendAndSync(ctx context.Context, line []byte) (Line, error) {
+	return f.appendSingle(ctx, line, true)
+}
+
+// AppendBatch 将多条完整字节行合并为一次写入（可选同步刷盘），失败整体回滚至写前偏移；调用方须保证 len(lines) > 0 且每条均为单行且以 '\n' 结尾。
+func (f *File) AppendBatch(ctx context.Context, lines [][]byte, sync bool) ([]Line, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
 	}
-	start, err := file.Seek(0, io.SeekEnd)
+
+	var payload []byte
+	if len(lines) == 1 {
+		payload = lines[0]
+	} else {
+		totalLen := 0
+		for _, line := range lines {
+			totalLen += len(line)
+		}
+		payload = make([]byte, 0, totalLen)
+		for _, line := range lines {
+			payload = append(payload, line...)
+		}
+	}
+
+	if err := f.usable(); err != nil {
+		return nil, err
+	}
+	start, err := f.appendBytes(payload, sync)
 	if err != nil {
-		return Position{}, err
+		return nil, err
 	}
-	n, writeErr := file.Write(data)
+
+	written := make([]Line, len(lines))
+	offset := start
+	for i, line := range lines {
+		length := int64(len(line))
+		written[i] = Line{
+			Offset: offset,
+			Length: length,
+			Data:   line,
+		}
+		offset += length
+	}
+	return written, nil
+}
+
+func (f *File) appendSingle(ctx context.Context, line []byte, sync bool) (Line, error) {
+	if err := contextError(ctx); err != nil {
+		return Line{}, err
+	}
+	if err := f.usable(); err != nil {
+		return Line{}, err
+	}
+	start, err := f.appendBytes(line, sync)
+	if err != nil {
+		return Line{}, err
+	}
+	return Line{
+		Offset: start,
+		Length: int64(len(line)),
+		Data:   line,
+	}, nil
+}
+
+func (f *File) appendBytes(data []byte, sync bool) (int64, error) {
+	start, err := f.file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("seek end of jsonl %s: %w", f.path, err),
+		)
+	}
+	n, writeErr := f.file.Write(data)
 	if writeErr == nil && n != len(data) {
 		writeErr = io.ErrShortWrite
 	}
-	if writeErr == nil {
-		return Position{Offset: start, Length: int64(n)}, nil
+	if writeErr != nil {
+		return 0, f.rollbackAppend(
+			start,
+			core.NewError(
+				core.ErrStorageError,
+				nil,
+				fmt.Errorf("append jsonl %s at offset %d: %w", f.path, start, writeErr),
+			),
+		)
 	}
-	rollbackErr := errors.Join(file.Truncate(start), seek(file, start))
+
+	if sync {
+		if syncErr := syncFile(f.file); syncErr != nil {
+			return 0, f.rollbackAppend(
+				start,
+				core.NewError(
+					core.ErrStorageError,
+					nil,
+					fmt.Errorf("sync jsonl %s: %w", f.path, syncErr),
+				),
+			)
+		}
+	}
+	f.size = start + int64(n)
+	return start, nil
+}
+
+func (f *File) rollbackAppend(start int64, primary error) error {
+	truncErr := f.file.Truncate(start)
+	_, seekErr := f.file.Seek(start, io.SeekStart)
+	rollbackErr := errors.Join(truncErr, seekErr)
 	if rollbackErr != nil {
-		return Position{}, fmt.Errorf("append failed and rollback failed: %w", errors.Join(writeErr, rollbackErr))
+		combined := errors.Join(
+			primary,
+			fmt.Errorf("rollback jsonl %s to offset %d: %w", f.path, start, rollbackErr),
+		)
+		f.broken = combined
+		return combined
 	}
-	return Position{}, writeErr
+	f.size = start
+	return primary
 }
 
-func seek(file *os.File, offset int64) error {
-	_, err := file.Seek(offset, io.SeekStart)
-	return err
+// ReadFirstLine 读取首行；空文件返回 ok=false。
+func (f *File) ReadFirstLine(ctx context.Context) (Line, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return Line{}, false, err
+	}
+	if err := f.usable(); err != nil {
+		return Line{}, false, err
+	}
+	return readFirstLineFile(ctx, f.file, f.path, f.size)
 }
 
-// Append 同步写入一条完整 Record。
-func (w *Writer) Append(ctx context.Context, data []byte) (Position, error) {
-	if err := ctx.Err(); err != nil {
-		return Position{}, err
+// IsLineBoundary 判断 offset 是否位于行起点边界（offset == 0 或前一字节为 '\n'）；调用方须保证 offset 位于 [0, Size()]。
+func (f *File) IsLineBoundary(ctx context.Context, offset int64) (bool, error) {
+	if err := contextError(ctx); err != nil {
+		return false, err
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.usableLocked(); err != nil {
-		return Position{}, err
+	if err := f.usable(); err != nil {
+		return false, err
 	}
-	return appendRecord(w.file, data)
+	return isLineBoundaryFile(f.file, f.path, offset)
 }
 
-// CommitTerminal 连续执行 Terminal Record 的 Append 和 Sync。
-func (w *Writer) CommitTerminal(ctx context.Context, data []byte) (Position, error) {
-	if err := ctx.Err(); err != nil {
-		return Position{}, err
+// ReadAtOffset 校验行边界并读取从 offset 开始的单条完整行；调用方须保证 offset 位于有效范围内。
+func (f *File) ReadAtOffset(ctx context.Context, offset int64) (Line, error) {
+	if err := contextError(ctx); err != nil {
+		return Line{}, err
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.usableLocked(); err != nil {
-		return Position{}, err
+	if err := f.usable(); err != nil {
+		return Line{}, err
 	}
-	position, err := appendRecord(w.file, data)
-	if err == nil {
-		err = w.file.Sync()
-	}
-	if err != nil {
-		w.fatalErr = fmt.Errorf("commit log record: %w", err)
-	}
-	return position, err
+	return readAtOffsetFile(ctx, f.file, f.path, f.size, offset)
 }
 
-// ReadBackward 与追加共用同一把文件锁，保证读取不会看到半截写入。
-func (w *Writer) ReadBackward(ctx context.Context, cursor *int64, limit int) ([]Record, *int64, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, false, err
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.usableLocked(); err != nil {
-		return nil, nil, false, err
-	}
-	return readBackwardFile(ctx, w.file, cursor, limit)
-}
-
-// Close 同步刷盘并关闭 Writer 持有的文件；可重复调用。
-func (w *Writer) Close(ctx context.Context) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return w.closeErr
-	}
-	if err := ctx.Err(); err != nil {
+// ScanBackward 以 64 KiB 块缓冲向左连续切分完整行并回调 visit（按新到旧回调）；
+// 调用方须保证 minOffset 位于 [0, Size()]，且非 nil 的 before 已位于 [minOffset, Size()] 并处于行边界。
+func (f *File) ScanBackward(
+	ctx context.Context,
+	minOffset int64,
+	before *int64,
+	visit func(Line) (bool, error),
+) error {
+	if err := contextError(ctx); err != nil {
 		return err
 	}
-	err := errors.Join(w.file.Sync(), w.file.Close())
-	w.file = nil
-	w.closed = true
-	w.closeErr = err
+	if err := f.usable(); err != nil {
+		return err
+	}
+	return scanBackwardFile(ctx, f.file, f.path, f.size, minOffset, before, visit)
+}
+
+// AppendNewlineAndSync 在文件末尾补写单个 '\n' 并立即同步刷盘（用于补齐末尾缺少换行符的完整行）。
+func (f *File) AppendNewlineAndSync(ctx context.Context) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	if err := f.usable(); err != nil {
+		return err
+	}
+	_, err := f.appendBytes([]byte{'\n'}, true)
 	return err
 }
 
-func (w *Writer) usableLocked() error {
-	if w.closed {
-		return errWriterClosed
+// RecoverTail 在已打开句柄上执行 O(1) 物理尾部半行检查与备份截断，并更新记录长度；
+// 调用方须先确认文件头合法，避免误改不兼容版本或非本系统文件。
+func (f *File) RecoverTail(ctx context.Context, backupDir string) error {
+	if err := contextError(ctx); err != nil {
+		return err
 	}
-	if w.fatalErr != nil {
-		return w.fatalErr
+	if err := f.usable(); err != nil {
+		return err
+	}
+	newSize, err := recoverTailFile(ctx, f.file, f.path, backupDir, f.size)
+	if err != nil {
+		return err
+	}
+	f.size = newSize
+	return nil
+}
+
+// Close 同步刷盘并关闭底层文件句柄；重复调用幂等返回首次结果，且即使 ctx 已取消也释放句柄。
+func (f *File) Close(ctx context.Context) error {
+	if f.closed {
+		return f.closeErr
+	}
+	f.closed = true
+	file := f.file
+	f.file = nil
+	if file == nil {
+		return nil
+	}
+
+	ctxErr := contextError(ctx)
+	var syncErr error
+	if ctxErr == nil && f.broken == nil {
+		if err := syncFile(file); err != nil {
+			syncErr = core.NewError(
+				core.ErrStorageError,
+				nil,
+				fmt.Errorf("sync jsonl %s on close: %w", f.path, err),
+			)
+		}
+	}
+	var closeErr error
+	if err := file.Close(); err != nil {
+		closeErr = core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("close jsonl %s: %w", f.path, err),
+		)
+	}
+	f.closeErr = errors.Join(ctxErr, syncErr, closeErr)
+	return f.closeErr
+}
+
+func (f *File) usable() error {
+	if f.closed {
+		return core.NewError(core.ErrStorageError, nil, errFileClosed)
+	}
+	if f.broken != nil {
+		return f.broken
 	}
 	return nil
 }
 
-func readBackwardFile(ctx context.Context, file *os.File, cursor *int64, limit int) ([]Record, *int64, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, false, err
+// AppendNewlineAndSync 在指定文件末尾补写单个 '\n' 并同步刷盘后立即关闭句柄（用于补齐末尾缺少换行符的完整行）。
+func AppendNewlineAndSync(ctx context.Context, path string) error {
+	file, err := Open(ctx, path)
+	if err != nil {
+		return err
 	}
-	if limit <= 0 {
-		return nil, nil, false, errors.New("history page limit must be positive")
+	appendErr := file.AppendNewlineAndSync(ctx)
+	closeErr := file.Close(context.Background())
+	return errors.Join(appendErr, closeErr)
+}
+
+// RecoverTail 校验普通文件并执行 O(1) 物理尾部半行备份截断；
+// 调用方须先确认文件头合法，避免误改不兼容版本或非本系统文件。
+func RecoverTail(ctx context.Context, path, backupDir string) error {
+	file, size, err := openFile(ctx, path, os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	_, recErr := recoverTailFile(ctx, file, path, backupDir, size)
+	return joinCloseError(recErr, file.Close(), path)
+}
+
+// ReadFirstLine 单次只读打开文件读取首行后立即关闭句柄，不修改文件；空文件返回 ok=false。
+func ReadFirstLine(ctx context.Context, path string) (Line, bool, error) {
+	file, size, err := openFile(ctx, path, os.O_RDONLY)
+	if err != nil {
+		return Line{}, false, err
+	}
+	first, ok, readErr := readFirstLineFile(ctx, file, path, size)
+	return first, ok, joinCloseError(readErr, file.Close(), path)
+}
+
+// ReadFirstAndLastLine 单次只读打开文件并读取首行与末行后立即关闭句柄，不修改文件；
+// 若多行文件存在尾部半行则返回包装 ErrIncompleteTail 的错误；空文件返回 ok=false。
+func ReadFirstAndLastLine(ctx context.Context, path string) (Line, Line, bool, error) {
+	file, size, err := openFile(ctx, path, os.O_RDONLY)
+	if err != nil {
+		return Line{}, Line{}, false, err
+	}
+	first, last, ok, readErr := readFirstAndLastLineFile(ctx, file, path, size)
+	return first, last, ok, joinCloseError(readErr, file.Close(), path)
+}
+
+// ScanBackward 单次只读打开文件以 64 KiB 块缓冲向左连续切分完整行并回调 visit（按新到旧回调），完成后立即关闭句柄，不修改文件；
+// 调用方须保证 minOffset 位于有效范围内，且非 nil 的 before 已位于有效行边界。
+func ScanBackward(
+	ctx context.Context,
+	path string,
+	minOffset int64,
+	before *int64,
+	visit func(Line) (bool, error),
+) error {
+	file, size, err := openFile(ctx, path, os.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	scanErr := scanBackwardFile(ctx, file, path, size, minOffset, before, visit)
+	return joinCloseError(scanErr, file.Close(), path)
+}
+
+func openFile(ctx context.Context, path string, flag int) (*os.File, int64, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, 0, err
+	}
+	if err := checkRegularFile(path); err != nil {
+		return nil, 0, err
+	}
+	file, err := os.OpenFile(path, flag, 0o600)
+	if err != nil {
+		return nil, 0, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("open jsonl file %s: %w", path, err),
+		)
 	}
 	info, err := file.Stat()
 	if err != nil {
-		return nil, nil, false, err
+		_ = file.Close()
+		return nil, 0, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("stat jsonl file %s: %w", path, err),
+		)
 	}
-	end := info.Size()
-	if cursor != nil {
-		end = *cursor
-		if err := validateCursor(file, info.Size(), end); err != nil {
-			return nil, nil, false, err
-		}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, 0, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("jsonl path %s is not a regular file", path),
+		)
 	}
-	if end == 0 {
-		return nil, nil, false, nil
-	}
-	var last [1]byte
-	if _, err := file.ReadAt(last[:], end-1); err != nil {
-		return nil, nil, false, err
-	}
-	if last[0] != '\n' {
-		return nil, nil, false, fmt.Errorf("log offset %d is not a complete record boundary", end)
-	}
-
-	records := make([]Record, 0, limit)
-	for len(records) < limit && end > 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
-		}
-		start, err := previousRecordStart(file, end)
-		if err != nil {
-			return nil, nil, false, err
-		}
-		data := make([]byte, end-start)
-		if _, err := file.ReadAt(data, start); err != nil {
-			return nil, nil, false, err
-		}
-		if len(data) == 0 || data[len(data)-1] != '\n' {
-			return nil, nil, false, fmt.Errorf("log offset %d contains an incomplete record", start)
-		}
-		records = append(records, Record{
-			Position: Position{Offset: start, Length: int64(len(data))},
-			Data:     data,
-		})
-		end = start
-	}
-	slices.Reverse(records)
-	hasMore := end > 0
-	var nextCursor *int64
-	if hasMore {
-		nextCursor = new(end)
-	}
-	return records, nextCursor, hasMore, nil
+	return file, info.Size(), nil
 }
 
-func validateCursor(file *os.File, fileSize, cursor int64) error {
-	if cursor < 0 || cursor > fileSize {
-		return fmt.Errorf("invalid history cursor %d", cursor)
+func readFirstLineFile(ctx context.Context, file *os.File, path string, size int64) (Line, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return Line{}, false, err
 	}
-	if cursor == 0 {
+	if size == 0 {
+		return Line{}, false, nil
+	}
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, 0, size), readBlockSize)
+	line, err := reader.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return Line{}, false, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("read first line of %s: %w", path, err),
+		)
+	}
+	if len(line) == 0 {
+		return Line{}, false, nil
+	}
+	return Line{
+		Offset: 0,
+		Length: int64(len(line)),
+		Data:   line,
+	}, true, nil
+}
+
+func readLastLineFile(ctx context.Context, file *os.File, path string, size int64) (Line, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return Line{}, false, err
+	}
+	if size == 0 {
+		return Line{}, false, nil
+	}
+	var line Line
+	var found bool
+	err := scanBackwardFile(ctx, file, path, size, 0, nil, func(item Line) (bool, error) {
+		line = item
+		found = true
+		return false, nil
+	})
+	if err != nil {
+		return Line{}, false, err
+	}
+	return line, found, nil
+}
+
+func readFirstAndLastLineFile(
+	ctx context.Context,
+	file *os.File,
+	path string,
+	size int64,
+) (Line, Line, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return Line{}, Line{}, false, err
+	}
+	if size == 0 {
+		return Line{}, Line{}, false, nil
+	}
+	first, ok, err := readFirstLineFile(ctx, file, path, size)
+	if err != nil || !ok {
+		return Line{}, Line{}, false, err
+	}
+	if first.Length == size {
+		return first, first, true, nil
+	}
+	last, ok, err := readLastLineFile(ctx, file, path, size)
+	if err != nil || !ok {
+		return Line{}, Line{}, false, err
+	}
+	return first, last, true, nil
+}
+
+func isLineBoundaryFile(file *os.File, path string, offset int64) (bool, error) {
+	if offset == 0 {
+		return true, nil
+	}
+	var prev [1]byte
+	if err := readFullAt(file, prev[:], offset-1); err != nil {
+		return false, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("check jsonl boundary at offset %d of %s: %w", offset, path, err),
+		)
+	}
+	return prev[0] == '\n', nil
+}
+
+func readAtOffsetFile(
+	ctx context.Context,
+	file *os.File,
+	path string,
+	size int64,
+	offset int64,
+) (Line, error) {
+	if err := contextError(ctx); err != nil {
+		return Line{}, err
+	}
+	ok, err := isLineBoundaryFile(file, path, offset)
+	if err != nil {
+		return Line{}, err
+	}
+	if !ok {
+		return Line{}, core.NewError(
+			core.ErrStorageCorrupted,
+			map[string]any{core.ErrParamPath: path},
+			fmt.Errorf("jsonl offset %d of %s is not a line boundary", offset, path),
+		)
+	}
+
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, offset, size-offset), readBlockSize)
+	data, err := reader.ReadBytes('\n')
+	if errors.Is(err, io.EOF) {
+		return Line{}, core.NewError(
+			core.ErrStorageCorrupted,
+			map[string]any{core.ErrParamPath: path},
+			fmt.Errorf("line at offset %d of %s: %w", offset, path, ErrIncompleteTail),
+		)
+	}
+	if err != nil {
+		return Line{}, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("read line at offset %d of %s: %w", offset, path, err),
+		)
+	}
+	return Line{
+		Offset: offset,
+		Length: int64(len(data)),
+		Data:   data,
+	}, nil
+}
+
+func scanBackwardFile(
+	ctx context.Context,
+	file *os.File,
+	path string,
+	size int64,
+	minOffset int64,
+	before *int64,
+	visit func(Line) (bool, error),
+) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+
+	end := size
+	if before != nil {
+		end = *before
+	}
+	if end <= minOffset {
 		return nil
 	}
-	var previous [1]byte
-	if _, err := file.ReadAt(previous[:], cursor-1); err != nil {
-		return fmt.Errorf("validate history cursor %d: %w", cursor, err)
-	}
-	if previous[0] != '\n' {
-		return fmt.Errorf("history cursor %d is not a record boundary", cursor)
+
+	buf := make([]byte, readBlockSize)
+	lineEnd := end
+	readEnd := end
+	var tailParts [][]byte
+	tailLen := 0
+
+	for readEnd > minOffset {
+		if err := contextError(ctx); err != nil {
+			return err
+		}
+		chunkStart := max(minOffset, readEnd-readBlockSize)
+		chunkLen := int(readEnd - chunkStart)
+		if err := readFullAt(file, buf[:chunkLen], chunkStart); err != nil {
+			return core.NewError(
+				core.ErrStorageError,
+				nil,
+				fmt.Errorf("read jsonl %s at offset %d: %w", path, chunkStart, err),
+			)
+		}
+		chunk := buf[:chunkLen]
+		segEnd := chunkLen
+
+		for segEnd > 0 {
+			searchLimit := segEnd
+			if tailLen == 0 {
+				if chunk[segEnd-1] != '\n' {
+					if chunkStart+int64(segEnd) == size {
+						return core.NewError(
+							core.ErrStorageCorrupted,
+							map[string]any{core.ErrParamPath: path},
+							fmt.Errorf("tail of %s: %w", path, ErrIncompleteTail),
+						)
+					}
+					return core.NewError(
+						core.ErrStorageCorrupted,
+						map[string]any{core.ErrParamPath: path},
+						fmt.Errorf("missing newline before offset %d in %s", chunkStart+int64(segEnd), path),
+					)
+				}
+				searchLimit = segEnd - 1
+			}
+
+			nlIdx := bytes.LastIndexByte(chunk[:searchLimit], '\n')
+			if nlIdx < 0 {
+				if chunkStart > minOffset {
+					part := make([]byte, segEnd)
+					copy(part, chunk[:segEnd])
+					tailParts = append(tailParts, part)
+					tailLen += segEnd
+					break
+				}
+				data := assembleLine(chunk[:segEnd], tailParts, tailLen)
+				line := Line{
+					Offset: minOffset,
+					Length: lineEnd - minOffset,
+					Data:   data,
+				}
+				_, err := visit(line)
+				return err
+			}
+
+			lineStart := chunkStart + int64(nlIdx+1)
+			data := assembleLine(chunk[nlIdx+1:segEnd], tailParts, tailLen)
+			tailParts = nil
+			tailLen = 0
+			line := Line{
+				Offset: lineStart,
+				Length: lineEnd - lineStart,
+				Data:   data,
+			}
+			cont, err := visit(line)
+			if err != nil || !cont {
+				return err
+			}
+			lineEnd = lineStart
+			segEnd = nlIdx + 1
+		}
+		readEnd = chunkStart
 	}
 	return nil
 }
 
-func previousRecordStart(file *os.File, end int64) (int64, error) {
-	searchEnd := end - 1
-	for searchEnd > 0 {
-		start := max(int64(0), searchEnd-reverseScanBlockSize)
-		block := make([]byte, searchEnd-start)
-		n, err := file.ReadAt(block, start)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return 0, err
-		}
-		if n > 0 {
-			if index := bytes.LastIndexByte(block[:n], '\n'); index >= 0 {
-				return start + int64(index) + 1, nil
-			}
-		}
-		searchEnd = start
+func assembleLine(head []byte, tailParts [][]byte, tailLen int) []byte {
+	data := make([]byte, len(head)+tailLen)
+	pos := copy(data, head)
+	for i := len(tailParts) - 1; i >= 0; i-- {
+		pos += copy(data[pos:], tailParts[i])
 	}
-	return 0, nil
+	return data
 }
 
-// RecoverTail 备份后截断未换行的尾部；调用方须排除并发读写。
-func RecoverTail(ctx context.Context, path, backupDir string) (err error) {
-	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		err = errors.Join(err, file.Close())
-	}()
-	reader := bufio.NewReader(file)
-	var offset int64
-	for {
-		if err := ctx.Err(); err != nil {
+func readFullAt(file *os.File, buf []byte, offset int64) error {
+	total := 0
+	for total < len(buf) {
+		n, err := file.ReadAt(buf[total:], offset+int64(total))
+		total += n
+		if err != nil {
+			if errors.Is(err, io.EOF) && total == len(buf) {
+				return nil
+			}
 			return err
 		}
-		line, readErr := reader.ReadBytes('\n')
-		if errors.Is(readErr, io.EOF) {
-			if len(line) > 0 {
-				if err := truncateTail(file, backupDir, offset, line); err != nil {
-					return fmt.Errorf("%s offset %d: %w", path, offset, err)
-				}
-			}
-			return nil
+		if n == 0 {
+			return io.ErrUnexpectedEOF
 		}
-		if readErr != nil {
-			return readErr
-		}
-		offset += int64(len(line))
 	}
+	return nil
 }
 
-// truncateTail 先同步尾行备份及其目录，再截断原日志，避免修复时丢失待检查的原始内容。
-func truncateTail(file *os.File, backupDir string, offset int64, tail []byte) error {
-	backup, err := os.CreateTemp(backupDir, "incomplete-tail-*")
-	if err != nil {
-		return err
+func contextError(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
 	}
-	_, writeErr := backup.Write(tail)
-	err = errors.Join(writeErr, backup.Sync(), backup.Close())
-	if err != nil {
-		return err
+	if errors.Is(err, context.DeadlineExceeded) {
+		return core.NewError(core.ErrRequestTimeout, nil, err)
 	}
-	if err := syncDirectory(backupDir); err != nil {
-		return err
+	return core.NewError(core.ErrRequestCanceled, nil, err)
+}
+
+func joinCloseError(primary, closeErr error, path string) error {
+	if closeErr == nil {
+		return primary
 	}
-	if err := file.Truncate(offset); err != nil {
-		return err
+	wrapped := core.NewError(
+		core.ErrStorageError,
+		nil,
+		fmt.Errorf("close jsonl file %s: %w", path, closeErr),
+	)
+	if primary != nil {
+		return errors.Join(primary, wrapped)
 	}
-	return file.Sync()
+	return wrapped
 }

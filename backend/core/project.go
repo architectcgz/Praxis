@@ -30,6 +30,19 @@ type Project struct {
 	UpdatedAt time.Time    `json:"updatedAt"`
 }
 
+// InvalidProject 记录单文件损坏而被隔离的项目目录信息，原始损坏文件保持不动。
+type InvalidProject struct {
+	ID    string  `json:"id"`
+	Path  string  `json:"path"`
+	Error Failure `json:"error"`
+}
+
+// ProjectList 汇总目录扫描得到的正常项目列表与单文件损坏隔离清单。
+type ProjectList struct {
+	Projects []Project        `json:"projects"`
+	Invalid  []InvalidProject `json:"invalid"`
+}
+
 // NewProject 使用入口已校验的身份、名称和路径构造处于 active 状态的项目记录。
 func NewProject(id, name, path string, at time.Time) Project {
 	now := at.UTC()
