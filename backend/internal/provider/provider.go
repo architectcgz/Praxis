@@ -115,3 +115,11 @@ func ActiveTools(request Request) []tools.ToolDefinition {
 	})
 	return definitions
 }
+
+// CanReplayReasoningState 判断推理状态来源是否与目标 Provider、协议及模型完全一致；nil 状态不可重放。
+func CanReplayReasoningState(target model.Config, state *model.ReasoningState) bool {
+	return state != nil &&
+		state.ProviderID == target.ProviderID &&
+		state.Protocol == target.APIFormat &&
+		state.ModelID == target.ModelID
+}

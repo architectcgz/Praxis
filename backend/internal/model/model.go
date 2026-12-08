@@ -84,11 +84,6 @@ type Config struct {
 	BaseURL         string
 }
 
-// CanReplayReasoningState 判断完整状态的来源是否与目标 Provider、API 和模型完全一致；nil 状态不可重放。
-func (s Config) CanReplayReasoningState(state *ReasoningState) bool {
-	return state != nil && state.ProviderID == s.ProviderID && state.Protocol == s.APIFormat && state.ModelID == s.ModelID
-}
-
 // ReasoningState 保存模型生成的推理状态，仅供相同 Provider、协议与模型原样续传；不用于展示或转换为文本。
 // 此类型只承载数据；协议解析和来源绑定由对应边界负责，发布后只读。
 type ReasoningState struct {

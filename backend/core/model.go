@@ -93,14 +93,6 @@ func (c ModelConfig) Choice() ModelChoice {
 	}
 }
 
-// CanReplayReasoningState 判断推理状态来源是否与目标 Provider、协议和模型完全一致。
-func (c ModelConfig) CanReplayReasoningState(state *ReasoningState) bool {
-	return state != nil &&
-		state.ProviderID == c.ProviderID &&
-		state.Protocol == c.APIFormat &&
-		state.ModelID == c.ModelID
-}
-
 // ModelCatalogEntry 保存一条已在配置加载边界校验并排序的模型目录项与运行配置。
 type ModelCatalogEntry struct {
 	Option ModelOption

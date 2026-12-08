@@ -14,7 +14,7 @@ import (
 
 // encodeContext 按原始顺序编码 input items，仅重放与目标模型身份完全一致的推理状态。
 // 上下文结构由消息写入与恢复边界保证，此处不复查。
-func encodeContext(ctx context.ModelContext, config model.Config, deferredByName map[tools.ToolName]tools.ToolDefinition) ([]json.RawMessage, map[tools.ToolName]bool, error) {
+func encodeContext(ctx context.ModelContext, target model.Config, deferredByName map[tools.ToolName]tools.ToolDefinition) ([]json.RawMessage, map[tools.ToolName]bool, error) {
 	var input []json.RawMessage
 	delivered := make(map[tools.ToolName]bool)
 	if ctx.SystemPrompt != "" {
@@ -26,7 +26,7 @@ func encodeContext(ctx context.ModelContext, config model.Config, deferredByName
 	}
 	ids := provider.BuildToolCallIDMap(ctx)
 	for index, entry := range ctx.Entries {
-		items, err := responseItems(entry, config, ids, deferredByName, delivered)
+		items, err := responseItems(entry, target, ids, deferredByName, delivered)
 		if err != nil {
 			return nil, nil, fmt.Errorf("openai responses context entry %d: %w", index, err)
 		}
@@ -35,7 +35,7 @@ func encodeContext(ctx context.ModelContext, config model.Config, deferredByName
 	return input, delivered, nil
 }
 
-func responseItems(entry *sessionentry.Entry, config model.Config, ids map[string]string, deferredByName map[tools.ToolName]tools.ToolDefinition, delivered map[tools.ToolName]bool) ([]json.RawMessage, error) {
+func responseItems(entry *sessionentry.Entry, target model.Config, ids map[string]string, deferredByName map[tools.ToolName]tools.ToolDefinition, delivered map[tools.ToolName]bool) ([]json.RawMessage, error) {
 	var items []json.RawMessage
 	var text strings.Builder
 	messageRole, blocks := entry.Dialogue()
@@ -135,7 +135,7 @@ func responseItems(entry *sessionentry.Entry, config model.Config, ids map[strin
 			}
 		case sessionentry.ReasoningStateBlock:
 			state := block.State
-			if !config.CanReplayReasoningState(state) {
+			if !provider.CanReplayReasoningState(target, state) {
 				continue
 			}
 			items = append(items, state.Payload)
