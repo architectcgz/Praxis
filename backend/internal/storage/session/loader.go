@@ -177,7 +177,7 @@ func (s *Store) probeSubagents(
 			continue
 		}
 		path := filepath.Join(agentsDir, name)
-		if entry.Type()&os.ModeSymlink != 0 {
+		if platform.IsLinkMode(entry.Type()) {
 			return nil, core.NewError(
 				core.ErrStorageError,
 				nil,

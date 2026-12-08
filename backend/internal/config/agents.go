@@ -1,161 +1,237 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"praxis/internal/agent"
-	"praxis/internal/errorcode"
-	"praxis/internal/identity"
-	"regexp"
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
+
+	"praxis/core"
+	"praxis/internal/platform"
 )
 
-const agentDefinitionFile = "AGENT.md"
+const (
+	agentDefinitionFile = "AGENT.md"
+	maxAgentIDLen       = 64
+)
 
-var definitionIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-
-// LoadAgentDefinitions 保留全部一级目录中的定义，并校验必需的 primary 与 delegate；目录名就是定义 ID。
-func LoadAgentDefinitions(root string) (agent.AgentDefinitions, error) {
-	definitions, err := readAgentDefinitions(root)
-	if err != nil {
-		if _, ok := errors.AsType[*ConfigurationError](err); ok {
-			return agent.AgentDefinitions{}, err
-		}
-		return agent.AgentDefinitions{}, &ConfigurationError{
-			Path: root,
-			Err:  err,
-		}
-	}
-	if err := validateRequiredAgentDefinitions(root, definitions); err != nil {
-		return agent.AgentDefinitions{}, err
-	}
-	return agent.NewDefinitions(definitions), nil
-}
-
-func validateRequiredAgentDefinitions(root string, definitions []agent.AgentDefinition) error {
-	if slices.IndexFunc(definitions, func(definition agent.AgentDefinition) bool {
-		return definition.ID == agent.DefinitionPrimary
-	}) == -1 {
-		return &ConfigurationError{
-			Path:   root,
-			Err:    errors.New("required primary agent definition is missing"),
-			Detail: "Required primary agent definition is missing. Add primary/AGENT.md under the agent definitions directory.",
-		}
-	}
-	if slices.IndexFunc(definitions, func(definition agent.AgentDefinition) bool {
-		return definition.ID == agent.DefinitionDelegate
-	}) == -1 {
-		return &ConfigurationError{
-			Path:   root,
-			Err:    errors.New("required delegate agent definition is missing"),
-			Detail: "Required delegate agent definition is missing. Add delegate/AGENT.md under the agent definitions directory.",
-		}
-	}
-	return nil
-}
-
-func readAgentDefinitions(root string) ([]agent.AgentDefinition, error) {
-	if strings.TrimSpace(root) == "" {
-		return nil, errors.New("agent definitions directory is required")
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return nil, fmt.Errorf("read agent definitions directory: %w", err)
-	}
-	var definitions []agent.AgentDefinition
-	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("agent definition %q cannot be a symbolic link", entry.Name())
-		}
-		if !entry.IsDir() {
-			continue
-		}
-		id := identity.AgentDefinitionID(entry.Name())
-		if !definitionIDPattern.MatchString(id.String()) {
-			return nil, fmt.Errorf("agentDefinition.id: definition id is invalid: %w", errorcode.ErrInvalidValue)
-		}
-		directory := filepath.Join(root, entry.Name())
-		definition, err := readAgentDefinition(filepath.Join(directory, agentDefinitionFile))
-		if err != nil {
-			return nil, err
-		}
-		definition.ID = id
-		definitions = append(definitions, definition)
-	}
-	return definitions, nil
-}
-
-// agentDefinitionMetadata 仅描述 AGENT.md 文件头，文件格式不进入领域模型。
-type agentDefinitionMetadata struct {
+type agentFrontmatter struct {
 	Name        string `yaml:"name"`
 	Description string `yaml:"description"`
 }
 
-func readAgentDefinition(path string) (agent.AgentDefinition, error) {
-	encoded, err := os.ReadFile(path)
-	if err != nil {
-		return agent.AgentDefinition{}, &ConfigurationError{Path: path, Err: err}
+// LoadAgents 解析 agents/<id>/AGENT.md，并核验必需存在非符号链接的 primary 与 delegate 角色定义。
+func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, error) {
+	if err := contextError(ctx); err != nil {
+		return core.AgentDefinitions{}, err
 	}
-	return parseAgentDefinition(path, string(encoded))
+	if err := checkConfigDir(root.AgentsDir); err != nil {
+		return core.AgentDefinitions{}, err
+	}
+
+	entries, err := os.ReadDir(root.AgentsDir)
+	if err != nil {
+		return core.AgentDefinitions{}, readConfigFailedError(root.AgentsDir, err)
+	}
+
+	definitions := make([]core.AgentDefinition, 0, len(entries))
+	for _, entry := range entries {
+		if err := contextError(ctx); err != nil {
+			return core.AgentDefinitions{}, err
+		}
+		entryPath := filepath.Join(root.AgentsDir, entry.Name())
+		if platform.IsLinkMode(entry.Type()) {
+			return core.AgentDefinitions{}, invalidConfigError(
+				entryPath,
+				"",
+				"symlink_not_allowed",
+				0,
+				fmt.Errorf("agent definition %q cannot be a symbolic link or junction", entry.Name()),
+			)
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		id := entry.Name()
+		if !validAgentDefinitionID(id) {
+			return core.AgentDefinitions{}, invalidConfigError(
+				entryPath,
+				"id",
+				"invalid_id",
+				0,
+				fmt.Errorf("invalid agent definition id %q", id),
+			)
+		}
+		agentFile := filepath.Join(entryPath, agentDefinitionFile)
+		data, err := readConfigFile(agentFile)
+		if err != nil {
+			return core.AgentDefinitions{}, err
+		}
+		definition, err := parseAgentDefinition(agentFile, id, data)
+		if err != nil {
+			return core.AgentDefinitions{}, err
+		}
+		definitions = append(definitions, definition)
+	}
+
+	result := core.NewAgentDefinitions(definitions)
+	if _, ok := result.Get(core.AgentDefinitionPrimary); !ok {
+		return core.AgentDefinitions{}, invalidConfigError(
+			root.AgentsDir,
+			core.AgentDefinitionPrimary,
+			"missing_primary",
+			0,
+			errors.New("required primary agent definition is missing"),
+		)
+	}
+	if _, ok := result.Get(core.AgentDefinitionDelegate); !ok {
+		return core.AgentDefinitions{}, invalidConfigError(
+			root.AgentsDir,
+			core.AgentDefinitionDelegate,
+			"missing_delegate",
+			0,
+			errors.New("required delegate agent definition is missing"),
+		)
+	}
+	return result, nil
 }
 
-func parseAgentDefinition(path, content string) (agent.AgentDefinition, error) {
-	if !utf8.ValidString(content) {
-		return invalidAgentDefinition(path, "AGENT.md must be UTF-8.", nil)
+func parseAgentDefinition(path, id string, raw []byte) (core.AgentDefinition, error) {
+	if !utf8.Valid(raw) {
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"",
+			"invalid_utf8",
+			0,
+			fmt.Errorf("agent definition %q must be valid UTF-8", path),
+		)
 	}
-	// 换行及正文外围空行在文件读取边界处理，模型只接收 Markdown 正文。
-	content = strings.ReplaceAll(content, "\r\n", "\n")
+	// 统一换行符；YAML frontmatter 按 B2“只校验消费字段、放行未知字段”原则，有意不启用 KnownFields。
+	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	remaining, ok := strings.CutPrefix(content, "---\n")
 	if !ok {
-		return invalidAgentDefinition(path, "AGENT.md requires YAML front matter delimited by --- with a name field and an optional description field.", nil)
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"",
+			"missing_frontmatter",
+			0,
+			fmt.Errorf("agent definition %q must start with YAML frontmatter", path),
+		)
 	}
 	header, body, ok := strings.Cut(remaining, "\n---\n")
 	if !ok {
-		return invalidAgentDefinition(path, "AGENT.md YAML front matter must end with a separate --- line.", nil)
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"",
+			"missing_frontmatter",
+			0,
+			fmt.Errorf("agent definition %q YAML frontmatter must end with a separate --- line", path),
+		)
 	}
+
 	decoder := yaml.NewDecoder(strings.NewReader(header))
-	decoder.KnownFields(true)
-	var metadata agentDefinitionMetadata
-	if err := decoder.Decode(&metadata); err != nil {
-		return invalidAgentDefinition(path, "AGENT.md metadata must be valid YAML containing only a string name field and an optional string description field.", err)
+	var meta agentFrontmatter
+	if err := decoder.Decode(&meta); err != nil && !errors.Is(err, io.EOF) {
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"",
+			"invalid_yaml",
+			0,
+			fmt.Errorf("decode YAML frontmatter in %q: %w", path, err),
+		)
 	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return invalidAgentDefinition(path, "AGENT.md metadata must contain exactly one YAML document.", err)
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"",
+			"trailing_data",
+			0,
+			fmt.Errorf("agent definition %q frontmatter must contain a single YAML document", path),
+		)
 	}
-	if metadata.Name == "" || metadata.Name != strings.TrimSpace(metadata.Name) || strings.ContainsFunc(metadata.Name, unicode.IsControl) {
-		return invalidAgentDefinition(path, "AGENT.md name must be nonempty, have no surrounding whitespace and contain no control characters.", nil)
+
+	name := strings.TrimSpace(meta.Name)
+	if name == "" {
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"name",
+			"required",
+			0,
+			fmt.Errorf("agent definition %q name is required", path),
+		)
 	}
-	if metadata.Description != strings.TrimSpace(metadata.Description) || strings.ContainsFunc(metadata.Description, unicode.IsControl) {
-		return invalidAgentDefinition(path, "AGENT.md description must have no surrounding whitespace and contain no control characters; it may be omitted or empty.", nil)
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"name",
+			"invalid",
+			0,
+			fmt.Errorf("agent definition %q name cannot contain control characters", path),
+		)
 	}
-	instructions := strings.Trim(body, "\n")
-	if instructions == "" || instructions != strings.TrimSpace(instructions) {
-		return invalidAgentDefinition(path, "AGENT.md body must be nonempty and have no surrounding whitespace other than blank lines.", nil)
+
+	description := strings.TrimSpace(meta.Description)
+	if strings.ContainsFunc(description, unicode.IsControl) {
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"description",
+			"invalid",
+			0,
+			fmt.Errorf("agent definition %q description cannot contain control characters", path),
+		)
 	}
-	return agent.AgentDefinition{
-		Name:         metadata.Name,
-		Description:  metadata.Description,
+
+	instructions := strings.TrimSpace(body)
+	if instructions == "" {
+		return core.AgentDefinition{}, invalidConfigError(
+			path,
+			"instructions",
+			"required",
+			0,
+			fmt.Errorf("agent definition %q body is required", path),
+		)
+	}
+
+	return core.AgentDefinition{
+		ID:           id,
+		Name:         name,
+		Description:  description,
 		Instructions: instructions,
 	}, nil
 }
 
-func invalidAgentDefinition(path, detail string, cause error) (agent.AgentDefinition, error) {
-	err := fmt.Errorf("%s: %w", detail, errorcode.ErrInvalidValue)
-	if cause != nil {
-		err = fmt.Errorf("%w: %w", err, cause)
+func validAgentDefinitionID(id string) bool {
+	if len(id) == 0 || len(id) > maxAgentIDLen {
+		return false
 	}
-	return agent.AgentDefinition{}, &ConfigurationError{
-		Path:   path,
-		Err:    err,
-		Detail: detail,
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '_' && c != '-' {
+			return false
+		}
 	}
+	return !isWindowsReservedDeviceName(id)
+}
+
+func isWindowsReservedDeviceName(id string) bool {
+	switch id {
+	case "con", "prn", "aux", "nul":
+		return true
+	}
+	if len(id) == 4 && (id[:3] == "com" || id[:3] == "lpt") && id[3] >= '1' && id[3] <= '9' {
+		return true
+	}
+	return false
 }

@@ -1,87 +1,87 @@
 package config
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
-	"os"
-	"praxis/internal/tools"
+	"maps"
+	"slices"
 )
 
-type ToolSetting struct {
+// ToolRegistryView 为配置加载提供最小工具注册只读视图，避免 config 与 tools 包形成强耦合。
+type ToolRegistryView interface {
+	ConfigurableToolNames() []string
+	IsSystemTool(name string) bool
+}
+
+type toolSettingFile struct {
 	Enabled *bool `json:"enabled"`
 }
 
-type ToolsDocument struct {
-	Tools map[tools.ToolName]ToolSetting `json:"tools"`
+type toolsDocument struct {
+	Tools map[string]toolSettingFile `json:"tools"`
 }
 
-func DefaultToolsDocument() ToolsDocument {
-	return ToolsDocument{Tools: make(map[tools.ToolName]ToolSetting)}
-}
-
-// LoadTools 在文件边界解析出有效启用集合；缺失的注册项默认启用。
-func LoadTools(path string, registry *tools.ToolRegistry) (*tools.ToolSet, error) {
-	file, err := os.Open(path)
+// LoadTools 解析 tools.json 工具启停配置并校验工具名已注册且非系统内置；未配置的可配置工具默认启用。
+// 调用方须传入非 nil 的冻结 ToolRegistryView。
+func LoadTools(ctx context.Context, root DataRoot, registry ToolRegistryView) (map[string]bool, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, err
+	}
+	data, err := readConfigFile(root.ToolsFile)
 	if err != nil {
-		return nil, &ConfigurationError{Path: path, Err: fmt.Errorf("read tool config: %w", err)}
+		return nil, err
 	}
-	defer file.Close()
-	decoder := json.NewDecoder(file)
-	decoder.DisallowUnknownFields()
-	var document ToolsDocument
-	if err := decoder.Decode(&document); err != nil {
-		return nil, &ConfigurationError{
-			Path:   path,
-			Err:    fmt.Errorf("decode tool config: %w", err),
-			Detail: "Tool configuration must contain a tools object with boolean enabled fields and no unknown fields.",
-		}
+	var doc toolsDocument
+	if err := decodeJSONObject(root.ToolsFile, data, &doc); err != nil {
+		return nil, err
 	}
-	if err := ensureEOF(decoder); err != nil {
-		return nil, &ConfigurationError{
-			Path:   path,
-			Err:    fmt.Errorf("decode trailing tool config: %w", err),
-			Detail: "Tool configuration must contain exactly one JSON object without trailing data.",
-		}
+	if doc.Tools == nil {
+		return nil, invalidConfigError(
+			root.ToolsFile,
+			"tools",
+			"required",
+			0,
+			errors.New("tools config requires a non-null tools object"),
+		)
 	}
-	if document.Tools == nil {
-		return nil, &ConfigurationError{
-			Path:   path,
-			Err:    errors.New("tool config requires a non-null tools object"),
-			Detail: "Tool configuration requires a non-null tools object.",
-		}
+
+	configurable := registry.ConfigurableToolNames()
+	enabled := make(map[string]bool, len(configurable))
+	for _, name := range configurable {
+		enabled[name] = true
 	}
-	for name, setting := range document.Tools {
-		kind, registered := registry.Kind(name)
-		if !registered {
-			return nil, &ConfigurationError{
-				Path:   path,
-				Err:    fmt.Errorf("tool configuration refers to unregistered tool %q", name),
-				Detail: fmt.Sprintf("Tool %q is not registered.", name),
+
+	for _, name := range slices.Sorted(maps.Keys(doc.Tools)) {
+		if _, ok := enabled[name]; !ok {
+			if registry.IsSystemTool(name) {
+				return nil, invalidConfigError(
+					root.ToolsFile,
+					"tools",
+					"system_tool",
+					0,
+					fmt.Errorf("tool %q is a built-in system tool and cannot be configured", name),
+				)
 			}
+			return nil, invalidConfigError(
+				root.ToolsFile,
+				"tools",
+				"unregistered_tool",
+				0,
+				fmt.Errorf("tool %q is not registered", name),
+			)
 		}
-		if kind == tools.SystemTool {
-			return nil, &ConfigurationError{
-				Path:   path,
-				Err:    fmt.Errorf("tool %q is a built-in system tool and cannot be configured", name),
-				Detail: fmt.Sprintf("Tool %q is a built-in system tool and cannot be configured in tools.json.", name),
-			}
-		}
+		setting := doc.Tools[name]
 		if setting.Enabled == nil {
-			return nil, &ConfigurationError{
-				Path:   path,
-				Err:    fmt.Errorf("tool %q requires a boolean enabled field", name),
-				Detail: fmt.Sprintf("Tool %q requires a boolean enabled field.", name),
-			}
+			return nil, invalidConfigError(
+				root.ToolsFile,
+				"tools.enabled",
+				"required",
+				0,
+				fmt.Errorf("tool %q requires a boolean enabled field", name),
+			)
 		}
+		enabled[name] = *setting.Enabled
 	}
-	definitions := registry.ConfigurableTools()
-	enabled := make(map[tools.ToolName]tools.Tool, len(definitions))
-	for _, definition := range definitions {
-		setting, specified := document.Tools[definition.Name]
-		if !specified || *setting.Enabled {
-			enabled[definition.Name], _ = registry.Get(definition.Name)
-		}
-	}
-	return tools.NewToolSet(enabled), nil
+	return enabled, nil
 }

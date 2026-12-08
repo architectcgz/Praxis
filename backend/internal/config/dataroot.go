@@ -1,91 +1,80 @@
-// Package config 管理本地数据目录布局和配置文件加载。
+// Package config 管理固定 .praxis 本地数据目录布局、首启默认配置补齐与只读配置加载校验。
 package config
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
+
+	"praxis/core"
 )
 
-// DataRoot 定义应用顶层布局；存储内部文件名由存储层管理。
+// DataRoot 定义固定 .praxis 数据根目录与各配置/存储子路径。
 type DataRoot struct {
-	Root                 string
-	Config               string
-	Projects             string
-	ApplicationLog       string
-	ToolOutput           string
-	ModelProvidersConfig string
-	ModelCredentialsFile string
-	ToolConfig           string
-	SettingsFile         string
-	AgentDefinitions     string
+	Root           string
+	Config         string
+	Projects       string
+	Sessions       string
+	ApplicationLog string
+	ToolOutput     string
+	ModelsFile     string
+	AuthFile       string
+	ToolsFile      string
+	SettingsFile   string
+	AgentsDir      string
 }
 
-// DefaultDataRoot 固定使用当前用户主目录下的 .praxis，不创建文件。
-func DefaultDataRoot() (DataRoot, error) {
+// ResolveDataRoot 解析当前用户主目录下的固定 .praxis 根目录与子路径，不提供环境变量覆写。
+func ResolveDataRoot() (DataRoot, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return DataRoot{}, fmt.Errorf("resolve user home directory: %w", err)
+		return DataRoot{}, core.NewError(
+			core.ErrApplicationStartupFailed,
+			nil,
+			fmt.Errorf("resolve user home directory: %w", err),
+		)
 	}
-	return ResolveDataRoot(filepath.Join(home, ".praxis"))
-}
-
-// ResolveDataRoot 将指定目录解析为绝对路径并构建应用布局，不创建文件或目录。
-func ResolveDataRoot(root string) (DataRoot, error) {
-	if root == "" {
-		return DataRoot{}, errors.New("data root is required")
-	}
-	root, err := filepath.Abs(root)
+	absRoot, err := filepath.Abs(filepath.Join(home, ".praxis"))
 	if err != nil {
-		return DataRoot{}, fmt.Errorf("resolve data root: %w", err)
+		return DataRoot{}, core.NewError(
+			core.ErrApplicationStartupFailed,
+			nil,
+			fmt.Errorf("resolve data root: %w", err),
+		)
 	}
-	if filepath.Dir(root) == root {
-		return DataRoot{}, errors.New("data root cannot be the filesystem root")
-	}
-	config := filepath.Join(root, "config")
+	configDir := filepath.Join(absRoot, "config")
 	return DataRoot{
-		Root:                 root,
-		Config:               config,
-		Projects:             filepath.Join(root, "projects"),
-		ApplicationLog:       filepath.Join(root, "praxis.log"),
-		ToolOutput:           filepath.Join(os.TempDir(), "praxis", "tool-output"),
-		ModelProvidersConfig: filepath.Join(config, "models.json"),
-		ModelCredentialsFile: filepath.Join(config, "auth.json"),
-		ToolConfig:           filepath.Join(config, "tools.json"),
-		SettingsFile:         filepath.Join(config, "settings.json"),
-		AgentDefinitions:     filepath.Join(config, "agents"),
+		Root:           absRoot,
+		Config:         configDir,
+		Projects:       filepath.Join(absRoot, "projects"),
+		Sessions:       filepath.Join(absRoot, "sessions"),
+		ApplicationLog: filepath.Join(absRoot, "praxis.log"),
+		ToolOutput:     filepath.Join(os.TempDir(), "praxis", "tool-output"),
+		ModelsFile:     filepath.Join(configDir, "models.json"),
+		AuthFile:       filepath.Join(configDir, "auth.json"),
+		ToolsFile:      filepath.Join(configDir, "tools.json"),
+		SettingsFile:   filepath.Join(configDir, "settings.json"),
+		AgentsDir:      filepath.Join(configDir, "agents"),
 	}, nil
 }
 
-// Initialize 创建不含密钥的目录结构，仅允许所有者访问。
-func (d DataRoot) Initialize(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	directories := []string{
+// EnsureDirectories 幂等创建 .praxis/、config/、projects/、sessions/ 与 agents/ 基础目录。
+func (d DataRoot) EnsureDirectories() error {
+	dirs := []string{
 		d.Root,
 		d.Config,
 		d.Projects,
-		d.AgentDefinitions,
+		d.Sessions,
+		d.AgentsDir,
 	}
-	if d.ApplicationLog == "" || d.ToolOutput == "" || slices.Contains(directories, "") {
-		return errors.New("data root contains an empty required path")
-	}
-	for _, path := range directories {
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			return fmt.Errorf("create data directory %q: %w", path, err)
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return core.NewError(
+				core.ErrStorageError,
+				nil,
+				fmt.Errorf("create data directory %q: %w", dir, err),
+			)
 		}
 	}
 	return nil
-}
-
-func InstanceLockPath() (string, error) {
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve application instance directory: %w", err)
-	}
-	return filepath.Join(cache, "praxis", "instance.lock"), nil
 }

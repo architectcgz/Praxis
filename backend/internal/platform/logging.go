@@ -181,14 +181,7 @@ func (w *rotatingFile) rotateLocked() {
 }
 
 func openLogFile(path string, flag int) (*os.File, int64, error) {
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, 0, errors.New("log path must not be a symlink")
-		}
-		if info.IsDir() {
-			return nil, 0, errors.New("log path must not be a directory")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if _, err := LstatFile(path); err != nil && !errors.Is(err, ErrPathNotFound) {
 		return nil, 0, fmt.Errorf("inspect log path: %w", err)
 	}
 	file, err := os.OpenFile(path, flag, 0o600)

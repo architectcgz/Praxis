@@ -49,10 +49,12 @@ func (s *fileStore) Get(ctx context.Context, projectID string) (core.Project, er
 	dir := s.projectDir(projectID)
 	path := filepath.Join(dir, projectConfigFile)
 
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	if _, err := platform.LstatDir(dir); err != nil {
+		if errors.Is(err, platform.ErrPathNotFound) {
 			return core.Project{}, notFoundError(err)
+		}
+		if errors.Is(err, platform.ErrSymlinkNotAllowed) || errors.Is(err, platform.ErrNotDirectory) {
+			return core.Project{}, corruptedError(path, fmt.Errorf("project directory %s: %w", dir, err))
 		}
 		return core.Project{}, core.NewError(
 			core.ErrStorageError,
@@ -60,23 +62,19 @@ func (s *fileStore) Get(ctx context.Context, projectID string) (core.Project, er
 			fmt.Errorf("inspect project directory %s: %w", dir, err),
 		)
 	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return core.Project{}, corruptedError(path, errors.New("project directory is not a regular directory"))
-	}
 
-	fileInfo, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	if _, err := platform.LstatFile(path); err != nil {
+		if errors.Is(err, platform.ErrPathNotFound) {
 			return core.Project{}, notFoundError(err)
+		}
+		if errors.Is(err, platform.ErrSymlinkNotAllowed) || errors.Is(err, platform.ErrNotRegularFile) {
+			return core.Project{}, corruptedError(path, fmt.Errorf("project config %s: %w", path, err))
 		}
 		return core.Project{}, core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("inspect project config %s: %w", path, err),
 		)
-	}
-	if fileInfo.Mode()&os.ModeSymlink != 0 || !fileInfo.Mode().IsRegular() {
-		return core.Project{}, corruptedError(path, errors.New("project config is not a regular file"))
 	}
 
 	data, err := readRegularFile(path)
@@ -128,7 +126,7 @@ func (s *fileStore) List(ctx context.Context, limit int) (core.ProjectList, erro
 		if err := contextError(ctx); err != nil {
 			return core.ProjectList{}, err
 		}
-		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+		if platform.IsLinkMode(entry.Type()) || !entry.IsDir() {
 			continue
 		}
 		id := entry.Name()
@@ -286,7 +284,7 @@ func (s *fileStore) Delete(ctx context.Context, projectID string) error {
 			fmt.Errorf("inspect project directory %s for delete: %w", dir, err),
 		)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if platform.IsLinkMode(info.Mode()) {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
@@ -353,37 +351,18 @@ func readRegularFile(path string) ([]byte, error) {
 }
 
 func ensureWritableTarget(dir, path string) error {
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
+	if _, err := platform.LstatDir(dir); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("inspect project directory %s: %w", dir, err),
 		)
 	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("project directory %s must be a regular directory", dir),
-		)
-	}
-	fileInfo, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+	if _, err := platform.LstatFile(path); err != nil && !errors.Is(err, platform.ErrPathNotFound) {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("inspect project config %s: %w", path, err),
-		)
-	}
-	if fileInfo.Mode()&os.ModeSymlink != 0 || !fileInfo.Mode().IsRegular() {
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("project config %s must be a regular file", path),
 		)
 	}
 	return nil

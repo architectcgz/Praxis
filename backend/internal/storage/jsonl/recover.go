@@ -9,33 +9,19 @@ import (
 	"os"
 
 	"praxis/core"
+	"praxis/internal/platform"
 )
 
 // ErrIncompleteTail 标识非空日志文件尾部缺少换行符（存在未闭合半行）。
 var ErrIncompleteTail = errors.New("jsonl file has an incomplete trailing line")
 
-// checkRegularFile 通过 Lstat 核验路径为普通文件，拒绝符号链接与目录。
+// checkRegularFile 通过 platform.LstatFile 核验路径为普通文件，拒绝符号链接与目录。
 func checkRegularFile(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
+	if _, err := platform.LstatFile(path); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("inspect jsonl file %s: %w", path, err),
-		)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("jsonl path %s must not be a symlink", path),
-		)
-	}
-	if !info.Mode().IsRegular() {
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("jsonl path %s must be a regular file", path),
 		)
 	}
 	return nil

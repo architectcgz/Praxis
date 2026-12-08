@@ -9,13 +9,58 @@ import (
 	"strings"
 )
 
-// 路径规范化与目录防逃逸的领域无关哨兵错误，由各调用方映射为对应边界错误码。
+// 路径规范化、文件形态检查与目录防逃逸的领域无关哨兵错误，由各调用方映射为对应边界错误码。
 var (
 	ErrInvalidPath       = errors.New("invalid path")
 	ErrPathOutsideRoot   = errors.New("path escapes allowed root")
 	ErrPathNotFound      = errors.New("path does not exist")
 	ErrSymlinkNotAllowed = errors.New("symlink is not allowed")
+	ErrNotDirectory      = errors.New("path is not a directory")
+	ErrNotRegularFile    = errors.New("path is not a regular file")
 )
+
+// IsLinkMode 判断文件模式是否为符号链接或 Windows 目录联接（ModeIrregular）。
+func IsLinkMode(mode os.FileMode) bool {
+	return mode&(os.ModeSymlink|os.ModeIrregular) != 0
+}
+
+// LstatDir 通过 Lstat 核验已存在路径为普通目录，拒绝符号链接、目录联接与非目录文件。
+// 路径不存在时返回包装 os.ErrNotExist 的 ErrPathNotFound，底层系统错误原样返回。
+func LstatDir(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrPathNotFound, err)
+		}
+		return nil, err
+	}
+	if IsLinkMode(info.Mode()) {
+		return nil, ErrSymlinkNotAllowed
+	}
+	if !info.IsDir() {
+		return nil, ErrNotDirectory
+	}
+	return info, nil
+}
+
+// LstatFile 通过 Lstat 核验已存在路径为普通文件，拒绝符号链接、目录与特殊文件。
+// 路径不存在时返回包装 os.ErrNotExist 的 ErrPathNotFound，底层系统错误原样返回。
+func LstatFile(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", ErrPathNotFound, err)
+		}
+		return nil, err
+	}
+	if IsLinkMode(info.Mode()) {
+		return nil, ErrSymlinkNotAllowed
+	}
+	if !info.Mode().IsRegular() {
+		return nil, ErrNotRegularFile
+	}
+	return info, nil
+}
 
 // PathKey 将路径规范化为跨平台比较键，可用于路径等值比较或 map 判重（如项目目录去重、补丁目标去重）。
 // Windows 下先清理路径再转小写以消除盘符与大小写差异；Unix 下仅清理路径并保留原始大小写。
@@ -84,7 +129,7 @@ func ResolveInRoot(root, targetPath string) (string, error) {
 		}
 		return "", fmt.Errorf("inspect target path: %w", err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if IsLinkMode(info.Mode()) {
 		return "", ErrSymlinkNotAllowed
 	}
 

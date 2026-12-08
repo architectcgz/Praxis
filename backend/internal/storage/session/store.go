@@ -344,22 +344,15 @@ func (s *Store) MainLogPath(sessionID string) string {
 // IsEmptySession 按主日志文件是否为 0 字节判定空会话，不打开文件句柄也不触发恢复。
 func (s *Store) IsEmptySession(sessionID string) (bool, error) {
 	path := s.MainLogPath(sessionID)
-	info, err := os.Lstat(path)
+	info, err := platform.LstatFile(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, platform.ErrPathNotFound) {
 			return false, sessionNotFoundError(err)
 		}
 		return false, core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("inspect main session log %s: %w", path, err),
-		)
-	}
-	if !info.Mode().IsRegular() {
-		return false, core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("main session log %s must be a regular file", path),
 		)
 	}
 	return info.Size() == 0, nil
@@ -569,22 +562,15 @@ func createSessionDB(ctx context.Context, root, dbPath string) (err error) {
 }
 
 func checkRegularDBFileIfExists(dbPath string) (os.FileInfo, bool, error) {
-	info, err := os.Lstat(dbPath)
+	info, err := platform.LstatFile(dbPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, platform.ErrPathNotFound) {
 			return nil, false, nil
 		}
 		return nil, false, core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("inspect session database %s: %w", dbPath, err),
-		)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, false, core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("session database %s must be a regular file", dbPath),
 		)
 	}
 	return info, true, nil
