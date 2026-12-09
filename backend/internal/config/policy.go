@@ -30,7 +30,7 @@ type ModelPolicy struct {
 	StreamIdleTimeout     time.Duration
 	RequestTimeout        time.Duration
 	MaxAttempts           int
-	BaseBackoff           time.Duration
+	RetryBackoffs         []time.Duration
 	MaxResponseBytes      int
 	Stream                StreamPolicy
 }
@@ -132,9 +132,15 @@ func DefaultPolicy() Policy {
 			ResponseHeaderTimeout: time.Minute,
 			StreamIdleTimeout:     time.Minute,
 			RequestTimeout:        10 * time.Minute,
-			MaxAttempts:           4,
-			BaseBackoff:           500 * time.Millisecond,
-			MaxResponseBytes:      4 << 20,
+			MaxAttempts:           8,
+			RetryBackoffs: []time.Duration{
+				1 * time.Second,
+				3 * time.Second,
+				5 * time.Second,
+				10 * time.Second,
+				30 * time.Second,
+			},
+			MaxResponseBytes: 4 << 20,
 			Stream: StreamPolicy{
 				MaxFrameBytes:       2 << 20,
 				EventBufferCapacity: 16,
