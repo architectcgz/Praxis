@@ -3,118 +3,118 @@ package openaichat
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
+
 	"praxis/internal/provider"
+	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
 )
 
+// Config 保存已校验的 OpenAI Chat Completions 服务端点与单次请求凭据。
 type Config struct {
 	BaseURL string
 	APIKey  string
 }
 
+// Dependencies 保存共享 HTTP 客户端、限长策略与诊断日志回调。
 type Dependencies struct {
-	HTTPClient   *http.Client
-	Warnf        func(string, ...any)
-	StreamLimits streaming.Limits
+	HTTPClient       *httpclient.Client
+	Warnf            func(string, ...any)
+	StreamLimits     streaming.Limits
+	MaxResponseBytes int
 }
 
+// Provider 实现 OpenAI Chat Completions 的非流式 Complete 与流式 Stream 协议适配。
 type Provider struct {
-	baseURL string
-	apiKey  string
-	client  *http.Client
-	decoder decoder
-	limits  streaming.Limits
+	baseURL          string
+	apiKey           string
+	client           *httpclient.Client
+	warnf            func(string, ...any)
+	limits           streaming.Limits
+	maxResponseBytes int
 }
 
-// New 使用入口已校验的端点和凭据创建 OpenAI Chat Completions 协议适配器。
-func New(config Config, deps Dependencies) *Provider {
+// New 使用已校验端点与凭据创建 OpenAI Chat Completions 协议适配器。
+func New(cfg Config, deps Dependencies) *Provider {
 	return &Provider{
-		baseURL: config.BaseURL,
-		apiKey:  config.APIKey,
-		client:  deps.HTTPClient,
-		decoder: decoder{warnf: deps.Warnf},
-		limits:  deps.StreamLimits,
+		baseURL:          cfg.BaseURL,
+		apiKey:           cfg.APIKey,
+		client:           deps.HTTPClient,
+		warnf:            deps.Warnf,
+		limits:           deps.StreamLimits,
+		maxResponseBytes: deps.MaxResponseBytes,
 	}
 }
 
 var _ provider.Provider = (*Provider)(nil)
 
-// Stream 将一次 provider-neutral 请求编码为 Chat Completions 流并返回事件通道。
+// Complete 发起单次非流式 JSON 请求（stream: false）并返回解码后的完整协议中立响应。
+func (p *Provider) Complete(
+	ctx context.Context,
+	request provider.Request,
+) (provider.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.Response{}, err
+	}
+	payload, allowTools, err := buildPayload(request, false)
+	if err != nil {
+		return provider.Response{}, httpclient.ContractError(err)
+	}
+	httpRequest, err := p.newHTTPRequest(ctx, payload, "application/json")
+	if err != nil {
+		return provider.Response{}, httpclient.ContractError(err)
+	}
+	body, err := p.client.DoJSON(httpRequest, p.maxResponseBytes, p.limits.MaxErrorBodyBytes)
+	if err != nil {
+		return provider.Response{}, err
+	}
+	return decodeResponse(body, allowTools, p.warnf)
+}
+
+// Stream 发起单次流式 SSE 请求（stream: true）并返回协议中立事件通道。
 func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
-) (<-chan provider.Event, error) {
+) (<-chan provider.StreamEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	payload, err := buildPayload(request)
+	payload, allowTools, err := buildPayload(request, true)
+	if err != nil {
+		return nil, httpclient.ContractError(err)
+	}
+	httpRequest, err := p.newHTTPRequest(ctx, payload, "text/event-stream")
+	if err != nil {
+		return nil, httpclient.ContractError(err)
+	}
+	response, err := p.limits.Open(p.client, httpRequest)
 	if err != nil {
 		return nil, err
 	}
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/chat/completions", bytes.NewReader(payload))
+	dec := decoder{
+		warnf:      p.warnf,
+		allowTools: allowTools,
+	}
+	return p.limits.Start(ctx, response, dec), nil
+}
+
+func (p *Provider) newHTTPRequest(
+	ctx context.Context,
+	payload []byte,
+	accept string,
+) (*http.Request, error) {
+	httpRequest, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		p.baseURL+chatEndpointPath,
+		bytes.NewReader(payload),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("build openai chat request: %w", err)
 	}
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Accept", "text/event-stream")
-	response, err := p.limits.Open(p.client, httpRequest)
-	if err != nil {
-		return nil, fmt.Errorf("openai chat request: %w", err)
-	}
-	return p.limits.Start(ctx, response, p.decoder), nil
-}
-
-func buildPayload(request provider.Request) ([]byte, error) {
-	messages, err := encodeContext(request.Context)
-	if err != nil {
-		return nil, err
-	}
-	payload := chatRequest{
-		Model:    request.Model.ModelID,
-		Messages: messages,
-		Stream:   true,
-		StreamOptions: chatStreamOptions{
-			IncludeUsage: true,
-		},
-		MaxCompletionTokens: request.MaxOutputTokens,
-		N:                   1,
-		// 同一会话的多轮请求共用路由 key，不能使用每次变化的 Run ID、Request ID 或上下文摘要。
-		PromptCacheKey: request.PromptCacheKey,
-	}
-	if schema := request.OutputSchema; schema != nil {
-		payload.ResponseFormat = &chatResponseFormat{
-			Type: "json_schema",
-			JSONSchema: chatJSONSchema{
-				Name:   schema.Name,
-				Schema: schema.Schema,
-				Strict: true,
-			},
-		}
-	}
-	if reasoning := request.Model.ReasoningLevel; reasoning != "" && reasoning != "off" {
-		payload.ReasoningEffort = reasoning
-	}
-	activeTools := provider.ActiveTools(request)
-	if len(activeTools) > 0 {
-		payload.Tools = make([]chatTool, 0, len(activeTools))
-		for _, tool := range activeTools {
-			payload.Tools = append(payload.Tools, chatTool{
-				Type: "function",
-				Function: chatFunctionDefinition{
-					Name:        string(tool.Name),
-					Description: tool.Description,
-					Parameters:  json.RawMessage(tool.InputSchema),
-				},
-			})
-		}
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("encode openai chat request: %w", err)
-	}
-	return encoded, nil
+	httpRequest.Header.Set("Accept", accept)
+	return httpRequest, nil
 }

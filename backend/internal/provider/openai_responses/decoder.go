@@ -7,24 +7,34 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"praxis/internal/model"
+	"strings"
+
+	"praxis/core"
 	"praxis/internal/provider"
+	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
 	"praxis/internal/tools"
-	"strings"
 )
 
-type decoder struct{ warnf func(string, ...any) }
+type decoder struct {
+	warnf           func(string, ...any)
+	target          core.ModelConfig
+	allowTools      bool
+	allowToolSearch bool
+}
+
 type responsePartKey struct {
 	Kind  string
 	Index int
 }
+
 type responsePartState struct {
 	Text       string
 	TextDone   bool
 	Closed     bool
 	Incomplete bool
 }
+
 type responseItemState struct {
 	Item          responseOutputValue
 	Parts         map[responsePartKey]*responsePartState
@@ -33,24 +43,240 @@ type responseItemState struct {
 	Completed     bool
 	Raw           json.RawMessage
 }
+
 type responseDecoderState struct {
-	warnf      func(string, ...any)
-	Items      map[int]*responseItemState
-	IDs        map[string]int
-	Identity   *responseSnapshot
-	InProgress bool
-	Refused    bool
+	warnf           func(string, ...any)
+	target          core.ModelConfig
+	allowTools      bool
+	allowToolSearch bool
+	Items           map[int]*responseItemState
+	IDs             map[string]int
+	Identity        *responseSnapshot
+	InProgress      bool
+	Refused         bool
 }
 
-// Decode 按官方具体事件分派，流式状态与最终快照一致后才释放任何工具。
-// output_item.added 的加密状态不能续传，原始推理载荷取自 output_item.done。
-func (d decoder) Decode(ctx context.Context, reader *streaming.SSEReader, emit streaming.EmitFunc) (provider.StopReason, error) {
+// decodeResponse 解码非流式 Responses JSON 响应并校验 B4 契约与工具声明边界。
+func decodeResponse(
+	data []byte,
+	target core.ModelConfig,
+	allowTools bool,
+	allowToolSearch bool,
+	warnf func(string, ...any),
+) (provider.Response, error) {
+	var snapshot responseSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai responses body: %w", err))
+	}
+	if snapshot.Status == nil {
+		return provider.Response{}, httpclient.ContractError(errors.New("responses missing status"))
+	}
+	status := *snapshot.Status
+	usage := decodeResponseUsage(snapshot.Usage, warnf)
+
+	switch status {
+	case statusFailed:
+		if snapshot.Error != nil {
+			return provider.Response{}, classifyResponsesError(snapshot.Error.Code, snapshot.Error.Message)
+		}
+		return provider.Response{}, httpclient.ProviderError(nil, false, errors.New("responses failed"))
+	case statusCompleted:
+		if snapshot.Error != nil || snapshot.IncompleteDetails != nil {
+			return provider.Response{}, httpclient.ContractError(
+				errors.New("responses completed with error or incomplete details"),
+			)
+		}
+	case statusIncomplete:
+	default:
+		return provider.Response{}, httpclient.ContractError(
+			fmt.Errorf("responses unexpected synchronous status %q", status),
+		)
+	}
+
+	var (
+		blocks    []core.ContentBlock
+		textBuf   strings.Builder
+		toolCalls []provider.ToolCall
+		seenCalls = make(map[string]bool)
+		refused   bool
+	)
+	// 第一趟：校验全部输出项完整性、唯一 call_id、工具声明边界与拒答标志。
+	for _, output := range snapshot.Output {
+		switch item := output.Value.(type) {
+		case *responseMessageOutput:
+			if status == statusCompleted && item.Status != statusCompleted {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses completed with incomplete message"),
+				)
+			}
+			for _, part := range item.Content {
+				kind, text := part.Value.partText()
+				if kind == partTypeRefusal && text != "" {
+					refused = true
+				}
+			}
+
+		case *responseReasoningOutput:
+			if status == statusCompleted && item.Status != nil && *item.Status != statusCompleted {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses completed with incomplete reasoning"),
+				)
+			}
+			if status == statusCompleted && stringValue(item.EncryptedContent) != "" &&
+				len(output.Raw) > core.MaxReasoningStateBytes {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses reasoning state payload exceeds size limit"),
+				)
+			}
+
+		case *responseFunctionCallOutput:
+			if !allowTools {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses returned function_call when no tools were declared"),
+				)
+			}
+			if status == statusCompleted && item.Status != nil && *item.Status != statusCompleted {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses completed with incomplete function"),
+				)
+			}
+			if seenCalls[item.CallID] {
+				return provider.Response{}, httpclient.ContractError(errors.New("responses duplicate call_id"))
+			}
+			seenCalls[item.CallID] = true
+
+		case *responseToolSearchCallOutput:
+			if !allowToolSearch {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses returned tool_search_call when tool search was not declared"),
+				)
+			}
+			if status == statusCompleted && item.Status != nil && *item.Status != statusCompleted {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses completed with incomplete tool search"),
+				)
+			}
+			if seenCalls[item.CallID] {
+				return provider.Response{}, httpclient.ContractError(errors.New("responses duplicate call_id"))
+			}
+			if item.compactArgs == "" {
+				return provider.Response{}, httpclient.ContractError(
+					errors.New("responses tool search arguments must be a JSON object"),
+				)
+			}
+			seenCalls[item.CallID] = true
+		}
+	}
+
+	// 第二趟：按原始 output 顺序组装内容块；仅正常完成且未拒答时交付推理续传状态与工具调用。
+	emitTerminalItems := status == statusCompleted && !refused
+	for _, output := range snapshot.Output {
+		switch item := output.Value.(type) {
+		case *responseMessageOutput:
+			for _, part := range item.Content {
+				_, text := part.Value.partText()
+				if text != "" {
+					textBuf.WriteString(text)
+					blocks = append(blocks, core.NewTextBlock(text))
+				}
+			}
+
+		case *responseReasoningOutput:
+			for _, summary := range item.Summary {
+				if summary.Text != "" {
+					blocks = append(blocks, core.NewThinkingBlock(summary.Text))
+				}
+			}
+			for _, content := range item.Content {
+				if content.Text != "" {
+					blocks = append(blocks, core.NewThinkingBlock(content.Text))
+				}
+			}
+			if emitTerminalItems && stringValue(item.EncryptedContent) != "" {
+				blocks = append(blocks, core.NewReasoningStateBlock(&core.ReasoningState{
+					ProviderID: target.ProviderID,
+					Protocol:   core.ProviderProtocolOpenAIResponses,
+					ModelID:    target.ModelID,
+					Payload:    output.Raw,
+				}))
+			}
+
+		case *responseFunctionCallOutput:
+			if !emitTerminalItems {
+				continue
+			}
+			toolCalls = append(toolCalls, provider.ToolCall{
+				ID:        item.CallID,
+				Name:      item.Name,
+				Arguments: item.Arguments,
+			})
+			blocks = append(blocks, core.NewToolCallBlock(item.CallID, item.Name, item.Arguments))
+
+		case *responseToolSearchCallOutput:
+			if !emitTerminalItems {
+				continue
+			}
+			toolCalls = append(toolCalls, provider.ToolCall{
+				ID:        item.CallID,
+				Name:      tools.ToolNameLoadTools,
+				Arguments: item.compactArgs,
+			})
+			blocks = append(blocks, core.NewToolCallBlock(item.CallID, tools.ToolNameLoadTools, item.compactArgs))
+		}
+	}
+
+	if status == statusIncomplete {
+		detail := ""
+		if snapshot.IncompleteDetails != nil {
+			detail = stringValue(snapshot.IncompleteDetails.Reason)
+		}
+		reason := mapStopReason(status, detail, false, refused)
+		if reason == provider.StopUnknown {
+			return provider.Response{}, httpclient.ContractError(
+				fmt.Errorf("responses unknown incomplete reason %q", detail),
+			)
+		}
+		return provider.Response{
+			Blocks:     blocks,
+			Text:       textBuf.String(),
+			StopReason: reason,
+			Usage:      usage,
+		}, nil
+	}
+
+	if refused {
+		return provider.Response{
+			Blocks:     blocks,
+			Text:       textBuf.String(),
+			StopReason: provider.StopRefused,
+			Usage:      usage,
+		}, nil
+	}
+	return provider.Response{
+		Blocks:     blocks,
+		Text:       textBuf.String(),
+		ToolCalls:  toolCalls,
+		StopReason: mapStopReason(statusCompleted, "", len(toolCalls) > 0, false),
+		Usage:      usage,
+	}, nil
+}
+
+// Decode 按官方具体事件分派，流式状态与最终快照一致后才释放推理状态与工具调用。
+func (d decoder) Decode(
+	ctx context.Context,
+	reader *streaming.SSEReader,
+	emit streaming.EmitFunc,
+) (provider.StopReason, error) {
 	state := responseDecoderState{
-		warnf: d.warnf,
-		Items: map[int]*responseItemState{},
-		IDs:   map[string]int{},
+		warnf:           d.warnf,
+		target:          d.target,
+		allowTools:      d.allowTools,
+		allowToolSearch: d.allowToolSearch,
+		Items:           map[int]*responseItemState{},
+		IDs:             map[string]int{},
 	}
 	lastSequence := int64(-1)
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -77,13 +303,14 @@ func (d decoder) Decode(ctx context.Context, reader *streaming.SSEReader, emit s
 			lastSequence = *header.SequenceNumber
 		}
 		if e, ok := event.(*responseErrorEvent); ok {
-			return "", fmt.Errorf("responses stream error (%v): %s", stringValue(e.Code), e.Message)
+			return "", classifyResponsesError(stringValue(e.Code), e.Message)
 		}
 		if _, unknown := event.(*responseEventHeader); unknown {
 			continue
 		}
 		if e, ok := event.(*responseCreatedEvent); ok {
-			if state.Identity != nil || e.Response.Status == nil || *e.Response.Status != "in_progress" || len(e.Response.Output) != 0 {
+			if state.Identity != nil || e.Response.Status == nil ||
+				*e.Response.Status != statusInProgress || len(e.Response.Output) != 0 {
 				return "", errors.New("responses invalid or duplicate response.created")
 			}
 			state.Identity = e.Response
@@ -92,9 +319,11 @@ func (d decoder) Decode(ctx context.Context, reader *streaming.SSEReader, emit s
 		if state.Identity == nil {
 			return "", errors.New("responses event before response.created")
 		}
+
 		switch e := event.(type) {
 		case *responseInProgressEvent:
-			if state.InProgress || state.checkIdentity(e.Response) != nil || e.Response.Status == nil || *e.Response.Status != "in_progress" {
+			if state.InProgress || state.checkIdentity(e.Response) != nil ||
+				e.Response.Status == nil || *e.Response.Status != statusInProgress {
 				return "", errors.New("responses invalid response.in_progress")
 			}
 			state.InProgress = true
@@ -113,39 +342,92 @@ func (d decoder) Decode(ctx context.Context, reader *streaming.SSEReader, emit s
 			kind, text := e.Part.Value.partText()
 			err = state.closePart(e.responseItemReference, responsePartKey{kind, *e.ContentIndex}, text, emit)
 		case *responseReasoningSummaryPartAddedEvent:
-			err = state.addPart(e.responseItemReference, responsePartKey{"summary_text", *e.SummaryIndex}, e.Part.Text, emit)
+			err = state.addPart(
+				e.responseItemReference,
+				responsePartKey{partTypeSummaryText, *e.SummaryIndex},
+				e.Part.Text,
+				emit,
+			)
 		case *responseReasoningSummaryPartDoneEvent:
-			key := responsePartKey{"summary_text", *e.SummaryIndex}
+			key := responsePartKey{partTypeSummaryText, *e.SummaryIndex}
 			err = state.closePart(e.responseItemReference, key, e.Part.Text, emit)
 			if err == nil && e.Status != nil {
 				state.Items[*e.OutputIndex].Parts[key].Incomplete = true
 			}
 		case *responseOutputTextDeltaEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"output_text", *e.ContentIndex}, e.Delta, false, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeOutputText, *e.ContentIndex},
+				e.Delta,
+				false,
+				emit,
+			)
 		case *responseOutputTextDoneEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"output_text", *e.ContentIndex}, e.Text, true, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeOutputText, *e.ContentIndex},
+				e.Text,
+				true,
+				emit,
+			)
 		case *responseRefusalDeltaEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"refusal", *e.ContentIndex}, e.Delta, false, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeRefusal, *e.ContentIndex},
+				e.Delta,
+				false,
+				emit,
+			)
 		case *responseRefusalDoneEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"refusal", *e.ContentIndex}, e.Refusal, true, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeRefusal, *e.ContentIndex},
+				e.Refusal,
+				true,
+				emit,
+			)
 		case *responseReasoningSummaryTextDeltaEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"summary_text", *e.SummaryIndex}, e.Delta, false, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeSummaryText, *e.SummaryIndex},
+				e.Delta,
+				false,
+				emit,
+			)
 		case *responseReasoningSummaryTextDoneEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"summary_text", *e.SummaryIndex}, e.Text, true, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeSummaryText, *e.SummaryIndex},
+				e.Text,
+				true,
+				emit,
+			)
 		case *responseReasoningTextDeltaEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"reasoning_text", *e.ContentIndex}, e.Delta, false, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeReasoningText, *e.ContentIndex},
+				e.Delta,
+				false,
+				emit,
+			)
 		case *responseReasoningTextDoneEvent:
-			err = state.textPart(e.responseItemReference, responsePartKey{"reasoning_text", *e.ContentIndex}, e.Text, true, emit)
+			err = state.textPart(
+				e.responseItemReference,
+				responsePartKey{partTypeReasoningText, *e.ContentIndex},
+				e.Text,
+				true,
+				emit,
+			)
 		case *responseFunctionCallArgumentsDeltaEvent:
 			err = state.arguments(e.responseItemReference, e.Delta, false)
 		case *responseFunctionCallArgumentsDoneEvent:
 			err = state.arguments(e.responseItemReference, e.Arguments, true)
 		case *responseCompletedEvent:
-			return state.terminal(e.Response, "completed", emit)
+			return state.terminal(e.Response, statusCompleted, emit)
 		case *responseFailedEvent:
-			return state.terminal(e.Response, "failed", emit)
+			return state.terminal(e.Response, statusFailed, emit)
 		case *responseIncompleteEvent:
-			return state.terminal(e.Response, "incomplete", emit)
+			return state.terminal(e.Response, statusIncomplete, emit)
 		}
 		if err != nil {
 			return "", err
@@ -174,15 +456,27 @@ func stringValue(value *string) string {
 	}
 	return *value
 }
+
 func (s *responseDecoderState) checkIdentity(response *responseSnapshot) error {
 	if response.ID != s.Identity.ID {
 		return errors.New("responses conflicting response identity")
 	}
 	return nil
 }
+
 func (s *responseDecoderState) addItem(index int, output responseOutput) (*responseItemState, error) {
 	if index < 0 || s.Items[index] != nil {
 		return nil, errors.New("responses duplicate or invalid output index")
+	}
+	switch output.Value.(type) {
+	case *responseFunctionCallOutput:
+		if !s.allowTools {
+			return nil, errors.New("responses returned function_call when no tools were declared")
+		}
+	case *responseToolSearchCallOutput:
+		if !s.allowToolSearch {
+			return nil, errors.New("responses returned tool_search_call when tool search was not declared")
+		}
 	}
 	id, _ := output.Value.outputIdentity()
 	if id != "" {
@@ -190,7 +484,10 @@ func (s *responseDecoderState) addItem(index int, output responseOutput) (*respo
 			return nil, errors.New("responses duplicate item ID")
 		}
 	}
-	state := &responseItemState{Item: output.Value, Parts: map[responsePartKey]*responsePartState{}}
+	state := &responseItemState{
+		Item:  output.Value,
+		Parts: map[responsePartKey]*responsePartState{},
+	}
 	if item, ok := output.Value.(*responseFunctionCallOutput); ok {
 		state.Arguments = item.Arguments
 	}
@@ -200,6 +497,7 @@ func (s *responseDecoderState) addItem(index int, output responseOutput) (*respo
 	}
 	return state, nil
 }
+
 func (s *responseDecoderState) eventItem(ref responseItemReference) (*responseItemState, int, error) {
 	index := *ref.OutputIndex
 	item := s.Items[index]
@@ -207,30 +505,43 @@ func (s *responseDecoderState) eventItem(ref responseItemReference) (*responseIt
 		return nil, 0, errors.New("responses event references missing or completed item")
 	}
 	id, _ := item.Item.outputIdentity()
-	// function_call.id 可选；未知时只通过已注册的 output_index 关联分片。
+	// function_call.id 可选；未知时通过已注册的 output_index 关联分片。
 	if id != "" && ref.ItemID != id {
 		return nil, 0, errors.New("responses conflicting item_id")
 	}
 	return item, index, nil
 }
-func (s *responseDecoderState) partItem(ref responseItemReference, key responsePartKey) (*responseItemState, int, error) {
+
+func (s *responseDecoderState) partItem(
+	ref responseItemReference,
+	key responsePartKey,
+) (*responseItemState, int, error) {
 	item, index, err := s.eventItem(ref)
 	if err != nil {
 		return nil, 0, err
 	}
 	_, itemType := item.Item.outputIdentity()
-	if (key.Kind == "output_text" || key.Kind == "refusal") && itemType != "message" || (key.Kind == "summary_text" || key.Kind == "reasoning_text") && itemType != "reasoning" {
+	isMessagePart := key.Kind == partTypeOutputText || key.Kind == partTypeRefusal
+	isReasoningPart := key.Kind == partTypeSummaryText || key.Kind == partTypeReasoningText
+	if (isMessagePart && itemType != itemTypeMessage) || (isReasoningPart && itemType != itemTypeReasoning) {
 		return nil, 0, errors.New("responses content event targets wrong item type")
 	}
 	// 同一 content_index 不能先是正文再变成拒绝；summary_index 是独立索引空间。
 	for previous := range item.Parts {
-		if previous.Index == key.Index && previous.Kind != key.Kind && (previous.Kind == "summary_text") == (key.Kind == "summary_text") {
+		sameSpace := (previous.Kind == partTypeSummaryText) == (key.Kind == partTypeSummaryText)
+		if previous.Index == key.Index && previous.Kind != key.Kind && sameSpace {
 			return nil, 0, errors.New("responses conflicting content part type")
 		}
 	}
 	return item, index, nil
 }
-func (s *responseDecoderState) addPart(ref responseItemReference, key responsePartKey, text string, emit streaming.EmitFunc) error {
+
+func (s *responseDecoderState) addPart(
+	ref responseItemReference,
+	key responsePartKey,
+	text string,
+	emit streaming.EmitFunc,
+) error {
 	item, index, err := s.partItem(ref, key)
 	if err != nil {
 		return err
@@ -242,7 +553,14 @@ func (s *responseDecoderState) addPart(ref responseItemReference, key responsePa
 	item.Parts[key] = part
 	return s.updatePart(index, key, part, text, false, emit)
 }
-func (s *responseDecoderState) textPart(ref responseItemReference, key responsePartKey, text string, done bool, emit streaming.EmitFunc) error {
+
+func (s *responseDecoderState) textPart(
+	ref responseItemReference,
+	key responsePartKey,
+	text string,
+	done bool,
+	emit streaming.EmitFunc,
+) error {
 	item, index, err := s.partItem(ref, key)
 	if err != nil {
 		return err
@@ -257,7 +575,13 @@ func (s *responseDecoderState) textPart(ref responseItemReference, key responseP
 	part.TextDone = done
 	return nil
 }
-func (s *responseDecoderState) closePart(ref responseItemReference, key responsePartKey, text string, emit streaming.EmitFunc) error {
+
+func (s *responseDecoderState) closePart(
+	ref responseItemReference,
+	key responsePartKey,
+	text string,
+	emit streaming.EmitFunc,
+) error {
 	item, index, err := s.partItem(ref, key)
 	if err != nil {
 		return err
@@ -272,32 +596,45 @@ func (s *responseDecoderState) closePart(ref responseItemReference, key response
 	part.TextDone, part.Closed = true, true
 	return nil
 }
-func (s *responseDecoderState) updatePart(index int, key responsePartKey, part *responsePartState, text string, snapshot bool, emit streaming.EmitFunc) error {
+
+func (s *responseDecoderState) updatePart(
+	index int,
+	key responsePartKey,
+	part *responsePartState,
+	text string,
+	snapshot bool,
+	emit streaming.EmitFunc,
+) error {
 	kind := provider.StreamThinkingDelta
 	switch key.Kind {
-	case "output_text":
+	case partTypeOutputText:
 		kind = provider.StreamTextDelta
-	case "refusal":
+	case partTypeRefusal:
 		kind = provider.StreamTextDelta
 		s.Refused = true
-	case "summary_text", "reasoning_text":
+	case partTypeSummaryText, partTypeReasoningText:
 	default:
 		return fmt.Errorf("responses unsupported content part %q", key.Kind)
 	}
 	if snapshot {
-		if !strings.HasPrefix(text, part.Text) || part.TextDone && text != part.Text {
+		if !strings.HasPrefix(text, part.Text) || (part.TextDone && text != part.Text) {
 			return errors.New("responses inconsistent content snapshot")
 		}
 		text = text[len(part.Text):]
 	}
 	if text != "" {
-		if err := emit(provider.Event{Kind: kind, Text: text, OutputIndex: &index}); err != nil {
+		if err := emit(provider.StreamEvent{
+			Kind:        kind,
+			Text:        text,
+			OutputIndex: &index,
+		}); err != nil {
 			return err
 		}
 		part.Text += text
 	}
 	return nil
 }
+
 func (s *responseDecoderState) arguments(ref responseItemReference, text string, done bool) error {
 	item, _, err := s.eventItem(ref)
 	if err != nil {
@@ -321,7 +658,7 @@ func (s *responseDecoderState) finishItem(index int, output responseOutput, emit
 	state := s.Items[index]
 	beforeID, beforeType := state.Item.outputIdentity()
 	id, itemType := output.Value.outputIdentity()
-	if itemType != beforeType || beforeID != "" && id != "" && id != beforeID {
+	if itemType != beforeType || (beforeID != "" && id != "" && id != beforeID) {
 		return errors.New("responses conflicting item snapshot identity")
 	}
 	if id != "" {
@@ -337,7 +674,7 @@ func (s *responseDecoderState) finishItem(index int, output responseOutput, emit
 		if item.Role != state.Item.(*responseMessageOutput).Role {
 			return errors.New("responses conflicting message role")
 		}
-		if item.Status == "in_progress" {
+		if item.Status == statusInProgress {
 			return errors.New("responses done item still in progress")
 		}
 		for partIndex, part := range item.Content {
@@ -347,7 +684,7 @@ func (s *responseDecoderState) finishItem(index int, output responseOutput, emit
 			orderedKeys = append(orderedKeys, key)
 		}
 	case *responseReasoningOutput:
-		if stringValue(item.Status) == "in_progress" {
+		if stringValue(item.Status) == statusInProgress {
 			return errors.New("responses done reasoning still in progress")
 		}
 		for partIndex, part := range item.Summary {
@@ -362,29 +699,31 @@ func (s *responseDecoderState) finishItem(index int, output responseOutput, emit
 		}
 	case *responseFunctionCallOutput:
 		before := state.Item.(*responseFunctionCallOutput)
-		if item.CallID != before.CallID || item.Name != before.Name || stringValue(item.Status) == "in_progress" {
+		if item.CallID != before.CallID || item.Name != before.Name || stringValue(item.Status) == statusInProgress {
 			return errors.New("responses conflicting function identity or status")
 		}
-		if !strings.HasPrefix(item.Arguments, state.Arguments) || state.ArgumentsDone && item.Arguments != state.Arguments {
+		if !strings.HasPrefix(item.Arguments, state.Arguments) ||
+			(state.ArgumentsDone && item.Arguments != state.Arguments) {
 			return errors.New("responses conflicting final arguments")
 		}
 		state.Arguments, state.ArgumentsDone = item.Arguments, true
 	case *responseToolSearchCallOutput:
 		before := state.Item.(*responseToolSearchCallOutput)
-		if item.CallID != before.CallID || item.Execution != before.Execution || stringValue(item.Status) == "in_progress" {
+		if item.CallID != before.CallID || item.Execution != before.Execution ||
+			stringValue(item.Status) == statusInProgress {
 			return errors.New("responses conflicting tool search identity or status")
 		}
-		if _, err := compactJSONObject(item.Arguments); err != nil {
-			return err
+		if item.compactArgs == "" {
+			return errors.New("responses tool search arguments must be a JSON object")
 		}
 	}
 	for key, part := range state.Parts {
 		text, exists := parts[key]
-		if !exists || !strings.HasPrefix(text, part.Text) || part.TextDone && text != part.Text {
+		if !exists || !strings.HasPrefix(text, part.Text) || (part.TextDone && text != part.Text) {
 			return errors.New("responses final item conflicts with streamed part")
 		}
 	}
-	// 快照可以补齐尚未输出的后缀，但不能重复输出已收到的 delta。
+	// 快照可以补齐尚未输出的后缀，但不重复发送已到达的增量。
 	for _, key := range orderedKeys {
 		text := parts[key]
 		part := state.Parts[key]
@@ -401,11 +740,11 @@ func (s *responseDecoderState) finishItem(index int, output responseOutput, emit
 	return nil
 }
 
-// validateFinalItem 只比较已消费内容；推理续传始终保留 output_item.done 的原始载荷。
+// validateFinalItem 只比较已消费内容；推理续传保留 output_item.done 的原始载荷。
 func validateFinalItem(current, final responseOutputValue) error {
 	currentID, currentType := current.outputIdentity()
 	finalID, finalType := final.outputIdentity()
-	if currentType != finalType || currentID != "" && finalID != "" && currentID != finalID {
+	if currentType != finalType || (currentID != "" && finalID != "" && currentID != finalID) {
 		return errors.New("responses terminal snapshot conflicts with item identity")
 	}
 	switch item := current.(type) {
@@ -428,22 +767,21 @@ func validateFinalItem(current, final responseOutputValue) error {
 		}
 	case *responseToolSearchCallOutput:
 		snapshot := final.(*responseToolSearchCallOutput)
-		args, err := compactJSONObject(item.Arguments)
-		if err != nil {
-			return err
+		if item.compactArgs == "" || snapshot.compactArgs == "" {
+			return errors.New("responses tool search arguments must be a JSON object")
 		}
-		finalArgs, err := compactJSONObject(snapshot.Arguments)
-		if err != nil {
-			return err
-		}
-		if item.CallID != snapshot.CallID || item.Execution != snapshot.Execution || args != finalArgs {
+		if item.CallID != snapshot.CallID || item.Execution != snapshot.Execution || item.compactArgs != snapshot.compactArgs {
 			return errors.New("responses terminal snapshot conflicts with tool search call")
 		}
 	}
 	return nil
 }
 
-func (s *responseDecoderState) terminal(response *responseSnapshot, status string, emit streaming.EmitFunc) (provider.StopReason, error) {
+func (s *responseDecoderState) terminal(
+	response *responseSnapshot,
+	status string,
+	emit streaming.EmitFunc,
+) (provider.StopReason, error) {
 	if err := s.checkIdentity(response); err != nil {
 		return "", err
 	}
@@ -475,13 +813,13 @@ func (s *responseDecoderState) terminal(response *responseSnapshot, status strin
 	if err := s.emitResponseUsage(response.Usage, emit); err != nil {
 		return "", err
 	}
-	if status == "failed" {
+	if status == statusFailed {
 		if response.Error != nil {
-			return "", fmt.Errorf("responses failed (%s): %s", response.Error.Code, response.Error.Message)
+			return "", classifyResponsesError(response.Error.Code, response.Error.Message)
 		}
-		return "", errors.New("responses failed")
+		return "", httpclient.ProviderError(nil, false, errors.New("responses failed"))
 	}
-	if status == "incomplete" {
+	if status == statusIncomplete {
 		detail := ""
 		if response.IncompleteDetails != nil {
 			detail = stringValue(response.IncompleteDetails.Reason)
@@ -498,7 +836,10 @@ func (s *responseDecoderState) terminal(response *responseSnapshot, status strin
 	return s.complete(response, emit)
 }
 
-func (s *responseDecoderState) complete(response *responseSnapshot, emit streaming.EmitFunc) (provider.StopReason, error) {
+func (s *responseDecoderState) complete(
+	response *responseSnapshot,
+	emit streaming.EmitFunc,
+) (provider.StopReason, error) {
 	seenCalls, toolCount := map[string]bool{}, 0
 	for index := range response.Output {
 		for _, part := range s.Items[index].Parts {
@@ -508,11 +849,11 @@ func (s *responseDecoderState) complete(response *responseSnapshot, emit streami
 		}
 		switch item := s.Items[index].Item.(type) {
 		case *responseMessageOutput:
-			if item.Status != "completed" {
+			if item.Status != statusCompleted {
 				return "", errors.New("responses completed with incomplete message")
 			}
 		case *responseFunctionCallOutput:
-			if item.Status != nil && *item.Status != "completed" {
+			if item.Status != nil && *item.Status != statusCompleted {
 				return "", errors.New("responses completed with incomplete function")
 			}
 			if seenCalls[item.CallID] {
@@ -521,22 +862,22 @@ func (s *responseDecoderState) complete(response *responseSnapshot, emit streami
 			seenCalls[item.CallID] = true
 			toolCount++
 		case *responseToolSearchCallOutput:
-			if item.Status != nil && *item.Status != "completed" {
+			if item.Status != nil && *item.Status != statusCompleted {
 				return "", errors.New("responses completed with incomplete tool search")
 			}
 			if seenCalls[item.CallID] {
 				return "", errors.New("responses duplicate call_id")
 			}
-			if _, err := compactJSONObject(item.Arguments); err != nil {
-				return "", err
+			if item.compactArgs == "" {
+				return "", errors.New("responses tool search arguments must be a JSON object")
 			}
 			seenCalls[item.CallID] = true
 			toolCount++
 		case *responseReasoningOutput:
-			if item.Status != nil && *item.Status != "completed" {
+			if item.Status != nil && *item.Status != statusCompleted {
 				return "", errors.New("responses completed with incomplete reasoning")
 			}
-			if stringValue(item.EncryptedContent) != "" && len(s.Items[index].Raw) > model.MaxReasoningStateBytes {
+			if stringValue(item.EncryptedContent) != "" && len(s.Items[index].Raw) > core.MaxReasoningStateBytes {
 				return "", errors.New("responses reasoning state payload exceeds size limit")
 			}
 		}
@@ -544,30 +885,31 @@ func (s *responseDecoderState) complete(response *responseSnapshot, emit streami
 	if s.Refused {
 		return provider.StopRefused, nil
 	}
-	// 全部校验成功后，按 output 顺序发送状态与完整工具，签名不进入展示文本。
+	// 全部校验通过后按 output 顺序发送推理状态与完整工具调用。
 	for index := range response.Output {
 		switch item := s.Items[index].Item.(type) {
 		case *responseReasoningOutput:
-			// 摘要可正常展示；只有加密载荷才能作为无状态续传的 ReasoningState。
 			if stringValue(item.EncryptedContent) == "" {
 				continue
 			}
-			if err := emit(provider.Event{
+			if err := emit(provider.StreamEvent{
 				Kind: provider.StreamReasoningState,
-				ReasoningState: &model.ReasoningState{
-					Protocol: string(model.APIFormatOpenAIResponses),
-					Payload:  s.Items[index].Raw,
+				ReasoningState: &core.ReasoningState{
+					ProviderID: s.target.ProviderID,
+					Protocol:   core.ProviderProtocolOpenAIResponses,
+					ModelID:    s.target.ModelID,
+					Payload:    s.Items[index].Raw,
 				},
 				OutputIndex: &index,
 			}); err != nil {
 				return "", err
 			}
 		case *responseFunctionCallOutput:
-			if err := emit(provider.Event{
+			if err := emit(provider.StreamEvent{
 				Kind: provider.StreamToolCall,
 				ToolCall: provider.ToolCall{
 					ID:        item.CallID,
-					Name:      tools.ToolName(item.Name),
+					Name:      item.Name,
 					Arguments: item.Arguments,
 				},
 				OutputIndex: &index,
@@ -575,16 +917,12 @@ func (s *responseDecoderState) complete(response *responseSnapshot, emit streami
 				return "", err
 			}
 		case *responseToolSearchCallOutput:
-			compactArgs, err := compactJSONObject(item.Arguments)
-			if err != nil {
-				return "", err
-			}
-			if err := emit(provider.Event{
+			if err := emit(provider.StreamEvent{
 				Kind: provider.StreamToolCall,
 				ToolCall: provider.ToolCall{
 					ID:        item.CallID,
-					Name:      tools.LoadToolsName,
-					Arguments: compactArgs,
+					Name:      tools.ToolNameLoadTools,
+					Arguments: item.compactArgs,
 				},
 				OutputIndex: &index,
 			}); err != nil {
@@ -592,31 +930,36 @@ func (s *responseDecoderState) complete(response *responseSnapshot, emit streami
 			}
 		}
 	}
-	return mapStopReason("completed", "", toolCount > 0, false), nil
+	return mapStopReason(statusCompleted, "", toolCount > 0, false), nil
 }
 
 func (s *responseDecoderState) emitResponseUsage(raw *json.RawMessage, emit streaming.EmitFunc) error {
-	var reported responseUsage
-	if !streaming.DecodeUsage(raw, &reported, string(model.APIFormatOpenAIResponses), s.warnf) {
+	usage := decodeResponseUsage(raw, s.warnf)
+	if !usage.Reported() {
 		return nil
 	}
-	usage := model.Usage{
+	return emit(provider.StreamEvent{Kind: provider.StreamUsage, Usage: usage})
+}
+
+func decodeResponseUsage(raw *json.RawMessage, warnf func(string, ...any)) core.Usage {
+	var reported responseUsage
+	if !streaming.DecodeUsage(raw, &reported, string(core.ProviderProtocolOpenAIResponses), warnf) {
+		return core.Usage{}
+	}
+	usage := core.Usage{
 		InputTokens:  reported.InputTokens,
 		OutputTokens: reported.OutputTokens,
 	}
 	if reported.InputTokensDetails != nil {
 		usage.CacheReadInputTokens = reported.InputTokensDetails.CachedTokens
 	}
-	if !usage.Reported() {
-		return nil
-	}
-	return emit(provider.Event{Kind: provider.StreamUsage, Usage: &usage})
+	return usage
 }
 
-// mapStopReason 只将官方终态和明确的截断原因映射为内部结束语义。
+// mapStopReason 只将官方终态与明确截断原因映射为统一结束语义。
 func mapStopReason(status, incompleteReason string, hasToolCalls, refused bool) provider.StopReason {
 	switch status {
-	case "completed":
+	case statusCompleted:
 		if refused {
 			return provider.StopRefused
 		}
@@ -624,11 +967,11 @@ func mapStopReason(status, incompleteReason string, hasToolCalls, refused bool) 
 			return provider.StopToolCalls
 		}
 		return provider.StopCompleted
-	case "incomplete":
+	case statusIncomplete:
 		switch incompleteReason {
-		case "max_output_tokens":
+		case incompleteReasonMaxOutputTokens:
 			return provider.StopTruncated
-		case "content_filter":
+		case incompleteReasonContentFilter:
 			return provider.StopFiltered
 		}
 	}

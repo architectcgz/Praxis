@@ -6,6 +6,7 @@ import (
 )
 
 type messageEvent interface{ eventType() string }
+
 type messageEventHeader struct {
 	Type string `json:"type"`
 }
@@ -16,35 +17,44 @@ type messageStartEvent struct {
 	messageEventHeader
 	Message *messageSnapshot `json:"message"`
 }
+
 type contentBlockStartEvent struct {
 	messageEventHeader
 	Index        *int              `json:"index"`
 	ContentBlock contentBlockUnion `json:"content_block"`
 }
+
 type contentBlockDeltaEvent struct {
 	messageEventHeader
 	Index *int              `json:"index"`
 	Delta contentDeltaUnion `json:"delta"`
 }
+
 type contentBlockStopEvent struct {
 	messageEventHeader
 	Index *int `json:"index"`
 }
+
 type messageDeltaEvent struct {
 	messageEventHeader
 	Delta *messageDelta    `json:"delta"`
 	Usage *json.RawMessage `json:"usage"`
 }
+
 type messageStopEvent struct{ messageEventHeader }
+
 type pingEvent struct{ messageEventHeader }
+
 type errorEvent struct {
 	messageEventHeader
 	Error *messageError `json:"error"`
 }
+
 type messageDelta struct {
 	StopReason   *string `json:"stop_reason"`
 	StopSequence *string `json:"stop_sequence"`
 }
+
 type messageSnapshot struct {
 	ID           string              `json:"id"`
 	Type         string              `json:"type"`
@@ -55,6 +65,7 @@ type messageSnapshot struct {
 	StopSequence *string             `json:"stop_sequence"`
 	Usage        *json.RawMessage    `json:"usage"`
 }
+
 type messageError struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
@@ -68,13 +79,24 @@ type tokenCounts struct {
 	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
 }
 
-// UnmarshalJSON 验证完整 Message 身份，message_start 的生命周期由 Decoder 校验。
+// UnmarshalJSON 验证完整 Message 身份，流式生命周期或非流式终态由 Decoder 校验。
 func (m *messageSnapshot) UnmarshalJSON(data []byte) error {
-	type wire messageSnapshot
-	if err := decodeObject(data, (*wire)(m), "id", "type", "model", "role", "content"); err != nil {
+	fields, err := parseJSONObject(data)
+	if err != nil {
 		return err
 	}
-	if m.ID == "" || m.Model == "" || m.Type != "message" || m.Role != "assistant" {
+	return m.decodeWithFields(data, fields)
+}
+
+func (m *messageSnapshot) decodeWithFields(data []byte, fields map[string]json.RawMessage) error {
+	if err := validateRequiredFields(fields, "id", "type", "model", "role", "content"); err != nil {
+		return err
+	}
+	type wire messageSnapshot
+	if err := json.Unmarshal(data, (*wire)(m)); err != nil {
+		return err
+	}
+	if m.ID == "" || m.Model == "" || m.Type != objectTypeMessage || m.Role != roleAssistant {
 		return errors.New("anthropic invalid message identity")
 	}
 	return nil
@@ -93,43 +115,53 @@ func (e *messageError) UnmarshalJSON(data []byte) error {
 }
 
 func decodeMessageEvent(data []byte) (messageEvent, error) {
-	var header messageEventHeader
-	if err := decodeObject(data, &header, "type"); err != nil {
+	fields, err := parseJSONObject(data)
+	if err != nil {
 		return nil, err
 	}
-	if header.Type == "" {
+	if err := validateRequiredFields(fields, "type"); err != nil {
+		return nil, err
+	}
+	var eventType string
+	if err := json.Unmarshal(fields["type"], &eventType); err != nil {
+		return nil, err
+	}
+	if eventType == "" {
 		return nil, errors.New("anthropic invalid event type")
 	}
 	var event messageEvent
 	var required []string
-	switch header.Type {
-	case "message_start":
+	switch eventType {
+	case eventMessageStart:
 		event = &messageStartEvent{}
 		required = []string{"message"}
-	case "content_block_start":
+	case eventContentBlockStart:
 		event = &contentBlockStartEvent{}
 		required = []string{"index", "content_block"}
-	case "content_block_delta":
+	case eventContentBlockDelta:
 		event = &contentBlockDeltaEvent{}
 		required = []string{"index", "delta"}
-	case "content_block_stop":
+	case eventContentBlockStop:
 		event = &contentBlockStopEvent{}
 		required = []string{"index"}
-	case "message_delta":
+	case eventMessageDelta:
 		event = &messageDeltaEvent{}
 		required = []string{"delta"}
-	case "message_stop":
+	case eventMessageStop:
 		event = &messageStopEvent{}
-	case "ping":
+	case eventPing:
 		event = &pingEvent{}
-	case "error":
+	case eventError:
 		event = &errorEvent{}
 		required = []string{"error"}
 	default:
-		// 顶层新增事件按协议扩展忽略，不据字段名称推断其语义或修改现有块。
-		return &header, nil
+		// 顶层新增事件按协议扩展忽略，不据字段名称推断语义或修改现有块。
+		return &messageEventHeader{Type: eventType}, nil
 	}
-	if err := decodeObject(data, event, required...); err != nil {
+	if err := validateRequiredFields(fields, required...); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, event); err != nil {
 		return nil, err
 	}
 	var index *int

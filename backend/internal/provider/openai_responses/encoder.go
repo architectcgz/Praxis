@@ -4,29 +4,135 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"praxis/internal/context"
-	sessionentry "praxis/internal/entry"
-	"praxis/internal/model"
+	"strings"
+
+	"praxis/core"
 	"praxis/internal/provider"
 	"praxis/internal/tools"
-	"strings"
 )
 
-// encodeContext 按原始顺序编码 input items，仅重放与目标模型身份完全一致的推理状态。
-// 上下文结构由消息写入与恢复边界保证，此处不复查。
-func encodeContext(ctx context.ModelContext, target model.Config, deferredByName map[tools.ToolName]tools.ToolDefinition) ([]json.RawMessage, map[tools.ToolName]bool, error) {
+type encodedRequest struct {
+	payload         []byte
+	allowTools      bool
+	allowToolSearch bool
+}
+
+// buildPayload 共享非流式与流式请求编码，仅切换 stream 标志。
+func buildPayload(request provider.Request, stream bool) (encodedRequest, error) {
+	deferredByName := make(map[string]tools.ToolDefinition, len(request.DeferredTools))
+	for _, tool := range request.DeferredTools {
+		deferredByName[tool.Name] = tool
+	}
+	input, delivered, err := encodeMessages(request.SystemPrompt, request.Messages, request.Model, deferredByName)
+	if err != nil {
+		return encodedRequest{}, err
+	}
+	if len(input) == 0 {
+		return encodedRequest{}, errors.New("openai responses input is required")
+	}
+
+	payload := requestPayload{
+		Model:           request.Model.ModelID,
+		Input:           input,
+		Stream:          stream,
+		Store:           false,
+		Include:         []string{includeEncryptedReasoning},
+		MaxOutputTokens: request.MaxOutputTokens,
+		// 同一会话的多轮请求共用路由 key，不随单次 Run 或请求变化。
+		PromptCacheKey: request.PromptCacheKey,
+	}
+	if schema := request.OutputSchema; schema != nil {
+		payload.Text = &responseTextConfig{
+			Format: responseJSONSchema{
+				Type:   formatTypeJSONSchema,
+				Name:   schema.Name,
+				Schema: schema.Schema,
+				Strict: true,
+			},
+		}
+	}
+	if reasoning := request.Model.ReasoningLevel; reasoning != "" && reasoning != reasoningLevelOff {
+		payload.Reasoning = &reasoningConfig{
+			Effort:  reasoning,
+			Summary: reasoningSummaryAuto,
+		}
+	}
+
+	allowToolSearch := false
+	if len(request.Tools) > 0 {
+		payload.Tools = make([]any, 0, len(request.Tools))
+		for _, tool := range request.Tools {
+			if len(request.DeferredTools) > 0 && tool.Name == tools.ToolNameLoadTools {
+				allowToolSearch = true
+				payload.Tools = append(payload.Tools, responseToolSearch{
+					Type:        toolTypeToolSearch,
+					Execution:   executionClient,
+					Description: tool.Description,
+					Parameters:  json.RawMessage(tool.InputSchema),
+				})
+				continue
+			}
+			payload.Tools = append(payload.Tools, responseTool{
+				Type:        toolTypeFunction,
+				Name:        tool.Name,
+				Description: tool.Description,
+				Parameters:  json.RawMessage(tool.InputSchema),
+			})
+		}
+	}
+	loadedNames := make(map[string]bool, len(request.LoadedTools))
+	for _, name := range request.LoadedTools {
+		loadedNames[name] = true
+	}
+	// 历史搜索结果中缺少定义的已加载工具必须在顶层补齐，不依赖初始工具列表非空。
+	for _, tool := range request.DeferredTools {
+		if !loadedNames[tool.Name] || delivered[tool.Name] {
+			continue
+		}
+		payload.Tools = append(payload.Tools, responseTool{
+			Type:        toolTypeFunction,
+			Name:        tool.Name,
+			Description: tool.Description,
+			Parameters:  json.RawMessage(tool.InputSchema),
+		})
+	}
+
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return encodedRequest{}, fmt.Errorf("encode openai responses request: %w", err)
+	}
+	return encodedRequest{
+		payload:         encoded,
+		allowTools:      len(payload.Tools) > 0 || len(delivered) > 0,
+		allowToolSearch: allowToolSearch,
+	}, nil
+}
+
+// encodeMessages 按原始顺序编码 input items，仅重放与目标模型身份完全一致的推理状态。
+func encodeMessages(
+	systemPrompt string,
+	entries []core.HistoryEntry,
+	target core.ModelConfig,
+	deferredByName map[string]tools.ToolDefinition,
+) ([]json.RawMessage, map[string]bool, error) {
 	var input []json.RawMessage
-	delivered := make(map[tools.ToolName]bool)
-	if ctx.SystemPrompt != "" {
-		item, err := json.Marshal(inputMessage{Type: "message", Role: "system", Content: []inputText{{Type: "input_text", Text: ctx.SystemPrompt}}})
+	delivered := make(map[string]bool)
+	if systemPrompt != "" {
+		item, err := json.Marshal(inputMessage{
+			Type: itemTypeMessage,
+			Role: roleSystem,
+			Content: []inputText{
+				{Type: partTypeInputText, Text: systemPrompt},
+			},
+		})
 		if err != nil {
 			return nil, nil, err
 		}
 		input = append(input, item)
 	}
-	ids := provider.BuildToolCallIDMap(ctx)
-	for index, entry := range ctx.Entries {
-		items, err := responseItems(entry, target, ids, deferredByName, delivered)
+	ids := provider.NormalizeToolCallIDs(entries)
+	for index, entry := range entries {
+		items, err := encodeEntryItems(entry, target, ids, deferredByName, delivered)
 		if err != nil {
 			return nil, nil, fmt.Errorf("openai responses context entry %d: %w", index, err)
 		}
@@ -35,112 +141,64 @@ func encodeContext(ctx context.ModelContext, target model.Config, deferredByName
 	return input, delivered, nil
 }
 
-func responseItems(entry *sessionentry.Entry, target model.Config, ids map[string]string, deferredByName map[tools.ToolName]tools.ToolDefinition, delivered map[tools.ToolName]bool) ([]json.RawMessage, error) {
+func encodeEntryItems(
+	entry core.HistoryEntry,
+	target core.ModelConfig,
+	ids map[string]string,
+	deferredByName map[string]tools.ToolDefinition,
+	delivered map[string]bool,
+) ([]json.RawMessage, error) {
+	entryRole, blocks := provider.DialogueOf(entry)
+	if entryRole == "" || len(blocks) == 0 {
+		return nil, nil
+	}
+	wireRole, err := mapInputRole(entryRole)
+	if err != nil {
+		return nil, err
+	}
+
 	var items []json.RawMessage
 	var text strings.Builder
-	messageRole, blocks := entry.Dialogue()
-	appendItem := func(item any) error {
-		encoded, err := json.Marshal(item)
-		if err != nil {
-			return err
-		}
-		items = append(items, encoded)
-		return nil
-	}
 	flushText := func() error {
 		if text.Len() == 0 {
 			return nil
 		}
 		// 官方 EasyInputMessage 的历史 assistant 文本同样使用 input_text。
-		err := appendItem(inputMessage{Type: "message", Role: string(messageRole), Content: []inputText{{Type: "input_text", Text: text.String()}}})
+		encoded, marshalErr := json.Marshal(inputMessage{
+			Type: itemTypeMessage,
+			Role: wireRole,
+			Content: []inputText{
+				{Type: partTypeInputText, Text: text.String()},
+			},
+		})
+		if marshalErr != nil {
+			return marshalErr
+		}
+		items = append(items, encoded)
 		text.Reset()
-		return err
+		return nil
 	}
-	for index, block := range blocks {
-		if _, thinking := block.(sessionentry.ThinkingBlock); thinking {
+
+	for blockIndex, block := range blocks {
+		if entryRole == core.MessageRoleTool && block.Kind != core.ContentBlockToolResult {
+			return nil, errors.New("responses tool role requires tool results")
+		}
+		if block.Kind == core.ContentBlockThinking {
 			continue
 		}
-		if _, isText := block.(sessionentry.TextBlock); !isText {
-			if err := flushText(); err != nil {
-				return nil, err
-			}
-		}
-		switch block := block.(type) {
-		case sessionentry.TextBlock:
-			if messageRole == sessionentry.RoleTool {
-				return nil, errors.New("responses tool role requires tool results")
-			}
+		if block.Kind == core.ContentBlockText {
 			text.WriteString(block.Text)
-		case sessionentry.ToolCallBlock:
-			if messageRole != sessionentry.RoleAssistant {
-				return nil, errors.New("responses function call requires assistant role")
-			}
-			if len(deferredByName) > 0 && block.Name == tools.LoadToolsName {
-				args, err := compactJSONObject(json.RawMessage(block.Arguments))
-				if err != nil {
-					// 失败调用的参数原文可能不是对象，搜索调用重放仍须满足协议结构。
-					args = "{}"
-				}
-				if err := appendItem(inputToolSearchCall{
-					Type:      "tool_search_call",
-					Execution: "client",
-					CallID:    ids[block.CallID],
-					Arguments: json.RawMessage(args),
-				}); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if err := appendItem(inputFunctionCall{
-				Type:      "function_call",
-				CallID:    ids[block.CallID],
-				Name:      string(block.Name),
-				Arguments: block.Arguments,
-			}); err != nil {
-				return nil, err
-			}
-		case sessionentry.ToolResultBlock:
-			if len(deferredByName) > 0 && block.Name == tools.LoadToolsName {
-				resolved := make([]responseTool, 0, len(block.LoadedTools))
-				if !block.IsError {
-					for _, name := range block.LoadedTools {
-						if tool, ok := deferredByName[name]; ok {
-							resolved = append(resolved, responseTool{
-								Type:        "function",
-								Name:        string(tool.Name),
-								Description: tool.Description,
-								Parameters:  json.RawMessage(tool.InputSchema),
-							})
-							delivered[name] = true
-						}
-					}
-				}
-				if err := appendItem(inputToolSearchOutput{
-					Type:      "tool_search_output",
-					Execution: "client",
-					CallID:    ids[block.CallID],
-					Status:    "completed",
-					Tools:     resolved,
-				}); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if err := appendItem(inputFunctionOutput{
-				Type:   "function_call_output",
-				CallID: ids[block.CallID],
-				Output: block.Text,
-			}); err != nil {
-				return nil, err
-			}
-		case sessionentry.ReasoningStateBlock:
-			state := block.State
-			if !provider.CanReplayReasoningState(target, state) {
-				continue
-			}
-			items = append(items, state.Payload)
-		default:
-			return nil, fmt.Errorf("context block %d has unsupported type %T", index, block)
+			continue
+		}
+		if err := flushText(); err != nil {
+			return nil, err
+		}
+		raw, keep, err := encodeNonTextBlock(entryRole, block, target, ids, deferredByName, delivered)
+		if err != nil {
+			return nil, fmt.Errorf("block %d: %w", blockIndex, err)
+		}
+		if keep {
+			items = append(items, raw)
 		}
 	}
 	if err := flushText(); err != nil {
@@ -149,19 +207,109 @@ func responseItems(entry *sessionentry.Entry, target model.Config, ids map[strin
 	return items, nil
 }
 
-func sensitiveStateValues(ctx context.ModelContext) []string {
+func encodeNonTextBlock(
+	entryRole core.MessageRole,
+	block core.ContentBlock,
+	target core.ModelConfig,
+	ids map[string]string,
+	deferredByName map[string]tools.ToolDefinition,
+	delivered map[string]bool,
+) (json.RawMessage, bool, error) {
+	switch block.Kind {
+	case core.ContentBlockToolCall:
+		if entryRole != core.MessageRoleAssistant {
+			return nil, false, errors.New("responses function call requires assistant role")
+		}
+		if len(deferredByName) > 0 && block.Name == tools.ToolNameLoadTools {
+			args, err := compactJSONObject(json.RawMessage(block.Input))
+			if err != nil {
+				// 失败调用的参数原文可能不是对象，搜索调用重放仍须满足协议结构。
+				args = "{}"
+			}
+			encoded, err := json.Marshal(inputToolSearchCall{
+				Type:      itemTypeToolSearchCall,
+				Execution: executionClient,
+				CallID:    ids[block.CallID],
+				Arguments: json.RawMessage(args),
+			})
+			return encoded, err == nil, err
+		}
+		encoded, err := json.Marshal(inputFunctionCall{
+			Type:      itemTypeFunctionCall,
+			CallID:    ids[block.CallID],
+			Name:      block.Name,
+			Arguments: block.Input,
+		})
+		return encoded, err == nil, err
+
+	case core.ContentBlockToolResult:
+		if len(deferredByName) > 0 && block.Name == tools.ToolNameLoadTools {
+			resolved := make([]responseTool, 0, len(block.LoadedTools))
+			if block.Error == nil {
+				for _, name := range block.LoadedTools {
+					if tool, ok := deferredByName[name]; ok {
+						resolved = append(resolved, responseTool{
+							Type:        toolTypeFunction,
+							Name:        tool.Name,
+							Description: tool.Description,
+							Parameters:  json.RawMessage(tool.InputSchema),
+						})
+						delivered[name] = true
+					}
+				}
+			}
+			encoded, err := json.Marshal(inputToolSearchOutput{
+				Type:      itemTypeToolSearchOutput,
+				Execution: executionClient,
+				CallID:    ids[block.CallID],
+				Status:    statusCompleted,
+				Tools:     resolved,
+			})
+			return encoded, err == nil, err
+		}
+		encoded, err := json.Marshal(inputFunctionOutput{
+			Type:   itemTypeFunctionCallOutput,
+			CallID: ids[block.CallID],
+			Output: block.Text,
+		})
+		return encoded, err == nil, err
+
+	case core.ContentBlockReasoningState:
+		if !provider.CanReplayReasoningState(target, block.State) {
+			return nil, false, nil
+		}
+		return block.State.Payload, true, nil
+
+	default:
+		return nil, false, fmt.Errorf("unsupported block kind %q", block.Kind)
+	}
+}
+
+func mapInputRole(role core.MessageRole) (string, error) {
+	switch role {
+	case core.MessageRoleUser:
+		return roleUser, nil
+	case core.MessageRoleAssistant:
+		return roleAssistant, nil
+	case core.MessageRoleTool:
+		return "", nil
+	default:
+		return "", fmt.Errorf("responses unsupported message role %q", role)
+	}
+}
+
+func sensitiveStateValues(entries []core.HistoryEntry) []string {
 	var values []string
-	for _, entry := range ctx.Entries {
-		_, blocks := entry.Dialogue()
+	for _, entry := range entries {
+		_, blocks := provider.DialogueOf(entry)
 		for _, block := range blocks {
-			state, ok := block.(sessionentry.ReasoningStateBlock)
-			if !ok {
+			if block.Kind != core.ContentBlockReasoningState || block.State == nil {
 				continue
 			}
 			var item struct {
 				EncryptedContent string `json:"encrypted_content"`
 			}
-			if json.Unmarshal(state.State.Payload, &item) == nil && item.EncryptedContent != "" {
+			if json.Unmarshal(block.State.Payload, &item) == nil && item.EncryptedContent != "" {
 				values = append(values, item.EncryptedContent)
 			}
 		}

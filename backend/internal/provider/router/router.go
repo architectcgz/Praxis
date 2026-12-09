@@ -1,90 +1,143 @@
+// Package router 按目标模型的 APIFormat 无状态路由至具体协议实现，并在请求边界注入凭据。
 package router
 
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"praxis/internal/model"
+
+	"praxis/core"
 	"praxis/internal/provider"
-	"praxis/internal/provider/anthropic"
-	"praxis/internal/provider/openai_chat"
-	"praxis/internal/provider/openai_responses"
+	anthropicmessages "praxis/internal/provider/anthropic"
+	"praxis/internal/provider/httpclient"
+	openaichat "praxis/internal/provider/openai_chat"
+	openairesponses "praxis/internal/provider/openai_responses"
 	"praxis/internal/provider/streaming"
 )
 
-// Credentials 提供应用已加载的凭据，不直接读取配置文件。
+// Credentials 提供启动期只读凭据读取能力，隔离配置加载与协议路由。
 type Credentials interface {
-	ProviderKey(string) string
+	ProviderKey(providerID string) string
 }
 
+// Dependencies 保存路由器的共享只读依赖；全部字段在构造后不可变。
 type Dependencies struct {
-	Credentials  Credentials
-	HTTPClient   *http.Client
-	Warnf        func(string, ...any)
-	StreamLimits streaming.Limits
+	Credentials      Credentials
+	HTTPClient       *httpclient.Client
+	Warnf            func(string, ...any)
+	StreamLimits     streaming.Limits
+	MaxResponseBytes int
 }
 
-// Router 由应用统一持有并供各会话并发复用，不保存模型选择、请求或解码状态。
+// Router 无状态并发安全地按协议分派 Complete 与 Stream 请求，并仅在请求边界注入 API Key。
 type Router struct {
-	credentials Credentials
-	client      *http.Client
-	warnf       func(string, ...any)
-	limits      streaming.Limits
+	credentials      Credentials
+	client           *httpclient.Client
+	warnf            func(string, ...any)
+	limits           streaming.Limits
+	maxResponseBytes int
 }
 
-// New 保存装配层提供的共享依赖；具体协议及凭据由请求中的模型参数确定。
+// New 构造无状态模型协议路由器。
 func New(deps Dependencies) *Router {
 	return &Router{
-		credentials: deps.Credentials,
-		client:      deps.HTTPClient,
-		warnf:       deps.Warnf,
-		limits:      deps.StreamLimits,
+		credentials:      deps.Credentials,
+		client:           deps.HTTPClient,
+		warnf:            deps.Warnf,
+		limits:           deps.StreamLimits,
+		maxResponseBytes: deps.MaxResponseBytes,
 	}
 }
 
 var _ provider.Provider = (*Router)(nil)
 
-// Stream 选择本次请求的协议并发起模型调用，事件通道和解码状态仅属于本次调用。
-func (r *Router) Stream(ctx context.Context, request provider.Request) (<-chan provider.Event, error) {
+// Complete 按目标模型协议路由并执行单次非流式 JSON 请求。
+func (r *Router) Complete(
+	ctx context.Context,
+	request provider.Request,
+) (provider.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.Response{}, err
+	}
+	protocol, err := r.resolveProtocol(request.Model)
+	if err != nil {
+		return provider.Response{}, err
+	}
+	return protocol.Complete(ctx, request)
+}
+
+// Stream 按目标模型协议路由并执行单次流式 SSE 请求。
+func (r *Router) Stream(
+	ctx context.Context,
+	request provider.Request,
+) (<-chan provider.StreamEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	config := request.Model
-	apiKey := r.credentials.ProviderKey(config.ProviderID)
-	if apiKey == "" {
-		return nil, fmt.Errorf("API key is not configured for provider %q", config.ProviderID)
-	}
-	var protocol provider.Provider
-	switch model.APIFormat(config.APIFormat) {
-	case model.APIFormatAnthropicMessages:
-		protocol = anthropicmessages.New(anthropicmessages.Config{
-			BaseURL: config.BaseURL,
-			APIKey:  apiKey,
-		}, anthropicmessages.Dependencies{
-			HTTPClient:   r.client,
-			Warnf:        r.warnf,
-			StreamLimits: r.limits,
-		})
-	case model.APIFormatOpenAIChatCompletions:
-		protocol = openaichat.New(openaichat.Config{
-			BaseURL: config.BaseURL,
-			APIKey:  apiKey,
-		}, openaichat.Dependencies{
-			HTTPClient:   r.client,
-			Warnf:        r.warnf,
-			StreamLimits: r.limits,
-		})
-	case model.APIFormatOpenAIResponses:
-		protocol = openairesponses.New(openairesponses.Config{
-			BaseURL: config.BaseURL,
-			APIKey:  apiKey,
-		}, openairesponses.Dependencies{
-			HTTPClient:   r.client,
-			Warnf:        r.warnf,
-			StreamLimits: r.limits,
-		})
-	default:
-		return nil, fmt.Errorf("unsupported model API format %q", config.APIFormat)
+	protocol, err := r.resolveProtocol(request.Model)
+	if err != nil {
+		return nil, err
 	}
 	return protocol.Stream(ctx, request)
+}
+
+func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, error) {
+	var apiKey string
+	if r.credentials != nil {
+		apiKey = r.credentials.ProviderKey(target.ProviderID)
+	}
+	if apiKey == "" {
+		return nil, core.NewError(
+			core.ErrConfigurationInvalid,
+			map[string]any{
+				core.ErrParamProviderID: target.ProviderID,
+				core.ErrParamReason:     "missing_credentials",
+			},
+			fmt.Errorf("API key is not configured for provider %q", target.ProviderID),
+		)
+	}
+	switch target.APIFormat {
+	case core.ProviderProtocolAnthropicMessages:
+		return anthropicmessages.New(
+			anthropicmessages.Config{
+				BaseURL: target.BaseURL,
+				APIKey:  apiKey,
+			},
+			anthropicmessages.Dependencies{
+				HTTPClient:       r.client,
+				Warnf:            r.warnf,
+				StreamLimits:     r.limits,
+				MaxResponseBytes: r.maxResponseBytes,
+			},
+		), nil
+	case core.ProviderProtocolOpenAIChatCompletions:
+		return openaichat.New(
+			openaichat.Config{
+				BaseURL: target.BaseURL,
+				APIKey:  apiKey,
+			},
+			openaichat.Dependencies{
+				HTTPClient:       r.client,
+				Warnf:            r.warnf,
+				StreamLimits:     r.limits,
+				MaxResponseBytes: r.maxResponseBytes,
+			},
+		), nil
+	case core.ProviderProtocolOpenAIResponses:
+		return openairesponses.New(
+			openairesponses.Config{
+				BaseURL: target.BaseURL,
+				APIKey:  apiKey,
+			},
+			openairesponses.Dependencies{
+				HTTPClient:       r.client,
+				Warnf:            r.warnf,
+				StreamLimits:     r.limits,
+				MaxResponseBytes: r.maxResponseBytes,
+			},
+		), nil
+	default:
+		return nil, httpclient.ContractError(
+			fmt.Errorf("unsupported model API format %q", target.APIFormat),
+		)
+	}
 }

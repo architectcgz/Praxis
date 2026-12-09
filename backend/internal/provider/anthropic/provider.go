@@ -3,64 +3,119 @@ package anthropicmessages
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
+
 	"praxis/internal/provider"
+	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
-	"praxis/internal/tools"
 )
 
-const anthropicVersion = "2023-06-01"
-
+// Config 保存已校验的 Anthropic Messages 服务端点与单次请求凭据。
 type Config struct {
 	BaseURL string
 	APIKey  string
 }
 
+// Dependencies 保存共享 HTTP 客户端、限长策略与诊断日志回调。
 type Dependencies struct {
-	HTTPClient   *http.Client
-	Warnf        func(string, ...any)
-	StreamLimits streaming.Limits
+	HTTPClient       *httpclient.Client
+	Warnf            func(string, ...any)
+	StreamLimits     streaming.Limits
+	MaxResponseBytes int
 }
 
+// Provider 实现 Anthropic Messages 的非流式 Complete 与流式 Stream 协议适配。
 type Provider struct {
-	baseURL string
-	apiKey  string
-	client  *http.Client
-	decoder decoder
-	limits  streaming.Limits
+	baseURL          string
+	apiKey           string
+	client           *httpclient.Client
+	warnf            func(string, ...any)
+	limits           streaming.Limits
+	maxResponseBytes int
 }
 
-// New 使用入口已校验的端点和凭据创建协议适配器。
-func New(config Config, deps Dependencies) *Provider {
+// New 使用已校验端点与凭据创建 Anthropic Messages 协议适配器。
+func New(cfg Config, deps Dependencies) *Provider {
 	return &Provider{
-		baseURL: config.BaseURL,
-		apiKey:  config.APIKey,
-		client:  deps.HTTPClient,
-		decoder: decoder{warnf: deps.Warnf},
-		limits:  deps.StreamLimits,
+		baseURL:          cfg.BaseURL,
+		apiKey:           cfg.APIKey,
+		client:           deps.HTTPClient,
+		warnf:            deps.Warnf,
+		limits:           deps.StreamLimits,
+		maxResponseBytes: deps.MaxResponseBytes,
 	}
 }
 
 var _ provider.Provider = (*Provider)(nil)
 
-// Stream 组装完整模型请求并返回统一事件通道；请求无效或连接失败时返回错误。
-// 调用方提前停止消费时必须取消 ctx，以释放流资源。
+// Complete 发起单次非流式 JSON 请求（stream: false）并返回解码后的完整协议中立响应。
+func (p *Provider) Complete(
+	ctx context.Context,
+	request provider.Request,
+) (provider.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.Response{}, err
+	}
+	payload, allowTools, err := buildPayload(request, false)
+	if err != nil {
+		return provider.Response{}, httpclient.ContractError(err)
+	}
+	httpRequest, err := p.newHTTPRequest(ctx, payload, "application/json")
+	if err != nil {
+		return provider.Response{}, httpclient.ContractError(err)
+	}
+	sensitive := sensitiveStateValues(request.Messages)
+	body, err := p.client.DoJSON(httpRequest, p.maxResponseBytes, p.limits.MaxErrorBodyBytes)
+	if err != nil {
+		return provider.Response{}, streaming.RedactError(err, sensitive)
+	}
+	response, err := decodeResponse(body, request.Model, allowTools, p.warnf)
+	if err != nil {
+		return provider.Response{}, streaming.RedactError(err, sensitive)
+	}
+	return response, nil
+}
+
+// Stream 发起单次流式 SSE 请求（stream: true）并返回协议中立事件通道。
 func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
-) (<-chan provider.Event, error) {
+) (<-chan provider.StreamEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	payload, err := buildPayload(request)
+	payload, allowTools, err := buildPayload(request, true)
 	if err != nil {
-		return nil, err
+		return nil, httpclient.ContractError(err)
 	}
+	httpRequest, err := p.newHTTPRequest(ctx, payload, "text/event-stream")
+	if err != nil {
+		return nil, httpclient.ContractError(err)
+	}
+	sensitive := sensitiveStateValues(request.Messages)
+	response, err := p.limits.Open(p.client, httpRequest)
+	if err != nil {
+		return nil, streaming.RedactError(err, sensitive)
+	}
+	dec := decoder{
+		warnf:      p.warnf,
+		target:     request.Model,
+		allowTools: allowTools,
+	}
+	return p.limits.Start(ctx, response, dec, sensitive...), nil
+}
+
+func (p *Provider) newHTTPRequest(
+	ctx context.Context,
+	payload []byte,
+	accept string,
+) (*http.Request, error) {
 	httpRequest, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, p.baseURL+"/v1/messages", bytes.NewReader(payload),
+		ctx,
+		http.MethodPost,
+		p.baseURL+messagesEndpointPath,
+		bytes.NewReader(payload),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("build anthropic request: %w", err)
@@ -68,81 +123,6 @@ func (p *Provider) Stream(
 	httpRequest.Header.Set("x-api-key", p.apiKey)
 	httpRequest.Header.Set("anthropic-version", anthropicVersion)
 	httpRequest.Header.Set("content-type", "application/json")
-	httpRequest.Header.Set("accept", "text/event-stream")
-	response, err := p.limits.Open(p.client, httpRequest)
-	if err != nil {
-		return nil, fmt.Errorf("anthropic request: %w", streaming.RedactError(err, sensitiveStateValues(request.Context)))
-	}
-	return p.limits.Start(ctx, response, p.decoder, sensitiveStateValues(request.Context)...), nil
-}
-
-func buildPayload(request provider.Request) ([]byte, error) {
-	modelID := request.Model.ModelID
-	deferredNames := make(map[tools.ToolName]bool, len(request.DeferredTools))
-	for _, tool := range request.DeferredTools {
-		deferredNames[tool.Name] = true
-	}
-	encodedContext, err := encodeContext(request.Context, request.Model, deferredNames)
-	if err != nil {
-		return nil, err
-	}
-	// 摘要等请求会缩小输出上限，需检查本次请求是否仍能容纳冻结的 thinking 预算。
-	if request.Model.Thinking.Mode == "enabled" && request.Model.Thinking.BudgetTokens >= request.MaxOutputTokens {
-		return nil, errors.New("thinking budget must be less than request max output tokens")
-	}
-	body := anthropicRequest{
-		Model:     modelID,
-		Messages:  encodedContext.Messages,
-		System:    encodedContext.System,
-		Stream:    true,
-		MaxTokens: request.MaxOutputTokens,
-		// 自动缓存随对话增长推进断点，复用工具定义和 system 前缀。
-		CacheControl: anthropicCacheControl{Type: "ephemeral"},
-	}
-	if request.Model.Thinking.Mode != "" {
-		body.Thinking = &anthropicThinking{Type: request.Model.Thinking.Mode, BudgetTokens: request.Model.Thinking.BudgetTokens}
-	}
-	// 推理等级已在模型加载时校验并固定，此处只映射协议字段。
-	if reasoning := request.Model.ReasoningLevel; reasoning != "" {
-		if reasoning == "off" {
-			body.Thinking = &anthropicThinking{Type: "disabled"}
-		} else {
-			body.OutputConfig = &anthropicOutputConfig{Effort: reasoning}
-		}
-	}
-	if schema := request.OutputSchema; schema != nil {
-		// 格式与 effort 共用 output_config，追加格式时保留已选的推理强度。
-		if body.OutputConfig == nil {
-			body.OutputConfig = &anthropicOutputConfig{}
-		}
-		body.OutputConfig.Format = &anthropicJSONSchema{
-			Type:   "json_schema",
-			Schema: schema.Schema,
-		}
-	}
-	for _, tool := range request.Tools {
-		body.Tools = append(body.Tools, anthropicToolDefinition{
-			Name:        string(tool.Name),
-			Description: tool.Description,
-			InputSchema: json.RawMessage(tool.InputSchema),
-		})
-	}
-	loadedNames := make(map[tools.ToolName]bool, len(request.LoadedTools))
-	for _, name := range request.LoadedTools {
-		loadedNames[name] = true
-	}
-	// 历史引用要求顶层保留延迟标记；没有引用的已加载工具直接发送常规定义。
-	for _, tool := range request.DeferredTools {
-		body.Tools = append(body.Tools, anthropicToolDefinition{
-			Name:         string(tool.Name),
-			Description:  tool.Description,
-			InputSchema:  json.RawMessage(tool.InputSchema),
-			DeferLoading: !loadedNames[tool.Name] || encodedContext.Referenced[tool.Name],
-		})
-	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return nil, fmt.Errorf("encode anthropic request: %w", err)
-	}
-	return payload, nil
+	httpRequest.Header.Set("accept", accept)
+	return httpRequest, nil
 }

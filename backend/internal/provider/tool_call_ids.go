@@ -2,32 +2,32 @@ package provider
 
 import (
 	"fmt"
-	"praxis/internal/context"
-	"praxis/internal/entry"
 	"regexp"
+
+	"praxis/core"
 )
 
 var portableToolCallID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
-// BuildToolCallIDMap 为已校验的上下文建立请求级 ID 映射，调用与回执共用，原始上下文保持不变。
-// 合法 ID 原样保留；替换值避开全部原始 ID 和已分配值，避免跨 Provider 编码产生碰撞。
-func BuildToolCallIDMap(ctx context.ModelContext) map[string]string {
+// NormalizeToolCallIDs 为单次模型请求建立确定性的 tool_call_id 规范化映射，不修改原始历史条目。
+// 满足 1..64 字节 ASCII 字母/数字/下划线/连字符的 ID 原样保留；不满足的 ID 映射为避开全部已有 ID 的无碰撞值。
+func NormalizeToolCallIDs(messages []core.HistoryEntry) map[string]string {
 	ids := make(map[string]string)
 	used := make(map[string]bool)
-	for _, entry := range ctx.Entries {
-		_, blocks := entry.Dialogue()
+	for _, entry := range messages {
+		_, blocks := DialogueOf(entry)
 		for _, block := range blocks {
-			if callID, ok := toolCallID(block); ok {
+			if callID, ok := blockToolCallID(block); ok {
 				ids[callID] = callID
 				used[callID] = true
 			}
 		}
 	}
 	sequence := 1
-	for _, entry := range ctx.Entries {
-		_, blocks := entry.Dialogue()
+	for _, entry := range messages {
+		_, blocks := DialogueOf(entry)
 		for _, block := range blocks {
-			callID, ok := toolCallID(block)
+			callID, ok := blockToolCallID(block)
 			if !ok {
 				continue
 			}
@@ -49,12 +49,10 @@ func BuildToolCallIDMap(ctx context.ModelContext) map[string]string {
 	return ids
 }
 
-func toolCallID(block entry.ContentBlock) (string, bool) {
-	switch value := block.(type) {
-	case entry.ToolCallBlock:
-		return value.CallID, true
-	case entry.ToolResultBlock:
-		return value.CallID, true
+func blockToolCallID(block core.ContentBlock) (string, bool) {
+	switch block.Kind {
+	case core.ContentBlockToolCall, core.ContentBlockToolResult:
+		return block.CallID, true
 	default:
 		return "", false
 	}

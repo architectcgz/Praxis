@@ -3,30 +3,39 @@ package streaming
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"mime"
+	"net"
 	"net/http"
+	"strings"
+
+	"praxis/core"
 	"praxis/internal/provider"
 	"praxis/internal/provider/httpclient"
-	"strings"
 )
 
-type EmitFunc func(provider.Event) error
+// EmitFunc 向有界事件通道投递单条协议中立流事件。
+type EmitFunc func(provider.StreamEvent) error
 
-// Limits 约束单条模型流使用的缓冲和 HTTP 错误正文读取量。
+// Limits 约束单条模型流使用的单帧上限、通道缓冲与错误响应正文读取上限。
 type Limits struct {
 	MaxFrameBytes       int
 	EventBufferCapacity int
 	MaxErrorBodyBytes   int
 }
 
+// Decoder 将协议原始 SSE 流解码为统一 StreamEvent 并返回结束原因。
 type Decoder interface {
 	Decode(context.Context, *SSEReader, EmitFunc) (provider.StopReason, error)
 }
 
-func (l Limits) Open(client *http.Client, request *http.Request) (*http.Response, error) {
-	response, err := client.Do(request)
+// Open 使用流式客户端发起请求并校验 2xx 与 text/event-stream 内容类型。
+func (l Limits) Open(client *httpclient.Client, request *http.Request) (*http.Response, error) {
+	ctx := request.Context()
+	response, err := client.DoStream(request)
 	if err != nil {
-		return nil, err
+		return nil, httpclient.ClassifyTransportError(ctx, err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return nil, httpclient.DecodeErrorResponse(response, l.MaxErrorBodyBytes)
@@ -34,27 +43,28 @@ func (l Limits) Open(client *http.Client, request *http.Request) (*http.Response
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || mediaType != "text/event-stream" {
 		_ = response.Body.Close()
-		return nil, errors.New("provider did not return text/event-stream")
+		return nil, httpclient.ContractError(
+			fmt.Errorf("provider did not return text/event-stream (got %q)", response.Header.Get("Content-Type")),
+		)
 	}
 	return response, nil
 }
 
-// Start 异步将 SSE 响应解码为统一模型流事件；解码停止时关闭响应体和事件通道。
-// 调用方提前停止处理时取消 ctx，并消费剩余事件直到通道关闭，以等待资源释放。
+// Start 启单协程将 SSE 响应解码为统一流事件；结束或取消时立即回收响应体并关闭通道。
 func (l Limits) Start(
 	ctx context.Context,
 	response *http.Response,
 	decoder Decoder,
 	sensitiveValues ...string,
-) <-chan provider.Event {
-	events := make(chan provider.Event, l.EventBufferCapacity)
+) <-chan provider.StreamEvent {
+	events := make(chan provider.StreamEvent, l.EventBufferCapacity)
 	go func() {
 		defer close(events)
 		defer response.Body.Close()
 		stopClose := context.AfterFunc(ctx, func() { _ = response.Body.Close() })
 		defer stopClose()
-		// 解码器通过 emit 转发事件，取消 context 后不再等待消费方。
-		emit := func(event provider.Event) error {
+
+		emit := func(event provider.StreamEvent) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -65,10 +75,14 @@ func (l Limits) Start(
 		stopReason, err := decoder.Decode(ctx, newSSEReader(response.Body, l.MaxFrameBytes), emit)
 		_ = response.Body.Close()
 		if err != nil {
-			events <- provider.Event{Kind: provider.StreamError, Err: RedactError(err, sensitiveValues)}
+			classified := classifyStreamError(ctx, err)
+			events <- provider.StreamEvent{
+				Kind: provider.StreamError,
+				Err:  RedactError(classified, sensitiveValues),
+			}
 			return
 		}
-		events <- provider.Event{
+		events <- provider.StreamEvent{
 			Kind:       provider.StreamComplete,
 			StopReason: stopReason,
 		}
@@ -76,22 +90,61 @@ func (l Limits) Start(
 	return events
 }
 
-// RedactError 隐藏服务端错误中可能回显的协议秘密；保留错误链，取消与错误分类不受影响。
-// sensitiveValues 由协议 adapter 提供，本层不认识签名或加密字段的结构。
-func RedactError(err error, sensitiveValues []string) error {
-	if err == nil {
-		return nil
+// classifyStreamError 将流解码期间的异常按来源归类为外层取消、可重试网络/断流错或不可重试契约错。
+func classifyStreamError(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
-	message := err.Error()
-	for _, value := range sensitiveValues {
-		if value != "" {
-			message = strings.ReplaceAll(message, value, "[protocol state redacted]")
-		}
-	}
-	if message == err.Error() {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
+	if _, already := errors.AsType[*core.Error](err); already {
+		return err
+	}
+	if errors.Is(err, ErrUnexpectedEOF) ||
+		errors.Is(err, ErrStreamRead) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, httpclient.ErrStreamIdleTimeout) {
+		return httpclient.ClassifyTransportError(ctx, err)
+	}
+	if _, isNetErr := errors.AsType[net.Error](err); isNetErr {
+		return httpclient.ClassifyTransportError(ctx, err)
+	}
+	return httpclient.ContractError(err)
+}
+
+// RedactError 擦除错误日志链中可能回显的协议签名或推理密文，同时完整保留核心错误码与可重试标注。
+// 当错误链包含 *core.Error 时同步脱敏内部 Cause，防止解包 Cause 写日志时仍泄漏原始密文。
+func RedactError(err error, sensitiveValues []string) error {
+	if err == nil || len(sensitiveValues) == 0 {
+		return err
+	}
+	original := err.Error()
+	message := redactString(original, sensitiveValues)
+	if message == original {
+		return err
+	}
+	if coreErr, ok := errors.AsType[*core.Error](err); ok && coreErr != nil {
+		var cause error
+		if coreErr.Cause != nil {
+			cause = errors.New(redactString(coreErr.Cause.Error(), sensitiveValues))
+			if httpclient.IsRetryable(coreErr) {
+				cause = httpclient.MarkRetryable(cause)
+			}
+		}
+		return core.NewError(coreErr.Code, coreErr.Params, cause)
+	}
 	return redactedError{cause: err, message: message}
+}
+
+func redactString(text string, sensitiveValues []string) string {
+	result := text
+	for _, value := range sensitiveValues {
+		if value != "" {
+			result = strings.ReplaceAll(result, value, "[protocol state redacted]")
+		}
+	}
+	return result
 }
 
 type redactedError struct {
@@ -99,8 +152,8 @@ type redactedError struct {
 	message string
 }
 
-// Error 返回可安全展示的错误，不暴露原始载荷。
+// Error 返回已擦除敏感密文的安全诊断字符串。
 func (e redactedError) Error() string { return e.message }
 
-// Unwrap 保留底层错误以供取消、超时和业务分类判断。
+// Unwrap 保留原始错误链以供核心错误码匹配、取消检测与可重试性判断。
 func (e redactedError) Unwrap() error { return e.cause }

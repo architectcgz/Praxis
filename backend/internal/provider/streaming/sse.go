@@ -1,32 +1,41 @@
+// Package streaming 提供 SSE 事件流限长解析、有界流式分发、取消回收与 Token 用量归并。
 package streaming
 
 import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 )
 
-// ErrUnexpectedEOF 表示远程流在协议终态前中断。
+// ErrUnexpectedEOF 表示远程 SSE 流在协议终态事件到达前意外结束。
 var ErrUnexpectedEOF = errors.New("provider stream ended before a terminal event")
+
+// ErrStreamRead 表示读取远程 SSE 响应体时发生底层网络或传输中断。
+var ErrStreamRead = errors.New("provider stream read failed")
+
+// ErrFrameTooLarge 表示单条 SSE 帧字节数超过配置上限。
 var ErrFrameTooLarge = errors.New("SSE frame exceeds size limit")
 
 const initialScanBufferBytes = 1 << 10
 
+// SSEEvent 是单条已完成空行闭合的 SSE 事件帧。
 type SSEEvent struct {
 	Type string
 	Data string
 	ID   string
 }
 
+// SSEReader 逐帧解析 text/event-stream 并严格执行单帧字节上限。
 type SSEReader struct {
 	scanner       *bufio.Scanner
 	maxFrameBytes int
 	firstLine     bool
 }
 
-// newSSEReader 使用装配层提供的上限约束单行和整帧（含注释和多行数据）。
+// newSSEReader 按上限构造 SSE 帧解析器，同时约束单行长度与整帧累计字节数。
 func newSSEReader(reader io.Reader, maxFrameBytes int) *SSEReader {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, min(initialScanBufferBytes, maxFrameBytes)), maxFrameBytes+2)
@@ -38,8 +47,7 @@ func newSSEReader(reader io.Reader, maxFrameBytes int) *SSEReader {
 	}
 }
 
-// Next 按 SSE 规则拼接 data；只有空行才提交事件，EOF 不提交未闭合帧。
-// 只含 event/id 的空帧不会污染下一帧，注释与空数据事件不向协议层转发。
+// Next 按 SSE 规范拼接 data；仅遇到空行才提交事件，EOF 不提交未闭合帧。
 func (r *SSEReader) Next() (SSEEvent, error) {
 	var event SSEEvent
 	var data strings.Builder
@@ -88,7 +96,7 @@ func (r *SSEReader) Next() (SSEEvent, error) {
 		if errors.Is(err, bufio.ErrTooLong) {
 			return SSEEvent{}, ErrFrameTooLarge
 		}
-		return SSEEvent{}, err
+		return SSEEvent{}, fmt.Errorf("%w: %w", ErrStreamRead, err)
 	}
 	return SSEEvent{}, io.EOF
 }

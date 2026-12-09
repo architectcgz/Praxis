@@ -7,6 +7,7 @@ import (
 )
 
 type contentBlock interface{ blockType() string }
+
 type blockHeader struct {
 	Type string `json:"type"`
 }
@@ -19,51 +20,65 @@ type textBlock struct {
 	// 文本模式保留引用元数据，但只输出正文，不生成独立引用事件。
 	Citations []json.RawMessage `json:"citations"`
 }
+
 type toolUseBlock struct {
 	blockHeader
 	ID    string          `json:"id"`
 	Name  string          `json:"name"`
 	Input json.RawMessage `json:"input"`
 }
+
 type thinkingBlock struct {
 	blockHeader
 	Thinking  string `json:"thinking"`
 	Signature string `json:"signature"`
 }
+
 type redactedThinkingBlock struct {
 	blockHeader
 	Data string `json:"data"`
 }
+
 type contentBlockUnion struct {
 	Value contentBlock
 	Raw   map[string]json.RawMessage
 }
 
-// UnmarshalJSON 按 content_block.type 建立具体类型，签名与加密数据不被当作文本。
+// UnmarshalJSON 按 content_block.type 建立具体类型，签名与加密数据不混入展示正文。
 func (b *contentBlockUnion) UnmarshalJSON(data []byte) error {
-	var header blockHeader
-	if err := decodeObject(data, &header, "type"); err != nil {
+	fields, err := parseJSONObject(data)
+	if err != nil {
+		return err
+	}
+	if err := validateRequiredFields(fields, "type"); err != nil {
+		return err
+	}
+	var blockType string
+	if err := json.Unmarshal(fields["type"], &blockType); err != nil {
 		return err
 	}
 	var block contentBlock
 	var required []string
-	switch header.Type {
-	case "text":
+	switch blockType {
+	case blockTypeText:
 		block = &textBlock{}
 		required = []string{"text"}
-	case "tool_use":
+	case blockTypeToolUse:
 		block = &toolUseBlock{}
 		required = []string{"id", "name", "input"}
-	case "thinking":
+	case blockTypeThinking:
 		block = &thinkingBlock{}
 		required = []string{"thinking", "signature"}
-	case "redacted_thinking":
+	case blockTypeRedactedThinking:
 		block = &redactedThinkingBlock{}
 		required = []string{"data"}
 	default:
-		return fmt.Errorf("anthropic unsupported content block %q", header.Type)
+		return fmt.Errorf("anthropic unsupported content block %q", blockType)
 	}
-	if err := decodeObject(data, block, required...); err != nil {
+	if err := validateRequiredFields(fields, required...); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, block); err != nil {
 		return err
 	}
 	switch value := block.(type) {
@@ -77,14 +92,13 @@ func (b *contentBlockUnion) UnmarshalJSON(data []byte) error {
 			return errors.New("anthropic redacted_thinking missing data")
 		}
 	}
-	if err := json.Unmarshal(data, &b.Raw); err != nil {
-		return err
-	}
+	b.Raw = fields
 	b.Value = block
 	return nil
 }
 
 type contentDelta interface{ deltaType() string }
+
 type deltaHeader struct {
 	Type string `json:"type"`
 }
@@ -95,49 +109,63 @@ type textDelta struct {
 	deltaHeader
 	Text string `json:"text"`
 }
+
 type thinkingDelta struct {
 	deltaHeader
 	Thinking string `json:"thinking"`
 }
+
 type signatureDelta struct {
 	deltaHeader
 	Signature string `json:"signature"`
 }
+
 type inputJSONDelta struct {
 	deltaHeader
 	PartialJSON string `json:"partial_json"`
 }
 
-// 文本模式识别引用增量以校验块归属，但不把引用元数据转换成正文。
+// citationsDelta 仅用于校验块归属，不把引用元数据转换成正文。
 type citationsDelta struct {
 	deltaHeader
 	Citation json.RawMessage `json:"citation"`
 }
+
 type contentDeltaUnion struct{ Value contentDelta }
 
-// UnmarshalJSON 分派第二层 delta.type，未知增量可能损坏已注册块，必须报错。
+// UnmarshalJSON 分派第二层 delta.type，未知增量可能损坏已注册块，必须拒绝。
 func (d *contentDeltaUnion) UnmarshalJSON(data []byte) error {
-	var header deltaHeader
-	if err := decodeObject(data, &header, "type"); err != nil {
+	fields, err := parseJSONObject(data)
+	if err != nil {
+		return err
+	}
+	if err := validateRequiredFields(fields, "type"); err != nil {
+		return err
+	}
+	var deltaType string
+	if err := json.Unmarshal(fields["type"], &deltaType); err != nil {
 		return err
 	}
 	var delta contentDelta
 	var field string
-	switch header.Type {
-	case "text_delta":
+	switch deltaType {
+	case deltaTypeText:
 		delta, field = &textDelta{}, "text"
-	case "thinking_delta":
+	case deltaTypeThinking:
 		delta, field = &thinkingDelta{}, "thinking"
-	case "signature_delta":
+	case deltaTypeSignature:
 		delta, field = &signatureDelta{}, "signature"
-	case "input_json_delta":
+	case deltaTypeInputJSON:
 		delta, field = &inputJSONDelta{}, "partial_json"
-	case "citations_delta":
+	case deltaTypeCitations:
 		delta, field = &citationsDelta{}, "citation"
 	default:
-		return fmt.Errorf("anthropic unsupported content delta %q", header.Type)
+		return fmt.Errorf("anthropic unsupported content delta %q", deltaType)
 	}
-	if err := decodeObject(data, delta, field); err != nil {
+	if err := validateRequiredFields(fields, field); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, delta); err != nil {
 		return err
 	}
 	d.Value = delta
