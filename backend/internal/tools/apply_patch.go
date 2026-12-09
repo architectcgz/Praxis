@@ -8,10 +8,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"praxis/internal/pathutil"
 	"runtime"
-	"strings"
 	"unicode/utf8"
+
+	"praxis/core"
+	"praxis/internal/platform"
 )
 
 const patchInputSchema = `{
@@ -40,27 +41,40 @@ type patchArguments struct {
 
 func (a *patchArguments) PathArgument() *string { return &a.Path }
 
+// NewApplyPatch 构造仅主代理可用的项目目录内受审批补丁写入工具。
 func NewApplyPatch(maxPatchBytes int) Tool {
 	return Function[patchArguments]{
-		Name:             "apply_patch",
+		Name:             ToolNameApplyPatch,
+		Role:             core.AgentRolePrimary,
 		InitiallyExposed: true,
 		Description: "在已授权的项目目录内应用一个或多个文件补丁。" +
 			"patch 必须使用 *** Begin Patch、*** Update File、*** Add File、*** Delete File 和 *** End Patch 格式；" +
 			"path 可选，省略时按项目根目录解析。所有目标文件会先完成格式、内容和写入范围校验，" +
 			"任一目标无效时不会写入文件。",
-		InputSchema:      json.RawMessage(fmt.Sprintf(patchInputSchema, maxPatchBytes)),
-		DefaultArguments: func() patchArguments { return patchArguments{Path: "."} },
-		PrepareArguments: func(args patchArguments) (patchArguments, error) {
+		InputSchema: json.RawMessage(fmt.Sprintf(patchInputSchema, maxPatchBytes)),
+		DefaultArguments: func() patchArguments {
+			return patchArguments{Path: "."}
+		},
+		PrepareArguments: func(args patchArguments, env Environment) (patchArguments, error) {
 			if args.Patch == "" {
-				return args, errors.New("apply_patch arguments are invalid: patch is required")
+				return args, invalidToolCallError("patch", "required", errors.New("apply_patch requires patch"))
 			}
 			if len(args.Patch) > maxPatchBytes {
-				return args, fmt.Errorf("apply_patch arguments are invalid: patch must not exceed %d UTF-8 bytes", maxPatchBytes)
+				return args, invalidToolCallError(
+					"patch",
+					"invalid",
+					fmt.Errorf("apply_patch patch must not exceed %d UTF-8 bytes", maxPatchBytes),
+				)
 			}
-			operations, err := parse(args.Patch)
+			normalizedPath, err := normalizePathInRoot(env.ProjectPath, args.Path)
 			if err != nil {
-				return args, fmt.Errorf("apply_patch arguments are invalid: %s", err)
+				return args, classifyPathError("path", err)
 			}
+			operations, err := parsePatch(args.Patch)
+			if err != nil {
+				return args, invalidToolCallError("patch", "invalid", fmt.Errorf("parse patch: %w", err))
+			}
+			args.Path = normalizedPath
 			args.operations = operations
 			return args, nil
 		},
@@ -89,292 +103,381 @@ type patchOutput struct {
 	Files []fileResult `json:"files"`
 }
 
-// applyPatch 在项目目录内应用已在 Prepare 阶段解析的完整补丁。
-func applyPatch(ctx context.Context, toolArguments patchArguments, environment Environment) (ToolResult, error) {
+// applyPatch 在项目目录内原子校验并应用 Prepare 阶段已解析的补丁操作。
+func applyPatch(ctx context.Context, args patchArguments, env Environment) (ToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
-	if !patchProjectDirectory(toolArguments.Path, environment.ProjectPath) {
-		return ToolResult{}, errors.New("apply_patch root is outside the project")
+	realPatchRoot, err := resolvePatchDirectory(args.Path, env.ProjectPath)
+	if err != nil {
+		return ToolResult{}, err
 	}
-	changes, results, err := prepareChanges(ctx, toolArguments.Path, environment.ProjectPath, toolArguments.operations)
+	realProjectRoot, err := filepath.EvalSymlinks(env.ProjectPath)
+	if err != nil {
+		return ToolResult{}, toolExecutionFailedError("", fmt.Errorf("resolve project root: %w", err))
+	}
+	realProjectRoot = filepath.Clean(realProjectRoot)
+
+	changes, results, err := prepareChanges(ctx, realPatchRoot, realProjectRoot, args.operations)
 	if err != nil {
 		return ToolResult{}, err
 	}
 	encoded, err := json.Marshal(patchOutput{Files: results})
 	if err != nil {
-		return ToolResult{}, fmt.Errorf("encode apply_patch result: %w", err)
+		return ToolResult{}, toolExecutionFailedError("", fmt.Errorf("encode apply_patch result: %w", err))
 	}
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
 	if err := commitChanges(changes); err != nil {
-		return ToolResult{}, err
+		return ToolResult{}, toolExecutionFailedError("", err)
 	}
-	result := NewToolSuccess(string(encoded), false)
+	result := NewToolSuccess(string(encoded))
 	result.SideEffect = true
 	return result, nil
 }
 
 func prepareChanges(
 	ctx context.Context,
-	root string,
+	patchRoot string,
 	projectRoot string,
 	operations []operation,
 ) ([]*fileChange, []fileResult, error) {
 	changes := make([]*fileChange, 0, len(operations)+1)
 	results := make([]fileResult, 0, len(operations))
-	seen := make(map[string]struct{}, len(operations)+1)
-	for _, operation := range operations {
+
+	for _, op := range operations {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		source, err := resolveTarget(root, operation.path)
-		if err != nil || !rememberPath(seen, source) {
-			return nil, nil, fmt.Errorf("patch target %q is duplicated or invalid", operation.path)
-		}
-		switch operation.kind {
+		rawSource := filepath.Join(patchRoot, filepath.FromSlash(op.path))
+		switch op.kind {
 		case addFile:
-			if !projectWritePath(source, projectRoot, true) {
-				return nil, nil, fmt.Errorf("add target %q is outside the project", operation.path)
+			target, err := resolveMissingWritePath(rawSource, projectRoot)
+			if err != nil {
+				return nil, nil, err
 			}
-			if _, err := os.Lstat(source); !errors.Is(err, os.ErrNotExist) {
-				return nil, nil, fmt.Errorf("add target %q already exists", operation.path)
+			content, err := op.apply(nil)
+			if err != nil {
+				return nil, nil, toolExecutionFailedError("", err)
 			}
-			content, err := operation.apply(nil)
+			changes = append(changes, &fileChange{
+				path:    target,
+				content: content,
+				mode:    0o644,
+			})
+			results = append(results, fileResult{Path: op.path, Action: "added"})
+
+		case deleteFile:
+			target, mode, err := resolveExistingWritePath(rawSource, projectRoot)
 			if err != nil {
 				return nil, nil, err
 			}
 			changes = append(changes, &fileChange{
-				path:    source,
-				content: content,
-				mode:    0o644,
-			})
-			results = append(results, fileResult{Path: operation.path, Action: "added"})
-		case deleteFile:
-			mode, err := statProjectFile(source, projectRoot)
-			if err != nil {
-				return nil, nil, fmt.Errorf("delete target %q: %w", operation.path, err)
-			}
-			changes = append(changes, &fileChange{
-				path:    source,
+				path:    target,
 				mode:    mode,
 				delete:  true,
 				existed: true,
 			})
-			results = append(results, fileResult{Path: operation.path, Action: "deleted"})
+			results = append(results, fileResult{Path: op.path, Action: "deleted"})
+
 		case updateFile:
-			content, mode, err := readProjectFile(source, projectRoot)
+			target, mode, err := resolveExistingWritePath(rawSource, projectRoot)
 			if err != nil {
-				return nil, nil, fmt.Errorf("update target %q: %w", operation.path, err)
+				return nil, nil, err
 			}
-			updated, err := operation.apply(content)
+			content, err := readPatchSourceFile(target)
 			if err != nil {
-				return nil, nil, fmt.Errorf("update target %q: %w", operation.path, err)
+				return nil, nil, toolExecutionFailedError("", fmt.Errorf("update target %q: %w", op.path, err))
 			}
-			if operation.moveTo == "" {
+			updated, err := op.apply(content)
+			if err != nil {
+				return nil, nil, toolExecutionFailedError("", fmt.Errorf("update target %q: %w", op.path, err))
+			}
+			if op.moveTo == "" {
 				changes = append(changes, &fileChange{
-					path:    source,
+					path:    target,
 					content: updated,
 					mode:    mode,
 					existed: true,
 				})
-				results = append(results, fileResult{Path: operation.path, Action: "updated"})
+				results = append(results, fileResult{Path: op.path, Action: "updated"})
 				continue
 			}
-			destination, err := resolveTarget(root, operation.moveTo)
-			if err != nil || !rememberPath(seen, destination) || !projectWritePath(destination, projectRoot, true) {
-				return nil, nil, fmt.Errorf("move target %q is duplicated, invalid, or outside the project", operation.moveTo)
-			}
-			if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
-				return nil, nil, fmt.Errorf("move target %q already exists", operation.moveTo)
+
+			rawDest := filepath.Join(patchRoot, filepath.FromSlash(op.moveTo))
+			destination, err := resolveMissingWritePath(rawDest, projectRoot)
+			if err != nil {
+				return nil, nil, err
 			}
 			changes = append(changes,
 				&fileChange{
-					path:    source,
+					path:    target,
 					mode:    mode,
 					delete:  true,
 					existed: true,
 				},
-				&fileChange{path: destination, content: updated, mode: mode},
+				&fileChange{
+					path:    destination,
+					content: updated,
+					mode:    mode,
+				},
 			)
-			results = append(results, fileResult{Path: operation.moveTo, From: operation.path, Action: "moved"})
+			results = append(results, fileResult{
+				Path:   op.moveTo,
+				From:   op.path,
+				Action: "moved",
+			})
+
 		default:
-			return nil, nil, errors.New("patch contains an unknown file operation")
+			return nil, nil, invalidToolCallError(
+				"patch",
+				"invalid",
+				errors.New("patch contains an unknown file operation"),
+			)
 		}
 	}
 	return changes, results, nil
 }
 
-func resolveTarget(root, path string) (string, error) {
-	if filepath.IsAbs(path) {
-		return "", errors.New("patch target must be relative")
-	}
-	return filepath.Abs(filepath.Join(root, path))
-}
-
-func rememberPath(seen map[string]struct{}, path string) bool {
-	key := filepath.Clean(path)
-	if runtime.GOOS == "windows" {
-		key = strings.ToLower(key)
-	}
-	if _, exists := seen[key]; exists {
-		return false
-	}
-	seen[key] = struct{}{}
-	return true
-}
-
-func readProjectFile(path string, projectRoot string) ([]byte, fs.FileMode, error) {
-	mode, err := statProjectFile(path, projectRoot)
+func resolvePatchDirectory(targetPath, projectRoot string) (string, error) {
+	realPath, err := platform.ResolveInRoot(projectRoot, targetPath)
 	if err != nil {
-		return nil, 0, err
+		return "", classifyPathError("path", err)
 	}
+	if _, err := platform.LstatDir(realPath); err != nil {
+		return "", classifyPathError("path", err)
+	}
+	return realPath, nil
+}
+
+func resolveExistingWritePath(candidate, projectRoot string) (string, fs.FileMode, error) {
+	realPath, err := platform.ResolveInRoot(projectRoot, candidate)
+	if err != nil {
+		return "", 0, classifyPathError("path", err)
+	}
+	info, err := platform.LstatFile(realPath)
+	if err != nil {
+		return "", 0, classifyPathError("path", err)
+	}
+	return realPath, info.Mode().Perm(), nil
+}
+
+// resolveMissingWritePath 核验新建或移动目标尚不存在，且沿父链定位的最近已存在目录严格位于项目内且无符号链接。
+func resolveMissingWritePath(candidate, projectRoot string) (string, error) {
+	normalized, err := platform.NormalizePathInRoot(projectRoot, candidate)
+	if err != nil {
+		return "", classifyPathError("path", err)
+	}
+	if _, err := os.Lstat(normalized); err == nil {
+		return "", toolExecutionFailedError("", fmt.Errorf("target path already exists"))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", toolExecutionFailedError("", fmt.Errorf("inspect target path: %w", err))
+	}
+
+	ancestor := filepath.Dir(normalized)
+	for {
+		if _, dirErr := platform.LstatDir(ancestor); dirErr == nil {
+			if _, resolveErr := platform.ResolveInRoot(projectRoot, ancestor); resolveErr != nil {
+				return "", classifyPathError("path", resolveErr)
+			}
+			return normalized, nil
+		} else if !errors.Is(dirErr, platform.ErrPathNotFound) {
+			return "", classifyPathError("path", dirErr)
+		}
+		if platform.PathKey(ancestor) == platform.PathKey(projectRoot) {
+			return "", toolExecutionFailedError("", errors.New("project root directory does not exist"))
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return "", invalidToolCallError("path", "path_outside_root", platform.ErrPathOutsideRoot)
+		}
+		ancestor = parent
+	}
+}
+
+func readPatchSourceFile(path string) ([]byte, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return nil, 0, errors.New("file could not be read")
+		return nil, fmt.Errorf("read source file: %w", err)
 	}
 	if !utf8.Valid(content) {
-		return nil, 0, errors.New("apply_patch supports UTF-8 text files only")
+		return nil, errors.New("apply_patch supports UTF-8 text files only")
 	}
-	return content, mode, nil
+	return content, nil
 }
 
-func statProjectFile(path string, projectRoot string) (fs.FileMode, error) {
-	if !projectWritePath(path, projectRoot, false) {
-		return 0, errors.New("file is outside the project or is not a regular file")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, errors.New("file could not be read")
-	}
-	return info.Mode().Perm(), nil
-}
+func commitChanges(changes []*fileChange) (retErr error) {
+	var createdDirs []string
+	committed := false
 
-func commitChanges(changes []*fileChange) error {
-	cleanup := func() {
+	removeTemporaries := func() {
 		for _, change := range changes {
 			if change.temporary != "" {
 				_ = os.Remove(change.temporary)
-			}
-			if change.backup != "" {
-				_ = os.Remove(change.backup)
+				change.temporary = ""
 			}
 		}
 	}
+	removeBackups := func() {
+		for _, change := range changes {
+			if change.backup != "" {
+				_ = os.Remove(change.backup)
+				change.backup = ""
+			}
+		}
+	}
+	removeCreatedDirs := func() {
+		for index := len(createdDirs) - 1; index >= 0; index-- {
+			_ = os.Remove(createdDirs[index])
+		}
+	}
+	rollback := func() error {
+		var rollbackErrs []error
+		for index := len(changes) - 1; index >= 0; index-- {
+			change := changes[index]
+			if change.installed {
+				if err := os.Remove(change.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback remove %q: %w", change.path, err))
+				}
+				change.installed = false
+			}
+			if change.backup != "" {
+				if err := os.Rename(change.backup, change.path); err != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback restore %q: %w", change.path, err))
+				} else {
+					change.backup = ""
+				}
+			}
+		}
+		removeTemporaries()
+		removeCreatedDirs()
+		return errors.Join(rollbackErrs...)
+	}
+
+	defer func() {
+		if committed {
+			return
+		}
+		if rollbackErr := rollback(); rollbackErr != nil {
+			retErr = errors.Join(retErr, rollbackErr)
+		}
+	}()
+
 	for _, change := range changes {
 		if change.delete {
 			continue
 		}
+		made, err := ensureParentDirs(filepath.Dir(change.path))
+		createdDirs = append(createdDirs, made...)
+		if err != nil {
+			return fmt.Errorf("create target directory: %w", err)
+		}
+
 		temporary, err := os.CreateTemp(filepath.Dir(change.path), ".praxis-apply-patch-")
 		if err != nil {
-			cleanup()
-			return errors.New("apply_patch could not create a temporary file")
+			return fmt.Errorf("create temporary file: %w", err)
 		}
 		change.temporary = temporary.Name()
-		if err := temporary.Chmod(change.mode); err != nil {
-			_ = temporary.Close()
-			cleanup()
-			return errors.New("apply_patch could not stage a file")
-		}
-		if _, err := temporary.Write(change.content); err != nil {
-			_ = temporary.Close()
-			cleanup()
-			return errors.New("apply_patch could not stage a file")
-		}
-		if err := temporary.Close(); err != nil {
-			cleanup()
-			return errors.New("apply_patch could not stage a file")
+		if err := stageTemporaryFile(temporary, change.content, change.mode); err != nil {
+			return fmt.Errorf("stage file: %w", err)
 		}
 	}
 
-	rollback := func() {
-		for index := len(changes) - 1; index >= 0; index-- {
-			change := changes[index]
-			if change.installed {
-				_ = os.Remove(change.path)
-			}
-			if change.backup != "" {
-				_ = os.Rename(change.backup, change.path)
-			}
-		}
-		cleanup()
-	}
 	for _, change := range changes {
 		if !change.existed {
 			continue
 		}
 		backup, err := os.CreateTemp(filepath.Dir(change.path), ".praxis-apply-patch-backup-")
 		if err != nil {
-			rollback()
-			return errors.New("apply_patch could not prepare the original file")
+			return fmt.Errorf("create backup file: %w", err)
 		}
-		change.backup = backup.Name()
+		backupPath := backup.Name()
 		if err := backup.Close(); err != nil {
-			_ = os.Remove(change.backup)
-			change.backup = ""
-			rollback()
-			return errors.New("apply_patch could not prepare the original file")
+			_ = os.Remove(backupPath)
+			return fmt.Errorf("prepare backup file: %w", err)
 		}
-		if err := os.Remove(change.backup); err != nil || os.Rename(change.path, change.backup) != nil {
-			_ = os.Remove(change.backup)
-			change.backup = ""
-			rollback()
-			return errors.New("apply_patch could not preserve the original file")
+		if err := os.Rename(change.path, backupPath); err != nil {
+			_ = os.Remove(backupPath)
+			return fmt.Errorf("preserve original file: %w", err)
 		}
+		change.backup = backupPath
 	}
+
+	syncedDirs := make(map[string]struct{}, len(changes))
 	for _, change := range changes {
+		syncedDirs[filepath.Dir(change.path)] = struct{}{}
 		if change.delete {
 			continue
 		}
 		if err := os.Rename(change.temporary, change.path); err != nil {
-			rollback()
-			return errors.New("apply_patch could not install the updated file")
+			return fmt.Errorf("install updated file: %w", err)
 		}
 		change.temporary = ""
 		change.installed = true
 	}
-	cleanup()
+	for dir := range syncedDirs {
+		if err := syncDirectory(dir); err != nil {
+			return fmt.Errorf("sync target directory: %w", err)
+		}
+	}
+
+	committed = true
+	removeBackups()
 	return nil
 }
 
-func patchProjectDirectory(path, projectRoot string) bool {
-	if !pathutil.IsWithin(projectRoot, path) {
-		return false
+func stageTemporaryFile(temporary *os.File, content []byte, mode fs.FileMode) error {
+	if err := temporary.Chmod(mode); err != nil {
+		_ = temporary.Close()
+		return err
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false
+	if _, err := temporary.Write(content); err != nil {
+		_ = temporary.Close()
+		return err
 	}
-	realPath, err := filepath.EvalSymlinks(path)
-	if err != nil || !pathutil.SamePath(path, realPath) {
-		return false
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
 	}
-	if path == projectRoot {
-		return true
-	}
-	realRoot, err := filepath.EvalSymlinks(projectRoot)
-	return err == nil && pathutil.SamePath(projectRoot, realRoot) && pathutil.IsWithin(realRoot, realPath)
+	return temporary.Close()
 }
 
-// projectWritePath 要求项目根目录已通过 patchProjectDirectory 校验。
-func projectWritePath(path, projectRoot string, allowMissing bool) bool {
-	if !pathutil.IsAbsoluteNormalized(path) || !pathutil.IsWithin(projectRoot, path) {
-		return false
+func syncDirectory(dir string) error {
+	// Windows 不支持对目录句柄执行 Sync，文件落盘由临时文件 Sync 保障。
+	if runtime.GOOS == "windows" {
+		return nil
 	}
-	info, err := os.Lstat(path)
-	if err == nil {
-		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			return false
+	handle, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(handle.Sync(), handle.Close())
+}
+
+// ensureParentDirs 逐级创建缺失的父目录并按创建顺序返回新建目录，供失败回滚清理。
+func ensureParentDirs(dir string) ([]string, error) {
+	var missing []string
+	current := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(current); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
-		realPath, err := filepath.EvalSymlinks(path)
-		return err == nil && pathutil.SamePath(path, realPath) && pathutil.IsWithin(projectRoot, realPath)
+		missing = append(missing, current)
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		current = parent
 	}
-	if !allowMissing || !errors.Is(err, os.ErrNotExist) {
-		return false
+	created := make([]string, 0, len(missing))
+	for index := len(missing) - 1; index >= 0; index-- {
+		if err := os.Mkdir(missing[index], 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return created, err
+		}
+		created = append(created, missing[index])
 	}
-	parent := filepath.Dir(path)
-	parentInfo, parentErr := os.Stat(parent)
-	realParent, evalErr := filepath.EvalSymlinks(parent)
-	return parentErr == nil && parentInfo.IsDir() && evalErr == nil && pathutil.SamePath(parent, realParent) && pathutil.IsWithin(projectRoot, realParent)
+	return created, nil
 }

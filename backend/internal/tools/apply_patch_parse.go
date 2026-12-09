@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"praxis/internal/platform"
 )
 
 type operationKind uint8
@@ -17,7 +19,7 @@ const (
 	deleteFile
 )
 
-// operation 记录补丁声明的文件变更，不包含文件系统状态。
+// operation 记录补丁声明的单文件变更，不包含文件系统状态。
 type operation struct {
 	kind    operationKind
 	path    string
@@ -32,8 +34,8 @@ type hunk struct {
 	newLines []string
 }
 
-// parse 校验补丁语法与相对路径，不读取或修改目标文件。
-func parse(patch string) ([]operation, error) {
+// parsePatch 校验补丁语法与跨平台相对路径，不访问或修改文件系统。
+func parsePatch(patch string) ([]operation, error) {
 	if !utf8.ValidString(patch) {
 		return nil, errors.New("patch must be valid UTF-8")
 	}
@@ -58,25 +60,35 @@ func parse(patch string) ([]operation, error) {
 	}
 
 	operations := make([]operation, 0)
+	seenTargets := make(map[string]struct{})
 	for index := 1; index < end; {
 		line := lines[index]
 		switch {
 		case strings.HasPrefix(line, "*** Update File: "):
-			path, err := parsePath(line, "*** Update File: ")
+			path, err := parsePatchPath(line, "*** Update File: ")
 			if err != nil {
 				return nil, err
+			}
+			if !rememberPatchTarget(seenTargets, path) {
+				return nil, fmt.Errorf("patch target %q is duplicated", path)
 			}
 			value, next, err := parseUpdate(lines, index+1, end)
 			if err != nil {
 				return nil, fmt.Errorf("update file %q: %w", path, err)
 			}
+			if value.moveTo != "" && !rememberPatchTarget(seenTargets, value.moveTo) {
+				return nil, fmt.Errorf("move target %q is duplicated", value.moveTo)
+			}
 			value.path = path
 			operations = append(operations, value)
 			index = next
 		case strings.HasPrefix(line, "*** Add File: "):
-			path, err := parsePath(line, "*** Add File: ")
+			path, err := parsePatchPath(line, "*** Add File: ")
 			if err != nil {
 				return nil, err
+			}
+			if !rememberPatchTarget(seenTargets, path) {
+				return nil, fmt.Errorf("patch target %q is duplicated", path)
 			}
 			content, next, err := parseAdd(lines, index+1, end)
 			if err != nil {
@@ -89,9 +101,12 @@ func parse(patch string) ([]operation, error) {
 			})
 			index = next
 		case strings.HasPrefix(line, "*** Delete File: "):
-			path, err := parsePath(line, "*** Delete File: ")
+			path, err := parsePatchPath(line, "*** Delete File: ")
 			if err != nil {
 				return nil, err
+			}
+			if !rememberPatchTarget(seenTargets, path) {
+				return nil, fmt.Errorf("patch target %q is duplicated", path)
 			}
 			operations = append(operations, operation{kind: deleteFile, path: path})
 			index++
@@ -105,20 +120,38 @@ func parse(patch string) ([]operation, error) {
 	return operations, nil
 }
 
-func parsePath(line, prefix string) (string, error) {
-	path := strings.TrimSpace(strings.TrimPrefix(line, prefix))
-	if path == "" {
+func rememberPatchTarget(seen map[string]struct{}, normalizedRelPath string) bool {
+	key := platform.PathKey(filepath.FromSlash(normalizedRelPath))
+	if _, exists := seen[key]; exists {
+		return false
+	}
+	seen[key] = struct{}{}
+	return true
+}
+
+// parsePatchPath 统一处理 / 与 \ 跨平台分隔符，拒绝绝对路径、驱动器前缀与越界父段。
+func parsePatchPath(line, prefix string) (string, error) {
+	raw := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+	if raw == "" {
 		return "", errors.New("file path is required")
 	}
-	if strings.ContainsAny(path, "\x00\r\n") {
+	if strings.ContainsAny(raw, "\x00\r\n") {
 		return "", errors.New("file path is invalid")
 	}
-	path = filepath.Clean(filepath.FromSlash(path))
-	if path == "." || path == ".." || filepath.IsAbs(path) || filepath.VolumeName(path) != "" ||
-		strings.HasPrefix(path, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("file path %q must stay inside the patch root", path)
+	unified := strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(unified, "/") {
+		return "", fmt.Errorf("file path %q must be relative", raw)
 	}
-	return path, nil
+	if len(unified) >= 2 && unified[1] == ':' &&
+		((unified[0] >= 'a' && unified[0] <= 'z') || (unified[0] >= 'A' && unified[0] <= 'Z')) {
+		return "", fmt.Errorf("file path %q must be relative", raw)
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(unified))
+	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || filepath.VolumeName(cleaned) != "" ||
+		strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("file path %q must stay inside the patch root", raw)
+	}
+	return filepath.ToSlash(cleaned), nil
 }
 
 func parseAdd(lines []string, index, end int) ([]string, int, error) {
@@ -143,7 +176,7 @@ func parseUpdate(lines []string, index, end int) (operation, int, error) {
 			if value.moveTo != "" {
 				return operation{}, index, errors.New("move target is specified more than once")
 			}
-			path, err := parsePath(line, "*** Move to: ")
+			path, err := parsePatchPath(line, "*** Move to: ")
 			if err != nil {
 				return operation{}, index, err
 			}
@@ -232,7 +265,7 @@ func isOperationHeader(line string) bool {
 		strings.HasPrefix(line, "*** Delete File: ")
 }
 
-// apply 计算新增或修改后的内容，不访问文件系统；上下文不匹配时返回错误且不改变原始内容。
+// apply 计算新增或修改后的文件内容，不访问文件系统；上下文不匹配时返回错误。
 func (o operation) apply(content []byte) ([]byte, error) {
 	switch o.kind {
 	case addFile:
@@ -248,9 +281,6 @@ func (o operation) apply(content []byte) ([]byte, error) {
 }
 
 func applyHunks(content []byte, hunks []hunk) ([]byte, error) {
-	if !utf8.Valid(content) {
-		return nil, errors.New("apply_patch supports UTF-8 text files only")
-	}
 	newline := "\n"
 	if strings.Contains(string(content), "\r\n") {
 		newline = "\r\n"
@@ -287,7 +317,7 @@ func applyHunks(content []byte, hunks []hunk) ([]byte, error) {
 	return []byte(result), nil
 }
 
-// findHunk 优先使用声明行号，否则从已应用位置向后匹配上下文，避免重复命中已处理片段。
+// findHunk 优先匹配声明行号，否则从已应用位置向后搜索上下文，避免重复命中已处理片段。
 func findHunk(lines []string, value hunk, cursor int) int {
 	if len(value.oldLines) == 0 {
 		if value.oldStart > 0 {

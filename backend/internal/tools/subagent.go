@@ -4,209 +4,315 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"praxis/internal/errorcode"
-	"praxis/internal/identity"
+	"strings"
 	"time"
+
+	"praxis/core"
 )
 
-const waitTimeout = 30 * time.Second
+const waitSubagentTimeout = 30 * time.Second
 
-var errWaitTimeout = errors.New("subagent wait timed out")
+var errSubagentWaitTimeout = errors.New("subagent wait timed out")
 
-// SubagentDefinition 仅提供身份选择所需的摘要，不包含完整指令。
+// SubagentInfo 描述当前主 Run 下单个活跃或已结束子代理的状态摘要。
+type SubagentInfo struct {
+	AgentID      string          `json:"agentId"`
+	RunID        string          `json:"runId"`
+	Name         string          `json:"name"`
+	DefinitionID string          `json:"definitionId"`
+	State        core.AgentState `json:"state"`
+	Outcome      core.RunOutcome `json:"outcome,omitempty"`
+	Active       bool            `json:"active"`
+}
+
+// SubagentDefinition 提供可委派子代理模板的身份摘要，不含完整指令正文。
 type SubagentDefinition struct {
-	ID          identity.AgentDefinitionID `json:"id"`
-	Name        string                     `json:"name"`
-	Description string                     `json:"description,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
+// SubagentAssignment 是主代理委派独立子任务时的结构化入参。
 type SubagentAssignment struct {
-	DefinitionID identity.AgentDefinitionID `json:"definitionId,omitempty"`
-	Task         string                     `json:"task"`
-	AllowedTools []ToolName                 `json:"allowedTools"`
+	Name         string   `json:"name,omitempty"`
+	DefinitionID string   `json:"definitionId,omitempty"`
+	Task         string   `json:"task"`
+	AllowedTools []string `json:"allowedTools"`
 }
 
-type SubagentIDs struct {
-	AgentID identity.AgentID `json:"agentId"`
-	RunID   identity.RunID   `json:"runId"`
+// SubagentStartedResult 返回新启动子代理的标识与模板信息。
+type SubagentStartedResult struct {
+	AgentID      string `json:"agentId"`
+	RunID        string `json:"runId"`
+	Name         string `json:"name,omitempty"`
+	DefinitionID string `json:"definitionId,omitempty"`
 }
 
-// SubagentReceipt 只交付报告引用，正文由父 Run 另行接纳。
-type SubagentReceipt struct {
-	ReportID identity.ReportID `json:"reportId"`
-	AgentID  identity.AgentID  `json:"agentId"`
-	Outcome  string            `json:"outcome"`
-	Final    bool              `json:"final"`
+// SubagentReport 是子代理向主代理直接交付的阶段性进展或终态汇报。
+type SubagentReport struct {
+	AgentID string          `json:"agentId"`
+	Outcome core.RunOutcome `json:"outcome,omitempty"`
+	Final   bool            `json:"final"`
+	Text    string          `json:"text,omitempty"`
+	Error   *core.Failure   `json:"error,omitempty"`
 }
 
-// SubagentRuntime 由装配层绑定会话级协作能力，每次调用只凭 Environment 定位所属执行。
+// SubagentRuntime 由运行期装配注入，每次调用仅凭 Environment 定位当前所属主 Run 的子代理组。
 type SubagentRuntime interface {
-	ListSubagentDefinitions(Environment) ([]SubagentDefinition, error)
-	StartSubagent(context.Context, Environment, SubagentAssignment) (SubagentIDs, error)
-	WaitSubagents(context.Context, Environment, []identity.AgentID, bool) ([]SubagentReceipt, error)
-	SendToSubagent(context.Context, Environment, identity.AgentID, string) (identity.EntryID, error)
-	CancelSubagent(Environment, identity.AgentID) error
-	ReportToParent(context.Context, Environment, string) error
+	ListSubagents(env Environment) ([]SubagentInfo, error)
+	ListSubagentDefinitions(env Environment) ([]SubagentDefinition, error)
+	StartSubagent(ctx context.Context, env Environment, assignment SubagentAssignment) (SubagentStartedResult, error)
+	WaitSubagents(ctx context.Context, env Environment, agentIDs []string, waitAll bool) ([]SubagentReport, error)
+	CancelSubagent(env Environment, agentID string) error
+	ReportToMain(ctx context.Context, env Environment, text string) error
 }
 
-type waitArguments struct {
-	IDs  []identity.AgentID `json:"ids"`
-	Mode string             `json:"mode"`
+type waitSubagentArguments struct {
+	AgentIDs []string `json:"agentIds"`
+	Mode     string   `json:"mode"`
 }
 
-type waitResult struct {
-	Status   string             `json:"status"`
-	Mode     string             `json:"mode"`
-	AgentIDs []identity.AgentID `json:"agentIds"`
-	Reports  []SubagentReceipt  `json:"reports"`
+type waitSubagentResult struct {
+	Status   string           `json:"status"`
+	Mode     string           `json:"mode"`
+	AgentIDs []string         `json:"agentIds"`
+	Reports  []SubagentReport `json:"reports"`
 }
 
-type sendArguments struct {
-	ID      identity.AgentID `json:"id"`
-	Message string           `json:"message"`
+type cancelSubagentArguments struct {
+	AgentID string `json:"agentId"`
 }
 
-type cancelArguments struct {
-	ID identity.AgentID `json:"id"`
+type reportToMainArguments struct {
+	Text string `json:"text"`
 }
 
-type reportArguments struct {
-	Message string `json:"message"`
-}
-
-// SubagentTools 只在启动装配时创建一次，工具实例不持有单次 Run 的状态。
-func SubagentTools(runtime SubagentRuntime) []Tool {
+// NewSubagentTools 构造全部 6 个动词开头的系统内置主子协作工具，启动装配期创建一次并只读共享。
+func NewSubagentTools(host SubagentRuntime) []Tool {
 	return []Tool{
 		Function[struct{}]{
-			Name:               "list_agents",
-			Role:               MainAgent,
-			Description:        "列出可委派的 Agent 定义摘要，包含 id、name 和可选的 description，不包含完整指令。选择 id 后可通过 subagent_start 的 definitionId 指定子代理身份。",
-			InputSchema:        []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-			IsReadOnly:         true,
-			SkipApproval:       true,
-			DisallowDelegation: true,
+			Name:             ToolNameListSubagents,
+			Role:             core.AgentRolePrimary,
+			InitiallyExposed: true,
+			IsReadOnly:       true,
+			SkipApproval:     true,
+			Description:      "查看当前主任务下所有活跃及已结束子代理的状态摘要（agentId、runId、name、definitionId、state、outcome 与 active）。",
+			InputSchema:      []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
 			Execute: func(_ context.Context, _ struct{}, env Environment) (ToolResult, error) {
-				definitions, err := runtime.ListSubagentDefinitions(env)
-				return encodeSubagentResult(map[string][]SubagentDefinition{"agents": definitions}, err)
+				items, err := host.ListSubagents(env)
+				if items == nil {
+					items = []SubagentInfo{}
+				}
+				return encodeSubagentResult(map[string][]SubagentInfo{"subagents": items}, err)
 			},
 		},
 		Function[SubagentAssignment]{
-			Name:               "subagent_start",
-			Role:               MainAgent,
-			Description:        "异步委派一个完整子任务。definitionId 可选，可通过 list_agents 查看可委派的 Agent 定义，省略时默认使用 delegate。allowedTools 必须显式指定要授权给子代理的工具，工具须在 list_tools 中标记为可委派。无需授权工具时传空数组。子代理由当前会话持有，本次主执行结束不会取消它；需要等待时可调用 subagent_wait。子任务结束后系统自动交付终态报告，会话空闲时可启动主执行接收报告。",
-			InputSchema:        []byte(`{"type":"object","properties":{"definitionId":{"type":"string","description":"可选的 Agent 定义 ID，通过 list_agents 查看，省略时默认使用 delegate"},"task":{"type":"string"},"allowedTools":{"type":"array","items":{"type":"string"}}},"required":["task","allowedTools"],"additionalProperties":false}`),
-			SkipApproval:       true,
-			DisallowDelegation: true,
-			PrepareArguments: func(args SubagentAssignment) (SubagentAssignment, error) {
-				if args.Task == "" || args.AllowedTools == nil {
-					return args, errors.New("task and allowedTools are required")
-				}
-				return args, nil
-			},
+			Name:             ToolNameStartSubagent,
+			Role:             core.AgentRolePrimary,
+			InitiallyExposed: true,
+			SkipApproval:     true,
+			Description: "异步委派一个上下文隔离的最小权限只读子代理执行明确子任务。" +
+				"definitionId 可选（默认 delegate，可用 list_subagent_definitions 查看模板）；" +
+				"allowedTools 必须显式指定授权给子代理的只读免审批可委派工具（无需工具时传空数组）。" +
+				"子代理生命周期严格绑定当前主任务，主任务结束或停止时所有活跃子代理都会同步取消并收尾。",
+			InputSchema: []byte(
+				`{"type":"object","properties":{` +
+					`"name":{"type":"string","description":"可选的子代理展示名称"},` +
+					`"definitionId":{"type":"string","description":"可选的角色定义 ID，省略时默认 delegate"},` +
+					`"task":{"type":"string","description":"清晰完整的子任务目标说明"},` +
+					`"allowedTools":{"type":"array","items":{"type":"string"},"description":"授权给子代理的只读免审批工具名称列表"}` +
+					`},"required":["task","allowedTools"],"additionalProperties":false}`,
+			),
+			PrepareArguments: prepareStartSubagentArguments,
 			Execute: func(ctx context.Context, args SubagentAssignment, env Environment) (ToolResult, error) {
-				return encodeSubagentResult(runtime.StartSubagent(ctx, env, args))
+				return encodeSubagentResult(host.StartSubagent(ctx, env, args))
 			},
 		},
-		Function[waitArguments]{
-			Name:               "subagent_wait",
-			Role:               MainAgent,
-			Description:        fmt.Sprintf("等待指定子代理。any 收到新报告或目标全部结束时返回，all 等待目标全部结束。每次最多等待 %d 秒。ready 返回报告引用，正文在后续上下文中提供。timed_out 表示本次等待到期，尚未结束的子代理继续运行。", waitTimeout/time.Second),
-			InputSchema:        []byte(`{"type":"object","properties":{"ids":{"type":"array","minItems":1,"items":{"type":"string"}},"mode":{"type":"string","enum":["any","all"]}},"required":["ids","mode"],"additionalProperties":false}`),
-			SkipApproval:       true,
-			DisallowDelegation: true,
-			PrepareArguments: func(args waitArguments) (waitArguments, error) {
-				if len(args.IDs) == 0 {
-					return args, errors.New("at least one subagent is required")
+		Function[waitSubagentArguments]{
+			Name:             ToolNameWaitSubagent,
+			Role:             core.AgentRolePrimary,
+			InitiallyExposed: true,
+			SkipApproval:     true,
+			Description: fmt.Sprintf(
+				"等待指定子代理返回阶段性进展或终态汇报。mode 为 any 时收到新汇报或全部结束即返回，为 all 时等待全部目标结束。"+
+					"单次最多等待 %d 秒；返回 timed_out 仅表示本次等待到期，不会取消仍在运行的子代理。",
+				waitSubagentTimeout/time.Second,
+			),
+			InputSchema: []byte(
+				`{"type":"object","properties":{` +
+					`"agentIds":{"type":"array","minItems":1,"items":{"type":"string"},` +
+					`"description":"要等待的子代理 agentId 列表"},` +
+					`"mode":{"type":"string","enum":["any","all"],"description":"等待模式：any 或 all"}` +
+					`},"required":["agentIds","mode"],"additionalProperties":false}`,
+			),
+			PrepareArguments: prepareWaitSubagentArguments,
+			Execute: func(ctx context.Context, args waitSubagentArguments, env Environment) (ToolResult, error) {
+				return waitForSubagents(ctx, host, env, args)
+			},
+		},
+		Function[struct{}]{
+			Name:         ToolNameListSubagentDefinitions,
+			Role:         core.AgentRolePrimary,
+			IsReadOnly:   true,
+			SkipApproval: true,
+			Description:  "列出可委派的子代理角色定义模板摘要（id、name 与可选 description，不含完整指令），供 start_subagent 的 definitionId 选用。",
+			InputSchema:  []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
+			Execute: func(_ context.Context, _ struct{}, env Environment) (ToolResult, error) {
+				definitions, err := host.ListSubagentDefinitions(env)
+				if definitions == nil {
+					definitions = []SubagentDefinition{}
 				}
-				if args.Mode != "any" && args.Mode != "all" {
-					return args, errors.New("mode must be any or all")
+				return encodeSubagentResult(map[string][]SubagentDefinition{"definitions": definitions}, err)
+			},
+		},
+		Function[cancelSubagentArguments]{
+			Name:         ToolNameCancelSubagent,
+			Role:         core.AgentRolePrimary,
+			SkipApproval: true,
+			Description:  "取消当前主任务下不再需要的活跃子代理；若需调整子任务方向，应先取消再重新委派。",
+			InputSchema: []byte(
+				`{"type":"object","properties":{` +
+					`"agentId":{"type":"string","description":"目标子代理 agentId"}` +
+					`},"required":["agentId"],"additionalProperties":false}`,
+			),
+			PrepareArguments: func(args cancelSubagentArguments, _ Environment) (cancelSubagentArguments, error) {
+				if strings.TrimSpace(args.AgentID) == "" {
+					return args, invalidToolCallError(
+						"agentId",
+						"required",
+						errors.New("cancel_subagent requires agentId"),
+					)
 				}
 				return args, nil
 			},
-			Execute: func(ctx context.Context, args waitArguments, env Environment) (ToolResult, error) {
-				return waitForSubagents(ctx, runtime, env, args)
+			Execute: func(_ context.Context, args cancelSubagentArguments, env Environment) (ToolResult, error) {
+				err := host.CancelSubagent(env, args.AgentID)
+				return encodeSubagentResult(map[string]string{
+					"status":  "cancel_requested",
+					"agentId": args.AgentID,
+				}, err)
 			},
 		},
-		Function[sendArguments]{
-			Name:               "send_to_subagent",
-			Role:               MainAgent,
-			Description:        "向当前会话仍在运行的子代理补充指令，不改变其工具授权。",
-			InputSchema:        []byte(`{"type":"object","properties":{"id":{"type":"string"},"message":{"type":"string"}},"required":["id","message"],"additionalProperties":false}`),
-			SkipApproval:       true,
-			DisallowDelegation: true,
-			PrepareArguments: func(args sendArguments) (sendArguments, error) {
-				if args.ID == "" || args.Message == "" {
-					return args, errors.New("subagent ID and instruction text are required")
+		Function[reportToMainArguments]{
+			Name:             ToolNameReportToMain,
+			Role:             core.AgentRoleSubagent,
+			InitiallyExposed: true,
+			SkipApproval:     true,
+			Description:      "向主代理提交阶段性纯文本进展，供主代理通过 wait_subagent 接收。任务正常完成、失败或被取消时系统自动回流终态结论，无需重复汇报。",
+			InputSchema: []byte(
+				`{"type":"object","properties":{` +
+					`"text":{"type":"string","description":"阶段性进展纯文本正文"}` +
+					`},"required":["text"],"additionalProperties":false}`,
+			),
+			PrepareArguments: func(args reportToMainArguments, _ Environment) (reportToMainArguments, error) {
+				if strings.TrimSpace(args.Text) == "" {
+					return args, invalidToolCallError("text", "required", errors.New("report_to_main requires text"))
 				}
 				return args, nil
 			},
-			Execute: func(ctx context.Context, args sendArguments, env Environment) (ToolResult, error) {
-				id, err := runtime.SendToSubagent(ctx, env, args.ID, args.Message)
-				return encodeSubagentResult(map[string]string{"status": "accepted", "messageId": id.String()}, err)
-			},
-		},
-		Function[cancelArguments]{
-			Name:               "subagent_cancel",
-			Role:               MainAgent,
-			Description:        "取消当前会话的指定子代理。返回只表示取消已接收，不影响其他执行。",
-			InputSchema:        []byte(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`),
-			SkipApproval:       true,
-			DisallowDelegation: true,
-			PrepareArguments: func(args cancelArguments) (cancelArguments, error) {
-				if args.ID == "" {
-					return args, errors.New("subagent ID is required")
-				}
-				return args, nil
-			},
-			Execute: func(_ context.Context, args cancelArguments, env Environment) (ToolResult, error) {
-				return encodeSubagentResult(map[string]string{"status": "cancel_requested"}, runtime.CancelSubagent(env, args.ID))
-			},
-		},
-		Function[reportArguments]{
-			Name:               "report_to_parent",
-			InitiallyExposed:   true,
-			Role:               Subagent,
-			Description:        "向主代理提交有意义的纯文本进展，由主执行的后续回合接收。任务正常结束、失败或被停止时，系统自动交付终态报告，不需要额外调用本工具。",
-			InputSchema:        []byte(`{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}`),
-			SkipApproval:       true,
-			DisallowDelegation: true,
-			PrepareArguments: func(args reportArguments) (reportArguments, error) {
-				if args.Message == "" {
-					return args, errors.New("report text is required")
-				}
-				return args, nil
-			},
-			Execute: func(ctx context.Context, args reportArguments, env Environment) (ToolResult, error) {
-				return encodeSubagentResult(map[string]string{"status": "accepted"}, runtime.ReportToParent(ctx, env, args.Message))
+			Execute: func(ctx context.Context, args reportToMainArguments, env Environment) (ToolResult, error) {
+				err := host.ReportToMain(ctx, env, args.Text)
+				return encodeSubagentResult(map[string]string{"status": "accepted"}, err)
 			},
 		},
 	}
 }
 
-func waitForSubagents(ctx context.Context, runtime SubagentRuntime, env Environment, args waitArguments) (ToolResult, error) {
-	waitCtx, cancel := context.WithTimeoutCause(ctx, waitTimeout, errWaitTimeout)
+func prepareStartSubagentArguments(args SubagentAssignment, _ Environment) (SubagentAssignment, error) {
+	if strings.TrimSpace(args.Task) == "" {
+		return args, invalidToolCallError("task", "required", errors.New("start_subagent requires task"))
+	}
+	if args.AllowedTools == nil {
+		return args, invalidToolCallError(
+			"allowedTools",
+			"required",
+			errors.New("start_subagent requires allowedTools array"),
+		)
+	}
+	for _, name := range args.AllowedTools {
+		if strings.TrimSpace(name) == "" {
+			return args, invalidToolCallError(
+				"allowedTools",
+				"invalid",
+				errors.New("allowedTools contains empty tool name"),
+			)
+		}
+	}
+	return args, nil
+}
+
+func prepareWaitSubagentArguments(args waitSubagentArguments, _ Environment) (waitSubagentArguments, error) {
+	if len(args.AgentIDs) == 0 {
+		return args, invalidToolCallError(
+			"agentIds",
+			"empty",
+			errors.New("wait_subagent requires at least one agentId"),
+		)
+	}
+	for _, agentID := range args.AgentIDs {
+		if strings.TrimSpace(agentID) == "" {
+			return args, invalidToolCallError("agentIds", "invalid", errors.New("agentIds contains empty value"))
+		}
+	}
+	if args.Mode != "any" && args.Mode != "all" {
+		return args, invalidToolCallError("mode", "invalid", errors.New("wait_subagent mode must be any or all"))
+	}
+	return args, nil
+}
+
+func waitForSubagents(
+	ctx context.Context,
+	host SubagentRuntime,
+	env Environment,
+	args waitSubagentArguments,
+) (ToolResult, error) {
+	waitCtx, cancel := context.WithTimeoutCause(ctx, waitSubagentTimeout, errSubagentWaitTimeout)
 	defer cancel()
-	reports, err := runtime.WaitSubagents(waitCtx, env, args.IDs, args.Mode == "all")
-	result := waitResult{
+
+	reports, err := host.WaitSubagents(waitCtx, env, args.AgentIDs, args.Mode == "all")
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(waitCtx), errSubagentWaitTimeout) {
+		if ctx.Err() != nil {
+			return ToolResult{}, ctx.Err()
+		}
+		// 单次 30s 等待超时属于正常业务状态，不取消子代理，也不返回错误码。
+		return JSONResult(waitSubagentResult{
+			Status:   "timed_out",
+			Mode:     args.Mode,
+			AgentIDs: args.AgentIDs,
+			Reports:  []SubagentReport{},
+		}, nil)
+	}
+	if reports == nil {
+		reports = []SubagentReport{}
+	}
+	return encodeSubagentResult(waitSubagentResult{
 		Status:   "ready",
 		Mode:     args.Mode,
-		AgentIDs: args.IDs,
+		AgentIDs: args.AgentIDs,
 		Reports:  reports,
-	}
-	if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(waitCtx), errWaitTimeout) {
-		if err := ctx.Err(); err != nil {
-			return ToolResult{}, err
-		}
-		result.Status = "timed_out"
-		result.Reports = []SubagentReceipt{}
-		return JSONResult(result, nil)
-	}
-	return encodeSubagentResult(result, err)
+	}, err)
 }
 
 func encodeSubagentResult(value any, err error) (ToolResult, error) {
-	if err != nil && !errors.Is(err, errorcode.ErrStorage) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		return NewToolError("native_tool_failed", err.Error()), nil
+	if err == nil {
+		return JSONResult(value, nil)
 	}
-	return JSONResult(value, err)
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, core.ErrStorageError) ||
+		errors.Is(err, core.ErrExecutionStorageError) {
+		return ToolResult{}, err
+	}
+	if coreErr, ok := errors.AsType[*core.Error](err); ok && coreErr != nil {
+		switch coreErr.Code {
+		case core.ErrInvalidToolCall,
+			core.ErrToolNotAvailable,
+			core.ErrToolExecutionFailed,
+			core.ErrToolTimeout,
+			core.ErrToolInterrupted,
+			core.ErrToolOutputSaveFailed:
+			return ToolResult{}, coreErr
+		}
+	}
+	return ToolResult{}, toolExecutionFailedError("", err)
 }

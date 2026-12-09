@@ -57,6 +57,7 @@ const (
 	ErrInvalidToolCall      ErrorCode = "invalid_tool_call"
 	ErrToolNotAvailable     ErrorCode = "tool_not_available"
 	ErrToolExecutionFailed  ErrorCode = "tool_execution_failed"
+	ErrToolTimeout          ErrorCode = "tool_timeout"
 	ErrToolInterrupted      ErrorCode = "tool_interrupted"
 	ErrToolOutputSaveFailed ErrorCode = "tool_output_save_failed"
 	ErrToolRiskDenied       ErrorCode = "tool_risk_denied"
