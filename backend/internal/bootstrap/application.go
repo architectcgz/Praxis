@@ -1,178 +1,241 @@
+// Package bootstrap 负责应用启动期的确定性依赖装配、首启初始化、失败逆序清理与资源收尾关闭。
 package bootstrap
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
+
+	"praxis/core"
 	"praxis/internal/config"
-	"praxis/internal/engine/coordinator"
-	"praxis/internal/engine/hook"
-	"praxis/internal/event"
-	"praxis/internal/logging"
-	configurationservice "praxis/internal/service/configuration"
-	projectservice "praxis/internal/service/project"
-	sessionservice "praxis/internal/service/session"
-	"praxis/internal/storage"
+	"praxis/internal/core/naming"
+	"praxis/internal/core/run"
+	"praxis/internal/core/session"
+	"praxis/internal/platform"
+	"praxis/internal/provider/httpclient"
+	"praxis/internal/storage/history"
+	"praxis/internal/storage/sqlite"
 	"praxis/internal/tools"
-	"praxis/wails/bindings"
 )
 
-type storageResources struct {
-	storage *storage.Store
-	logger  *logging.Logger
-}
-
-func openStorage(ctx context.Context, root config.DataRoot, logOutput io.Writer, logLevel logging.Level) (storageResources, error) {
-	logger, err := logging.Open(root.ApplicationLog, logOutput, logLevel)
-	if err != nil {
-		return storageResources{}, fmt.Errorf("open runtime log: %w", err)
-	}
-	logger.Infof("application open started root=%s", root.Root)
-	state, err := storage.Open(ctx, root.Root, root.Projects)
-	if err != nil {
-		logger.Errorf("open storage failed: %v", err)
-		_ = logger.Close()
-		return storageResources{}, fmt.Errorf("open storage: %w", err)
-	}
-	return storageResources{
-		storage: state,
-		logger:  logger,
-	}, nil
-}
-
-func buildSessions(store *storage.Store, core *coordinator.Coordinator, configurations *configurationservice.Service) *sessionservice.Service {
-	return sessionservice.NewService(sessionservice.Dependencies{
-		Core:     core,
-		Config:   configurations,
-		Projects: store.Projects,
-		Sessions: store.Sessions,
-	})
-}
-
-// Application 拥有进程资源；业务状态与执行生命周期分别由业务能力和 Coordinator 管理。
-type Application struct {
-	storageResources
-	frontend      bindings.Services
-	sessions      *sessionservice.Service
-	coordinator   *coordinator.Coordinator
-	configuration *configuration
-}
-
-func (a *Application) Services() bindings.Services {
-	if a == nil {
-		return bindings.Services{}
-	}
-	return a.frontend
-}
-
-// Options 在装配阶段注入运行期固定的依赖。
+// Options 定义启动装配阶段由 SDK 注入的事件出口、受信内部 Hook 与后台任务父上下文。
 type Options struct {
-	Tools        []tools.Tool
-	Hooks        []any
-	OnAgentEvent func(event.Event)
-	LogOutput    io.Writer
-	LogLevel     logging.Level
+	Emitter func(core.Event)
+	Hooks   []any
+	Parent  context.Context
 }
 
-// Open 只做高层装配；会话 Context 按需恢复，启动不继续旧 Run。
-func Open(ctx context.Context, root config.DataRoot, runtime config.Runtime, options Options) (_ *Application, err error) {
-	ctx, cancel := context.WithTimeout(ctx, runtime.Lifecycle.StartupWait)
+// Runtime 保存启动装配完成的只读共享运行时组件与底层资源，由 sdk.App 托管生命周期与退出排空。
+type Runtime struct {
+	Root        config.DataRoot
+	Policy      config.Policy
+	Config      *config.Config
+	Database    *sqlite.Database
+	History     *history.Store
+	Naming      *naming.Service
+	Coordinator *run.Coordinator
+	Session     session.Dependencies
+	Logger      *platform.Logger
+
+	httpClient *httpclient.Client
+	prevLogger *slog.Logger
+}
+
+// Assemble 按确定性依赖拓扑完成数据目录就绪、日志打开、工具注册、配置加载、元数据库初始化与打开、
+// 历史存储、模型客户端以及 Naming/Hook/Coordinator 装配；任一步失败按逆序释放已开资源并返回结构化错误。
+func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
+	policy := config.DefaultPolicy()
+	startupCtx, cancel := context.WithTimeout(ctx, policy.Lifecycle.StartupWait)
 	defer cancel()
-	if err := root.Initialize(ctx); err != nil {
-		return nil, err
-	}
-	if err := root.InitializeDefaultFiles(ctx); err != nil {
-		return nil, err
-	}
-	resources, err := openStorage(ctx, root, options.LogOutput, options.LogLevel)
-	if err != nil {
-		return nil, err
-	}
-	a := &Application{storageResources: resources}
-	ready := false
+
+	var (
+		logger   *platform.Logger
+		cleanups []func(context.Context) error
+		ready    bool
+	)
 	defer func() {
 		if ready {
 			return
 		}
-		// 关闭日志前保存启动失败原因，不能只依赖桌面宿主的控制台输出。
-		a.logger.Errorf("application open failed: %v", err)
-		// 装配失败先关闭执行入口，再关闭存储与日志资源。
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runtime.Lifecycle.Shutdown)
-		defer cancel()
-		if a.coordinator != nil {
-			_ = a.coordinator.Close(closeCtx)
+		retErr = classifyStartupError(retErr)
+		if logger != nil {
+			logger.Error("application assemble failed", "code", core.CodeOf(retErr), "error", retErr)
 		}
-		if a.configuration != nil {
-			a.configuration.closeIdleConnections()
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), policy.Lifecycle.Shutdown)
+		defer closeCancel()
+		// 逆序释放已打开资源，避免启动失败残留 SQLite 文件锁或日志句柄；清理次错不覆盖主错误。
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanupErr := cleanups[i](closeCtx)
+			if cleanupErr == nil {
+				continue
+			}
+			if i == 0 {
+				retErr = fmt.Errorf("%w (close logger failed: %v)", retErr, cleanupErr)
+				continue
+			}
+			if logger != nil {
+				logger.Warn("cleanup resource after assemble failure failed", "error", cleanupErr)
+			}
 		}
-		_ = a.storage.Close(closeCtx)
-		_ = a.logger.Close()
 	}()
-	registry, err := buildToolRegistry(runtime.Tools, options.Tools)
+
+	if err := startupCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	root, err := config.ResolveDataRoot()
 	if err != nil {
 		return nil, err
 	}
-	a.configuration = newConfiguration(root, registry, runtime.Model, a.logger)
-	emitter := event.NewEmitter(options.OnAgentEvent)
-	hooks, err := hook.NewDispatcher(options.Hooks...)
+	if err := root.EnsureDirectories(); err != nil {
+		return nil, err
+	}
+
+	logger, err = platform.OpenLogger(root.ApplicationLog, platform.LogOptions{
+		MaxFileBytes:  policy.Logging.MaxFileBytes,
+		MaxBackups:    policy.Logging.MaxBackups,
+		MaxEntryBytes: policy.Logging.MaxEntryBytes,
+	})
 	if err != nil {
 		return nil, err
 	}
-	a.coordinator = buildCoordinator(resources, registry, hooks, emitter, root.ToolOutput, runtime)
-	if err := registerSystemTools(registry, a.coordinator); err != nil {
+	prevLogger := slog.Default()
+	slog.SetDefault(logger.Slog())
+	cleanups = append(cleanups, func(context.Context) error {
+		slog.SetDefault(prevLogger)
+		return logger.Close()
+	})
+	logger.Info("application assemble started", "root", root.Root)
+
+	spill := tools.NewOutputSpill(root.ToolOutput)
+	registry, err := RegisterBuiltinTools(policy)
+	if err != nil {
 		return nil, err
 	}
-	configurations := configurationservice.NewService(configurationservice.Dependencies{
-		Load:    a.configuration.load,
-		Gate:    a.coordinator,
-		Emitter: emitter,
-		Logger:  a.logger,
-	})
-	if err := configurations.Initialize(ctx); err != nil {
+
+	cfg, err := LoadInitialConfig(startupCtx, root, registry)
+	if err != nil {
 		return nil, err
 	}
-	a.sessions = buildSessions(a.storage, a.coordinator, configurations)
-	projects := projectservice.NewService(projectservice.Dependencies{
-		Projects:  a.storage.Projects,
-		Directory: storage.LocalDirectory{},
-	})
-	a.frontend = bindings.Services{
-		Projects:      projects,
-		Sessions:      a.sessions,
-		Configuration: configurations,
+
+	if err := sqlite.Initialize(startupCtx, root.Root); err != nil {
+		return nil, err
 	}
-	a.logger.Infof("application open completed ready=true")
+	db, err := sqlite.Open(startupCtx, root.Root)
+	if err != nil {
+		return nil, err
+	}
+	cleanups = append(cleanups, db.Close)
+
+	historyStore := history.New(root.Root)
+
+	httpClient, modelClient := newModelClient(cfg, policy)
+	cleanups = append(cleanups, func(context.Context) error {
+		httpClient.CloseIdleConnections()
+		return nil
+	})
+
+	emit := opts.Emitter
+	if emit == nil {
+		emit = func(core.Event) {}
+	}
+	namingSvc, coordinator, err := assembleCoordinator(
+		opts,
+		cfg,
+		policy,
+		registry,
+		spill,
+		db,
+		modelClient,
+		emit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	cleanups = append(cleanups, namingSvc.Shutdown)
+
+	// OnDeregister 由 SDK 为每个 Session 按所属 Project 实例单独绑定。
+	sessionDeps := session.Dependencies{
+		History:             historyStore,
+		PrimaryName:         cfg.Agents.Primary().Name,
+		DefaultApprovalMode: cfg.Settings.ApprovalMode,
+		Emitter:             emit,
+	}
+
+	if err := startupCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	logger.Info("application assemble completed")
 	ready = true
-	return a, nil
+	return &Runtime{
+		Root:        root,
+		Policy:      policy,
+		Config:      cfg,
+		Database:    db,
+		History:     historyStore,
+		Naming:      namingSvc,
+		Coordinator: coordinator,
+		Session:     sessionDeps,
+		Logger:      logger,
+		httpClient:  httpClient,
+		prevLogger:  prevLogger,
+	}, nil
 }
 
-func (a *Application) ApplicationLogger() *logging.Logger {
-	return a.logger
+// CloseResources 仅在 SDK 完成任务停运、会话关闭与空会话清理后调用，按序关闭连接池、数据库与日志。
+func (r *Runtime) CloseResources(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	if r.httpClient != nil {
+		r.httpClient.CloseIdleConnections()
+	}
+
+	var errs []error
+	if r.Database != nil {
+		if err := r.Database.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.Logger != nil {
+		if len(errs) > 0 {
+			r.Logger.Error("application close resources encountered errors", "error", errors.Join(errs...))
+		} else {
+			r.Logger.Info("application close resources completed")
+		}
+		if r.prevLogger != nil {
+			slog.SetDefault(r.prevLogger)
+			r.prevLogger = nil
+		}
+		if err := r.Logger.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
-// Close 只有在全部执行退出后才关闭存储；超时保留资源供后续关闭重试。
-func (a *Application) Close(ctx context.Context) error {
-	logger := a.logger
-	logger.Infof("application close started")
-	if err := a.coordinator.Close(ctx); err != nil {
-		logger.Errorf("execution close incomplete: %v", err)
+func classifyStartupError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrRequestTimeout) {
+		return core.NewError(
+			core.ErrApplicationStartupFailed,
+			map[string]any{core.ErrParamReason: "timeout"},
+			err,
+		)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, core.ErrRequestCanceled) {
+		return core.NewError(
+			core.ErrApplicationStartupFailed,
+			map[string]any{core.ErrParamReason: "canceled"},
+			err,
+		)
+	}
+	if _, ok := errors.AsType[*core.Error](err); ok {
 		return err
 	}
-	sessionErr := a.sessions.CleanupEmptySessions(ctx)
-	if err := ctx.Err(); err != nil {
-		// 清理超时时保留可写存储，后续关闭仍能接纳尚未完成的会话删除。
-		return errors.Join(sessionErr, err)
-	}
-	a.configuration.closeIdleConnections()
-	storageErr := a.storage.Close(ctx)
-	if sessionErr != nil || storageErr != nil {
-		logger.Errorf("application close encountered errors sessions=%v storage=%v", sessionErr, storageErr)
-	} else {
-		logger.Infof("application close completed")
-	}
-	if ctx.Err() != nil {
-		return errors.Join(sessionErr, storageErr)
-	}
-	return errors.Join(sessionErr, storageErr, logger.Close())
+	return core.NewError(core.ErrApplicationStartupFailed, nil, err)
 }
