@@ -18,3 +18,8 @@
 /frontend/package.json.md5
 /.tmp-init/
 # END HARNESS ENGINEERING: harness-artifacts
+
+# Google Drive 同步目录及其他临时文件
+.tmp.drivedownload/
+.tmp.driveupload/
+*.tmp

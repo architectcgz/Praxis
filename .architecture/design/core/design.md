@@ -1,0 +1,64 @@
+---
+id: design-core
+layer: module
+access: read-only
+covers: [REQ-WS-01, REQ-WS-02, REQ-EXEC-02, REQ-MODEL-02, REQ-HIST-01, REQ-HIST-02, REQ-HIST-03, REQ-UI-03]
+depends: [contract-history-jsonl, contract-error-protocol, contract-events]
+read_when: 开发或修改跨层共享领域模型、历史条目内存结构、用量与耗时统计、业务事件或错误码原语时读取。
+---
+
+# 共享核心模型（`core`）设计
+
+## 1. 职责与非职责
+
+- **负责**：
+  - 定义全系统（`internal/**`、`sdk`、`wails` 及未来 Flutter 桥接）共用的纯数据结构：项目、会话元数据、Agent 身份与定义、模型选择与用量、耗时快照、历史文件头与 5 类历史记录、内容块、业务事件载荷及稳定错误码。
+  - 提供纯内存值对象的自检 `Validate()`、用量累加 `UsageTotals.Add(Usage)` 与结构化错误包装原语。
+- **不负责**：
+  - 不包含任何 ID 生成算法（UUIDv7、前缀规则归属 `internal/platform`）；全部资源与执行 ID 直接采用普通 `string`。
+  - 不包含磁盘序列化编解码、SQL、网络 I/O、运行期锁或秒表计时器（通用 `Span` 秒表归属 `internal/platform`）。
+  - 不依赖 `backend/internal/**`、`backend/sdk/` 或任何第三方库（仅依赖 Go 标准库）。
+
+## 2. 对外接口
+
+- **基础实体与配置模型**：
+  - `Project`（`ID`, `Name`, `Path`, `State: active|archived`, `CreatedAt`, `UpdatedAt`）、`InvalidProject`（`ID`, `Path`, `Error Failure`）、`ProjectList`（`Projects []Project`, `Invalid []InvalidProject`）
+  - `Session`（`ID`, `ProjectID`, `Title`, `State`, `ApprovalMode *ApprovalMode`, `CreatedAt`, `UpdatedAt`）
+  - `AgentState`（`idle|executing|waiting|interrupted|failed`）、`AgentRole`（`primary|subagent`）、`AgentDefinition`、`AgentDefinitions`
+  - `ModelChoice`（`ProviderID`, `ModelID`, `ReasoningLevel`）、`Usage`（4 个 `*int64` 指针分项）、`Timing`（`StartedAt`, `FinishedAt`, `DurationMS`, `FirstResponseMS`）
+- **历史模型（严格对齐 `contract-history-jsonl`）**：
+  - `HistoryHeader`：历史文件第 1 行静态身份头（`Version`, `At`, `Role`, `Name`, `DefinitionID`, `ParentAgentID`），不混入历史分页列表。
+  - `HistoryEntry`：单条带物理偏移的业务历史项（`Offset int64` 不落盘、`Kind HistoryKind`、`At time.Time` 及对应负载 `Message` / `Summary`（含可选 `RetainedOffsets []int64`） / `ModelRequestError` / `ModelRequestInterrupted` / `RunSummary`）。
+  - `ContentBlock`：`kind` 判别 5 类内容块（`text`、`thinking`、`reasoning_state`、`tool_call`、`tool_result`）。
+  - `UsageTotals`、`RunStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 同时携带本次 `Run RunStats` 与累计前缀和 `Total AgentTotals`。
+- **事件与错误原语**：
+  - `Event` / `EventEnvelope`（携带 `SessionID`, `AgentID`, `RunID`, `TurnID` 及具体事件载荷，如 `HistoryAppended` 直接携带 `[]HistoryEntry`）。
+  - `ErrorCode`、`Error`（承载 `Code string`、受控白名单 `Params map[string]any`、`Cause error`），支持 `errors.Is` / `errors.AsType`、`CodeOf(err)` 与 `ParamsOf(err)`；不携带自由文案 `PublicMessage`。
+
+## 3. 依赖契约
+
+- 消费的下层端口：无（仅 Go 标准库，处于整个依赖 DAG 最底端）。
+- 遵守的共享契约：`contract-history-jsonl`、`contract-error-protocol`、`contract-events`。
+
+## 4. 核心数据结构与状态不变量
+
+- **未知用量与零值分离**：`Usage` 的 4 个 token 分项均为 `*int64`（`nil` 表示上游未上报，`&0` 表示明确零值）；`UsageTotals.Add(u)` 仅在对应分项非 `nil` 时累加数值并递增对应 `*Reports` 计数，确保消费端可区分“从未上报”与“真实累计为 0”。
+- **只读共享不变性**：`HistoryEntry` 一经 `storage` 写入并绑定物理 `Offset` 即视为不可变值；`context` 构建模型上下文时可直接共享只读指针，严禁原地修改已发布的 `ContentBlock` 或 `Timing` 指针。
+- **单行结构与载荷对应**：`HistoryEntry.Kind` 必须与非空载荷指针严格一一对应（`message`/`summary`/`error`/`interrupted`/`run_summary` 五选一），`HistoryHeader` 仅用于 `offset == 0` 文件头。
+- **错误脱敏边界**：对外与历史持久化错误统一仅暴露稳定 `Code` 与受控白名单 `Params`（与 `contract-history-jsonl` 的 `Failure` 同构），不构造或透传 `PublicMessage`；`Cause` 与 `Error()` 仅用于 `praxis.log` 内部诊断，前端与未来 Flutter 客户端按 `{ code, params? }` 本地化渲染提示文案。
+
+## 5. 关键流程与并发/异常边界
+
+- **正常流程**：`core` 仅包含值对象构造、校验与纯计算（如 `UsageTotals.Add`、`AgentTotals.AddRun`），无 I/O 与后台协程。
+- **并发与锁边界**：所有发布后的结构体按不可变只读约定跨协程共享；无锁、无全局可变状态。
+- **失败与取消策略**：`Validate()` 仅做纯值不变量检查并返回带 `core.ErrorCode` 的错误，不静默修补输入值。
+
+## 6. 代码落点
+
+- 根路径：`backend/core/`（具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
+
+## 7. 关键取舍（前提与边界）
+
+- **取舍 1（统一单公开包 `core`、全 `string` ID）**：合并原本分散的 `project`/`agent`/`model`/`timing`/`entry`/`event`/`errorcode`/`identity` 微型包，并用普通 `string` 替代强类型 ID 包装；前提是本模块聚焦单应用核心契约，收益是彻底消除循环依赖（如 `Event` 直接携带 `HistoryEntry`）、消除 `sdk` 透传 DTO 重复拷贝与 `.String()` 样板代码。
+- **取舍 2（`HistoryHeader` 与 `HistoryEntry` 分离）**：文件头不进入 `HistoryEntry` 联合体，防止 `agent_meta` 意外混入历史分页列表、模型上下文或前端消息流。
+- **取舍 3（`RunSummary` 保留对称 `Run` 与 `Total` 字段）**：在 `core/history.go` 内同时保留单次 `RunStats` 与累计 `AgentTotals`（不单独拆文件），满足分页单页展示本次任务汇总与冷加载 O(1) 获取全历史总量两项互补需求。

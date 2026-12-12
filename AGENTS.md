@@ -12,17 +12,6 @@
 - 代码组织、边界校验、并发与锁边界、术语一致性、中文注释、Go 复合字面量换行及常见反模式遵守 [`code-style.md`](code-style.md)。
 - 方法、接口、类型、字段和文件应直接按实际业务语义、领域概念和真实职责命名；禁止使用 CQRS 等抽象架构或模式术语命名，例如用 `Command`、`Query` 泛指读写操作、控制方法或结构，避免架构黑话导致语义模糊或与业务概念撞词。
 
-## 错误处理约定
-
-- 错误码表达稳定分类，公开说明帮助用户定位和处理问题，原始错误链用于诊断；三者职责不同，不得互相替代。
-- 错误分类由掌握业务语义的模块负责。仅补充调用上下文时保留原码；只有进入新的语义边界时才重新分类，并通过包装保留原始错误，支持 `errors.Is` / `errors.AsType`。
-- 请求校验、配置加载、应用启动、存储和外部依赖失败必须按实际语义区分，不得将配置或启动失败误报为请求参数无效，也不得全部归为一个通用错误码。
-- 配置错误由配置模块统一携带文件位置、分类和原因；文件读取失败与内容格式或字段无效必须区分。相同配置在启动和重载时使用相同分类。
-- 传输边界保留最外层明确分类的主错误码和该错误明确允许公开的说明，不得绕过上层语义只取底层错误码，也不得无故丢弃已确认安全的说明。已编码的公开错误再次经过边界时不得丢失信息。
-- 公开说明由错误所属模块明确构造，不得默认透传任意 `err.Error()`、配置原文、凭据、请求正文或第三方响应；未知内部错误仅公开稳定分类和安全兜底文案，完整诊断信息保留在日志中。
-- 前端优先展示后端明确提供的公开说明，没有说明时才按错误码显示对应兜底文案；程序分支只依赖错误码，不解析错误文案推断类型。
-- 新增错误码必须对应实际处理或用户排障差异，并同步前后端定义及兜底文案；不为每层调用或每条错误文案创建独立错误码。
-
 ## 开发服务启动约定
 
 - 禁止自动启动开发服务，包括 `npm run dev`、Vite、`npm run preview` 和会启动前端服务的 `wails dev`。
@@ -33,3 +22,19 @@
 ## 前端版本
 
 - React 版本、API 和 Hooks 写法遵守 [`frontend/AGENTS.md`](frontend/AGENTS.md)；版本变更必须同步 `frontend/package.json` 和 `frontend/package-lock.json`。
+
+## Wails 3 绑定与事件约定
+
+- 前端绑定目录 `frontend/bindings/` 由 `backend/` 目录执行 `wails3 generate bindings -ts -i -d ../frontend/bindings`（或 `task bindings`）全自动生成，严禁手工编辑或伪造生成产物。
+- `frontend/src/api/` 必须直接导入并复用 `frontend/bindings/` 生成的强类型调用函数、模型接口与注册事件类型；严禁手拼 `Call.ByName` / `Call.Call({ methodName })` 字符串路由，严禁手抄一套与 Go 重复的平行 DTO。
+- Go 侧 Wails 绑定方法首个参数显式声明 `ctx context.Context`（由 Wails 3 自动注入单次请求取消上下文且对前端隐藏），直接返回标准 `(T, error)` / `error`；每个绑定服务均通过 `application.NewServiceWithOptions(..., application.ServiceOptions{ MarshalError: ... })` 编码受控 `{ code, params? }` 写入 `RuntimeError.cause`（同时确保 `Error()` 仅输出脱敏安全码）；前端保留 `CancellablePromise` 取消能力，不以 `System.IsDesktop()` 一刀切短路桥接调用。
+- 桌面实时业务事件通过 `application.RegisterEvent[SessionEventEnvelope]("praxis:session_event")` 注册为单一静态强类型事件，由生成器自动产出前端事件类型并按 `sessionId` 路由。
+
+## 架构文档索引
+
+- 总路由表：[`.architecture/INDEX.md`](.architecture/INDEX.md)（只读，含需求与模块设计地图）
+- 目录架构：[`.architecture/directory.md`](.architecture/directory.md)（可维护，代码 <-> 设计 <-> 需求三向映射与核心目录树；仅结构变动时同步更新）
+- 需求完成度：[`.architecture/progress.md`](.architecture/progress.md)（可维护，仅按 `REQ-xxx` 更新完成度）
+- 杂项资料：`.architecture/misc/`（存放第三方 SDK、测试样本等非规范杂项，默认不扫描，仅在显式指定时读取）
+- 经验教训：`.architecture/lessons/`（通用、无链接的复盘记录，默认不扫描，禁止 Agent 擅自修改；当用户明确要求总结或记录经验教训时，应当通过全局 `architecture-docs` Skill 的 `scripts/add_lesson.py` 写入，而不是拒绝修改）
+- 遵循渐进式披露：从需求出发先查 `INDEX.md` + `progress.md`，从代码出发先查 `directory.md`，仅加载本次任务涉及的需求、模块设计与依赖契约；除 `progress.md` 与 `directory.md` 外其余架构文档均为只读，经用户明确要求新增或修订需求域、契约、模块设计或总结记录教训时须严格遵循全局 `architecture-docs` Skill 规范。

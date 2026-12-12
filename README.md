@@ -4,7 +4,7 @@
 
 - 技术形态：Go + Wails 3（桌面壳）+ React（前端），本机运行，无远程服务端
 - 架构模型：一个 Project 对应一个执行目录，可拥有多个 Session；会话通过 ProjectID 关联项目，工具执行以项目目录为工作范围
-- 会话、执行与历史设计：[架构共识](.architecture/architecture.md)
+- 会话、执行与历史设计：[架构总览索引](.architecture/INDEX.md)
 
 ## 构建与验证
 
