@@ -2,8 +2,7 @@
 id: contract-error-protocol
 layer: contract
 access: read-only
-covers: [REQ-EXEC-02, REQ-MODEL-01, REQ-TOOL-01, REQ-HIST-02, REQ-UI-03]
-depends: []
+covers: [REQ-EXEC-01, REQ-EXEC-02, REQ-MODEL-01, REQ-TOOL-01, REQ-HIST-02, REQ-UI-03]
 read_when: 任意定义、包装、传播、落盘或前端渲染错误码与失败参数的模块开发时必读。
 ---
 
@@ -63,12 +62,13 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
 | `invalid_request` | 宿主/绑定入参格式或必填校验失败 | `field?`, `reason?` |
 | `binding_unavailable` | 前端桥接不可用或传输层崩溃兜底 | 无 |
 | `request_canceled` | 调用方主动取消请求或显式停止执行 | 无 |
-| `request_timeout` | 普通 RPC 调用超时 | 无 |
+| `request_timeout` | 请求、提交阶段任务或应用退出预算超时 | 无 |
 | `application.startup_failed` | 应用启动初始化失败 | `reason?`（如 `"timeout"`, `"instance_locked"`） |
 | `generic.invalid_value` | 领域边界值非法（含分页游标越界/非行边界） | `field?`, `reason?` |
 | `generic.not_found` | 项目、会话、Agent 或目标资源不存在 | `resource?`（`"project"\|"session"\|"agent"\|"approval"`） |
-| `generic.internal_error` | 未知内部错误兜底 | 无 |
-| `request.conflict` | 并发冲突、重复创建、标题过期或重复审批裁决 | `resource?`, `reason?` |
+| `generic.internal_error` | 未知内部错误，含普通 Hook 故障及外层仍有效时的 Hook 局部超时 | 无 |
+| `input.rejected` | 仅输入检查通过专用 `InputRejection` 主动拒绝 | `message?`：专供用户阅读的安全纯文本 |
+| `request.conflict` | 重复打开、会话未打开、操作互斥、项目仍有注册会话、重复创建、标题过期或审批冲突 | `resource?`, `reason?`（如 `opening`、`already_open`、`not_open`、`closing`、`deleting`、`sessions_open`、`title_conflict`） |
 | `execution.storage_error` | 磁盘、SQLite 或日志读写/刷盘 I/O 失败 | 无 |
 | `execution.provider_error` | 模型服务商网络、鉴权、限流或上游协议失败 | `httpStatus?`, `reason?` |
 | `execution.contract_error` | 本地请求构造、响应契约违背或不可重试序列化失败 | 无 |
@@ -79,11 +79,11 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
 | --- | --- | --- |
 | `configuration.read_failed` | 配置文件缺失、无权限或读取失败 | `path` |
 | `configuration.invalid` | 配置文件语法错、字段非法、缺必需角色或所选 Provider 缺凭据 | `path?`, `field?`, `reason?`, `offset?`, `providerId?` |
-| `project.invalid` | 项目路径非法、非目录或处于非 `active` 状态 | `field?`, `reason?` |
-| `agent.executing` | 目标会话已有活动 Run | 无 |
+| `project.invalid` | 项目路径非法、非目录或请求要求启用而项目已归档 | `field?`, `reason?` |
+| `agent.executing` | 目标会话的主任务从提交到收尾期间已占槽 | 无 |
 | `model.not_configured` | 未配置可用模型或所选模型/推理档位不存在 | `providerId?`, `modelId?` |
-| `storage.incompatible_version` | 历史文件版本号不受当前版本支持（保留原文件不动） | `path?`, `version?` |
-| `storage.corrupted` | 历史文件含完整损坏行或元数据引用损坏（保留原文件不动） | `path?` |
+| `storage.incompatible_version` | 数据库或历史文件版本不受支持（保留原文件不动） | `path?`, `version?` |
+| `storage.corrupted` | 历史含损坏完整行、元数据损坏、库损坏或缺表（保留原文件不动） | `path?` |
 
 #### 组 C：Run 终态与模型请求失败码（写入 `run_summary.error` / `error.error` / `run_ended`）
 
@@ -130,7 +130,10 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
   - `provider/httpclient` 与各协议解码器在 HTTP/SSE 边界即刻将上游报错收敛为 `execution.provider_error` / `execution_provider_error` + 受控 `httpStatus`/`reason`，阻断上游响应正文流出；
   - `sdk` 直接返回 `*core.Error`；`wails/bindings` 将其编码为脱敏安全错误并经 `ServiceOptions.MarshalError` 序列化 `*core.Failure` 至 `RuntimeError.cause`；
   - RPC 点分码与 Run 下划线终态码之间仅通过显式映射表互转，禁止字符串替换。
-- **未确认落盘特例**：终态 `run_summary` 落盘失败时释放执行槽并发送 `run_exited_uncommitted` 事件（携带 `sessionId`, `agentId`, `runId` 与 `execution_storage_error`），不伪造正常 `run_ended`。
+- **提交边界**：接纳前错误直接由 RPC 返回；接纳后未能提交用户消息，由 `run_not_started.error` 携带同一失败结构。检查任务 Context：外层取消或超时优先；会话已关门拒绝进入写入时为 `request.conflict`。仅 `BeforeUserInput` 的显式拒绝映射 `input.rejected`。用户消息同步写入失败为 `execution.storage_error`。提交后的失败按 Run 结算，普通 Hook 故障从 `generic.internal_error` 映射为 `execution_failed`。
+- **专用提示白名单**：只从类型化拒绝值的专用字段取 `params.message`，不得从错误字符串解析。仅允许有效、非空、长度受限的 UTF-8 纯文本，不含敏感值、原始输入、日志或诊断。无效时省略该键，界面回退到本地化默认拒绝文案。禁止 HTML/Markdown 渲染、按文本分支或将本例外扩展至其他错误码。
+- **取消等待**：关闭会话、删除会话或项目一旦接纳，`request_canceled` 只说明调用方不再等待，不代表操作撤销。应用退出预算耗尽返回 `request_timeout` 并记录未完成阶段。
+- **未确认落盘**：终态写入失败发 `run_exited_uncommitted`（`execution_storage_error`），仍须释放槽位，不伪造 `run_ended`。
 - **前端消费红线**：
   - `frontend/src/api/bindings.ts` 是唯一入站错误归一出口，从 Wails 3 `RuntimeError.cause` 提取 `{ code, params? }` 并将其他 reject 统一归约为 `AppError { code, params?, message }`，同时保留 `CancellablePromise<T>` 取消能力；
   - 前端为组 A+B、组 C、组 D 建立**编译期穷尽 `Record<Code, ...>` 渲染表**，所有程序逻辑严格按 `code` 分支，禁止对工具输出或错误信息做正则猜测。

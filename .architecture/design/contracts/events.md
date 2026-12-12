@@ -2,7 +2,7 @@
 id: contract-events
 layer: contract
 access: read-only
-covers: [REQ-WS-03, REQ-EXEC-02, REQ-EXEC-03, REQ-TOOL-03, REQ-COLLAB-02, REQ-HIST-01]
+covers: [REQ-WS-02, REQ-WS-03, REQ-EXEC-01, REQ-EXEC-02, REQ-EXEC-03, REQ-TOOL-03, REQ-COLLAB-02, REQ-HIST-01]
 depends: [contract-history-jsonl, contract-error-protocol]
 read_when: 任意生产、投影或消费上游模型 SSE 流事件，或后端向宿主/前端推送的实时业务事件时必读。
 ---
@@ -18,21 +18,22 @@ read_when: 任意生产、投影或消费上游模型 SSE 流事件，或后端�
 ## 1. 适用边界与不变量
 
 ### 1.1 上游 Provider SSE 流不变量（纯后端内部）
-- **单次尝试语义**：每次 `Provider.Stream(ctx, req)` 与 `Provider.Complete(ctx, req)` 只发起一次上游 HTTP 请求，重试统一由 `internal/modelcall` 的重试包装器控制。
+- **单次尝试语义**：每次 `Provider.Stream(ctx, req)` 与 `Provider.Complete(ctx, req)` 只发起一次上游 HTTP 请求，正式运行的重试由 Run 调用 `modelcall.Retry` 控制；独立标题生成不重试。
 - **协议隔离与脱敏**：三套解码器在边界立刻将上游 HTTP/SSE 异常归一为遵循 `contract-error-protocol` 的 `core.Error`（`execution_provider_error` / `execution_contract_error` + 受控 `httpStatus`/`reason`），**严禁把上游原始响应正文带入事件或错误链展示层**。
-- **顺序与隐私保护**：`OutputIndex *int` 保留协议内容块原始顺序，供组装 `history.Message.Content`；`reasoning_state` 仅限后端同源模型续传，**严禁投影至客户端事件**。
+- **顺序与隐私保护**：`OutputIndex *int` 保留协议内容块原始顺序，供组装 `core.Message.Content`；`reasoning_state` 仅限后端同源模型续传，**严禁投影至客户端事件**。
 - **背压与生命周期闭合**：采用有界缓冲通道（默认 16）、单帧字节上限（2 MiB）与流空闲超时（1 分钟）；`complete` 与 `error` 互斥且至多发送 1 次，其后必关闭通道；调用方提前停止消费必须取消 `ctx` 并排空通道直至关闭，防止连接与协程泄漏。
 
 ### 1.2 业务推送事件不变量（`core.Event` -> `sdk` -> 宿主）
-- **对内业务回调与对外宿主投影边界**：驱动内核自身状态机或控制流的通知采用同步强类型回调（如 `LoopCallback.OnTurnEnded`、`OnWaitingChanged`、`onDelta`）；运行期进度载荷统一经由 `Run` 预绑定 `(SessionID, AgentID, RunID)` 的 `Emit` 唯一出口汇流至全局 `Emitter`（运行子包构造期零全局 `Emitter`）；面向桌面/移动端的对外线缆协议与 JSON 投影严格隔离在 `backend/sdk` 与宿主适配层（`backend/wails`）。
+- **事件归属**：Coordinator 在提交期发未启动终态；正式 Run 的 `Emit` 绑定 `(ProjectID, SessionID, AgentID, RunID)`，子包只接收具体回调。Session 发已写入的历史及审批更新；SDK 手动改名与 Naming 自动改名发同一种标题事件。宿主负责对外投影。
 - **非持久化与持久化事件分工**：
   - 实时流式事件（`text_delta`、`thinking_delta`、`tool_call`、`tool_result` 等）只表达运行期瞬态进度，**不保证已落盘**；
-  - `history_appended` 严格在 `storage/session.SessionLog.Append`（终态 `run_summary` 为 `AppendAndSync`）**写入成功并取得物理 `offset` 之后**才发射；写盘失败绝不发射 `history_appended`。
+  - `history_appended` 在 `history.SessionLog` 成功追加并取得物理偏移后发射，真实用户输入与终态还必须先 Sync。写入失败不发。
 - **单一静态强类型事件通道红线**：
   - Wails 桌面端通过 `application.RegisterEvent[SessionEventEnvelope]("praxis:session_event")` 注册唯一静态强类型事件通道，由 `wails3 generate bindings` 自动生成前端事件载荷类型；
-  - 每条线缆信封显式携带 `sessionId`，前端在 `api/events.ts` 仅注册 1 条全局 Wails `Events.On("praxis:session_event", ...)` 监听，并按 `sessionId` 维护引用计数路由表精准派发给对应会话订阅者，严禁重复注册 Wails 通道或跨会话广播串扰。
-- **安全载荷边界**：事件载荷严禁携带 `SystemPrompt`、内部可变 `Run`、完整模型配置、API Key、`reasoning_state` 或自由文本 `PublicMessage`；全部失败字段统一采用 `core.Failure { code, params? }`。
-- **乱序与重连防线**：前端提交回执即刻采纳 `runId` 消除提交空窗；消费运行期事件必须核对当前活动 `runId` 与 `endedRuns`，较早 Run 晚到的事件绝不覆盖较新 Run；不暴露旧版占位 `ruleId` 与 `HistoryEnd`。
+  - 信封必含 `projectId` 与全局唯一 `sessionId`。一个全局监听按 `sessionId` 分派给页签；目录按两级坐标独立接收标题更新，不以页签在线为前提。
+- **安全载荷边界**：事件载荷严禁携带 `SystemPrompt`、内部可变 `Run`、完整模型配置、API Key、`reasoning_state` 或自由文本 `PublicMessage`；全部失败字段统一采用 `core.Failure { code, params? }`。仅 `input.rejected` 可携带 `contract-error-protocol` 规定的受控纯文本提示。
+- **提交回执与事件独立到达**：RPC 只返回 `{runId}`。关联同次提交的事件可先于回执，按 RunID 关联或缓冲；晚到回执不得覆盖已运行或已结束状态。历史按 Agent 与物理偏移去重，不能因尚未收到 `run_started` 丢弃输入。
+- **主任务互斥终态**：接纳前拒绝只有 RPC 错误。接纳后若用户输入未提交，只有 `run_not_started`；否则 `history_appended(user) -> run_started -> 后续事件 -> run_ended 或 run_exited_uncommitted`。正常可投递时每次接纳只发一种终态；冷恢复不重放实时事件。
 
 ---
 
@@ -78,6 +79,7 @@ type StreamEvent struct {
 ```go
 // Go 核心与 SDK 内部结构（backend/core）
 type EventSource struct {
+	ProjectID string // 必填，定位所属项目
 	SessionID string // 必填，绑定所属会话通道
 	AgentID   string // 会话级元数据事件留空；Agent/Run/Turn 事件必填
 	RunID     string // Run 及以下事件必填
@@ -91,8 +93,8 @@ type Event struct {
 ```
 
 ```json
-// Wails 静态注册事件 "praxis:session_event" 传输 JSON 形状（SessionEventEnvelope）
 {
+  "projectId": "<required>",
   "sessionId": "<required>",
   "kind": "<event_kind>",
   "agentId": "<optional>",
@@ -102,28 +104,31 @@ type Event struct {
 }
 ```
 
-### 3.2 全部 20 种业务事件全表
+### 3.2 全部 21 种业务事件全表
 
-#### 分组 A：会话元数据事件（2 种，携带 `sessionId`）
+下表身份列仅列出 `projectId`、`sessionId` 之外的必填或可选坐标。
+
+#### 分组 A：会话元数据事件（2 种）
 
 | `kind` | 信封必填身份 | `data` 载荷字段 | 触发时机与消费语义 |
 | --- | --- | --- | --- |
-| `session_title_changed` | 无 | `title: string`, `updatedAt: string` | 首条输入自动命名或手动改名成功后推送；更新目录与页签标题 |
+| `session_title_changed` | 无 | `title: string`, `updatedAt: string` | 普通、智能或手动改名实际写入后更新目录与页签；冲突不发 |
 | `session_approval_updated` | 无 | `globalMode: ApprovalMode`, `sessionMode?: ApprovalMode`, `effectiveMode: ApprovalMode` | 会话切换审批覆盖或恢复继承全局时推送；同步输入区有效审批模式 |
 
 #### 分组 B：已持久化历史交付事件（1 种）
 
 | `kind` | 信封必填身份 | `data` 载荷字段 | 触发时机与消费语义 |
 | --- | --- | --- | --- |
-| `history_appended` | `agentId`, `runId?` | `entries: HistoryEntry[]`（每条含物理 `offset`，已过滤 `reasoning_state`） | 严格在 `SessionLog.Append` / `AppendAndSync` 写盘成功后发射；前端将定稿消息、工具回执、摘要、失败尝试及 `run_summary` 按 `offset` 去重并绝对排序插入正式对话列表 |
+| `history_appended` | `agentId`，运行中还须 `runId` | `entries: HistoryEntry[]`（每条含物理 `offset`，已过滤 `reasoning_state`） | 严格在 `SessionLog.Append` / `AppendAndSync` 写盘成功后发射；前端将定稿消息、工具回执、摘要、失败尝试及 `run_summary` 按 `offset` 去重并绝对排序插入正式对话列表 |
 
-#### 分组 C：Run 生命周期与 Agent 状态事件（4 种）
+#### 分组 C：Run 生命周期与 Agent 状态事件（5 种）
 
 | `kind` | 信封必填身份 | `data` 载荷字段 | 触发时机与消费语义 |
 | --- | --- | --- | --- |
-| `run_started` | `agentId`, `runId` | `startedAt: string` | Run 准入并启动后发射；确认当前活动 Run（前端提交回执已先采纳 `runId`） |
+| `run_not_started` | `agentId`, `runId` | `error: Failure` | 输入被拒、取消、超时、关门或写入失败；解除提交态、保留草稿，不结算、不计次、不调用 AfterRun |
+| `run_started` | `agentId`, `runId` | `startedAt: string` | 主任务在用户输入同步提交事件后、AfterUserInput 和 BeforeRun 前发出；从此计时，提交阶段不计入 |
 | `run_ended` | `agentId`, `runId` | `startedAt: string`, `endedAt: string`, `durationMs: int64`, `state: AgentState`, `outcome: string`, `error?: Failure`, `run: RunStats`, `total: AgentTotals` | 终态 `run_summary` `AppendAndSync` 成功后发射；清除该 Run 流式草稿与残余待审批，刷新 Agent 状态与 `baseTotal`；旧 Run 晚到事件不得覆盖新 Run |
-| `run_exited_uncommitted` | `agentId`, `runId` | `state: AgentState`, `error: Failure`（`execution_storage_error`） | 终态 `run_summary` 写盘失败、但执行槽已安全释放时发射；立即解除前端运行态、清除流式草稿并醒目标注“终态未确认落盘”，**绝不伪造 `run_ended`** |
+| `run_exited_uncommitted` | `agentId`, `runId` | `state: AgentState`, `error: Failure`（`execution_storage_error`） | 终态 `run_summary` 写盘失败时发射，随后完成收尾并释放槽位；立即解除前端运行态、清除流式草稿并醒目标注“终态未确认落盘”，**绝不伪造 `run_ended`** |
 | `agent_state_changed` | `agentId`, `runId` | `state: AgentState`（`executing` / `waiting`） | Agent 在执行中与等待外部操作（如人工审批/工具运行）间切换时发射 |
 
 #### 分组 D：子代理协作事件（2 种）
@@ -153,23 +158,29 @@ type Event struct {
 
 ## 4. 最小合法样例
 
+**接纳后未启动（独立示例）**：
+
+```json
+{"projectId":"project_1","sessionId":"sess_1","kind":"run_not_started","agentId":"primary_1","runId":"run_0","data":{"error":{"code":"input.rejected","params":{"message":"请检查敏感信息后再提交。"}}}}
+```
+
 **1. 正常单轮对话的典型客户端事件序列（静态通道 `praxis:session_event`，均归属同一 `sessionId`）**：
 
 ```json
-{"sessionId":"sess_1","kind":"run_started","agentId":"primary_1","runId":"run_1","data":{"startedAt":"2026-12-05T00:00:00.100Z"}}
-{"sessionId":"sess_1","kind":"history_appended","agentId":"primary_1","runId":"run_1","data":{"entries":[{"offset":128,"kind":"message","at":"2026-12-05T00:00:00.102Z","role":"user","content":[{"kind":"text","text":"你好"}]}]}}
-{"sessionId":"sess_1","kind":"turn_started","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{}}
-{"sessionId":"sess_1","kind":"model_request_started","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"requestId":"req_1","stage":"iteration","retryCount":0,"model":{"providerId":"deepseek","modelId":"deepseek-chat"},"startedAt":"2026-12-05T00:00:00.105Z"}}
-{"sessionId":"sess_1","kind":"text_delta","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"text":"你好！"}}
-{"sessionId":"sess_1","kind":"model_request_ended","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"requestId":"req_1","stage":"iteration","status":"completed","retryCount":0,"timing":{"startedAt":"2026-12-05T00:00:00.105Z","finishedAt":"2026-12-05T00:00:00.900Z","durationMs":795},"usage":{"inputTokens":120,"outputTokens":12}}}
-{"sessionId":"sess_1","kind":"history_appended","agentId":"primary_1","runId":"run_1","data":{"entries":[{"offset":240,"kind":"message","at":"2026-12-05T00:00:00.901Z","role":"assistant","content":[{"kind":"text","text":"你好！"}],"stopReason":"completed"}]}}
-{"sessionId":"sess_1","kind":"turn_ended","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"status":"completed"}}
-{"sessionId":"sess_1","kind":"history_appended","agentId":"primary_1","runId":"run_1","data":{"entries":[{"offset":460,"kind":"run_summary","at":"2026-12-05T00:00:00.905Z","outcome":"completed","durationMs":805,"run":{"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}},"total":{"runs":1,"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}}}]}}
-{"sessionId":"sess_1","kind":"run_ended","agentId":"primary_1","runId":"run_1","data":{"startedAt":"2026-12-05T00:00:00.100Z","endedAt":"2026-12-05T00:00:00.905Z","durationMs":805,"state":"idle","outcome":"completed","run":{"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}},"total":{"runs":1,"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}}}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"history_appended","agentId":"primary_1","runId":"run_1","data":{"entries":[{"offset":128,"kind":"message","at":"2026-12-05T00:00:00.099Z","role":"user","content":[{"kind":"text","text":"你好"}]}]}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"run_started","agentId":"primary_1","runId":"run_1","data":{"startedAt":"2026-12-05T00:00:00.100Z"}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"turn_started","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"model_request_started","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"requestId":"req_1","stage":"iteration","retryCount":0,"model":{"providerId":"deepseek","modelId":"deepseek-chat"},"startedAt":"2026-12-05T00:00:00.105Z"}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"text_delta","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"text":"你好！"}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"model_request_ended","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"requestId":"req_1","stage":"iteration","status":"completed","retryCount":0,"timing":{"startedAt":"2026-12-05T00:00:00.105Z","finishedAt":"2026-12-05T00:00:00.900Z","durationMs":795},"usage":{"inputTokens":120,"outputTokens":12}}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"history_appended","agentId":"primary_1","runId":"run_1","data":{"entries":[{"offset":240,"kind":"message","at":"2026-12-05T00:00:00.901Z","role":"assistant","content":[{"kind":"text","text":"你好！"}],"stopReason":"completed"}]}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"turn_ended","agentId":"primary_1","runId":"run_1","turnId":"turn_1","data":{"status":"completed"}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"history_appended","agentId":"primary_1","runId":"run_1","data":{"entries":[{"offset":460,"kind":"run_summary","at":"2026-12-05T00:00:00.905Z","outcome":"completed","durationMs":805,"run":{"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}},"total":{"runs":1,"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}}}]}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"run_ended","agentId":"primary_1","runId":"run_1","data":{"startedAt":"2026-12-05T00:00:00.100Z","endedAt":"2026-12-05T00:00:00.905Z","durationMs":805,"state":"idle","outcome":"completed","run":{"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}},"total":{"runs":1,"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":120,"outputTokens":12,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":0,"cacheCreationReports":0}}}}
 ```
 
 **2. 终态写盘失败时的未确认退出事件**：
 
 ```json
-{"sessionId":"sess_1","kind":"run_exited_uncommitted","agentId":"primary_1","runId":"run_2","data":{"state":"failed","error":{"code":"execution_storage_error"}}}
+{"projectId":"project_1","sessionId":"sess_1","kind":"run_exited_uncommitted","agentId":"primary_1","runId":"run_2","data":{"state":"failed","error":{"code":"execution_storage_error"}}}
 ```

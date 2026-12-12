@@ -16,7 +16,7 @@ read_when: 开发或修改纯净无状态单 Agent ReAct 多轮循环、局部�
 - **不负责**：
   - **构造期零全局 `Emitter` 依赖**：不持有全局事件总线，不构造 `core.EventSource`；单轮内的进度载荷统一通过 `LoopParams.Emit` 汇流至 `Run` 的唯一事件出口。
   - **不感知重试策略、模型请求 Hook、阶段名或 `ModelRequestError`/`ModelRequestInterrupted` 落盘**（由 `Run` 直接通过 `LoopParams.CompleteSummary` 与 `LoopParams.StreamIteration` 传入已绑定 `modelcall.Retry` 与单次尝试记账的函数）。
-  - 不负责落盘初始输入消息或从历史构建初始 `ModelContext`（由调用方 `Run` 在进入 `Loop` 前完成，无需注入 `ContextBuilder`）。
+  - 不负责落盘初始输入消息或从历史构建初始 `ModelContext`（主输入由 Coordinator 在正式启动前同步提交，正式 Run 进入循环前完成上下文装载）。
   - 不解读预算阈值或压缩策略细节，也不编排压缩 Hook（`BudgetPolicy` 仅透传构造单次 `context.Budget`，压缩目标水位与 Hook 全部内聚在 `context.Compressor` 内部）。
   - **不依赖 `approval` 包**：审批实现完全归属主代理 `Run`；`Loop` 仅在调用 `toolexecution.Executor.ExecuteBatch` 时原样透传可选 `toolexecution.Authorizer` 接口（主代理非空，子代理为 `nil`），零 `approval` 包依赖。
   - 不承担代理间消息插话或主子调度：`Loop` 是纯粹的单 Agent 多轮推理循环；子代理过程汇报走 `report_to_main` 工具、终态汇报由子代理 `Run` 在 `OnTurnEnded` / `settle` 完成，主代理通过 `wait_subagent` 获取汇报。
@@ -45,7 +45,7 @@ read_when: 开发或修改纯净无状态单 Agent ReAct 多轮循环、局部�
 ## 3. 核心数据结构与不变量
 
 - **`LoopParams`（单次执行的运行期参数，由 `Run` 构造传入，非 `Config`）**：
-  - `RunID string`（供 `CompressOptions` 与 `BatchRequest` 传递运行标识）、`Session *session.Session`（提供 `ID()`、`ProjectPath()` 与写当前 Agent 日志的 `AppendHistory`）、`Agent *session.Agent`（当前执行的主代理或子代理自身）、`Model core.ModelConfig`、`CompleteSummary func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error)`（非流式摘要请求入口）、`StreamIteration func(ctx context.Context, turnID string, req provider.Request, onDelta func(modelcall.Delta)) (modelcall.Response, error)`（流式推理请求入口）、`Tools *tools.ToolSet`（本次 Run 冻结的授权工具集，提供 `Immediate`、`Deferred`、`FilterLoaded` 与 `Resolve`）、`Authorizer toolexecution.Authorizer`（可选；主代理为 `*approval.RunGate`，子代理为 `nil`）、`Emit func(turnID string, payload core.EventPayload)`（由 `Run` 预绑定 `(SessionID, AgentID, RunID)` 的唯一运行期事件投递函数）。
+  - `RunID string`（供 `CompressOptions` 与 `BatchRequest` 传递运行标识）、`Session *session.Session`（提供 `ID()`、`ProjectPath()` 与写当前 Agent 日志的 `AppendHistory`）、`Agent *session.Agent`（当前执行的主代理或子代理自身）、`Model core.ModelConfig`、`CompleteSummary func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error)`（非流式摘要请求入口）、`StreamIteration func(ctx context.Context, turnID string, req provider.Request, onDelta func(modelcall.Delta)) (modelcall.Response, error)`（流式推理请求入口）、`Tools *tools.ToolSet`（本次 Run 冻结的授权工具集，提供 `Immediate`、`Deferred`、`FilterLoaded` 与 `Resolve`）、`Authorizer toolexecution.Authorizer`（可选；主代理为 `*approval.RunGate`，子代理为 `nil`）、`Emit func(turnID string, payload core.EventPayload)`（由 `Run` 预绑定 `(ProjectID, SessionID, AgentID, RunID)` 的唯一运行期事件投递函数）。
 - **`TurnResult`（单轮聚合产出，通过 `LoopCallback.OnTurnEnded` 交付给 `Run`）**：
   - `TurnID string`、`Status string`（`completed|failed|interrupted`）、`AssistantMessage *core.Message`、`ToolMessage *core.Message`、`Stats core.RunStats`（本轮增量轮数、模型请求数含摘要/重试/`auto` 审核、工具步数与 `UsageTotals`）、`HasToolCalls bool`。
 - **无状态复用与局部演进不变量**：

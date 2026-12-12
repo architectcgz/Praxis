@@ -2,7 +2,7 @@
 id: design-config
 layer: module
 access: read-only
-covers: [REQ-MODEL-01, REQ-MODEL-02, REQ-TOOL-02]
+covers: [REQ-WS-02, REQ-MODEL-01, REQ-MODEL-02, REQ-TOOL-02]
 depends: [contract-error-protocol, contract-validation, design-core]
 read_when: 开发或修改本地配置文件路径、首启默认补齐、模型/凭据/Agent/工具/设置加载校验或进程内置默认策略配置时读取。
 ---
@@ -32,13 +32,13 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐、模型
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `config` | `ResolveDataRoot() (DataRoot, error)` | 解析固定 `.praxis/` 数据根目录与 `.praxis/config/` 下全部子路径（不提供环境变量覆写） |
-| `DataRoot` | `EnsureDirectories() error` | 幂等创建 `.praxis/`、`config/`、`projects/`、`sessions/` 等基础目录 |
+| `DataRoot` | `EnsureDirectories() error` | 准备用户数据根与配置目录，不创建项目或会话历史目录 |
 | `DataRoot` | `InitializeDefaults(ctx) error` | 首启以不覆写方式（`O_EXCL`）补齐基础 JSON 与默认 `agents/primary/AGENT.md`、`agents/delegate/AGENT.md` |
 | `config` | `Load(ctx, root DataRoot, registry ToolRegistryView) (*Config, error)` | 聚合只读加载并交叉校验全部配置文件，产出全进程不可变 `*Config` |
 | `config` | `LoadModels(ctx, root DataRoot) (*core.ModelCatalog, Credentials, error)` | 解析 `models.json` 与 `auth.json` 并校验协议枚举、窗口/输出上限、默认模型与推理档位合法性 |
 | `config` | `LoadAgents(ctx, root DataRoot) (core.AgentDefinitions, error)` | 解析 `agents/<id>/AGENT.md`（YAML frontmatter + 正文），核验必需存在非符号链接的 `primary` 与 `delegate` |
 | `config` | `LoadTools(ctx, root DataRoot, registry ToolRegistryView) (map[string]bool, error)` | 解析 `tools.json` 启停开关，校验工具名已注册且非系统内置，未配置项默认启用 |
-| `config` | `LoadSettings(ctx, root DataRoot) (Settings, error)` | 解析 `settings.json` 全局默认 `ApprovalMode`（缺省 `ask`）与网络 `Proxy` 策略（缺省 `environment`） |
+| `config` | `LoadSettings(ctx, root DataRoot) (Settings, error)` | 加载审批默认、可选标题模型及代理策略 |
 | `config` | `DefaultPolicy() Policy` | 返回进程级内置默认策略与上限配置（模型超时、最多 4 次尝试、只读并发 8、子代理上限 10、压缩 90%->15% 水位、工具与分页上限） |
 
 ## 3. 依赖契约
@@ -52,7 +52,8 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐、模型
   - `models.json`：分组、Provider（`id`/`displayName`/`baseUrl`）、模型能力（`id`/`displayName`/`groupId`/`apiFormat`/`contextWindow`/`maxOutputTokens`/`reasoningLevels`/`defaultReasoningLevel`/`thinking`）及可选 `defaultModel`。
   - `auth.json`：`providerID -> { type: "api_key", key }`，与模型目录物理隔离。
   - `tools.json`：`{ tools: { <toolName>: { enabled: bool } } }`，未声明的已注册可配置工具默认启用。
-  - `settings.json`：`approvalMode`（缺省默认 `ask`）、`proxyMode`（缺省默认 `environment`，可选 `direct`/`explicit`）与 `proxyUrl`。
+  - `settings.json`：全局 `approvalMode` 缺省 `ask`，`proxyMode` 缺省 `environment`，可选 `direct`、`explicit` 与 `proxyUrl`。可选 `titleModel` 使用 `core.ModelChoice` 的提供方、模型与推理档位。省略时关闭智能命名，不回退到主模型或全局默认模型。
+  - 显式配置标题模型时按模型目录核验引用及可选档位；引用无效为 `configuration.invalid`。仅普通标题不依赖模型；运行时标题调用失败不影响主任务。
   - `agents/<id>/AGENT.md`：YAML frontmatter（`name` 必填、`description` 可选）+ Markdown 指令正文；必需存在 `primary` 与 `delegate`。
 - **“只校验我们需要的部分”原则**：
   - 忽略 JSON 与 YAML frontmatter 中的未知多余字段（不启用 `DisallowUnknownFields` / `KnownFields(true)`），允许用户添加 `$schema`、注释字段或自定义标签，并兼容版本字段演进。

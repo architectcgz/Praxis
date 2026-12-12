@@ -33,7 +33,7 @@ read_when: 开发或修改单轮工具批次的授权校验、两步参数准备
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `Executor` | `ExecuteBatch(ctx context.Context, req BatchRequest) (BatchResult, error)` | 按“只读免审批项有界并发、遇到写/需审批/不可用项先等在途并行收尾再串行”执行单轮全部工具调用并按原序返回 `BatchResult`；`BatchRequest` 含 `SessionID`、`AgentID`、`RunID`、`TurnID`、`ProjectPath`、`Calls []provider.ToolCall`、`ResolveTool func(name string) tools.Tool`、`Authorizer Authorizer`（主代理注入 `*approval.RunGate`，子代理为 `nil`）与可选 `Emit func(core.EventPayload)`（由 `Run`/`Loop` 预绑定 `(SessionID, AgentID, RunID, TurnID)`，支持只读并发调用）；`BatchResult` 含 1:1 对齐的 `Results []CallResult`（`CallID`/`ToolName`/`Result`/`Timing`/`Executed`）及汇聚后的 `ReviewUsage`/`ReviewAttempts` |
+| `Executor` | `ExecuteBatch(ctx context.Context, req BatchRequest) (BatchResult, error)` | 按“只读免审批项有界并发、遇到写/需审批/不可用项先等在途并行收尾再串行”执行单轮全部工具调用并按原序返回 `BatchResult`；`BatchRequest` 含 `SessionID`、`AgentID`、`RunID`、`TurnID`、`ProjectPath`、`Calls []provider.ToolCall`、`ResolveTool func(name string) tools.Tool`、`Authorizer Authorizer`（主代理注入 `*approval.RunGate`，子代理为 `nil`）与可选 `Emit func(core.EventPayload)`（由 `Run`/`Loop` 预绑定 `(ProjectID, SessionID, AgentID, RunID, TurnID)`，支持只读并发调用）；`BatchResult` 含 1:1 对齐的 `Results []CallResult`（`CallID`/`ToolName`/`Result`/`Timing`/`Executed`）及汇聚后的 `ReviewUsage`/`ReviewAttempts` |
 | `Authorizer`（入参接口） | `Authorize(ctx context.Context, req approval.Request) (approval.Result, error)` | 审批门控最小接口，由主代理的 `*approval.RunGate` 直接实现、子代理传 `nil`，使调用方 `Loop` 无需直接依赖 `approval` 包 |
 
 ## 3. 依赖契约

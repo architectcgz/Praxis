@@ -3,91 +3,91 @@ id: design-sdk
 layer: module
 access: read-only
 covers: [REQ-WS-01, REQ-WS-02, REQ-WS-03, REQ-EXEC-01, REQ-EXEC-02, REQ-EXEC-03, REQ-EXEC-04, REQ-MODEL-01, REQ-MODEL-02, REQ-TOOL-01, REQ-TOOL-02, REQ-TOOL-03, REQ-COLLAB-01, REQ-COLLAB-02, REQ-COLLAB-03, REQ-HIST-01, REQ-HIST-02, REQ-HIST-03, NFR-02]
-depends: [contract-history-jsonl, contract-error-protocol, contract-events, contract-validation, design-core, design-platform, design-storage, design-config, design-bootstrap, design-session, design-run]
+depends: [contract-history-jsonl, contract-error-protocol, contract-events, contract-validation, design-core, design-platform, design-storage, design-config, design-bootstrap, design-project, design-session, design-run, design-naming]
 read_when: 开发或修改纯 Go SDK 公开应用门面、B1 外部入参校验、项目 CRUD 及项目下会话编排、只读模型目录或跨宿主事件订阅时读取。
 ---
 
-# 纯 Go SDK 应用门面与外部校验边界（`sdk`）设计
+# 纯 Go SDK 应用门面（`sdk`）设计
 
 ## 1. 职责与非职责
 
-- **负责**：
-  - 作为业务核心对全部宿主（当前 `backend/wails` 桌面壳与未来 Flutter 移动端桥接）的**唯一公开 Go 应用入口**（满足 `NFR-02`），直接复用 `backend/core` 公开数据结构，不造空壳透传 DTO。
-  - 承担 `contract-validation` 规定的 **B1 外部入参唯一校验边界**：对全部外部入参执行一次格式校验与文本规范化，进入内部包后按可信数据消费。
-  - 直接承载外围**项目管理 CRUD**（串行注册判重、单项目损坏隔离列表、只允许改 `Name`/`State`、显式 `deleting` 状态与级联清理项目下全部会话）及**项目下会话管理入口**（校验归属后委托 `internal/core/session`），免去多余的 `service/` 中间层。
-  - 提供会话搜索/打开/关闭/分页、任务提交与停运、主代理审批裁决、启动期只读模型目录查询、跨宿主事件订阅，以及全进程有序退出编排（含本次启动新建空会话清理）。
-- **不负责**：
-  - 严禁引入 Wails、桌面窗口对话框、文件资源管理器定位或 JSON 线缆传输壳（全部归属 `backend/wails/`）。
-  - 不承担单会话 `opening/open/closing` 状态机、历史写入、ReAct 循环或主子并发调度（归属 `backend/internal/core/session` 与 `backend/internal/core/run`）。
-  - 不提供界面配置编辑或运行期配置热重载（配置文件仅启动加载，修改后重启生效）；绝不向宿主暴露 API 密钥、`SystemPrompt`、`reasoning_state` 或内部可变 `Run`。
+- 所有宿主唯一业务入口。负责 B1 校验、应用级准入与排空、Project 注册表、元数据操作、项目与会话删除、直接协调 Session 与 Coordinator、退出清理及事件订阅。
+- 不暴露 `internal` 类型、句柄或具体运行实体。不实现会话状态机、Hook 分发、SQL、JSONL 解码或 Wails 适配。
 
 ## 2. 对外接口
 
 ### 构造与装配依赖
 
-- `Open(ctx context.Context, opts Options) (*App, error)`
-  - 内部委托 `backend/internal/bootstrap` 完成固定 `.praxis/` 首启默认补齐、配置只读加载校验、存储打开、工具注册及 `internal/core/{session,run}` 装配，产出单应用根对象 `*App`（进程级无全局单例状态）。
+- `sdk.Open` 调用 bootstrap 装配运行依赖。每个 App 独立持有 Runtime、项目注册表、本次启动新建会话集合、已接纳工作与事件分发器。
+- 所有具体会话操作均以 `projectID + sessionID` 定位，复合请求包含这两个必填字段。分页 `page` 只包含受限页大小与续页位置；目录分页请求与返回游标见 `design-core`，排序规则见 `design-storage`。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `App` | `Close(ctx) error` | 有序退出：关闭新提交准入 -> `Coordinator.Shutdown` 停完主/子 Run -> `session.Service.CloseAll` 刷盘关句柄 -> 清理本次启动新建且仍为空的会话 -> 关闭 SQLite 与事件分发器 |
-| `App` | `CreateProject(ctx, req CreateProjectRequest) (core.Project, error)` | B1 校验名称与绝对目录路径（`EvalSymlinks` 并确认存在且为目录，失败返回 `project.invalid`）后持 `createMu` 经 `platform.PathKey` 扫描判重，生成 `projectID` 调 `storage/project.Save` 原子落盘 |
-| `App` | `ListProjects(ctx, limit int) (core.ProjectList, error)` | B1 校验 `limit` 后扫描全部项目，返回按 `UpdatedAt` 倒序的 `Projects` 与单文件损坏清单 `Invalid`，单项目损坏不阻断正常项目 |
-| `App` | `GetProject(ctx, projectID string) (core.Project, error)` | B1 校验 `projectID` 后读取单个项目元数据；缺失返回 `generic.not_found`，损坏透传 `storage.corrupted` |
-| `App` | `UpdateProject(ctx, projectID string, req UpdateProjectRequest) (core.Project, error)` | B1 校验并确认未处于 `deleting` 态后，仅更新 `Name` 与/或 `State`（`active` \| `archived`）并刷新 `UpdatedAt` 原子落盘；**严禁修改 `Path`** |
-| `App` | `DeleteProject(ctx, projectID string) error` | B1 校验并短锁登记 `deleting`（重复删返回 `request.conflict`）-> 先置 `archived` 阻断新建 -> 锁外分批委托 `session.Service.Delete` 停运并删除该项目下全部会话 -> 调用 `storage/project.Delete` 删元数据目录（绝不触碰用户本地代码目录） |
-| `App` | `CreateSession(ctx, projectID, title string) (core.Session, error)` | B1 校验并确认项目非 `deleting` 且 `active`，委托 `session.Service.Create` 创建会话、刷新项目 `UpdatedAt`，并登记至本次启动新建会话集合供退出空会话清理 |
-| `App` | `ListSessions(ctx, projectID string, limit int) ([]core.Session, error)` | B1 校验并确认项目存在，委托 `session.Service.ListByProject` 查询该项目下会话列表（仅查 SQLite） |
-| `App` | `UpdateSession(ctx, projectID, sessionID string, req UpdateSessionRequest) (core.Session, error)` | B1 校验并核验会话归属 `projectID`；按需委托 `session.Service.Rename`（先改名防冲突 `request.conflict`）和/或 `session.Service.SetApprovalMode` |
-| `App` | `DeleteSession(ctx, projectID, sessionID string) error` | B1 校验并核验会话归属 `projectID`，委托 `session.Service.Delete` 置 `closing`、停运活动主/子 Run 并彻底清理会话数据 |
-| `App` | `SearchSessions(ctx, query string, limit int) ([]core.Session, error)` | B1 校验搜索词与 `limit`，委托 `session.Service.Search` 跨项目检索会话元数据（仅查 SQLite） |
-| `App` | `OpenSession(ctx, sessionID string) (OpenedSession, error)` | B1 校验后委托 `session.Service.Open` 冷加载或复用 `open` 会话，返回首屏分页、主/子 Agent 摘要、有效审批模式与运行态快照 |
-| `App` | `CloseSession(ctx, sessionID string) error` | B1 校验后委托 `session.Service.Close` 置 `closing`、停运活动任务并关闭句柄（保留历史） |
-| `App` | `ReadHistoryPage(ctx, sessionID, agentID string, before *int64, limit int) (HistoryPage, error)` | B1 校验 ID、游标下界 `before >= 0` 与 `limit > 0`，委托 `session.Service.ReadHistoryPage` 按物理偏移倒序分页读取 |
-| `App` | `MainLogPath(ctx, sessionID string) (string, error)` | B1 校验并确认会话存在，返回主日志本地绝对路径（供桌面壳定位文件） |
-| `App` | `ResolveRevealPath(ctx, sessionID, rawPath string) (string, error)` | B1 校验并确认会话存在，按序对所属项目目录与当前会话私有输出转存目录调用 `platform.ResolveInRoot` 实检，映射为 `invalid_request` / `generic.not_found` 并返回安全绝对路径（供桌面壳在文件管理器中定位） |
-| `App` | `SubmitUserInput(ctx, req SubmitUserInputRequest) (StartRunResult, error)` | B1 校验 `sessionID`、非空有效 UTF-8 文本与模型选择后，委托 `session.Service.SubmitUserInput` 异步启动主 Run 并立即返回 `{ RunID, StartedAt }` |
-| `App` | `StopRun(ctx, sessionID, agentID, runID string) error` | B1 校验后委托 `run.Coordinator.StopRun` 按精确归属取消活动主 Run 或指定活跃子代理 |
-| `App` | `ResolveApproval(ctx, decision ApprovalDecision) error` | B1 校验后委托 `run.Coordinator.ResolveApproval` 完成主代理单次人工审批裁决 |
-| `App` | `ModelCatalog() core.ModelCatalog` | 无锁只读返回启动期加载的模型分组目录与全局默认模型（绝不含凭据） |
-| `App` | `DefaultApprovalMode() core.ApprovalMode` | 无锁只读返回启动期加载的全局默认审批模式 |
-| `App` | `Subscribe(handler func(core.Event)) (unsubscribe func())` | 注册宿主事件监听回调并直接投递不可变 `core.Event`；返回幂等退订函数 |
+| `sdk` | `Open(ctx, opts Options) (*App, error)` | 初始化依赖，不预热项目或会话 |
+| `App` | `Close(ctx) error` | 全进程有序退出，共享一个截止时间 |
+| `App` | `CreateProject(ctx, req CreateProjectRequest) (core.Project, error)` | 校验本地真实目录、路径归一和唯一性，初始启用 |
+| `App` | `ListProjects(ctx, page) (core.ProjectList, error)` | 分页读取项目与归档区元数据，不实例化 |
+| `App` | `GetProject(ctx, projectID) (core.Project, error)` | 查询单个项目资料 |
+| `App` | `UpdateProject(ctx, projectID, req UpdateProjectRequest) (core.Project, error)` | 仅改名或状态，已绑定目录不可变 |
+| `App` | `DeleteProject(ctx, projectID) error` | 无任何注册会话才允许级联清理 |
+| `App` | `CreateSession(ctx, projectID, title) (core.Session, error)` | 仅启用项目，写库即登记本次创建，不打开实体 |
+| `App` | `ListSessions(ctx, projectID, page) (core.SessionList, error)` | 按项目分页 |
+| `App` | `SearchSessions(ctx, query, page) (core.SessionList, error)` | 跨项目标题检索或按 ID 定位 |
+| `App` | `RenameSession(ctx, projectID, sessionID, expectedTitle, title) error` | 无需打开，核验归属并条件改名，成功发标题事件 |
+| `App` | `SetSessionApprovalMode(ctx, projectID, sessionID, mode *core.ApprovalMode) error` | 已打开且项目启用，nil 恢复继承 |
+| `App` | `OpenSession(ctx, projectID, sessionID) (OpenedSession, error)` | 唯一冷开入口；重复请求冲突，返回主首屏、成员、统计、审批及运行快照 |
+| `App` | `CloseSession(ctx, projectID, sessionID) error` | 幂等等待关闭并注销，不删除数据 |
+| `App` | `DeleteSession(ctx, projectID, sessionID) error` | 独占删除，先释放资源再清理历史和元数据 |
+| `App` | `ReadHistoryPage(ctx, projectID, sessionID, agentID, before, limit) (HistoryPage, error)` | 只读已打开会话；before 为可空物理偏移 |
+| `App` | `MainLogPath(ctx, projectID, sessionID) (string, error)` | 核验归属及日志存在性，缺失不创建 |
+| `App` | `ResolveRevealPath(ctx, projectID, sessionID, rawPath) (string, error)` | 实检项目目录及会话私有转存目录边界，返回合法绝对路径 |
+| `App` | `SubmitUserInput(ctx, req SubmitUserInputRequest) (SubmitResult, error)` | 含两级 ID、Prompt、Model；接纳仅返回 RunID |
+| `App` | `StopRun(ctx, projectID, sessionID, agentID, runID) error` | 按精确身份取消提交或停止运行，不等待结算 |
+| `App` | `ResolveApproval(ctx, decision ApprovalDecision) error` | 核验两级 ID、主代理、Run 及调用归属，委托单次裁决 |
+| `App` | `ModelCatalog() core.ModelCatalog` | 冻结的公开模型目录，不含凭据 |
+| `App` | `DefaultApprovalMode() core.ApprovalMode` | 启动期全局默认值 |
+| `App` | `Subscribe(handler func(core.Event)) (unsubscribe func())` | 锁外投递不可变事件，幂等退订 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`、`backend/internal/bootstrap`、`backend/internal/config`、`backend/internal/platform`（`id.go`、`path.go`）、`backend/internal/storage/project`、`backend/internal/core/session`、`backend/internal/core/run`。
-- 遵守的共享契约：`contract-history-jsonl`、`contract-error-protocol`、`contract-events`、`contract-validation`（B1 外部入参唯一校验实现）。
+- B1 按 `contract-validation` 一次检查必填、UTF-8、长度、资源 ID、审批枚举、分页上限与游标基础范围。名称和搜索词规范化，正文保留缩进换行。失败不执行下层业务。定位文件按项目根、当前会话输出根分别调用 `platform.ResolveInRoot`，不允许词法越界、符号链接逃逸或跨会话定位。
+- 遵循 `contract-events`、`contract-error-protocol`、`contract-history-jsonl`。`backend/core` 共享公开值类型；SDK 显式投影内部快照，历史不暴露 `reasoning_state`。
 
 ## 4. 核心数据结构与状态不变量
 
-- **B1 一次校验与规范化不变量（`validate.go`）**：
-  - 必填非空、长度上限与有效 UTF-8 校验，失败统一返回 `invalid_request` 或 `project.invalid`（仅携带白名单 `field`/`reason`，不回显原始非法输入）；
-  - 项目名、会话标题与搜索词按规则一次 `TrimSpace` 规范化，用户输入正文校验非空且有效 UTF-8（保留用户内部换行与缩进）；
-  - 资源 ID 统一经 `platform.ValidResourceID` 校验防路径穿越字符与保留名；分页校验 `limit > 0`（超上限自动钳位至配置最大值）与 `before >= 0`；审批模式严格限定 `ask`/`auto`/`bypass` 枚举（或 `nil` 表示继承全局）。
-- **项目 `deleting` 与路径判重不变量**：
-  - `createMu sync.Mutex` 仅串行化 `CreateProject` 的磁盘目录扫描判重与 `Save`，不阻塞读操作与会话执行；
-  - `mu sync.Mutex` 仅保护极短纯内存 `deleting map[string]struct{}` 与本次启动新建会话表 `createdSessions map[string]struct{}`；`DeleteProject` 先登记 `deleting` 并原子落盘置为 `archived`，再锁外级联删会话，失败时可幂等重试。
-- **跨宿主事件投递不变量**：`events.go` 维护只读切片拷贝或读写锁保护的订阅者表，投递 `core.Event` 时锁外按序调用，单个订阅者退订不影响其他订阅者；退出关闭后停止投递新事件。
+- SDK 是唯一应用准入方。`App.mu` 短锁下原子检查未关闭并登记外部调用。接纳关闭、删除时，在调用可返回前登记独立执行者，计入退出排空；拒绝新调用后不能出现无人追踪的派发。只在临界区内变更内存状态。
+- `projects` 只收录实际打开过会话的项目，按首次打开按需加载，直到删除或退出。App 维护按项目隔离的临时准入状态和 `createdSessions`，会话只注册在所属 Project 中。无全局会话反向索引。
+- 首次实例加载、注册占位与项目状态写入不能交错发布旧值。按项目先取得短期操作资格，锁外 I/O，发布或撤销后归还。归档与删除须先取得排他资格，阻止新建、首次装载、登记和其他冲突变更，再检查已登记实例；有竞争即拒绝，不跨层持锁等待。
+- 已打开操作只在原实例上取得准入，不重新查找替代实例。元数据操作以双坐标验证归属；手动改名将项目 ID、会话 ID 与原标题作为同一次更新条件，不预读。归属错误或记录不存在返回 `generic.not_found`，仅原标题过期返回 `request.conflict`。
+- 宿主订阅表按快照锁外有序投递，业务事件携带两级身份。目录可接收没有活动页签的标题事件。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：
-  - 任意外部方法：`B1 入参校验与规范化 -> 动态前置状态检查（如非 closing/deleting、项目归属） -> 委托存储或 internal/core/{session,run} -> 直接返回 core 类型或 *core.Error`。
-  - 有序退出（`App.Close`）：`标记 closed 拒绝新请求 -> Coordinator.Shutdown(ctx) -> session.Service.CloseAll(ctx) -> 遍历 createdSessions 对 IsEmptySession == true 的会话调 Delete 清理孤立空会话 -> 关闭 SQLite -> 清理订阅表`。
-- **并发与锁边界**：`App.mu` 只保护极短纯内存映射，`createMu` 仅用于 `CreateProject` 短磁盘判重；严禁持锁调用 `session.Service`、`Coordinator`、事件回调或等待任务停运，跨层零嵌套锁。
-- **失败与异常边界**：
-  - B1 校验失败立即返回 `*core.Error`（`invalid_request` / `project.invalid`），不触发下层 I/O；
-  - 项目更新/删除与会话归属不匹配分别返回 `request.conflict` / `generic.not_found`；
-  - `App.Close` 阶段多步清理遇错时主错优先并通过 `errors.Join` 保留次错写 `praxis.log`，绝不跳过关闭 SQLite。
+### 项目与会话
+
+1. 项目路径在 B1 规范为绝对路径，解析 `EvalSymlinks` 并确认真实目录，用平台路径键判重。列表、详情、创建、改名、状态更新不实例化 Project。名称只存库；启用状态写库成功后发布给已存在的 Project。重新启用无需关闭只读会话。
+2. 归档或删除对任意已注册会话（含 opening、空闲 open、closing、deleting）返回冲突，不主动停运。获准删除后先持久化归档，再遍历全部关联会话逐个清理。按稳定键推进，不用删除后会跳行的页码，也不重复取同一失败行。平级失败汇总，保留归档项目和失败记录以供重试；全成功才移除项目记录和实例。绝不删除用户代码目录。
+3. 显式 Open 核验归属，按需取得 Project，先注册 opening 再装载。重复打开按占位状态返回冲突，不等待或复用首屏。SDK 组合值快照并通过 Coordinator 取实时状态。
+4. 普通关闭由 SDK 传入同步停运回调，Session 排空后调用；Project 按原实例注销，整个流程完成才返回。重复关闭共享同轮结果，未打开直接成功。
+5. 关闭与删除互斥，同类操作共享结果。已打开时走 Session 删除流程。未打开时仅设删除占位，不冷开；尚无 Project 时由 SDK 暂持该项目下的删除资格，禁止冲突登记，不为删除实例化项目。先核实归属，再触碰历史目录。
+6. 停运或关句柄失败不继续。先删历史（缺失即成功），再删 SQLite 记录。文件删除失败保留数据库记录；数据库删除失败可能只剩空记录，两者均可重试。不持久化删除中状态，不承诺跨介质回滚。
+7. `CloseSession`、`DeleteSession`、`DeleteProject` 接纳前响应请求取消，接纳后由应用上下文托管，调用方只取消自身等待，不撤销执行，不提前释放占位。状态查询和重试以实际结果为准。
+
+### 提交与退出
+
+- SDK 在取得 Session 短操作资格后检查共享 `Project.Active()`；归档拒绝提交和审批变更，允许读历史。元数据改名独立于打开，成功仅发标题事件。审批写入函数注入 Session，成功后由 Session 更新内存和发事件。两种修改的 RPC 均只返回错误。
+- `SubmitUserInput` 直接调用 Coordinator，同步确认模型和独占槽位、冻结配置、登记任务后交付 RunID，释放短操作资格；拒绝同步返回错误。异步阶段及取消边界见 `design-run`，提交不会自动打开会话。
+- 退出共用 30 秒总预算：关外部准入 -> `Coordinator.Shutdown` 停止提交及主子任务并等待结算 -> 排空全部已接纳的外部调用、冷开及独立关闭/删除执行者 -> `Naming.Shutdown` -> 遍历各 Project 关闭剩余 Session -> 清理新建空会话 -> 关闭 SQLite、事件分发器和诊断资源。内部收尾不再走外部准入。
+- 仅正常退出时检查本次创建集合（含从未打开者）。已删除跳过；无历史且标题为空才清理，单独改变审批不保留。先确认空且无标题，再清残留空目录并以空标题条件删除；检查出错保留数据。普通 Close 不清理。
+- 互不依赖的清理失败继续收集；有主次时仅主错进入错误链。尚有使用者时不能强关句柄。预算用尽记录未完成阶段并返回 `request_timeout`，由宿主决定进程退出，恢复只在下次显式打开。
 
 ## 6. 代码落点
 
-- 根路径：`backend/sdk/`（具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
+- 根路径：`backend/sdk/`。文件清单与职责见 `.architecture/directory.md`。
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（将项目 CRUD 与项目内会话编排直接收口在 `backend/sdk/`，取消中间 `service/` 层）**：没有任何 `internal/` 包依赖项目服务，将其与 B1 校验统一收口在 `sdk` 既消除空壳转发层，又使 `internal/core/` 严格只聚焦 `session` 与 `run` 两大核心运行域。
-- **取舍 2（SDK 直接复用 `backend/core` 公开类型与 `*core.Error`）**：Wails 与未来 Flutter 桥接共享同一份零拷贝类型与校验边界，不在 `sdk` 内复制平行 DTO。
-- **取舍 3（由 `App` 追踪本次启动新建空会话并在 `Close` 末尾统一清理）**：仅清理当前进程生命周期内新建且未写入任何内容的空会话，避免误删用户历史数据，也避免 `core/session` 承担进程退出编排职责。
+- 项目与会话双坐标使按项目隔离和目录事件路由直接可用，持久化归属不能由调用方声明替代。
+- 仅 SDK 管理应用级准入，Session 管理自己的资源；退出等待已接纳工作而不只等待 Run。

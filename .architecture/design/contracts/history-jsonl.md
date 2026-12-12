@@ -16,7 +16,7 @@ read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分�
 
 ```text
 .praxis/
-├── sessions.db                               # SQLite：Session 元数据（不存储可变用量计数）
+├── praxis.db                                 # 项目及会话元数据
 ├── sessions/
 │   └── <sessionID>/
 │       └── agents/
@@ -30,7 +30,7 @@ read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分�
 | 存储 / 层级 | 职责边界 |
 | --- | --- |
 | `<agentID>.jsonl` | 单个 Agent 的持久化事实明细、静态身份头（第 1 行）与按 Run 结算的累计前缀和；同时服务模型上下文重放与前端分页浏览。 |
-| `sessions.db`（SQLite） | Session 级元数据（ID、`project_id`、标题、状态、审批覆盖、时间）；不维护跨日志双写的 token 用量或轮次计数。 |
+| `praxis.db`（SQLite） | 项目与会话目录见 `design-storage`。不维护跨日志双写的 token 用量、轮次或历史存在标记。 |
 | 运行期内存与实时事件 | 承载 `RunID`、`TurnID`、`RequestID`、流式输出增量、工具等待/审批状态与执行控制句柄；执行结束即释放，不写入 JSONL。 |
 | `praxis.log` | 进程诊断日志（含请求追踪、成功的风险审核记录与故障根因）；不参与历史回放或前端展示。 |
 
@@ -44,7 +44,7 @@ read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分�
    - 同文件内记录的绝对排序键（不受时间戳精度限制）；
    - 反向分页游标基础。
 4. **空文件与首行头约定**：
-   - 未写入任何业务事实的新建 Agent 日志为 0 字节空文件（供空会话退出清理直接按文件大小判定）。
+   - 创建会话和打开空会话不创建历史目录或文件；首次真正写入业务事实时才创建。主文件缺失或 0 字节按无主历史处理，目录缺失按空历史处理。非缺失类错误不降级为空。
    - 首次写入业务事实前，先在 `offset = 0` 写入 1 行 `agent_meta` 文件头。任何非空 `.jsonl` 文件的第 1 行必须且只能是 `agent_meta`，后续全部行（`offset >= headerEnd`）为业务记录。
 
 ---
@@ -137,7 +137,7 @@ read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分�
 
 ### 2.6 `run_summary` —— 单次执行结算与累计前缀和
 
-每次 Run 结束时落盘 **1 行**并立即 `Sync()`，同时记录本次执行统计（`run`）与截至本次结束该 Agent 的全历史累计前缀和（`total`）。
+每次正式 Run 结束时落盘 **1 行**并立即 `Sync()`，同时记录本次执行统计（`run`）与截至本次结束该 Agent 的全历史累计前缀和（`total`）。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -212,9 +212,10 @@ AgentTotals {
 ### 3.1 写入与刷盘
 
 - **每 Agent 独占读写句柄**：同一日志文件的追加、刷盘、读取与关闭由专属互斥锁串行化，读取不会看到半截写入。
-- **自动写文件头**：当发现当前文件长度为 `0` 且即将写入首条业务事实时，先写入 `agent_meta`（`offset = 0`）并缓存 `headerEnd = len(headerLine)`，再原子合并写入首条业务记录。
-- **失败回滚与熔断**：单次追加若发生写入错误，立即 `Truncate` 回滚至写入前偏移；若连截断回滚也失败，标记该句柄进入不可信错误态并拒绝后续读写，保留主/次双错。
-- **持久化刷盘**：`run_summary` 终态提交及崩溃恢复补写在同一文件锁内执行原子批量追加与 `Sync`；会话关闭时同步刷盘并关闭全部已打开的句柄。
+- **首次写入**：在 Agent 的一次追加内创建必要目录及文件，合并 `agent_meta` 与首条记录，首条业务偏移从 `headerEnd` 开始。未写记录不提前建空文件；元数据或只读查询不触碰磁盘布局。
+- **失败回滚与熔断**：单次追加若发生写入或同步错误，立即 `Truncate` 回滚至写入前偏移；若连截断回滚也失败，标记该句柄进入不可信错误态并拒绝后续读写，保留主/次双错。
+- **同步提交**：主代理每轮真实用户消息、`run_summary` 和恢复补写必须同步刷盘；写入及 Sync 成功才交付偏移。持久化开始后不继承用户停止信号，独立提交超时不保证强制中断系统调用。其他事实按写入成功发布，关闭时同步刷盘。
+- 用户消息持久化前拒绝或失败不生成运行记录；成功后，即使立即中断或 `BeforeRun` 失败也保留消息并结算。用户消息写入错误或同步失败走回退和诊断，不能当作已发送。
 
 ### 3.2 尾部半行修复（`RecoverTail`）
 
@@ -224,15 +225,16 @@ AgentTotals {
 2. 仅读取最后 1 个字节（`fileSize - 1`）：
    - 若为 `\n`：尾部完整，直接完成。
    - 若非 `\n`：存在崩溃残留半行，从文件尾按块反向查找最后一个 `\n`，定位半行起点 `offset`。
-3. 严格按原子保护顺序修复：将半行内容写入 `.praxis/incomplete-tail-*` 备份文件 -> `Sync` 备份文件与备份目录 -> `Truncate(offset)` 截断原文件 -> `Sync` 原文件。
+3. 整个文件若只有未换行的半行，按从偏移 0 开始的残片备份，截断后没有身份头或业务记录。完整首行损坏或版本不兼容时禁止截断。
+4. 严格按保护顺序修复：将半行内容写入 `.praxis/incomplete-tail-*` 备份文件 -> `Sync` 备份文件与备份目录 -> `Truncate(offset)` 截断原文件 -> `Sync` 原文件。
 
 ### 3.3 会话冷加载与按需懒打开
 
 打开 Session 时不一次性为全部历史子代理创建常驻句柄或加载其对话正文，同时将物理存储扫描与业务补齐计算清晰分层：
 
-- **主代理**：存储层打开常驻日志文件，执行物理 `RecoverTail` -> 读首行解析 `agent_meta` 并缓存 `headerEnd` -> 读取首屏分页（若末行非 `run_summary`，沿首屏游标继续反向扫出未闭合片段与前序累计交由业务层按 §3.4 补写闭合并刷新首屏）。
-- **历史子代理**：扫描 `sessions/<sessionID>/agents/*.jsonl` 发现成员文件；对非活动子代理采用**单次只读打开首尾探针**（只读首行 `agent_meta` + 尾行 `run_summary` 后立即关闭句柄；遇到物理半行先执行 `RecoverTail` 后重读）：
-  - 若尾行不是 `run_summary`（曾发生异常崩溃），存储层只读倒扫出未闭合片段与前序累计后立即关闭句柄，交由业务层按 §3.4 计算补齐条目并经 `AppendBatchAndSync` 临时打开落盘后立即关闭；
+- **主代理**：先区分主日志是否存在。无内容返回空首屏并继续发现子代理。有完整首行时先核验头及版本，再按 §3.2 修复物理尾部、缓存 `headerEnd` 并读首屏。存在未闭合事实时沿游标续扫并按 §3.4 补写刷新。
+- **历史子代理**：按目录发现成员文件。非活动子代理单次只读探测首尾后关闭；零字节无历史，有头无事实不虚构 Run。有完整首行时先确认头与版本，需修复时备份修复并重读。
+  - 若有业务事实且尾行不是 `run_summary`，存储层只读倒扫出未闭合片段与前序累计后立即关闭句柄，交由业务层按 §3.4 计算补齐条目并经 `AppendBatchAndSync` 临时打开落盘后立即关闭；
   - 探针与补齐结果即可构建完整子代理名册（名称、角色、父代理、终态结果与全历史 `total` 用量/步数）并汇总 Session 总用量；
   - 仅在用户点开查看该子代理历史或再次对其调度执行时，才打开常驻句柄。
 
@@ -250,9 +252,9 @@ AgentTotals {
 
 ### 3.5 后端反向分页（`ReadBackward`）
 
-- **接口契约**：`ReadBackward(ctx, before *int64, limit int) (entries []HistoryEntry, nextCursor *int64, err error)`，要求 `limit > 0`。
+- **接口契约**：`SessionLog.ReadBackward(ctx, agentID, before *int64, limit int) (HistoryPage, error)`，要求 `limit > 0`。
 - **游标校验**：
-  - `before == nil` 时从 `fileSize` 开始；
+  - `before == nil` 时从 `fileSize` 开始；无内容时返回空页，不创建文件；
   - 显式传入 `before` 时校验 `headerEnd <= *before <= fileSize` 且前一字节为 `\n`（越界或非记录边界返回输入无效错误；真实 I/O 失败返回存储错误）。
 - **64 KiB 块缓冲复用**：以 64 KiB 固定块向左 `ReadAt`，在同一内存缓冲内连续切分并解码多条完整行，避免逐条记录重复系统调用；读取到达 `headerEnd` 即停，`agent_meta` 不进入历史分页。
 - **工具交互边界对齐**：反向收集满 `limit` 条记录后，若当前页最早一条恰好是 `message` 且 `role == "tool"`，同时 `start > headerEnd`，则额外向前多读 1 条（带出触发该工具回执的 `assistant(tool_call)`），确保任何分页边界都不会把一组工具调用与工具回执劈成两半。
@@ -265,8 +267,8 @@ AgentTotals {
   - 保留本次 Run 的输入消息：从历史尾部自动倒找最近一条本轮输入（主代理：`role == "user"` 且 `origin == ""`；子代理：`origin == "directive"`）；
   - 保留最近一组完整工具交互：直接取活跃窗口末尾成对的 `assistant(tool_call)` 与其后的 `tool(tool_result)`，并将所留条目的物理偏移写入 `summary.retainedOffsets`。
 - **运行期与实时同步**：
-  - 运行中实时事件信封继续携带 `sessionId`、`agentId`、`runId`、`turnId`；
-  - 每条事实落盘成功后，`history_appended` 推送该记录及其物理 `offset`，前端以 `offset` 与历史分页结果去重并排序；
+  - 运行中实时事件按 `contract-events` 携带 `projectId`、`sessionId`、`agentId`、`runId` 及适用的 `turnId`；
+  - 正常运行中每条事实按约定写入或刷盘成功后，`history_appended` 推送该记录及其物理 `offset`，前端以 `offset` 与历史分页结果去重并排序。冷开恢复补写只通过刷新快照交付，不重放实时事件；
   - 运行期实时累计统计由 `baseTotal + activeRunProgress` 计算；Run 结束后以新落盘的 `run_summary.total` 刷新 `baseTotal`。
 - **前端纯历史渲染**：
   - **工具配对**：按记录顺序扫描，每条 `tool` 消息中的 `tool_result` 与其前方最近一条未闭合 `assistant` 消息中的同 `callId` 声明配对；
@@ -314,7 +316,7 @@ AgentTotals {
 ```json
 {"kind":"agent_meta","version":1,"at":"2026-12-03T01:20:00.000Z","role":"subagent","name":"Delegate","definitionId":"delegate","parentAgentId":"922341d5-fc39-45c4-b216-354784c2af6e"}
 {"kind":"message","at":"2026-12-03T01:20:00.002Z","role":"user","origin":"directive","content":[{"kind":"text","text":"只读检查 backend/internal/storage 目录结构并汇总各文件职责。"}]}
-{"kind":"message","at":"2026-12-03T01:20:02.400Z","role":"assistant","content":[{"kind":"text","text":"已检查完成：storage 包含 SQLite 元数据仓储与 jsonl 追加原语两层。"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"completed","timing":{"startedAt":"2026-12-03T01:20:00.010Z","finishedAt":"2026-12-03T01:20:02.400Z","durationMs":2390,"firstResponseMs":510},"usage":{"inputTokens":1200,"outputTokens":180,"cacheReadInputTokens":0}}
+{"kind":"message","at":"2026-12-03T01:20:02.400Z","role":"assistant","content":[{"kind":"text","text":"已检查完成：storage 包含 SQLite 元数据与历史日志两个独立模块。"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"completed","timing":{"startedAt":"2026-12-03T01:20:00.010Z","finishedAt":"2026-12-03T01:20:02.400Z","durationMs":2390,"firstResponseMs":510},"usage":{"inputTokens":1200,"outputTokens":180,"cacheReadInputTokens":0}}
 {"kind":"run_summary","at":"2026-12-03T01:20:02.402Z","outcome":"completed","durationMs":2402,"run":{"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":1200,"outputTokens":180,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":1,"cacheCreationReports":0}},"total":{"runs":1,"turns":1,"modelRequests":1,"toolCalls":0,"usage":{"inputTokens":1200,"outputTokens":180,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"reportedRequests":1,"inputReports":1,"outputReports":1,"cacheReadReports":1,"cacheCreationReports":0}}}
 ```
 
@@ -322,7 +324,7 @@ AgentTotals {
 
 ```json
 {"kind":"message","at":"2026-12-03T01:20:00.015Z","role":"assistant","content":[{"kind":"tool_call","callId":"call_5","name":"wait_subagent","input":"{\"agentIds\":[\"agent_01a2376e\"],\"mode\":\"all\"}"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"tool_calls","timing":{"startedAt":"2026-12-03T01:20:00.005Z","finishedAt":"2026-12-03T01:20:00.015Z","durationMs":10,"firstResponseMs":5},"usage":{"inputTokens":1600,"outputTokens":28,"cacheReadInputTokens":1200}}
-{"kind":"message","at":"2026-12-03T01:20:02.410Z","role":"tool","content":[{"kind":"tool_result","callId":"call_5","name":"wait_subagent","text":"{\"status\":\"completed\",\"reports\":[{\"agentId\":\"agent_01a2376e\",\"outcome\":\"completed\",\"final\":true,\"text\":\"已检查完成：storage 包含 SQLite 元数据仓储与 jsonl 追加原语两层。\"}]}","timing":{"startedAt":"2026-12-03T01:20:00.016Z","finishedAt":"2026-12-03T01:20:02.410Z","durationMs":2394}}]}
+{"kind":"message","at":"2026-12-03T01:20:02.410Z","role":"tool","content":[{"kind":"tool_result","callId":"call_5","name":"wait_subagent","text":"{\"status\":\"completed\",\"reports\":[{\"agentId\":\"agent_01a2376e\",\"outcome\":\"completed\",\"final\":true,\"text\":\"已检查完成：storage 包含 SQLite 元数据与历史日志两个独立模块。\"}]}","timing":{"startedAt":"2026-12-03T01:20:00.016Z","finishedAt":"2026-12-03T01:20:02.410Z","durationMs":2394}}]}
 ```
 
 ### 4.5 进程异常崩溃后的尾部恢复

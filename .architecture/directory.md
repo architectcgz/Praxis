@@ -14,30 +14,32 @@ read_when: 从目标代码路径反查所属设计与需求，或从需求/设�
 | --- | --- | --- | --- | --- |
 | `backend/main.go` | `design-wails` | `REQ-WS-03`, `NFR-01` | - | 桌面程序入口与 Wails 3 启动（启用原生 `SingleInstance` 单实例保护） |
 | `backend/core/` | `design-core` | `REQ-WS-01..02`, `REQ-EXEC-02`, `REQ-MODEL-02`, `REQ-HIST-01..03`, `REQ-UI-03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 跨层共用的纯数据结构（项目、会话、Agent、模型/用量/耗时、历史记录、事件与错误码；全普通 `string` ID，零内部依赖） |
-| `backend/sdk/` | `design-sdk` | `REQ-WS-01..03`, `REQ-EXEC-01..04`, `REQ-MODEL-01..02`, `REQ-TOOL-01..03`, `REQ-COLLAB-01..03`, `REQ-HIST-01..03`, `NFR-02` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 面向任意宿主（Wails / 未来 Flutter 移动端）的唯一纯 Go SDK 应用门面、B1 外部入参唯一校验边界、项目 CRUD 及项目下会话编排入口，直接复用 `core` 类型 |
+| `backend/sdk/` | `design-sdk` | `REQ-WS-01..03`, `REQ-EXEC-01..04`, `REQ-MODEL-01..02`, `REQ-TOOL-01..03`, `REQ-COLLAB-01..03`, `REQ-HIST-01..03`, `NFR-02` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 应用准入、项目注册表、元数据与会话编排、任务提交、事件订阅及退出排空 |
 | `backend/wails/`, `backend/wails/bindings/` | `design-wails` | `REQ-WS-01..03`, `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-01`, `REQ-UI-03`, `NFR-01..02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 极薄 Wails 3 桌面宿主壳（仅消费 `backend/sdk/` 与 `backend/core/`）、原生 `SingleInstance`、启动容错、系统目录/文件定位、`ServiceOptions.MarshalError` 错误编码与静态注册事件投影（不重复校验入参） |
-| `backend/internal/bootstrap/` | `design-bootstrap` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-COLLAB-03` | `contract-error-protocol` | 内部依赖装配、首启初始化、内置工具注册、失败逆序清理与资源收尾关闭 |
+| `backend/internal/bootstrap/` | `design-bootstrap` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-COLLAB-03`, `REQ-HIST-02` | `contract-error-protocol` | 内部依赖装配、首启初始化、内置工具注册、失败逆序清理与资源收尾关闭 |
 | `backend/internal/platform/` | `design-platform` | `REQ-WS-01`, `REQ-EXEC-02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-validation` | 内部 ID 生成（UUIDv7/前缀/资源名校验）、跨平台目录防逃逸与符号链接实检（B6）、`praxis.log` 脱敏诊断日志与通用单调秒表 `Span` |
-| `backend/internal/config/` | `design-config` | `REQ-MODEL-01..02`, `REQ-TOOL-02` | `contract-error-protocol`, `contract-validation` | `.praxis/config/` 定位、首启默认配置与 `primary`/`delegate` 补齐、启动一次性按需字段校验与加载不可变 `*Config` |
-| `backend/internal/storage/project/`, `backend/internal/storage/session/`, `backend/internal/storage/jsonl/` | `design-storage` | `REQ-WS-01..02`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 独立项目文件存储（零 SQLite 依赖，支持单文件损坏隔离与删除）、SQLite 会话元数据 + 6 类 JSONL 编解码/恢复/探针，以及纯字节行 `jsonl` 原语 |
-| `backend/internal/core/session/` | `design-session` | `REQ-WS-02..03`, `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 会话核心领域管理者：CRUD、显式 `opening/open/closing` 生命周期状态管理、历史分页、自动命名、内存审批覆盖、`Session`/`Agent` 资源与 `history_appended` 提交（由 `sdk` 与 `core/run` 消费） |
-| `backend/internal/core/run/` | `design-run`, `design-run-loop` | `REQ-WS-03`, `REQ-EXEC-01..04`, `REQ-COLLAB-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 纯任务运行与调度：`Coordinator` 独占准入与启动不可变配置持有、主/子同构 `Run`（唯一全局 `Emitter` 持有者、绑定 `Emit` 出口与模型尝试 Hook/落盘）、无状态 ReAct `Loop`、终态刷盘及 `SubagentGroup` 收尾 |
+| `backend/internal/config/` | `design-config` | `REQ-WS-02`, `REQ-MODEL-01..02`, `REQ-TOOL-02` | `contract-error-protocol`, `contract-validation` | `.praxis/config/` 定位、首启默认配置与 `primary`/`delegate` 补齐、启动一次性按需字段校验与加载不可变 `*Config` |
+| `backend/internal/storage/sqlite/`, `backend/internal/storage/history/` | `design-storage` | `REQ-WS-01..02`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 统一项目和会话元数据、独立 Agent 历史的延迟创建、分页与物理恢复 |
+| `backend/internal/core/project/` | `design-project` | `REQ-WS-01..03`, `REQ-EXEC-01` | `contract-validation`, `contract-error-protocol` | 共享项目状态、归属会话注册及按实例注销 |
+| `backend/internal/core/session/` | `design-session` | `REQ-WS-02..03`, `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 打开、关闭与删除排空、Agent 名册与审批、冷恢复及历史读写 |
+| `backend/internal/core/naming/` | `design-naming` | `REQ-WS-02`, `REQ-MODEL-01` | `contract-events`, `contract-error-protocol`, `contract-validation` | 内置输入及运行后观察，普通标题和智能优化，后台任务回收 |
+| `backend/internal/core/run/` | `design-run`, `design-run-loop` | `REQ-WS-03`, `REQ-EXEC-01..04`, `REQ-COLLAB-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | Coordinator 独占提交与运行，Run 组织执行和结算，Loop 驱动推理，SubagentGroup 等待子任务退出 |
 | `backend/internal/core/run/approval/` | `design-approval` | `REQ-TOOL-03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 仅主代理的冻结参数人工审批挂起队列（构造期零 `Emitter`，经 `OnWaitingChanged` 切状态并由 `Run` 绑定 `Emit` 投递审批载荷）与 `auto` 模式非流式风险审核（异常保守降级转人工、明细入 `praxis.log`、用量入 Run 统计） |
 | `backend/internal/core/run/toolexecution/` | `design-toolexecution` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 工具禁用/授权校验、两步准备、只读并发/写串行执行调度、结构化错误码回执（构造期零 `Emitter`，经调用方预绑定 `Emit` 投递工具进度载荷） |
-| `backend/internal/core/run/hook/` | `design-hook` | `REQ-EXEC-01..02`, `REQ-TOOL-01` | `contract-error-protocol`, `contract-validation` | 进程内 5 组主操作前后扩展钩子分发器（仅依赖 `core`，值传递、仅入口白名单改写） |
+| `backend/internal/core/run/hook/` | `design-hook` | `REQ-WS-02`, `REQ-EXEC-01..02`, `REQ-TOOL-01` | `contract-error-protocol`, `contract-validation` | 只读输入检查、专用拒绝值、输入提交后与运行结束观察、模型及工具扩展分发 |
 | `backend/internal/context/` | `design-context` | `REQ-EXEC-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 活跃窗口模型上下文构建、实测锚点与协议对齐预算估算及 90%->10%-20% 基于 `offset` 的摘要压缩 |
 | `backend/internal/modelcall/` | `design-modelcall` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 纯净抽象模型请求接口 `Client`（非流式 `Complete` / 流式 `Stream`、保序组装）、非侵入计时装饰器 `WithTiming` 与通用阶梯退避重试函数 `Retry`（零 `Emitter`/Hook/存储依赖，供 `run` 及任意未来模块共用） |
 | `backend/internal/provider/`, `backend/internal/provider/router/`, `backend/internal/provider/httpclient/`, `backend/internal/provider/streaming/`, `backend/internal/provider/openai_chat/`, `backend/internal/provider/openai_responses/`, `backend/internal/provider/anthropic/` | `design-provider` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 三大协议路由、非流式 `Complete` 与流式 `Stream`、代理 HTTP 客户端与严格上游脱敏、SSE 流解析、协议编解码与可重试标注 |
 | `backend/internal/tools/` | `design-tools` | `REQ-TOOL-01..02`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation` | 工具注册表、授权工具集与延迟发现加载（`list_tools`/`load_tools`）、内置目录工具（`read_file`/`search_files`/`apply_patch`/`bash`）、动词开头主子协作工具与长输出转存 |
 | `frontend/src/app/` | `design-frontend-foundation` | `REQ-UI-01..03`, `NFR-05` | - | 前端根应用组合外壳与顶层渲染错误边界 |
-| `frontend/src/api/` | `design-frontend-foundation` | `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-events`, `contract-history-jsonl`, `contract-validation` | 消费 `frontend/bindings/` 生成绑定、`CancellablePromise` + `RuntimeError.cause` 归约、编译期穷尽错误码渲染表、静态事件按会话路由订阅 |
+| `frontend/src/api/` | `design-frontend-foundation` | `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-events`, `contract-history-jsonl`, `contract-validation` | 复用生成绑定、保留取消链、受控错误渲染、会话分派及独立目录标题订阅 |
 | `frontend/src/shared/` | `design-frontend-foundation` | `REQ-UI-03` | `contract-error-protocol` | 跨特性共享结构化错误辅助函数 |
 | `frontend/src/components/ui/` | `design-frontend-foundation` | `REQ-UI-01`, `REQ-UI-03` | - | 完整 `#root` 焦点隔离模态原语 `Overlay`、弹窗/确认框/抽屉形态壳 `Modal`、提示条 `Toast`、加载/空/失败三态 `AsyncStateView`、无业务渲染边界原语 `ErrorBoundary` / `RenderFallback` 与日期时间展示组件 `DateTime` |
 | `frontend/src/styles/`, `frontend/src/styles/workspace/` | `design-frontend-foundation` | `REQ-UI-01..02`, `NFR-05` | - | 双主题设计 token、窄窗抽屉布局与可继承减少动效规则（零 `!important`） |
 | `frontend/src/features/workspace/` | `design-frontend-workspace` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-UI-01..03`, `NFR-05` | `contract-error-protocol`, `contract-validation` | 工作区外壳、精简左导轨（无空占位页）、窄窗抽屉、多页签保活、关闭确认与三态主题偏好 |
-| `frontend/src/features/project/` | `design-frontend-workspace` | `REQ-WS-01..02`, `REQ-UI-03` | `contract-error-protocol`, `contract-validation` | 项目创建/编辑/级联删除弹窗、单项目损坏隔离提示、`deleting` 禁点、项目树与会话操作菜单 |
-| `frontend/src/features/session/` | `design-frontend-session` | `REQ-WS-02..03`, `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-COLLAB-02..03`, `REQ-HIST-01..03`, `REQ-UI-03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 多会话隔离双通道 `sessionStore`、20 种事件纯归约（含 `run_exited_uncommitted`）、`offset` 排序与目录命令 |
-| `frontend/src/features/run/` | `design-frontend-session` | `REQ-EXEC-01..03`, `REQ-COLLAB-02..03` | `contract-error-protocol`, `contract-events` | 即时接纳 `runId` 的任务提交、忙态保草稿、按 Run 停止控制与流式增量拼接 |
+| `frontend/src/features/project/` | `design-frontend-workspace` | `REQ-WS-01..02`, `REQ-UI-03` | `contract-error-protocol`, `contract-validation` | 项目分页、归档区与重新启用、归档和删除前置检查、异常项目提示 |
+| `frontend/src/features/session/` | `design-frontend-session` | `REQ-WS-02..03`, `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-COLLAB-02..03`, `REQ-HIST-01..03`, `REQ-UI-03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 按会话隔离的双通道状态仓库、21 种事件归约、历史偏移排序和目录命令 |
+| `frontend/src/features/run/` | `design-frontend-session` | `REQ-EXEC-01..03`, `REQ-COLLAB-02..03` | `contract-error-protocol`, `contract-events` | 提交回执关联、用户消息确认后清草稿、提交期停止意图、按 Run 停止及流增量拼接 |
 | `frontend/src/features/agent/`, `frontend/src/features/agent/history/`, `frontend/src/features/agent/output/`, `frontend/src/features/agent/output/tools/` | `design-frontend-agent` | `REQ-EXEC-01..04`, `REQ-MODEL-02`, `REQ-TOOL-01`, `REQ-TOOL-03`, `REQ-COLLAB-01..03`, `REQ-HIST-01..03`, `REQ-UI-01`, `REQ-UI-03`, `NFR-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 主/子代理对话流与锚点保活分页、输入与模型/审批选择器、纯监控懒加载 `SubagentDeck`、主代理冻结审批卡片、通用工具面板与各工具专属实现及全量未知/零值统计 |
 | `frontend/src/features/timing/` | `design-frontend-agent` | `REQ-EXEC-02` | - | 独立毫秒耗时格式化与等宽数字展示组件（零 `agent/` 反向依赖） |
 
@@ -87,21 +89,21 @@ backend/
 │   ├── model.go                         # ProviderProtocol、ModelChoice、Usage 与 Timing 快照
 │   ├── history.go                       # HistoryHeader、HistoryEntry（Message/Summary含RetainedOffsets/ModelRequestError/ModelRequestInterrupted/RunSummary）、UsageTotals、RunStats、AgentTotals 与 Failure
 │   ├── history_content.go               # 5 类 ContentBlock（text/thinking/reasoning_state/tool_call/tool_result）
-│   ├── event.go                         # 业务事件信封与全部事件载荷（含 HistoryAppended 与 RunExitedUncommitted）
+│   ├── event.go                         # 项目与会话双坐标事件、RunNotStarted 与两种正式运行终态
 │   └── error.go                         # 稳定 ErrorCode、结构化 Error（Code/Params/Cause）与 errors.Is/AsType 原语
 ├── sdk/                                 # 纯 Go SDK 唯一应用门面、B1 外部入参校验与项目/会话 CRUD 入口（供 Wails 与未来 Flutter 嵌入）[design-sdk | contract-validation]
-│   ├── app.go                           # SDK App 构造、生命周期启停与本次新建空会话退出清理
+│   ├── app.go                           # App 构造、项目注册表、应用准入与排空、本次新建空会话退出清理
 │   ├── validate.go                      # B1 外部入参唯一一次校验与规范化（供全部宿主共享）
-│   ├── projects.go                      # 项目 CRUD（Create/List/Get/Update/Delete，含判重/损坏隔离/deleting 状态与级联删会话）及项目下会话管理（Create/List/Update/Delete）
-│   ├── sessions.go                      # 会话全局搜索、冷打开、关闭、历史分页与主日志路径查询方法
-│   ├── runs.go                          # 用户输入提交、Run 停止与主代理审批裁决方法
+│   ├── projects.go                      # 项目分页、路径判重、归档启用与删除准入、关联会话清理
+│   ├── sessions.go                      # 会话创建、分页检索、条件改名、审批更新、打开与关闭删除协调、日志定位
+│   ├── runs.go                          # 会话准入后直接提交任务、按双坐标停止与处理审批
 │   ├── models.go                        # 启动期只读模型目录与默认审批模式查询方法
 │   └── events.go                        # 面向宿主的事件订阅注册入口（直接投递 core.Event）
 ├── wails/                               # 极薄 Wails 3 桌面宿主壳（仅依赖 backend/sdk 与 backend/core，不重复校验入参）[design-wails]
 │   ├── app.go                           # Wails 3 生命周期、原生 SingleInstance、启动容错与 SDK 装配
 │   └── bindings/
 │       ├── bindings.go                  # 5 组桌面绑定服务与 EventBridge 聚合注册入口
-│       ├── projects.go                  # 项目 CRUD、项目下会话管理与原生目录选择框（转发至 sdk/projects）
+│       ├── projects.go                  # 项目管理、会话创建与列表、条件改名、审批设置、删除及目录选择
 │       ├── sessions.go                  # 会话搜索、冷打开、关闭与历史分页桌面绑定（转发至 sdk/sessions）
 │       ├── runs.go                      # 任务提交、Run 停止与主代理审批裁决桌面绑定（转发至 sdk/runs）
 │       ├── models.go                    # 启动状态、只读模型目录与默认审批模式桌面绑定（转发至 sdk/models）
@@ -112,47 +114,50 @@ backend/
 │       ├── reveal_file_windows.go       # Windows 资源管理器安全传参定位文件/目录
 │       └── reveal_file_other.go         # macOS / Linux 平台文件/目录定位
 └── internal/                            # 纯 Go 内部实现（严禁依赖 Wails，单向依赖 core）
-    ├── bootstrap/                       # [design-bootstrap | REQ-WS-03, REQ-MODEL-01, REQ-TOOL-01..02, REQ-COLLAB-03]
-    │   ├── application.go               # 核心服务组装、首启初始化与有序退出编排
+    ├── bootstrap/                       # [design-bootstrap | REQ-WS-03, REQ-MODEL-01, REQ-TOOL-01..02, REQ-COLLAB-03, REQ-HIST-02]
+    │   ├── application.go               # 运行依赖装配、首启初始化与失败逆序清理
     │   ├── configuration.go             # 启动期配置加载与校验接入
-    │   ├── coordinator.go               # Coordinator、Session 工厂与执行组件装配
+    │   ├── coordinator.go               # Naming、Hook 分发器、Coordinator 及会话构造依赖装配
     │   └── tools.go                     # 内置工具与主子协作工具注册装配
     ├── platform/                        # 内部基础设施原语（不对外暴露）[design-platform | REQ-WS-01, REQ-EXEC-02, REQ-TOOL-01, REQ-UI-03, NFR-03]
     │   ├── id.go                        # UUIDv7、前缀 ID 生成、主代理 ID 派生与资源名安全校验
     │   ├── path.go                      # 跨平台路径等价键、词法防穿越、目录内符号链接防逃逸解析与目录元数据刷盘 SyncDir
     │   ├── logging.go                   # praxis.log 结构化运行诊断日志（含风险审核明细）
     │   └── timing.go                    # 跨模块共用的单调时钟秒表 Span（产出只读 *core.Timing 快照）
-    ├── config/                          # [design-config | REQ-MODEL-01..02, REQ-TOOL-02]
+    ├── config/                          # [design-config | REQ-WS-02, REQ-MODEL-01..02, REQ-TOOL-02]
     │   ├── dataroot.go                  # 固定 .praxis 数据根目录与子路径解析
     │   ├── defaults.go                  # 首启空目录自动补齐基础 JSON 与默认 primary/delegate 定义
     │   ├── load.go                      # Config 聚合加载入口、JSON/YAML 基础解码与结构化错误构造
     │   ├── models.go                    # models.json 与 auth.json 加载及消费字段校验
     │   ├── agents.go                    # agents/<id>/AGENT.md 解析与必需角色校验
     │   ├── tools.go                     # tools.json 启停配置与工具注册表校验
-    │   ├── settings.go                  # settings.json 全局审批默认与网络代理校验
+    │   ├── settings.go                  # 全局审批默认、网络代理及可选标题模型
     │   └── policy.go                    # 进程级内置默认策略与上限配置（DefaultPolicy）
     ├── storage/                         # [design-storage | contract-history-jsonl | REQ-WS-01..02, REQ-HIST-01..03]
-    │   ├── project/
-    │   │   └── store.go                 # 独立项目存储：projects/<id>/project.json 原子写、损坏隔离扫描与删除（零 SQLite 依赖）
-    │   ├── session/
-    │   │   ├── store.go                 # 独立会话存储：sessions.db (SQLite) 初始化/重建/打开、元数据、条件改名、删除与 Close
-    │   │   ├── codec.go                 # 6 类扁平 JSONL 条目严格编解码与版本门禁
-    │   │   ├── agent_log.go             # SessionLog：单 Agent 句柄、首行 Header、原子批量补写刷盘与带配对对齐的分页读
-    │   │   └── loader.go                # OpenSession：主代理物理恢复与首屏加载、历史子代理首尾探针及未闭合片段扫描
-    │   └── jsonl/
-    │       ├── log.go                   # 纯字节行追加写、单次打开首尾行读取、64 KiB 块缓冲反向读取/扫描与游标校验
-    │       └── recover.go               # 普通文件校验与 O(1) RecoverTail（incomplete-tail-* 原子备份截断）
-    ├── core/                            # 核心运行引擎域（不含外围项目 CRUD）
+    │   ├── sqlite/
+    │   │   ├── database.go              # praxis.db 缺失初始化、版本及表结构核验、连接生命周期
+    │   │   ├── project.go               # 项目元数据、路径唯一、分页与状态更新
+    │   │   └── session.go               # 会话归属、目录查询、条件改名、审批与删除
+    │   └── history/
+    │       ├── agent_log.go             # 日志持有者、首次写入、按 Agent 读写、刷盘与关闭
+    │       ├── loader.go                # 主首屏、历史子代理首尾探针与未闭合片段
+    │       ├── codec.go                 # 历史行严格编解码与版本门禁
+    │       ├── file.go                  # 私有物理行追加与回退、偏移校验、反向块扫描
+    │       └── recover.go               # 物理尾部检测、半行备份与截断
+    ├── core/                            # 项目、会话、命名与主子任务
+    │   ├── project/                     # [design-project | REQ-WS-01..03, REQ-EXEC-01]
+    │   │   └── project.go               # 项目身份、共享启用状态和本项目会话注册表
+    │   ├── naming/                      # [design-naming | REQ-WS-02, REQ-MODEL-01]
+    │   │   └── naming.go                # 首问标题与可选智能优化、条件写入和后台任务回收
     │   ├── session/                     # [design-session | REQ-WS-02..03, REQ-EXEC-01..02, REQ-TOOL-03, REQ-HIST-01..03]
-    │   │   ├── service.go               # 会话核心管理：CRUD、冷开未闭合 Run 业务补齐、自动命名、改名、历史分页、审批覆盖、提交输入与 opening/open/closing 状态管理
-    │   │   ├── session.go               # 零锁已打开会话容器、内存审批覆盖与 SessionLog 句柄管理
+    │   │   ├── session.go               # 四态准入、在途排空与资源释放、审批发布和主子名册
     │   │   ├── agent.go                 # 主/子统一 Agent 身份与原子 lastResult（Outcome + Totals）摘要缓存
-    │   │   └── history.go               # AppendHistory / AppendHistoryAndSync 先落盘后推 history_appended 与按需上下文读
+    │   │   └── history.go               # 冷开恢复与未闭合运行补写、历史分页、上下文读取、写入成功后的历史事件
     │   └── run/                         # [design-run, design-run-loop | REQ-WS-03, REQ-EXEC-01..04, REQ-COLLAB-01..03]
-    │       ├── coordinator.go               # 纯运行期调度总控、启动不可变配置持有、主 Run 独占槽与应用停运收敛
+    │       ├── coordinator.go               # 主任务独占槽、提交检查、用户消息强制刷盘与正式运行交接
     │       ├── subagent_group.go            # 绑定当次主 Run 的 subagents map、配额、汇报队列（供 report_to_main 与 wait_subagent）与同生共死收尾
     │       ├── control.go                   # 按 Run 停止、按 Session 停运与主代理审批裁决路由
-    │       ├── run.go                       # 主/子同构纯单 Agent Run 实体、冻结快照（含 ToolSet 与主代理审批 Authorizer）、唯一运行期 Emitter 持有者（绑定 Emit、统一模型尝试重试/Hook/失败与中止落盘、OnWaitingChanged 与 LoopCallback.OnTurnEnded）与 Span 秒表
+    │       ├── run.go                       # 主子 Run、冻结工具与审批、运行期事件、模型尝试与结算
     │       ├── loop.go                      # [design-run-loop] 构造期零 Emitter 单 Agent ReAct 多轮循环 Execute（预算检查、按需压缩与直连工具批）、局部 workingCtx 演进与 LoopCallback.OnTurnEnded
     │       ├── turn.go                      # [design-run-loop] 单轮预算压缩检查（非流式）、模型推理（流式）、工具批直调落盘与 turn_started/ended 闭合
     │       ├── settle.go                    # 主 Run 结算前级联停子、run_summary 刷盘与 run_exited_uncommitted 收口
@@ -161,9 +166,9 @@ backend/
     │       │   └── review.go                # auto 模式非流式风险审核（异常保守降级转人工、详情入 praxis.log，用量汇入 Run 统计）
     │       ├── toolexecution/               # [design-toolexecution | REQ-TOOL-01..03]
     │       │   └── executor.go              # 禁用/授权校验、两步参数准备、只读并发/写串行调度、结构化错误码回执与预绑定 Emit 投递（构造期零 Emitter）
-    │       └── hook/                        # [design-hook | REQ-EXEC-01..02, REQ-TOOL-01]
+    │       └── hook/                        # [design-hook | REQ-WS-02, REQ-EXEC-01..02, REQ-TOOL-01]
     │           ├── dispatcher.go            # 不可变顺序 Hook 分发器（nil 安全、无锁并发读）
-    │           └── hooks.go                 # 5 组对称切入点接口与纯业务值结构（UserInput/RunStart/ModelCall/ToolCall/Compression）
+    │           └── hooks.go                 # 只读输入与专用拒绝值、运行结果、模型、工具和压缩观察接口
     ├── context/                         # [design-context | REQ-EXEC-04]
     │   ├── builder.go                   # 初始 ModelContext 构建（Build）、增量演进（Append）与已加载延迟工具清单（LoadedTools）
     │   ├── budget.go                    # BudgetPolicy 与单 Run 预算检查（Budget.Check/Observe/Reset：实测 input_tokens 锚点、前缀散列缓存与 90% 高水位判定）
@@ -243,8 +248,8 @@ frontend/
     │   ├── index.ts                     # API 模块统一导出
     │   ├── bindings.ts                  # Wails 3 生成绑定调用包装（保留 CancellablePromise 与 RuntimeError.cause 归约）
     │   ├── errors.ts                    # 编译期穷尽错误码渲染表（组 A+B/C/D）与受控 params 格式化
-    │   ├── events.ts                    # 单点监听静态事件 praxis:session_event 并按 sessionId 引用计数路由
-    │   ├── projects.ts                  # 项目 CRUD、原生目录选择与项目下会话管理接口封装
+    │   ├── events.ts                    # 单点订阅静态事件，按会话分派并独立转发目录标题
+    │   ├── projects.ts                  # 项目和会话元数据分页、改名及独立审批设置、目录选择
     │   ├── sessions.ts                  # 会话搜索、冷打开与关闭接口封装
     │   ├── agents.ts                    # Run 启停、按 offset 历史分页与主代理审批裁决封装
     │   ├── models.ts                    # 启动状态、只读模型目录与默认审批模式查询封装
@@ -277,7 +282,7 @@ frontend/
     │   │   ├── sessionPreference.ts     # 本地工作区视图偏好持久化
     │   │   └── styles.css               # 工作区组件样式
     │   ├── project/                     # [design-frontend-workspace | REQ-WS-01..02, REQ-UI-03]
-    │   │   ├── ProjectsPanel.tsx        # 侧边与窄窗抽屉共用的项目/会话目录与损坏提示面板
+    │   │   ├── ProjectsPanel.tsx        # 分页目录、归档区和异常项目提示
     │   │   ├── ProjectOverview.tsx      # 项目概览、新建会话（archived 禁点）与编辑/删除入口
     │   │   ├── NewProjectDialog.tsx     # 目录选择/手填路径注册项目弹窗
     │   │   ├── EditProjectDialog.tsx    # 项目名称与 active/archived 状态编辑弹窗（路径只读）
@@ -291,7 +296,7 @@ frontend/
     │   │   └── theme.css                # 项目面板主题变量
     │   ├── session/                     # [design-frontend-session | contract-history-jsonl, contract-events | REQ-WS-02..03, REQ-EXEC-01..02, REQ-HIST-01..03]
     │   │   ├── sessionStore.ts          # 多会话隔离双通道内存仓库（草稿/模型/历史/名册/双轨统计/审批）
-    │   │   ├── applySessionEvent.ts     # 20 种业务事件纯归约器（含 offset 排序与 run_exited_uncommitted 收口）
+    │   │   ├── applySessionEvent.ts     # 21 种事件归约、真实历史去重与三种主任务终态处理
     │   │   ├── SessionPanel.tsx         # 单个已打开会话主容器（AsyncStateView 三态承载）
     │   │   ├── SessionEmptyState.tsx    # 空工作区或新建会话引导态
     │   │   ├── useSessionCatalog.ts     # 全局会话目录加载与搜索 Hook
@@ -299,8 +304,8 @@ frontend/
     │   │   ├── useSessionCommands.ts    # 会话新建/条件改名/确认关闭/删除/审批切换 Hook
     │   │   └── styles.css               # 会话容器样式
     │   ├── run/                         # [design-frontend-session | contract-events | REQ-EXEC-01..03, REQ-COLLAB-02..03]
-    │   │   ├── useRunSubmission.ts      # 即时接纳 runId 的任务提交与忙态保草稿 Hook
-    │   │   ├── useRunControl.ts         # 按 Run 粒度停止控制 Hook（主停连带停子）
+    │   │   ├── useRunSubmission.ts      # 关联 RunID、保留草稿至用户消息确认、处理事件早于回执
+    │   │   ├── useRunControl.ts         # 暂存回执前停止意图，按具体 RunID 停止提交或运行
     │   │   └── streaming.ts             # 流式文本、思考与工具增量纯拼接函数
     │   ├── agent/                       # [design-frontend-agent | contract-history-jsonl, contract-error-protocol, contract-events | REQ-EXEC/TOOL/COLLAB/HIST/MODEL-02]
     │   │   ├── AgentSessionPanel.tsx    # 主会话局部流订阅与可收起子代理面板组合布局

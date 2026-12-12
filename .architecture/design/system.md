@@ -3,76 +3,63 @@ id: design-system
 layer: system
 access: read-only
 depends: []
-read_when: 进入任意模块设计或开发前必读，用于确认整体分层、Go SDK 解耦边界、核心主链路与全局并发所有权红线。
+read_when: 进入模块设计或开发前，确认系统分层、应用入口、主链路、运行实体所有权及退出顺序。
 ---
 
 # Praxis 系统总体架构
 
-## 1. 分层与模块依赖图（DAG）
+## 1. 分层与模块依赖图
+
+箭头表示调用方依赖被调用方。运行时传给会话的项目引用和停运回调，不产生反向包依赖。
 
 ```text
-+-------------------------------------------------------------------+
-|  前端客户端：Desktop UI (frontend/src/)        [未来: Flutter App]  |
-|  [工作区与项目] features/{workspace,project}                       |
-|       |                        \                                   |
-|       v                         v                                  |
-|  [Agent与耗时] features/{agent,timing} -> [会话与Run] features/{session,run} |
-|       \                        /                                   |
-|        v                      v                                    |
-|  [前端底座与 UI] app / api / shared / components/ui / styles        |
-+-------------------------------------------------------------------+
-                                  |
-                                  v
-+-------------------------------------------------------------------+
-|  宿主适配层：backend/wails/ (Wails 3 桌面壳)   [未来: Flutter 桥接] |
-+===================================================================+  <-- 唯一公开 SDK 边界 (NFR-02)
-|  SDK 门面层：backend/sdk/（公开入口 / B1 校验 / 项目与会话 CRUD）    |
-+-------------------------------------------------------------------+
-|  纯 Go 内部实现：backend/internal/ (严禁依赖 Wails 或桌面宿主)       |
-|                                                                   |
-|  [应用装配]  internal/bootstrap/                                   |
-|       |                                                           |
-|       v                                                           |
-|  [核心运行域] internal/core/session/  ->  internal/core/run/       |
-|       |                                   (Coordinator/Run/Loop)  |
-|       v                                                           |
-|  [运行子包]  internal/core/run/{approval,toolexecution,hook}       |
-|       |                                                           |
-|       v                                                           |
-|  [能力基础设施] modelcall / context / provider / tools / storage / |
-|                 config                                            |
-|       |                                                           |
-|       v                                                           |
-|  [内部基础工具] internal/platform/ (ID / 路径防逃逸 / 日志 / 秒表)  |
-+-------------------------------------------------------------------+
-                                  |
-                                  v
-+-------------------------------------------------------------------+
-|  公开共享模型：backend/core/ (零内部依赖、零第三方依赖、纯 string ID) |
-|  project / session / agent / model+timing / history / event / err |
-+-------------------------------------------------------------------+
+frontend/src/app -> features/workspace + project
+                 -> features/agent + timing -> features/session + run
+                 -> api / shared / components/ui / styles
+                          |
+                    Wails 生成绑定
+                          |
+backend/wails -> backend/sdk -> internal/bootstrap（装配）
+                       |
+                       +-> internal/core/project -> internal/core/session -> storage/history
+                       +-> internal/core/run ------> internal/core/session
+                       |        +-> run/{approval,toolexecution,hook}
+                       |        +-> config / context / modelcall / tools
+                       +-> internal/core/naming -> run/hook + modelcall + storage/sqlite
+                       +-> internal/storage/{sqlite,history}
+
+底层能力：provider / tools / config / internal/platform
+公开共享模型：backend/core（仅标准库）
 ```
 
-## 2. 依赖红线
+## 2. 依赖与数据边界
 
-- **SDK 宿主解耦红线**：`backend/sdk/` 是业务核心对所有宿主（当前 Wails、未来 Flutter 移动端桥接）的唯一应用入口；`backend/wails/` 只消费 `backend/sdk/` 与 `backend/core/`，严禁直接依赖 `backend/internal/**`；`backend/core/`、`backend/sdk/` 与 `backend/internal/**` 严禁引入任何 Wails 或桌面宿主依赖。
-- **单向无环依赖**：上层依赖下层，严禁下层回引上层（例如 `storage`/`provider`/`tools` 只能依赖 `core` 与 `internal/platform`，绝不得反向依赖 `internal/core/{session,run}` 或 `sdk`；`core` 零内部依赖）。`backend/sdk/` 单向消费 `storage/project` 与 `internal/core/{session,run}`；`internal/core/session` 通过 3 方法最小端口 `RunCoordinator` 解耦 `internal/core/run`，`internal/core/run` 单向消费 `*session.Session`，无环无透传。
-- **无教条封装与零拷贝边界**：全部资源与执行 ID 直接使用普通 `string`（生成规则封装在 `internal/platform`）；`sdk` 方法与事件直接复用 `backend/core/` 公开类型，不造只做透传的空壳 DTO 层。
-- **传输与展示边界**：宿主适配层（`backend/wails/`）仅做系统原生能力（目录选择器/定位文件）、`ServiceOptions.MarshalError` 错误编码与静态注册事件投影，外部入参校验统一收口在 `backend/sdk/`（遵循 `contract-validation`），宿主不承接业务状态机，不向前端透传内部可变 Run、冻结系统提示词或原始第三方响应。
-- **安全与权限边界**：子代理仅获授最小只读免审批工具，严禁进入 `run/approval` 或递归委派；前端程序分支仅依赖稳定错误码，严禁解析错误文案。
-- **前端单向分层红线**：`app/` 为唯一挂载组合根，向下挂载 `features/workspace` 且禁止任何 `features/**` 反向依赖 `app/`；业务特性严格遵守 `workspace -> agent -> session -> foundation`（`api`/`shared`/`components/ui`/`styles` 零业务特性依赖，`timing/` 零 `agent/` 反向依赖），高频流增量仅在对话流组件局部订阅，严禁触发工作区外壳与侧栏重渲染。
+- `backend/sdk` 是所有宿主的唯一业务入口。Wails 层只依赖 SDK 和公开 `core`，负责桌面系统能力、绑定错误编码与静态事件投影。SDK、公开模型和 `internal` 不引入宿主依赖。
+- `bootstrap` 按依赖顺序装配。SDK 负责应用准入、按项目协调、元数据操作和跨模块编排。`project` 和 `run` 单向依赖 `session`。Session 只声明读取项目身份、路径和启用状态的最小接口，不依赖具体 Project 或 Coordinator。
+- `storage/sqlite` 和 `storage/history` 互不依赖。数据库 `~/.praxis/praxis.db` 是项目和会话元数据来源；每个 Agent 的日志是历史与已确认累计的来源。数据损坏不自动重建，已有不兼容格式不导入或清除。
+- ID 使用普通 `string`。具体会话请求显式传入项目和会话 ID，SDK 在 B1 一次校验外部格式，按两级坐标核对归属。状态所有者负责动态准入。跨层共享值不得暴露内部可变实体、密钥、系统提示或私有续传数据。
+- 子代理只获得最小只读免审批工具，不走主审批门或递归委派。工具调用按冻结参数执行。前端只按稳定错误码分支，遵循 `contract-error-protocol`、`contract-validation`、`contract-events` 和 `contract-history-jsonl`。
+- 前端 `app` 为挂载根，特性只向下依赖。工作区负责页签和目录，SessionStore 按页签独立持有状态，流增量只通知局部订阅者。基础层不依赖业务特性，`timing` 不反向依赖 `agent`。
 
-## 3. 核心端到端主链路
+## 3. 端到端主链路
 
-- **链路 1（任务提交与流式执行）**：`Desktop UI -> wails/bindings -> backend/sdk -> internal/core/session -> internal/core/run -> core.Event -> sdk -> wails -> Desktop UI`。`internal/core/session` 确认会话处于 `open` 态后完成 Hook 改写与自动命名并交由 `run.Coordinator` 按启动不可变配置快照准入，`Run` / `Loop` 驱动多轮 ReAct（上下文、模型、审批及工具批），经 `Session` 先落盘再推 `history_appended`，结算后发布累计统计。
-- **链路 2（主子代理协作与同生共死收尾）**：在 `backend/internal/core/run/` 内，`主 Run(start_subagent) -> SubagentGroup(配额与最小权限校验) -> 子 Run(独立上下文与 JSONL) -> 汇报经组回流至主 Run`；主 Run 任一路径退出都先同步取消并等待全部子 Run 收尾，再结算主 Run。
-- **链路 3（会话冷打开与按需懒加载）**：`Desktop UI -> backend/sdk -> internal/core/session -> storage.OpenSession(主代理物理 RecoverTail 与首屏 + 历史子代理首尾轻量探针 + 未闭合片段扫描) -> internal/core/session(若有未闭合 Run 则计算业务统计与闭合条目并调用 AppendBatchAndSync 刷盘) -> 返回主历史首屏 + 子代理名册 + 全量累计统计`；点选历史子代理时由 `internal/core/session` 按游标懒加载正文。
-- **链路 4（项目及项目内会话管理）**：`Desktop UI -> wails/bindings -> backend/sdk -> storage/project / internal/core/session`。项目注册判重、更新与级联删除直接收口在 `backend/sdk/`，删除项目时先标记 `deleting` 并置为 `archived`，再级联委托 `internal/core/session` 停运并删除该项目下全部会话，最后删除项目元数据目录。
+1. **目录与打开**：SDK 分页查库，创建会话只写元数据。首次显式打开时按需装载 Project，注册 `opening` 实例。History 处理物理尾部、主首屏和子代理探针；Session 同步补齐未闭合运行，再发布打开快照。历史分页仅访问已打开会话。重复点击激活保活页签，不重复打开。
+2. **提交与执行**：SDK 取得会话短操作资格，Coordinator 确认运行条件并独占主槽，返回 RunID。异步只读检查通过后同步提交原文，先发用户消息，再发 `run_started`，依次调用 `AfterUserInput`、`BeforeRun`，构建上下文并驱动 Loop。未能提交仅发 `run_not_started`，草稿保留。
+3. **主子结算**：主 Run 通过 `SubagentGroup` 管理子任务、最小授权和报告。先停子并等待，再刷盘主汇总；发 `run_ended` 或 `run_exited_uncommitted`，同步执行 `AfterRun` 后释放槽位。独占覆盖整个提交、执行和收尾。
+4. **命名与投影**：Naming 以两项内置 Hook 同步写首问标题，满足条件才在应用托管的后台优化。手动和自动改名共用条件写与标题事件。桌面单通道按会话分派，目录独立接收标题，不依赖打开页签。
+5. **关闭与删除**：先关门、排空、停运、关句柄。关闭只注销，删除在占位下先清历史再删元数据。归档、删除项目要求没有注册会话；项目删除先归档再尽力清理关联会话，全成功才删项目，不触碰代码目录。归档允许只读打开，重新启用即时生效。
 
 ## 4. 全局所有权与并发总则
 
-- **会话所有者（Session Owner）**：通过显式内存生命周期状态（`opening` / `open` / `closing`）管控会话的打开、关闭、删除与提交准入，处于 `opening`/`closing` 时直接返回 `request.conflict`，杜绝关闭/删除间隙重开与同会话双主 Run 竞态；所有 I/O、模型网络请求与工具执行均在锁外运行。
-- **不可变配置快照（Immutable Config）**：进程启动时由 `internal/config` 一次性只读加载并校验产出不可变 `*config.Config`，运行期间全局无锁只读共享；本地配置文件修改后重启应用生效。
-- **主 Run 严格统辖子 Run（结构化并发）**：任何情况下不存在主 Run 已结束而子 Run 仍在运行的状态；无脱离主 Run 的后台子代理，无迟到报告自动唤醒新主 Run 机制。
-- **单 Agent 串行落盘**：每个 Agent 日志由独立句柄互斥锁串行化追加、刷盘与读取；`run_summary` 落盘失败时正常释放执行槽并推送未确认落盘终态通知，不永久锁死会话。
-- **单实例与有序退出**：桌面壳通过 Wails 3 原生 `SingleInstance` 保证单用户单实例（二次启动自动唤起已有主窗口）；退出时依次拒新请求、停运并等待全部活动会话、释放句柄、清理本次新建空会话与关闭数据库。
+| 所有者 | 持有及保护范围 | 结束条件 |
+| --- | --- | --- |
+| `sdk.App` | 应用准入、Project 注册表、项目级操作资格、本次创建集合、外部调用和独立清理任务 | 应用退出 |
+| `Project` | 固定身份与路径、共享启用状态、本项目 Session 注册表 | 项目删除或应用退出 |
+| `Session` | 打开与排空、审批覆盖、主子名册、日志资源和已结算摘要 | 显式关闭、删除或应用退出 |
+| `Coordinator` | 每会话主任务槽、任务取消和停运；主 Run 拥有子任务组 | 未启动终态或主子结算与观察完成 |
+| `Naming` | 本轮普通命名结果及独立限时的智能命名任务 | 结果消费、任务完成或退出排空 |
+
+- 启动配置冻结共享。应用、项目、会话和任务各自短锁只保护内存切换，不持有这些锁做 I/O、调 Hook、调外部组件、发事件或等待。每个 Agent 文件独立串行化读写与关闭。
+- 会话生命周期为 `opening/open/closing/deleting`，区别于持久状态。先登记再使用，按原实例注销；不得以状态预读代替登记。切换页签不关闭，无按时间或容量淘汰。
+- RPC 取消不撤销已接纳的关闭或删除，不控制已交付的主任务。用户停止按 RunID 精确路由。输入与终态写入使用独立限时上下文，不能假定文件系统调用可被强制打断。
+- Wails 原生 `SingleInstance` 保证单用户单实例。SDK 在共享 30 秒预算内关外部准入、停运主子任务、排空已接纳请求及独立操作、取消并回收命名、遍历项目关闭会话、按条件清理本次新建空会话，最后关闭数据库并释放订阅等资源。超时记录阶段并返回错误，由宿主决定终止，不强关仍被使用的资源。

@@ -14,12 +14,13 @@ read_when: 梳理、实现或验收模型接入、本地配置引导与按会话
 - **用户能力**：
   - 本地配置文件是模型目录、服务商凭据、代理角色定义、工具开关与网络代理策略的唯一编辑来源；应用启动时一次性只读加载，修改本地文件后重启应用生效。
   - 首次启动遇到全新或缺失基础配置的环境时，应用自动补齐可运行的基础默认项或清晰指出缺失文件与配置路径，帮助用户快速填好密钥即可开始使用。
+  - 可单独指定用于优化会话标题的模型。不指定时不为命名发送额外请求，也不借用主任务模型。
   - 启动加载或查询模型目录时，明确区分配置读取失败、格式填错与尚未配置任何模型三种情况。
 - **边界**：不提供界面配置页或运行期配置热重载；凭据严禁明文回显。
 - **验收**：
   1. 全新空环境首次启动时，应用自动补齐可运行的默认基础配置并清晰指引配置文件路径，用户补填模型与密钥后重启即可使用。
   2. 配置文件格式有误或字段非法时，错误明确指出出错文件与具体问题，不把配置损坏误报为空列表。
-- **关联设计**：`contract-error-protocol`, `contract-validation`, `design-config`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-workspace`
+- **关联设计**：`contract-error-protocol`, `contract-validation`, `design-config`, `design-naming`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-workspace`
 
 ### REQ-MODEL-02：按会话独立选用模型与推理深度
 - **背景**：简单查询与深度排障适合不同模型和推理强度，用户希望按会话按需选择且不影响正在进行的任务。

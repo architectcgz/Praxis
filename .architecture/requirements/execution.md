@@ -12,19 +12,20 @@ read_when: 梳理、实现或验收主任务对话、实时反馈、任务停止
 ### REQ-EXEC-01：单会话独占主任务与忙时反馈
 - **背景**：每个会话承载一条清晰的主对话脉络，需要避免同一会话内并发多条主指令造成上下文混乱。
 - **用户能力**：
-  - 同一会话同一时刻只执行一个主任务，不同会话可同时并行执行各自的主任务。
-  - 当当前会话正在执行主任务时，用户再次尝试发送会被明确拒绝，提示当前忙碌并完整保留输入框中的草稿内容。
-  - 发送任务后界面立即进入执行状态，快速重复触发不会意外拉起两次相同的执行；输入区支持快捷键发送、换行以及新建会话等快捷指令。
+  - 仅在已打开的可写会话中发送；从接纳输入、检查内容到执行和收尾，同一会话同一时刻只允许一个主任务，不同会话可同时并行执行各自的主任务。
+  - 当会话正在提交或执行任务时，用户再次尝试发送会被明确拒绝，提示当前忙碌并完整保留输入框中的草稿内容。
+  - 发送后立即显示提交中，消息保存后才显示运行中，快速重复触发不会意外拉起两次相同的执行；输入区支持快捷键发送、换行以及新建会话等快捷指令。
 - **边界**：不做忙时消息排队、待办列表或自动续发。
 - **验收**：
   1. 会话 A 执行期间再次提交消息，界面提示忙态且草稿不丢失，正在执行的任务不受干扰。
   2. 会话 A 与会话 B 可同时各自执行任务，互不阻塞。
-  3. 提交任务后界面即时反馈执行中状态，连点发送不会启动并发重复任务。
-- **关联设计**：`design-hook`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent`
+  3. 提交检查只允许放行或拒绝，不能改写用户正文。拒绝时显示安全提示并保留草稿，不产生历史、标题或执行次数。
+- **关联设计**：`contract-events`, `contract-error-protocol`, `contract-validation`, `design-project`, `design-hook`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent`
 
 ### REQ-EXEC-02：透明的实时执行过程与终态反馈
 - **背景**：多轮推理与工具执行耗时较长，用户需要实时看清代理正在想什么、做了什么、花了多少资源，以及最终是否可靠保存。
 - **用户能力**：
+  - 接纳后若未能开始，提示原因并保留输入。以用户消息保存成功为准清除对应草稿，之后即使任务失败或中止也保留该消息。
   - 任务执行期间实时呈现模型回复正文、思考过程、每一步工具调用与结果、耗时及单次消耗。
   - 任务结束时清晰区分“正常完成”、“执行失败”、“已中止”以及“任务已退出但历史未确认保存”四种结果，绝不让界面在异常退出后永久停留在运行中。
 - **边界**：界面只展示与用户理解和排障相关的执行信息，不暴露系统内部提示词或调试用内部状态。
@@ -32,17 +33,18 @@ read_when: 梳理、实现或验收主任务对话、实时反馈、任务停止
   1. 包含思考、工具调用与最终回答的任务全过程实时流畅可见，结束后状态准确切换。
   2. 连续发起多次任务时，界面始终准确对应最新一次任务的状态与内容。
   3. 遇到历史保存失败导致终态未确认落盘时，界面退出运行状态并醒目提示用户持久化风险。
-- **关联设计**：`contract-error-protocol`, `contract-events`, `design-core`, `design-hook`, `design-provider`, `design-modelcall`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-session`, `design-frontend-agent`
+- **关联设计**：`contract-error-protocol`, `contract-events`, `design-core`, `design-platform`, `design-hook`, `design-provider`, `design-modelcall`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-session`, `design-frontend-agent`
 
 ### REQ-EXEC-03：随时中止主任务
 - **背景**：发现代理跑偏、陷入循环或不再需要继续时，用户需要一键彻底停下当前任务。
 - **用户能力**：
-  - 用户可随时点击停止正在运行的主任务；停止后代理立即终止后续模型调用与工具执行，并明确标注为已中止。
+  - 从发送起即可停止，无需区分提交和运行阶段；刚好跨过启动边界也只停止本次任务，不误停下一次。
   - 停止主任务不会撤销已经实际生效的本地文件修改或命令副作用，也不会在后台自动重试被停止的任务。
 - **边界**：不提供“仅停单个工具但继续主任务”的细粒度停止控制；停止主任务同时会中止其全部活跃子代理（详见 `REQ-COLLAB-03`）。
 - **验收**：
   1. 任务执行期间点击停止，代理迅速收尾并显示已中止，不再发出新的模型或工具请求。
   2. 停止一个会话的任务不影响其他并行运行中的会话。
+  3. 消息尚未开始保存时取消则保留草稿；保存已开始则等结果，成功时记录消息并标明中断，不再调用模型。
 - **关联设计**：`contract-events`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent`
 
 ### REQ-EXEC-04：长对话自动延续与超限保护

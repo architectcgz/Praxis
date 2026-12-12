@@ -36,31 +36,33 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
 | `WorkspaceErrorBoundary` | `render(): ReactNode` | 顶层 React Class 错误边界，捕获未处理渲染异常并呈现含安全重载入口的降级视图，不向普通界面泄露底层堆栈 |
 | `api/bindings` | `callBinding<T>(call: () => CancellablePromise<T>): CancellablePromise<T>` | Wails 3 生成绑定唯一调用包装出口：直接透传 `CancellablePromise<T>` 的 `.cancel()` 至 Go 请求级 `ctx`，并将 `RuntimeError.cause` 或传输/框架 reject 统一归一为 `AppError`（不以 `System.IsDesktop()` 一刀切短路） |
 | `api/bindings` | `normalizeBindingError(error: unknown): AppError` | 从 Wails 3 `RuntimeError.cause` 解析受控 `{ code, params? }`；将 `ReferenceError` / 网络桥接不可用归一为 `binding_unavailable`，其他未知错归一为 `generic.internal_error` |
-| `api/errors` | `formatRpcFailure(failure: Failure): string` | 基于编译期穷尽 `Record<RpcErrorCode, Formatter>` 渲染组 A+B 全部 19 个错误码与受控白名单 `params` 的中文可行动文案 |
+| `api/errors` | `formatRpcFailure(failure: Failure): string` | 基于编译期穷尽 `Record<RpcErrorCode, Formatter>` 渲染组 A+B 全部 20 个错误码与受控白名单 `params` 的中文可行动文案 |
 | `api/errors` | `formatRunFailure(failure: Failure): string` | 基于编译期穷尽 `Record<RunErrorCode, Formatter>` 渲染组 C 全部 9 个 Run 终态与模型尝试失败码文案 |
 | `api/errors` | `formatToolFailure(failure: Failure): string` | 基于编译期穷尽 `Record<ToolErrorCode, Formatter>` 渲染组 D 全部 8 个工具回执失败码文案 |
 | `api/errors` | `formatFailure(failure: Failure): string` | 按组 A+B / C / D 统一分派错误码文案渲染；遇到未知扩展码时回退安全兜底文案，绝不透传未知原文 |
-| `api/events` | `subscribeSessionEvents(sessionId: string, listener: (event: SessionEvent) => void): () => void` | 单点监听 Wails 静态注册事件 `"praxis:session_event"` 并按 `envelope.sessionId` 引用计数路由派发；返回幂等退订函数，全应用最后一个订阅者退订时注销 Wails 监听 |
-| `api/projects` | `listProjects(limit?: number): CancellablePromise<ProjectList>` | 调用生成的 `ProjectBindings.ListProjects` 返回按活跃时间倒序的正常 `projects` 与单文件损坏清单 `invalid` |
+| `api/events` | `subscribeSessionEvents(projectId: string, sessionId: string, listener: SessionEventListener): () => void` | 一个静态通道，按全局唯一 sessionId 路由并匹配 projectId |
+| `api/events` | `subscribeSessionTitles(listener: SessionEventListener): () => void` | 复用该通道，仅转发标题给目录，不依赖打开页签 |
+| `api/projects` | `listProjects(page: PageRequest): CancellablePromise<ProjectList>` | 对应 ProjectBindings.ListProjects；按页取项目和可隔离异常 |
 | `api/projects` | `createProject(req: CreateProjectRequest): CancellablePromise<Project>` | 调用生成的 `ProjectBindings.CreateProject` 注册本地项目目录并返回新项目 |
 | `api/projects` | `getProject(projectId: string): CancellablePromise<Project>` | 调用生成的 `ProjectBindings.GetProject` 查询单个项目元数据 |
 | `api/projects` | `updateProject(projectId: string, req: UpdateProjectRequest): CancellablePromise<Project>` | 调用生成的 `ProjectBindings.UpdateProject` 仅更新项目名称与 `active`/`archived` 状态（不传 `path`） |
-| `api/projects` | `deleteProject(projectId: string): CancellablePromise<void>` | 调用生成的 `ProjectBindings.DeleteProject` 触发级联停运与元数据删除 |
+| `api/projects` | `deleteProject(projectId: string): CancellablePromise<void>` | 有注册会话时由 SDK 拒绝；仅在无会话时清理关联数据 |
 | `api/projects` | `pickProjectDirectory(): CancellablePromise<string>` | 调用生成的 `ProjectBindings.PickProjectDirectory` 唤起系统原生目录选择器；取消返回空字符串 |
 | `api/projects` | `createSession(projectId: string, title?: string): CancellablePromise<Session>` | 调用生成的 `ProjectBindings.CreateSession` 在 `active` 项目下新建会话 |
-| `api/projects` | `listSessions(projectId: string, limit?: number): CancellablePromise<Session[]>` | 调用生成的 `ProjectBindings.ListSessions` 查询项目下会话元数据列表 |
-| `api/projects` | `updateSession(projectId: string, sessionId: string, req: UpdateSessionRequest): CancellablePromise<Session>` | 调用生成的 `ProjectBindings.UpdateSession` 执行条件改名（`expectedTitle`）和/或切换会话审批覆盖 |
+| `api/projects` | `listSessions(projectId: string, page: PageRequest): CancellablePromise<SessionList>` | 项目内会话元数据页 |
+| `api/projects` | `renameSession(projectId: string, sessionId: string, expectedTitle: string, title: string): CancellablePromise<void>` | 调用 ProjectBindings.RenameSession，事件提供标题与时间 |
+| `api/projects` | `setSessionApprovalMode(projectId: string, sessionId: string, mode: ApprovalMode \| null): CancellablePromise<void>` | 调用 ProjectBindings.SetSessionApprovalMode，事件提供生效值 |
 | `api/projects` | `deleteSession(projectId: string, sessionId: string): CancellablePromise<void>` | 调用生成的 `ProjectBindings.DeleteSession` 停运并彻底删除目标会话 |
-| `api/sessions` | `searchSessions(query: string, limit?: number): CancellablePromise<Session[]>` | 调用生成的 `SessionBindings.SearchSessions` 跨项目检索会话元数据 |
-| `api/sessions` | `openSession(sessionId: string): CancellablePromise<OpenedSession>` | 调用生成的 `SessionBindings.OpenSession` 冷加载或复用会话，返回主历史首屏、子代理轻量名册、全量统计与有效审批状态 |
-| `api/sessions` | `closeSession(sessionId: string): CancellablePromise<void>` | 调用生成的 `SessionBindings.CloseSession` 停运活动任务、刷盘并释放后端会话句柄 |
-| `api/agents` | `readHistoryPage(sessionId: string, agentId: string, before?: number, limit?: number): CancellablePromise<HistoryPage>` | 调用生成的 `SessionBindings.ReadHistoryPage` 按物理字节 `offset` 游标倒序分页读取主/子代理历史 |
-| `api/agents` | `submitUserInput(req: SubmitUserInputRequest): CancellablePromise<StartRunResult>` | 调用生成的 `RunBindings.SubmitUserInput` 提交用户输入并即时返回 `{ runId, startedAt }` |
-| `api/agents` | `stopRun(sessionId: string, agentId: string, runId: string): CancellablePromise<void>` | 调用生成的 `RunBindings.StopRun` 按精确归属取消活动主 Run 或指定子代理 |
-| `api/agents` | `resolveApproval(decision: ApprovalDecision): CancellablePromise<void>` | 调用生成的 `RunBindings.ResolveApproval` 提交主代理单次人工批准或拒绝裁决 |
+| `api/sessions` | `searchSessions(query: string, page: PageRequest): CancellablePromise<SessionList>` | SessionBindings.SearchSessions 返回带双坐标的目录页 |
+| `api/sessions` | `openSession(projectId: string, sessionId: string): CancellablePromise<OpenedSession>` | 调用生成的 `SessionBindings.OpenSession` 显式冷开，重复打开返回冲突，返回主历史首屏、子代理轻量名册、全量统计与有效审批状态 |
+| `api/sessions` | `closeSession(projectId: string, sessionId: string): CancellablePromise<void>` | 调用生成的 `SessionBindings.CloseSession` 停运活动任务、刷盘并释放后端会话句柄 |
+| `api/agents` | `readHistoryPage(projectId: string, sessionId: string, agentId: string, before?: number, limit?: number): CancellablePromise<HistoryPage>` | 调用生成的 `SessionBindings.ReadHistoryPage` 按物理字节 `offset` 游标倒序分页读取主/子代理历史 |
+| `api/agents` | `submitUserInput(req: SubmitUserInputRequest): CancellablePromise<SubmitResult>` | 请求含 projectId、sessionId；接纳只返回 `{ runId }` |
+| `api/agents` | `stopRun(projectId: string, sessionId: string, agentId: string, runId: string): CancellablePromise<void>` | 调用生成的 `RunBindings.StopRun` 按精确归属取消提交、活动主 Run 或指定子代理 |
+| `api/agents` | `resolveApproval(decision: ApprovalDecision): CancellablePromise<void>` | 调用生成的 `RunBindings.ResolveApproval` 携带项目、会话坐标，提交主代理单次人工批准或拒绝裁决 |
 | `api/models` | `getRuntimeCatalog(): CancellablePromise<RuntimeCatalog>` | 调用生成的 `ModelBindings.GetRuntimeCatalog` 读取启动期只读模型分组目录与全局默认审批模式；若启动失败则经 `callBinding` 抛出结构化 `startupError` |
-| `api/commands` | `revealSessionMainLog(sessionId: string): CancellablePromise<void>` | 调用生成的 `SystemBindings.RevealSessionMainLog` 在系统文件管理器中定位会话主日志文件 |
-| `api/commands` | `revealPath(sessionId: string, path: string): CancellablePromise<void>` | 调用生成的 `SystemBindings.RevealPath` 在系统文件管理器中定位经后端核验归属当前会话项目目录或输出转存目录的文件 |
+| `api/commands` | `revealSessionMainLog(projectId: string, sessionId: string): CancellablePromise<void>` | 调用生成的 `SystemBindings.RevealSessionMainLog` 在系统文件管理器中定位会话主日志文件 |
+| `api/commands` | `revealPath(projectId: string, sessionId: string, path: string): CancellablePromise<void>` | 调用生成的 `SystemBindings.RevealPath` 在系统文件管理器中定位经后端核验归属当前会话项目目录或输出转存目录的文件 |
 | `api/externalLinks` | `openExternalURL(rawUrl: string): Promise<void>` | 前置核验 `http:` / `https:` 协议后调用生成的 `SystemBindings.OpenExternalURL` 交由系统浏览器安全打开 |
 | `shared/errors` | `isAppError(error: unknown): error is AppError` | 类型守卫，统一判断捕获对象是否为受控结构化 `AppError` |
 | `shared/errors` | `hasErrorCode(error: unknown, code: ErrorCode): boolean` | 唯一推荐的程序分支错误判别函数，杜绝基于错误文案的条件判断 |
@@ -74,7 +76,7 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
 - 消费的下层端口：`backend/wails/bindings`（经 Wails 3 自动生成的 TypeScript 绑定与 `@wailsio/runtime`）、`react` / `react-dom`（`~19.2.8`）、`lucide-react`。
 - 遵守的共享契约：
   - `contract-error-protocol`：Wails 3 原生 `(T, error)` + `ServiceOptions.MarshalError`（`RuntimeError.cause`）、全部 4 组稳定错误码、白名单 `params` 与零 `PublicMessage` 红线；
-  - `contract-events`：静态注册事件 `"praxis:session_event"`（含 `sessionId`）与全部 20 种业务事件 JSON 形状（含过滤 `reasoning_state` 约定）；
+  - `contract-events`：静态注册事件 `"praxis:session_event"`（含 `projectId`、`sessionId`）与全部 21 种业务事件 JSON 形状（含过滤 `reasoning_state` 约定）；
   - `contract-history-jsonl`：前端消费的 `HistoryEntry`、`Usage`、`UsageTotals`、`RunStats`、`AgentTotals` 与物理 `offset` 类型定义；
   - `contract-validation`：前端仅做 UI 体验防呆，不复制后端 B1 安全校验规则。
 
@@ -82,11 +84,11 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
 
 - **结构化错误模型与编译期穷尽不变量（`api/errors.ts`）**：
   - `AppError` 继承 `Error`，固定携带 `code: ErrorCode`、`params?: Readonly<Record<string, unknown>>` 与本地化渲染后的 `message: string`；
-  - 组 A+B（19 码）、组 C（9 码）、组 D（8 码）分别定义为独立 TypeScript 字符串联合类型并绑定 `Record<Code, FailureFormatter>` 映射表，确保契约增删任意错误码时 TypeScript 编译即强制同步补齐文案，零运行时遗漏；
-  - 文案模板仅消费白名单 `params`（`path`、`field`、`reason`、`offset`、`httpStatus`、`providerId`、`modelId`、`resource`、`limit`、`version`、`stage`），针对 `configuration.read_failed` / `configuration.invalid` / `storage.corrupted` / `storage.incompatible_version` 明确指出受影响文件路径与下一步操作建议。
+  - 组 A+B（20 码）、组 C（9 码）、组 D（8 码）分别定义为独立 TypeScript 字符串联合类型并绑定 `Record<Code, FailureFormatter>` 映射表，确保契约增删任意错误码时 TypeScript 编译即强制同步补齐文案，零运行时遗漏；
+  - 文案只消费 `contract-error-protocol` 中每码独立的白名单。仅 `input.rejected` 允许 `params.message` 作为纯文本展示；缺失或无效时显示本地化拒绝提示，禁止 Markdown、HTML 和按文案分支。配置或存储故障提示受影响路径与处理方式。
 - **静态事件通道按会话路由不变量（`api/events.ts`）**：
   - 模块级维护 `listenersBySession: Map<string, Set<SessionEventListener>>` 与唯一全局 Wails 退订句柄 `unsubscribeGlobal: (() => void) | null`；
-  - 无论全应用打开多少会话、多少组件或 Hook 订阅，对 Wails 仅在首位订阅加入时注册 1 条 `Events.On("praxis:session_event", ...)` 监听，按 `envelope.sessionId` 精准查找对应会话订阅集合并遍历快照派发（单个 listener 异常隔离记录不阻断其余订阅方）；退订采用幂等闭包，仅当全部会话监听清空时注销全局 Wails 监听。
+  - 全局仅一条 `Events.On("praxis:session_event", ...)`，首位监听创建，最后一个页签及目录监听均退出后才注销。按 sessionId 路由并核对 projectId；标题同时通知独立目录订阅。遍历快照派发，异常隔离、退订幂等。
 - **焦点隔离与嵌套模态栈不变量（`components/ui/Overlay.tsx`）**：
   - 模块级维护打开层栈 `openOverlays: Set<HTMLElement>`，全部挂载至独立于 `#root` 的 `#overlay-root`；
   - 首层打开时缓存原始 `body.style.overflow` 并设 `hidden`，同时对 `#root` 设置 `inert = true` 与 `aria-hidden = 'true'`，彻底阻断背景鼠标点击、键盘焦点与辅助技术穿透；

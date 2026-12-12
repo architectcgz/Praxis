@@ -21,10 +21,29 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 
 ## 2. 对外接口
 
+### 构造与装配依赖
+
+纯值类型只依赖标准库，无装配期资源。公开值与运行实体分离，宿主不持有内部对象。
+
+### 方法清单
+
+| 所属类型 | 方法签名 | 职责与边界 |
+| --- | --- | --- |
+| `core` | `EffectiveApprovalMode(global, session) ApprovalMode` | 计算有效审批模式 |
+| `HistoryEntry` | `WithoutReasoningState() HistoryEntry` | 构造不含私有续传内容的展示值 |
+| `UsageTotals` | `Add(value Usage)` | 仅累计已报告分项 |
+| `AgentTotals` | `AddRun(stats RunStats)` | 累加单次结算 |
+| `Event` | `Kind() EventKind` | 从封闭载荷推导事件种类 |
+| `core` | `CodeOf(err error) ErrorCode` | 匹配稳定业务码 |
+| `core` | `ParamsOf(err error) map[string]any` | 取得受控参数 |
+
+### 共享值结构
+
 - **基础实体与配置模型**：
-  - `Project`（`ID`, `Name`, `Path`, `State: active|archived`, `CreatedAt`, `UpdatedAt`）、`InvalidProject`（`ID`, `Path`, `Error Failure`）、`ProjectList`（`Projects []Project`, `Invalid []InvalidProject`）
-  - `Session`（`ID`, `ProjectID`, `Title`, `State`, `ApprovalMode *ApprovalMode`, `CreatedAt`, `UpdatedAt`）
-  - `AgentState`（`idle|executing|waiting|interrupted|failed`）、`AgentRole`（`primary|subagent`）、`AgentDefinition`、`AgentDefinitions`
+  - `Project`（项目 ID、名称、路径、启用或归档、创建与更新时间），`ProjectList` 分开返回正常项目页、可隔离异常条目和续页位置；`SessionList` 为会话元数据页。目录页由 `PageRequest` 指定 `limit` 与可选 `after`（上一页末项的时间与 ID），无后续页时不返回 `next`。
+  - `Session`（`ID`, `ProjectID`, `Title`, `State`, `ApprovalMode *ApprovalMode`, `CreatedAt`, `UpdatedAt`）。元数据不表达是否打开。SDK 的 `ApprovalState` 是独立值快照（`SessionID`、`GlobalMode`、可空 `SessionMode`、`EffectiveMode`），不嵌入事件类型。
+  - SDK 的公开提交结果 `SubmitResult` 只有 `RunID`；`OpenedSession` 包含元数据、首屏历史、主子代理摘要、审批快照与实时快照。内部执行请求和任务快照由运行模块持有，SDK 只投影公开值。
+  - 提交中是任务阶段，不是 Agent 正式运行状态。`AgentState`（`idle|executing|waiting|interrupted|failed`）、`AgentRole`（`primary|subagent`）、`AgentDefinition`、`AgentDefinitions`
   - `ModelChoice`（`ProviderID`, `ModelID`, `ReasoningLevel`）、`Usage`（4 个 `*int64` 指针分项）、`Timing`（`StartedAt`, `FinishedAt`, `DurationMS`, `FirstResponseMS`）
 - **历史模型（严格对齐 `contract-history-jsonl`）**：
   - `HistoryHeader`：历史文件第 1 行静态身份头（`Version`, `At`, `Role`, `Name`, `DefinitionID`, `ParentAgentID`），不混入历史分页列表。
@@ -32,7 +51,7 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
   - `ContentBlock`：`kind` 判别 5 类内容块（`text`、`thinking`、`reasoning_state`、`tool_call`、`tool_result`）。
   - `UsageTotals`、`RunStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 同时携带本次 `Run RunStats` 与累计前缀和 `Total AgentTotals`。
 - **事件与错误原语**：
-  - `Event` / `EventEnvelope`（携带 `SessionID`, `AgentID`, `RunID`, `TurnID` 及具体事件载荷，如 `HistoryAppended` 直接携带 `[]HistoryEntry`）。
+  - `Event` 使用 `EventSource` 和封闭的 `EventPayload`，始终包含 `ProjectID`、`SessionID`，按层级追加 Agent、Run、Turn 身份。`RunNotStarted` 与两个正式运行终态不同，见 `contract-events`。
   - `ErrorCode`、`Error`（承载 `Code string`、受控白名单 `Params map[string]any`、`Cause error`），支持 `errors.Is` / `errors.AsType`、`CodeOf(err)` 与 `ParamsOf(err)`；不携带自由文案 `PublicMessage`。
 
 ## 3. 依赖契约
@@ -59,6 +78,6 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（统一单公开包 `core`、全 `string` ID）**：合并原本分散的 `project`/`agent`/`model`/`timing`/`entry`/`event`/`errorcode`/`identity` 微型包，并用普通 `string` 替代强类型 ID 包装；前提是本模块聚焦单应用核心契约，收益是彻底消除循环依赖（如 `Event` 直接携带 `HistoryEntry`）、消除 `sdk` 透传 DTO 重复拷贝与 `.String()` 样板代码。
+- **取舍 1（共享值与字符串 ID）**：公开层只表达跨模块的数据和纯计算。运行实体、协调端口和资源所有权留在内部，宿主不依赖运行实现。
 - **取舍 2（`HistoryHeader` 与 `HistoryEntry` 分离）**：文件头不进入 `HistoryEntry` 联合体，防止 `agent_meta` 意外混入历史分页列表、模型上下文或前端消息流。
 - **取舍 3（`RunSummary` 保留对称 `Run` 与 `Total` 字段）**：在 `core/history.go` 内同时保留单次 `RunStats` 与累计 `AgentTotals`（不单独拆文件），满足分页单页展示本次任务汇总与冷加载 O(1) 获取全历史总量两项互补需求。

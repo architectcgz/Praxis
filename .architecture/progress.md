@@ -14,15 +14,15 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-WS-01` | 本地项目注册与管理 | `[TODO]` | `contract-validation`, `design-core`, `design-platform`, `design-storage`, `design-sdk`, `design-wails`, `design-frontend-workspace` | - | - |
-| `REQ-WS-02` | 任务会话的创建、检索与整理 | `[TODO]` | `contract-validation`, `design-core`, `design-storage`, `design-session`, `design-sdk`, `design-wails`, `design-frontend-session`, `design-frontend-workspace` | - | - |
-| `REQ-WS-03` | 多会话页签并行与安全关闭 | `[TODO]` | `design-system`, `contract-events`, `design-session`, `design-run`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-session`, `design-frontend-workspace` | - | - |
+| `REQ-WS-01` | 本地项目注册与管理 | `[TODO]` | `contract-validation`, `design-core`, `design-platform`, `design-project`, `design-storage`, `design-sdk`, `design-wails`, `design-frontend-workspace` | - | - |
+| `REQ-WS-02` | 任务会话的创建、检索与整理 | `[TODO]` | `contract-validation`, `design-core`, `design-storage`, `design-project`, `design-naming`, `design-hook`, `contract-events`, `design-config`, `design-session`, `design-sdk`, `design-wails`, `design-frontend-session`, `design-frontend-workspace` | - | - |
+| `REQ-WS-03` | 多会话页签并行与安全关闭 | `[TODO]` | `design-system`, `design-project`, `contract-events`, `design-session`, `design-run`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-session`, `design-frontend-workspace` | - | - |
 
 ## 主任务执行与长对话（0 / 4）
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-EXEC-01` | 单会话独占主任务与忙时反馈 | `[TODO]` | `design-hook`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
+| `REQ-EXEC-01` | 单会话独占主任务与忙时反馈 | `[TODO]` | `contract-events`, `contract-error-protocol`, `contract-validation`, `design-project`, `design-hook`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
 | `REQ-EXEC-02` | 透明的实时执行过程与终态反馈 | `[TODO]` | `contract-error-protocol`, `contract-events`, `design-core`, `design-platform`, `design-hook`, `design-provider`, `design-modelcall`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-session`, `design-frontend-agent` | - | - |
 | `REQ-EXEC-03` | 随时中止主任务 | `[TODO]` | `contract-events`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
 | `REQ-EXEC-04` | 长对话自动延续与超限保护 | `[TODO]` | `design-context`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-agent` | - | - |
@@ -31,7 +31,7 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-MODEL-01` | 本地文件配置与开箱引导 | `[TODO]` | `contract-error-protocol`, `contract-validation`, `design-config`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-workspace` | - | - |
+| `REQ-MODEL-01` | 本地文件配置与开箱引导 | `[TODO]` | `contract-error-protocol`, `contract-validation`, `design-config`, `design-naming`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-workspace` | - | - |
 | `REQ-MODEL-02` | 按会话独立选用模型与推理深度 | `[TODO]` | `design-core`, `design-config`, `design-provider`, `design-modelcall`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-agent` | - | - |
 
 ## 本地工具与安全控制（0 / 3）
@@ -55,7 +55,7 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `REQ-HIST-01` | 主、子代理历史完整可回溯与流畅翻阅 | `[TODO]` | `contract-history-jsonl`, `contract-events`, `design-core`, `design-storage`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-| `REQ-HIST-02` | 异常退出安全恢复与损坏数据保护 | `[TODO]` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation`, `design-core`, `design-storage`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
+| `REQ-HIST-02` | 异常退出安全恢复与损坏数据保护 | `[TODO]` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation`, `design-core`, `design-storage`, `design-bootstrap`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
 | `REQ-HIST-03` | 全量准确的消耗统计与未知值区分 | `[TODO]` | `contract-history-jsonl`, `design-core`, `design-storage`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
 
 ## 桌面交互与体验（0 / 3）

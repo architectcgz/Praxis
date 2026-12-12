@@ -27,29 +27,44 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 ### 构造与装配依赖
 
 - `wails.NewApp(assets fs.FS) *App`（由 `backend/main.go` 调用，并经 `App.Run()` 启动 Wails 3 桌面循环）：
-  - 装配顺序：`创建 Wails application.App（配置 SingleInstance） -> 调用 sdk.Open（失败则记录 startupError 且不中断窗口打开） -> 注册 5 组绑定服务与单会话事件桥 -> 打开最小可用尺寸主窗口 -> OnShutdown 退订事件并执行 sdk.Close`。
+  - 装配顺序：`创建 Wails application.App（配置 SingleInstance） -> 调用 sdk.Open（失败则记录 startupError 且不中断窗口打开） -> 注册 5 组绑定服务与单会话事件桥 -> 打开最小可用尺寸主窗口 -> OnShutdown 调用 SDK 有序退出并收尾事件桥`。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `wails.App` | `Run() error` | 启动 Wails 3 桌面主循环、启用原生 `SingleInstance`（`OnSecondInstanceLaunch` 聚焦主窗口）、挂载前端资源并在退出时协调 `sdk.Close` |
-| `ProjectBindings` | `CreateProject / ListProjects / GetProject / UpdateProject / DeleteProject(ctx, ...)` | 极薄转发至 `sdk.App` 对应项目 CRUD 方法并直接返回 `(T, error)` / `error`；若 `sdk` 未就绪直接返回脱敏 `startupError` |
-| `ProjectBindings` | `CreateSession / ListSessions / UpdateSession / DeleteSession(ctx, ...)` | 极薄转发至 `sdk.App` 项目下会话管理方法并直接返回 `(T, error)` / `error` |
+| `wails.App` | `Run() error` | 启动 Wails 3 桌面主循环、启用原生 `SingleInstance`（`OnSecondInstanceLaunch` 聚焦主窗口）、挂载前端资源并在退出时协调 `sdk.App.Close` |
+| `ProjectBindings` | `CreateProject(ctx, req) (core.Project, error)` | 注册本地目录 |
+| `ProjectBindings` | `ListProjects(ctx, page) (core.ProjectList, error)` | 分页读取项目 |
+| `ProjectBindings` | `GetProject(ctx, projectID) (core.Project, error)` | 单项详情 |
+| `ProjectBindings` | `UpdateProject(ctx, projectID, req) (core.Project, error)` | 名称、归档或启用 |
+| `ProjectBindings` | `DeleteProject(ctx, projectID) error` | 无打开会话时清理项目 |
+| `ProjectBindings` | `CreateSession(ctx, projectID, title) (core.Session, error)` | 创建元数据 |
+| `ProjectBindings` | `ListSessions(ctx, projectID, page) (core.SessionList, error)` | 分页查询 |
+| `ProjectBindings` | `RenameSession(ctx, projectID, sessionID, expectedTitle, title) error` | 条件改名 |
+| `ProjectBindings` | `SetSessionApprovalMode(ctx, projectID, sessionID, mode *core.ApprovalMode) error` | 单独修改已打开会话的审批覆盖，nil 表示继承 |
+| `ProjectBindings` | `DeleteSession(ctx, projectID, sessionID) error` | 等待删除结果 |
 | `ProjectBindings` | `PickProjectDirectory(ctx) (string, error)` | 唤起 Wails 3 原生系统目录选择框并返回绝对路径；用户取消返回空字符串且 `err == nil` |
-| `SessionBindings` | `SearchSessions / OpenSession / CloseSession / ReadHistoryPage(ctx, ...)` | 极薄转发至 `sdk.App` 会话操作并经 `history.go` 投影为面向前端的无 `reasoning_state` DTO 与 `(T, error)` / `error` |
-| `RunBindings` | `SubmitUserInput / StopRun / ResolveApproval(ctx, ...)` | 极薄转发至 `sdk.App` 任务启停与主代理人工审批裁决并直接返回 `(T, error)` / `error` |
+| `SessionBindings` | `SearchSessions(ctx, query, page) (core.SessionList, error)` | 搜索并返回双坐标 |
+| `SessionBindings` | `OpenSession(ctx, projectID, sessionID) (OpenedSession, error)` | 显式冷开并投影快照 |
+| `SessionBindings` | `CloseSession(ctx, projectID, sessionID) error` | 等待关闭结果，不发关闭完成事件 |
+| `SessionBindings` | `ReadHistoryPage(ctx, projectID, sessionID, agentID, before, limit) (HistoryPage, error)` | 仅已打开会话 |
+| `RunBindings` | `SubmitUserInput(ctx, req) (SubmitResult, error)` | 请求含项目、会话 ID，回执仅 runId |
+| `RunBindings` | `StopRun(ctx, projectID, sessionID, agentID, runID) error` | 精确停止提交或运行 |
+| `RunBindings` | `ResolveApproval(ctx, decision) error` | 裁决含项目、会话、主代理、运行与调用身份 |
 | `ModelBindings` | `GetRuntimeCatalog(ctx) (RuntimeCatalog, error)` | 返回只读模型分组目录 `ModelCatalog` 与全局默认审批模式；若存在 `startupError` 直接返回对应安全错误 |
-| `SystemBindings` | `RevealSessionMainLog(ctx, sessionID string) error` | 经 `sdk.MainLogPath` 核验会话并取主日志绝对路径后，调用平台原生文件管理器高亮选中该文件 |
-| `SystemBindings` | `RevealPath(ctx, sessionID, path string) error` | 经 `sdk.ResolveRevealPath(ctx, sessionID, path)` 核验目标归属该项目目录或当前会话私有输出转存目录后，调用平台原生文件管理器高亮选中该文件 |
+| `SystemBindings` | `RevealSessionMainLog(ctx, projectID, sessionID string) error` | 经 `sdk.MainLogPath` 核验会话并取主日志绝对路径后，调用平台原生文件管理器高亮选中该文件 |
+| `SystemBindings` | `RevealPath(ctx, projectID, sessionID, path string) error` | 经 `sdk.ResolveRevealPath(ctx, projectID, sessionID, path)` 核验目标归属该项目目录或当前会话私有输出转存目录后，调用平台原生文件管理器高亮选中该文件 |
 | `SystemBindings` | `OpenExternalURL(ctx, rawURL string) error` | 解析 URL 并严格校验 scheme 仅允许 `http` / `https` 后交由系统浏览器打开，拒绝 `file://`/`javascript:` 等危险协议 |
-| `bindings` | `wrapBindingError(err error) error` / `marshalBindingError(err error) []byte` | 统一错误出口：`wrapBindingError` 将错误收敛为仅暴露安全码 `Error()` 的 `*bindingError`（携带受控 `core.Failure`），`marshalBindingError` 在每个 `ServiceOptions.MarshalError` 中将其序列化为 JSON 写入 `RuntimeError.cause` |
-| `EventBridge` | `Start / Stop()` | 订阅 `sdk.Subscribe`，将 `core.Event` 过滤脱敏并投影为 `SessionEventEnvelope { sessionId, kind, agentId?, runId?, turnId?, data }` 经静态注册事件 `"praxis:session_event"` 发往前端 |
+| `bindings` | `wrapBindingError(err error) error` | 保留受控 Failure，对外 Error 仅给稳定码 |
+| `bindings` | `marshalBindingError(err error) []byte` | 编码白名单 Failure 至 RuntimeError.cause |
+| `EventBridge` | `Start()` | 订阅 SDK，投影为含 projectId、sessionId 的静态 SessionEventEnvelope |
+| `EventBridge` | `Stop()` | 幂等退订 |
 
 ## 3. 依赖契约
 
 - 消费的下层端口：`backend/sdk`、`backend/core`、`github.com/wailsapp/wails/v3/pkg/application`。
-- 遵守的共享契约：`contract-error-protocol`（Wails 3 原生 `(T, error)`、`ServiceOptions.MarshalError` 与白名单 `{ code, params? }`）、`contract-events`（静态注册事件 `"praxis:session_event"` 与 20 种业务事件 JSON 形状）、`contract-validation`（严禁平行 B1 校验红线）。
+- 遵守的共享契约：`contract-error-protocol`（Wails 3 原生 `(T, error)`、`ServiceOptions.MarshalError` 与白名单 `{ code, params? }`）、`contract-events`（静态注册事件 `"praxis:session_event"` 与 21 种业务事件 JSON 形状）、`contract-validation`（严禁平行 B1 校验红线）。
 
 ## 4. 核心数据结构与状态不变量
 
@@ -59,9 +74,9 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
   - 所有绑定入口先检查 `startupError`：若启动失败导致 `sdk.App == nil`，立即返回 `wrapBindingError(startupError)`，不触发空指针 panic，同时前端可在界面上清晰看到具体启动错误。
 - **静态注册事件信封不变量（`events.go`）**：
   - 在 `init()` 中调用 `application.RegisterEvent[SessionEventEnvelope]("praxis:session_event")` 注册唯一业务事件名，使 `wails3 generate bindings -ts -i -d ../frontend/bindings` 自动生成前端强类型事件定义；
-  - `SessionID` 为空的异常事件防御性丢弃；`history_appended`、`subagent_started` 与 `OpenSession`/`ReadHistoryPage` 出站前通过 `history.go` 二次确保剔除任何 `reasoning_state` 块。
+  - 事件按 `contract-events` 投影两级身份，历史事件、子代理初始历史及打开、分页快照只使用已过滤 `reasoning_state` 的展示值。
 - **单次请求上下文透传不变量**：
-  - 全部导出绑定方法首个参数声明 `ctx context.Context`，直接接收 Wails 3 注入的请求级可取消上下文并向下传给 `sdk.App`，前端 `CancellablePromise.cancel()` 可实时取消对应后端调用。
+  - 绑定首参为 Wails 注入的请求级 `ctx context.Context`。保留 `CancellablePromise`；取消已接纳的关闭或删除只停止等待，已接纳任务由 StopRun 控制。
 - **跨平台原生调用安全不变量**：
   - Windows 定位文件直接 `exec.Command("explorer.exe", "/select,"+cleanPath)` 传参，绝不拼接 shell 命令或调用 `cmd /c`；非 Windows 分别使用 `open -R`（macOS）与 `xdg-open`（Linux 父目录）；
   - 外部链接打开严格校验 `url.Parse` 且 `Scheme` 仅限 `http`/`https` 且 `Host` 非空。
@@ -71,14 +86,14 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 - **正常流程**：
   - 启动：`main.go -> wails.NewApp(assets).Run() -> Wails SingleInstance 检查（已有实例则唤起原窗口并退出） -> sdk.Open(ctx) -> 挂接 EventBridge 与 5 组 Bindings -> 显示主窗口（最小可用宽高）`。
   - 调用：`前端 Wails 生成绑定 -> Bindings 接收请求级 ctx 并检查 startupError -> 转发 sdk.App -> 成功直接返回 T / 失败返回 wrapBindingError(err) 并由 ServiceOptions.MarshalError 写入 RuntimeError.cause`。
-  - 退出：`主窗口关闭触发 OnShutdown -> EventBridge.Stop() -> sdk.Close(shutdownCtx) -> 进程退出`。
+  - 退出：`主窗口关闭触发 OnShutdown -> sdk.App.Close(shutdownCtx) -> EventBridge.Stop() -> 进程退出`。
 - **并发与锁边界**：
   - Wails 3 为每次前端绑定调用并发派发独立 goroutine；`Bindings` 无可变业务状态，仅只读持有 `*sdk.App` 与不可变 `startupError`，天然并发安全；
   - `EventBridge.Stop` 使用 `sync.Once` 保证退订幂等，退出后不再向 Wails 发送事件。
 - **失败与异常边界**：
   - 启动期配置或存储失败不闪退，转为 `startupError` 供前端展示具体修复指引；
   - 文件定位目标不存在或系统调起失败返回 `generic.not_found` / `generic.internal_error`；非法外部 URL 返回 `invalid_request`；
-  - `OnShutdown` 为 `sdk.Close` 设置有界停运超时，避免异常子进程无限卡住桌面应用退出。
+  - `OnShutdown` 与 SDK 共用 30 秒总预算。超时记录阶段和错误，由桌面宿主结束进程；不跳过排空强关使用中的资源。
 
 ## 6. 代码落点
 
@@ -88,5 +103,5 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 
 - **取舍 1（直接复用 Wails 3 原生 `SingleInstance`，不手写 OS 互斥锁文件）**：免去 Windows/Unix 双份系统调用维护，且二次双击可原生唤起已有主窗口，交互体验更好。
 - **取舍 2（直接采用 Go 原生 `(T, error)` + `ServiceOptions.MarshalError` 并在 `wails/bindings/errors.go` 收口安全错误包装）**：生成的前端绑定原生返回 `CancellablePromise<T>` 且无需手工维护外层传输壳，前提是每个服务注册显式传入 `MarshalError` 且返回错误的 `Error()` 严格只输出安全码。
-- **取舍 3（以单一静态注册事件 `"praxis:session_event"` 承载 `sessionId` 字段，而非动态拼接通道名）**：使 `wails3 generate bindings` 可自动生成前端强类型事件定义并消除手抄事件结构漂移，前端在 `api/events.ts` 经单一监听按 `sessionId` 路由，保持与会话粒度完全一致的订阅隔离。
+- **取舍 3（以单一静态注册事件 `"praxis:session_event"` 承载 `projectId` 与 `sessionId` 字段，而非动态拼接通道名）**：使 `wails3 generate bindings` 可自动生成前端强类型事件定义并消除手抄事件结构漂移，前端在 `api/events.ts` 经单一监听按 `sessionId` 路由，保持与会话粒度完全一致的订阅隔离。
 - **取舍 4（启动配置损坏时仍打开主窗口呈现结构化 `startupError`）**：因为应用不设配置编辑表单，只有明确指出本地哪个文件、哪个字段出错，用户才能立即改好配置文件后重启恢复。

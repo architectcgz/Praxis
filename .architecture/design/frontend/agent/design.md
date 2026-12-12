@@ -19,7 +19,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
   - 实现主输入区、快捷指令与选择器（`AgentTaskInput`、`useAgentTaskInput`、`useInputPickers`、`ApprovalModeSelect`、`SlashCommandMenu`）：按会话独立选择 Provider / 模型 / 推理档位与审批覆盖模式（`ask` / `auto` / `bypass` / 继承全局），以及全量消耗统计与未知/零值区分格式化（`modelUsage.ts`）。
   - 提供独立无反向依赖的毫秒耗时格式化与展示模块（`features/timing/`：`timing.ts`、`DurationLabel.tsx`），由 `MessageTiming.tsx` 组合单次请求耗时与 Token 明细。
 - **不负责**：
-  - 不拥有会话状态仓库、20 种事件归约、提交 `runId` 采纳或页签保活外壳（分别归属 `design-frontend-session` 与 `design-frontend-workspace`）。
+  - 不拥有会话状态仓库、21 种事件归约、提交 `runId` 采纳或页签保活外壳（分别归属 `design-frontend-session` 与 `design-frontend-workspace`）。
   - `features/timing/` 严禁反向依赖 `features/agent/`；`features/agent/` 严禁直接导入 `features/project/` 或 `features/workspace/`。
   - 不提供子代理审批界面、运行中子代理插话输入、审批规则库（`ruleId`）或界面级模型/工具配置编辑。
 
@@ -72,7 +72,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
   - 每条历史 DOM 节点绑定稳定属性 `data-entry-offset={entry.offset}`；
   - 向上翻页触发前记录当前滚动容器内首条可见条目的 `offset` 与其相对容器顶部的偏移 `topDelta`（以及兜底 `scrollHeight`）；
   - 新页合并后在 `useLayoutEffect`（浏览器绘制前）重新定位该 `offset` 节点并按 `scrollTop += newTopDelta - oldTopDelta` 补偿，保证阅读位置零跳动；
-  - 仅在 `submissionRevision` 递增（用户新提交任务）或用户原本处于底部贴底阈值内时自动滚动到底部，用户向上翻阅历史期间绝不强制拉回底部。
+  - 仅在 `submissionRevision` 递增（本次用户消息收到已保存确认）或用户原本处于底部贴底阈值内时自动滚动到底部，用户向上翻阅历史期间绝不强制拉回底部。
 - **工具配对与准确呈现不变量（`history/entries.ts` & `output/toolPresentation.ts`）**：
   - 后端 `ReadBackward` 已保证不拆散工具调用与回执；前端按 `offset` 升序扫描，将 `role === "tool"` 中的 `tool_result` 精确配对至前方最近未闭合 `assistant` 的同 `callId` `tool_call`；
   - 同轮连续工具调用收拢入单张活动账本 `.acts`（展开体 `.act-body` 为扁平仪器域，禁止嵌套圆角卡片）；
@@ -87,7 +87,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 - **纯监控懒加载子代理面板不变量（`SubagentDeck`）**：
   - 面板只包含“总览”与“单子代理详情”两类只读监控视图 + 对运行中单个子代理的“停止”按钮；
   - 总览直接消费冷加载探针返回的 `agent.stats.baseTotal`、`agent.run.lastOutcome` 与运行态，打开包含大量历史子代理的会话时零额外历史正文 RPC；
-  - 点选某未加载正文（`loaded === false`）的历史子代理时，由 `useAgentData` 触发单次 `readHistoryPage(sessionId, subagentId, undefined, pageSize)` 懒加载首屏，经 `AsyncStateView` 区分加载中/空/失败重试。
+  - 点选某未加载正文（`loaded === false`）的历史子代理时，由 `useAgentData` 触发单次 `readHistoryPage(projectId, sessionId, subagentId, undefined, pageSize)` 懒加载首屏，经 `AsyncStateView` 区分加载中/空/失败重试。
 - **全量统计与未知/零值区分不变量（`modelUsage.ts`）**：
   - 单次请求 `Usage` 4 个分项中，`undefined` 代表上游未上报、`0` 代表明确零值；
   - 累计 `UsageTotals` 中，`*Reports === 0` 代表该分项全历史从未上报（渲染为“未上报”或 `--`，绝不伪装为 `0`）；`*Reports > 0` 且分项值为 `0` 时如实展示 `0`；当 `0 < *Reports < expectedRequests` 时在紧凑数字后附 `+` 并在悬停详情中写明“部分请求未上报”；
@@ -101,6 +101,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
   - 历史子代理回看：`在 SubagentDeck 点选历史子代理 -> selectAgent(id) -> 检测 !loaded 触发懒加载首屏 -> AsyncStateView 渲染历史正文 -> 按 Esc 返回总览`。
 - **并发与异步边界**：
   - `useAgentData` 为每个 `agentId` 维护独立的加载锁与请求代次 ref：快速切换不同子代理或连续触顶翻页时，只接受最新代次响应，避免旧子代理响应污染当前页；
+  - 归档页签保留浏览，禁用发送和审批模式修改；项目启用后直接恢复。提交与运行中共用停止入口，回执到达前可登记停止意图，等待停止时禁用重复点击。
   - `useInputPickers` 允许在主 Run 执行期间自由切换模型与推理档位，变更只更新 `SessionStore.modelSelection` 供下次提交使用，绝不干扰后端已冻结快照的运行中 Run；
   - `AgentSessionPanel` 与 `SubagentDeck` 详情各自仅订阅自身 `agentId` 对应的流式切片，主代理与子代理并行输出互不拖慢。
 - **失败与异常边界**：
