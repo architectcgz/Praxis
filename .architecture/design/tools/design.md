@@ -34,7 +34,7 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `Tool`（接口） | `Definition() ToolDefinition` / `NewArguments() any` / `Prepare(args any, env Environment) (PreparedCall, error)` | 两阶段工具协议：先严格解码并校验产出冻结的 `PreparedCall{ Input, Execute }`，审批后零二次解析直接执行 |
-| 声明式能力接口 | `ReadOnlyTool` / `InitialExposure` / `ApprovalPolicy` / `DelegationPolicy` / `RolePolicy` / `PathArguments` | 声明工具只读性、初始直出/延迟、是否需审批、是否可委派给子代理、角色限制与路径参数规范化 |
+| 声明式能力接口 | `ReadOnlyTool` / `InitialExposure` / `ApprovalPolicy` / `DelegationPolicy` / `RolePolicy` | 声明工具只读性、初始直出/延迟、是否需审批、是否可委派给子代理与角色限制 |
 | `ToolRegistry` | `Register` / `RegisterSystem` / `ReserveSystem` / `Get` / `Kind` / `ConfigurableTools` / `SystemTools(role)` | 区分可配置业务工具与不可禁用系统工具，向 `config` 与 `run` 提供只读视图 |
 | `ToolSet` | `Tools() []Tool` / `Immediate() []ToolDefinition` / `Deferred() []ToolDefinition` / `FilterLoaded(names []string) []string` / `Resolve(name string, loaded []string) Tool` / `ValidateDelegation(names []string) ([]Tool, error)` | 维护单个 Agent 冻结的授权工具集：静态暴露初始直出与延迟工具定义（存在延迟工具时自动纳入 `list_tools`/`load_tools`）、按当前授权延迟集过滤本轮 `loaded` 列表、按名解析当前已可用工具（含 `list_tools`/`load_tools`）并校验子代理最小只读免审批委派子集 |
 | `OutputSpill` | `SessionDir(sessionID string) string` / `BoundResult(sessionID string, result ToolResult, inlineBytes int) (ToolResult, error)` | 限制工具回执内联体积，超长正文流式落盘至当前会话私有临时目录并返回查阅路径 |
@@ -69,7 +69,7 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`B5 解码并归一化路径 -> Tool.Prepare 校验参数并冻结强类型输入 -> （主代理高风险工具经 approval 放行） -> PreparedCall.Execute 在 B6 实检真实路径/符号链接后执行 -> OutputSpill 截断超长输出并落盘返回查阅路径`。
+- **正常流程**：`B5 严格解码 -> Tool.Prepare 归一化路径、校验参数并冻结强类型输入 -> （主代理高风险工具经 approval 放行） -> PreparedCall.Execute 在 B6 实检真实路径/符号链接后执行 -> OutputSpill 截断超长输出并落盘返回查阅路径`。
 - **并发与锁边界**：`ToolRegistry` 与 `ToolSet` 在装配/配置加载后完全只读无锁并发共享；每个 `Tool` 实例无可变调用状态，单次执行数据全部封装在 `PreparedCall` 闭包与 `Environment` 值拷贝中。
 - **失败与取消边界**：
   - 参数非法返回 `invalid_tool_call`；工具未加载或越权返回 `tool_not_available`；执行失败（含随包 `rg` 缺失或异常退出）返回 `tool_execution_failed`；工具单次执行超时返回 `tool_timeout`（`bash` 超时同时交付已捕获的部分输出或转存路径，并标注 `SideEffect = true` 避免模型误重跑）；外部取消返回 `tool_interrupted`；

@@ -32,7 +32,7 @@ read_when: 为内核主操作前后扩展拦截、改写或只读观察逻辑，
 | --- | --- | --- |
 | `BeforeUserInputHook` | `BeforeUserInput(ctx, UserInput) (string, error)` | 用户输入受控改写与拦截（`UserInput{ SessionID, Prompt }`，仅允许返回新 `prompt`，不可篡改 `SessionID`） |
 | `BeforeRunHook` | `BeforeRun(ctx, RunStart) error` | Run 启动前置拦截（`RunStart{ SessionID, AgentID, RunID, Role, Model }`） |
-| `AfterRunHook` | `AfterRun(ctx, RunOutcome) error` | Run 终态后置只读观察（`RunOutcome{ SessionID, AgentID, RunID, Outcome, FailureCode, Stats }`） |
+| `AfterRunHook` | `AfterRun(ctx, RunResult) error` | Run 终态后置只读观察（`RunResult{ SessionID, AgentID, RunID, Outcome, FailureCode, Stats }`） |
 | `BeforeModelRequestHook` | `BeforeModelRequest(ctx, ModelCall) error` | 单次模型请求前置拦截（`ModelCall{ SessionID, AgentID, RunID, TurnID, RequestID, Stage, RetryCount, Model }`） |
 | `AfterModelRequestHook` | `AfterModelRequest(ctx, ModelCallResult) error` | 单次模型请求后置只读观察（`ModelCallResult{ ModelCall, StopReason, OutputBytes, Timing, Usage, Err }`） |
 | `BeforeToolExecutionHook` | `BeforeToolExecution(ctx, ToolCall) error` | 单个工具执行前置拦截（`ToolCall{ SessionID, AgentID, RunID, TurnID, CallID, Name, Input }`） |
@@ -61,7 +61,7 @@ read_when: 为内核主操作前后扩展拦截、改写或只读观察逻辑，
 - **并发与锁边界**：`Dispatcher` 装配完成后内部切片不可变，无锁并发读；回调在业务锁外同步执行，注册处理器自身须支持多会话并发调用。
 - **失败与取消策略**：
   - 所有 Hook 错误均包装为 `*hook.Error{ Point, Cause }`；
-  - `Before*` 错误在调用边界归类为 `generic.internal_error`（不误报为用户参数错或 Provider 错，绝不触发 Provider 重试）；
+  - `BeforeUserInput`/`BeforeRun`/`BeforeModelRequest`/`BeforeCompression` 错误在调用边界归类为 `generic.internal_error`（不误报为用户参数错或 Provider 错，绝不触发 Provider 重试）；`BeforeToolExecution` 非取消错误在 `toolexecution` 边界仅阻断当前单个工具调用（记 `praxis.log` 并产出 `tool_execution_failed`，不影响同批其他工具）；
   - `After*` 汇总错误仅记录至 `praxis.log`，绝不改变已提交的业务事实或触发重试。
 
 ## 6. 代码落点

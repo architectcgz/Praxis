@@ -46,16 +46,17 @@ description: >-
 - [校验归属](./references/architecture/validation-boundaries.md) — 哪个入口负责建立约束，哪个值是权威来源？
 - [内部防御](./references/architecture/internal-over-validation.md) — 已过边界后，复检、回退或拷贝还有必要吗？
 - [并发所有权](./references/architecture/concurrency-boundaries.md) — 是否需要并发或同步，能否通过所有权隔离消除共享？
-- [共享模型](./references/architecture/shared-model-boundaries.md) — 跨层结构与协议私有行为分别归谁？
+- [共享模型](./references/architecture/shared-model-boundaries.md) — 跨层结构、私有行为归属与高层行为依赖方向是否正确？
 - [底层原语](./references/architecture/primitive-extraction.md) — 多个模块重复的物理检查能否独立于业务复用？
 - [横切行为](./references/architecture/non-invasive-decorators.md) — 观测、计时和行为干预应在哪里接入？
 - [跨端契约](./references/architecture/ipc-contract-boundary.md) — 桥接是否复用契约来源并保留请求能力？
-- [类型解析](./references/architecture/type-boundary-parsing.md) — 如何一次解析并按数据生命周期保留类型信息？
+- [类型解析](./references/architecture/type-boundary-parsing.md) — 如何一次收窄类型与互斥业务状态，保证封闭分支穷尽与单一投影？
 - [UI 分层](./references/architecture/ui-layering-and-overlay.md) — 浮层、业务内容和全局交互资源归谁管理？
 
 ### 二、逻辑：行为与失败结果是否正确？
 
 - [操作语义](./references/logic/operation-semantics.md) — 入口是否暗含不同的副作用与失败契约？
+- [行为替换](./references/logic/behavioral-substitution.md) — 替换实现或叠加包装后，既有输入、副作用与生命周期保证是否仍成立？
 - [失败顺序](./references/logic/fail-fast-by-cost.md) — 已确定必要的检查能否在昂贵操作前安全完成？
 - [临界区](./references/logic/critical-sections.md) — 已有并发下，状态切换、锁外等待与资源回收是否正确？
 - [文件持久化](./references/logic/file-persistence.md) — 替换或追加在哪一步生效，失败后如何恢复？
@@ -67,8 +68,8 @@ description: >-
 ### 三、写法：既定行为是否表达清楚？
 
 - [控制流](./references/style/control-flow.md) — 相同判断与顺序下能否减少嵌套、回调和隐式跳转？
-- [字段归属](./references/style/explicit-field-ownership.md) — 构造、转发或更新是否误带或覆盖字段？
-- [最小接口](./references/style/minimal-interface.md) — 接口、参数、包装和文件划分是否有实际用途？
+- [字段归属](./references/style/explicit-field-ownership.md) — 构造、转发或更新是否误带覆盖字段，或穿透其他对象内部可变状态？
+- [最小接口](./references/style/minimal-interface.md) — 接口能力、方法参数与职责是否保持最小且内聚，文件划分是否有实际用途？
 - [语义命名](./references/style/semantic-naming.md) — 名称是否准确表达业务角色和既有术语？
 - [语言写法](./references/style/language-idioms.md) — 目标语言与仓库的具体写法约束是什么？
 

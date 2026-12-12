@@ -33,36 +33,36 @@ read_when: 开发或修改单轮工具批次的授权校验、两步参数准备
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `Executor` | `ExecuteBatch(ctx context.Context, req BatchRequest) (BatchOutcome, error)` | 按“只读免审批连续段并发、写或需审批项串行”执行单轮全部工具调用并按原序返回 `BatchOutcome`；`BatchRequest` 含 `SessionID`、`AgentID`、`RunID`、`TurnID`、`ProjectPath`、`Calls []provider.ToolCall`、`ResolveTool func(name string) tools.Tool`、`Authorizer Authorizer`（主代理注入 `*approval.RunGate`，子代理为 `nil`）与可选 `Emit func(core.EventPayload)`（由 `Run`/`Loop` 预绑定 `(SessionID, AgentID, RunID, TurnID)`，支持只读并发段并发调用）；`BatchOutcome` 含 1:1 对齐的 `Results []CallOutcome`（`CallID`/`ToolName`/`Result`/`Timing`/`Executed`）及汇聚后的 `ReviewUsage`/`ReviewAttempts` |
-| `Authorizer`（入参接口） | `Authorize(ctx context.Context, req approval.Request) (approval.Outcome, error)` | 审批门控最小接口，由主代理的 `*approval.RunGate` 直接实现、子代理传 `nil`，使调用方 `Loop` 无需直接依赖 `approval` 包 |
+| `Executor` | `ExecuteBatch(ctx context.Context, req BatchRequest) (BatchResult, error)` | 按“只读免审批项有界并发、遇到写/需审批/不可用项先等在途并行收尾再串行”执行单轮全部工具调用并按原序返回 `BatchResult`；`BatchRequest` 含 `SessionID`、`AgentID`、`RunID`、`TurnID`、`ProjectPath`、`Calls []provider.ToolCall`、`ResolveTool func(name string) tools.Tool`、`Authorizer Authorizer`（主代理注入 `*approval.RunGate`，子代理为 `nil`）与可选 `Emit func(core.EventPayload)`（由 `Run`/`Loop` 预绑定 `(SessionID, AgentID, RunID, TurnID)`，支持只读并发调用）；`BatchResult` 含 1:1 对齐的 `Results []CallResult`（`CallID`/`ToolName`/`Result`/`Timing`/`Executed`）及汇聚后的 `ReviewUsage`/`ReviewAttempts` |
+| `Authorizer`（入参接口） | `Authorize(ctx context.Context, req approval.Request) (approval.Result, error)` | 审批门控最小接口，由主代理的 `*approval.RunGate` 直接实现、子代理传 `nil`，使调用方 `Loop` 无需直接依赖 `approval` 包 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`、`backend/internal/tools`、`backend/internal/core/run/approval`、`backend/internal/core/run/hook`、`backend/internal/platform/path.go`、`backend/internal/provider`（仅 `ToolCall` 结构）。
+- 消费的下层端口：`backend/core`、`backend/internal/tools`、`backend/internal/core/run/approval`、`backend/internal/core/run/hook`、`backend/internal/platform/timing.go`、`backend/internal/provider`（仅 `ToolCall` 结构）。
 - 遵守的共享契约：`contract-error-protocol`、`contract-events`（仅构造 `core.ToolStarted` / `core.ToolResult` 载荷值并交由 `BatchRequest.Emit` 投递）、`contract-validation`（B5 模型参数严格解码 + 拒绝被禁用/未加载工具）。
 
 ## 4. 核心数据结构与状态不变量
 
 - **严格安全门控顺序不变量**：每个工具调用不可跳步地遵循以下顺序：
   1. **授权与加载可见性检查**：通过 `ResolveTool(name)` 查找；未注册、被 `tools.json` 禁用、超出当前 Agent 权限或尚未通过 `load_tools` 加载的延迟工具，一律直接产出 `tool_not_available`（绝不绕过禁用开关进入审批或执行，即便会话处于 `bypass` 模式），并经 `req.Emit` 发送 `core.ToolResult`。
-  2. **B5 严格参数解码与准备**：从 `tool.NewArguments()` 严格解码 JSON（`DisallowUnknownFields`、拒绝尾随脏字节）；若实现 `PathArguments` 则先按项目根目录做基础绝对路径规范化，再交 `tool.Prepare` 校验并产出冻结的 `PreparedCall`；失败产出 `invalid_tool_call` 并经 `req.Emit` 发送 `core.ToolResult`。
-  3. **审批门控（仅主代理且 `tools.RequiresApproval(tool)`）**：调用 `Authorizer.Authorize`；拒绝时原样透传 `approval.Outcome.Denial`（`tool_risk_denied` 或 `tool_approval_denied`）并经 `req.Emit` 发送 `core.ToolResult`（子代理工具全为免审批且 `Authorizer == nil`，若出现需审批工具直接防御性返回 `tool_not_available`）。
-  4. **前置扩展钩子**：调用 `Hooks.BeforeToolExecution(ctx, hook.ToolCall{ ... })`；返回错误视为内部拦截（`generic.internal_error`）并中止该次执行，绝不覆盖拒绝结果或绕过审批。
+  2. **B5 严格参数解码与准备**：从 `tool.NewArguments()` 严格解码 JSON（`DisallowUnknownFields`、拒绝尾随脏字节），直接交由 `tool.Prepare` 完成路径规范化、业务校验并产出冻结的 `PreparedCall`；失败产出 `invalid_tool_call` 并经 `req.Emit` 发送 `core.ToolResult`。
+  3. **审批门控（仅主代理且 `tools.RequiresApproval(tool)`）**：调用 `Authorizer.Authorize`；拒绝时原样透传 `approval.Result.Denial`（`tool_risk_denied` 或 `tool_approval_denied`）并经 `req.Emit` 发送 `core.ToolResult`（子代理工具由上游 `ToolSet` 与系统工具注册保证全为免审批，不会进入本步）。
+  4. **前置扩展钩子**：位于审批之后，调用 `Hooks.BeforeToolExecution(ctx, hook.ToolCall{ ... })`；返回非取消错误仅阻断当前单个工具调用（记 `praxis.log`、产出 `tool_execution_failed` 并经 `req.Emit` 发送 `core.ToolResult`，不进入执行与后置钩子），绝不影响同批其他工具调用，也不覆盖拒绝结果或绕过审批；若因外层 `ctx` 取消返回则按取消终止批。
   5. **执行与输出截断**：经 `req.Emit` 发送 `core.ToolStarted` -> 执行 `PreparedCall.Execute(ctx)` -> 经 `Spill.BoundResult` 限制内联体积并转存超长正文 -> 经 `req.Emit` 发送 `core.ToolResult`。
   6. **后置扩展钩子**：仅对实际进入执行路径的调用，在结果定型后同步触发 `Hooks.AfterToolExecution`（错误仅记 `praxis.log`，不影响已产出结果）。
-- **读写调度分批不变量**：
-  - 将同一批次的 `req.Calls` 按顺序切分为连续分段：连续的只读且免审批工具段以信号量（上限 `MaxReadOnlyConcurrency`）并行执行；凡遇到非只读工具或需要审批的工具，立即作为独占串行项按模型声明顺序逐个执行；
-  - 无论内部并发完成先后，最终 `BatchOutcome.Results` 严格保持与 `req.Calls` 一致的索引顺序，确保历史记录中 `tool_call` 与 `tool_result` 确定性对齐。
+- **读写并发计数与串行屏障不变量**：
+  - 单层顺序遍历 `req.Calls`，以通道信号量（上限 `MaxReadOnlyConcurrency`）和 `sync.WaitGroup` 跟踪在途并行调用数：只读且免审批项直接有界并发执行；遇到非只读、需审批或不可用项时先等待当前在途并行调用全部收尾，再按声明顺序独占串行执行；
+  - 无论内部并发完成先后，最终 `BatchResult.Results` 严格保持与 `req.Calls` 一致的索引顺序，确保历史记录中 `tool_call` 与 `tool_result` 确定性对齐。
 - **双类错误分流不变量**：
-  - **工具可恢复失败**（`tool_not_available`、`invalid_tool_call`、`tool_risk_denied`、`tool_approval_denied`、`tool_execution_failed`、`tool_output_save_failed`、`tool_timeout`、`tool_interrupted`）：编码进对应 `CallOutcome.Result` 正常返回，让模型在同一轮回执中看到准确原因并自主修正；
-  - **系统级致命错误**（外部 `ctx` 取消且需终止批、风险审核落盘 `execution_storage_error`、前置 Hook 拦截错误）：立即中断尚未启动的后续调用并作为 `ExecuteBatch` 的 `error` 返回给 `run` 统一收敛。
+  - **工具可恢复失败**（`tool_not_available`、`invalid_tool_call`、`tool_risk_denied`、`tool_approval_denied`、`tool_execution_failed`（含前置 Hook 单工具拦截）、`tool_output_save_failed`、`tool_timeout`、`tool_interrupted`）：编码进对应 `CallResult.Result` 正常返回，让模型在同一轮回执中看到准确原因并自主修正；
+  - **系统级致命错误**（外部 `ctx` 取消、风险审核或工具落盘 `execution_storage_error`）：立即停止派发尚未启动的后续调用、补齐未启动槽位为 `tool_interrupted`，并作为 `ExecuteBatch` 的 `error` 返回给 `run` 统一收敛。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`接收 BatchRequest -> 切分只读并发段与串行项 -> 逐段执行（安全门控 6 步并经 req.Emit 实时投递进度） -> 汇总 Results 与 ReviewUsage -> 返回 BatchOutcome 交 run 原子写入单条 role:tool 消息`。
-- **并发与锁边界**：`Executor` 本身零可变共享状态、无内部锁；并发只读段内通过局部有界并发控制（通道信号量 + `sync.WaitGroup`）各自写入 `outcomes[idx]` 独立槽位，无数据竞争；`ReviewUsage` 仅在串行审批段累加，无并发写冲突。
+- **正常流程**：`接收 BatchRequest -> 单层遍历（只读免审批有界并行，写/审批/不可用先等在途并行收尾再串行；每项过安全门控 6 步并经 req.Emit 实时投递进度） -> 汇总 Results 与 ReviewUsage -> 返回 BatchResult 交 run 原子写入单条 role:tool 消息`。
+- **并发与锁边界**：`Executor` 本身零可变共享状态、无内部锁；并行只读调用通过局部有界并发控制（通道信号量 + `sync.WaitGroup`）各自写入 `results[idx]` 独立槽位，无数据竞争；`ReviewUsage` 仅在串行审批路径累加，无并发写冲突。
 - **失败与取消边界**：
-  - 若 `ctx` 在某批中途被用户停止 Run 取消，正在运行的工具通过派生 `ctx` 立即中断，尚未启动的后续调用不再启动；
+  - 若 `ctx` 在某批中途被用户停止 Run 取消，在途工具直接随外层 `ctx` 立即中断，尚未启动的后续调用不再启动并补齐为 `tool_interrupted{reason:"canceled"}`；
   - 工具回执内联体积受 `InlineResultBytes` 限制，超出部分由 `Spill.BoundResult` 完整落盘至当前会话私有临时目录并返回查阅路径，避免大输出撑爆上下文；
   - 若 `Spill` 临时文件写入失败，返回 `tool_output_save_failed` 并记 `praxis.log`，不破坏主历史日志。
 

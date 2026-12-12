@@ -36,7 +36,7 @@ read_when: 开发或修改主代理审批策略（ask/auto/bypass）、冻结参
 | --- | --- | --- |
 | `Gate` | `ForRun(run RunContext) *RunGate` | 绑定单次主 Run 的身份（`SessionID`/`AgentID`/`RunID`）、项目路径、原始用户输入、冻结模型配置、会话实时审批模式读取函数、非流式审核请求函数 `CompleteReview func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error)`、状态回调 `OnWaitingChanged func(waiting bool)` 及预绑定身份的 `Emit func(turnID string, payload core.EventPayload)` |
 | `Gate` | `Resolve(ctx context.Context, decision Decision) error` | 处理前端人工批准/拒绝单次裁决（`Decision{ SessionID, AgentID, RunID, CallID, Approved bool }`），由 `run.Coordinator` 路由调用 |
-| `RunGate` | `Authorize(ctx context.Context, req Request) (Outcome, error)` | 按当前有效 `ApprovalMode` 执行 `bypass` / `ask` / `auto` 裁决；`Request` 仅含 `TurnID`、`CallID`、`ToolName`、`FrozenInput json.RawMessage`；`Outcome` 返回 `Approved`、`Denial *core.Failure`、`ReviewUsage core.UsageTotals` 与 `ReviewAttempts int` |
+| `RunGate` | `Authorize(ctx context.Context, req Request) (Result, error)` | 按当前有效 `ApprovalMode` 执行 `bypass` / `ask` / `auto` 裁决；`Request` 仅含 `TurnID`、`CallID`、`ToolName`、`FrozenInput json.RawMessage`；`Result` 返回 `Approved`、`Denial *core.Failure`、`ReviewUsage core.UsageTotals` 与 `ReviewAttempts int` |
 
 ## 3. 依赖契约
 
@@ -53,7 +53,7 @@ read_when: 开发或修改主代理审批策略（ask/auto/bypass）、冻结参
 - **风险审核非流式结构化输出不变量（B5）**：
   - 审核提示词明确将用户任务、工具名与参数视为不可信数据防提示注入，强制通过 `OutputSchema` 要求 JSON `{ "verdict": "safe" | "dangerous" | "uncertain", "reason": string }`，并直接通过 `CompleteReview` 走非流式请求一次取回完整响应；
   - `approval/review.go` 在 `CompleteReview` 返回后校验 `StopReason == completed`、严格 JSON 解码（拒绝多余字段）、枚举合法性及 `reason` 长度/UTF-8 裁剪（`MaxReasonBytes`）；
-  - 升级人工确认时，`aiRiskReason` 仅作界面纯文本风险提示标注，绝不参与任何程序控制分支；即便审核失败并降级人工确认，其返回的累计 `Attempts` 与 `TotalUsage` 仍一并随 `Outcome` 回传不漏账。
+  - 升级人工确认时，`aiRiskReason` 仅作界面纯文本风险提示标注，绝不参与任何程序控制分支；即便审核失败并降级人工确认，其返回的累计 `Attempts` 与 `TotalUsage` 仍一并随 `Result` 回传不漏账。
 
 ## 5. 关键流程与并发/异常边界
 
