@@ -2,7 +2,7 @@ package core
 
 import "time"
 
-// EventKind 标识后端向宿主与前端推送的全部 20 种业务事件类型。
+// EventKind 标识后端向宿主与前端推送的全部 21 种业务事件类型。
 type EventKind string
 
 // 分组 A：会话元数据事件（2 种）。
@@ -16,8 +16,9 @@ const (
 	EventHistoryAppended EventKind = "history_appended"
 )
 
-// 分组 C：Run 生命周期与 Agent 状态事件（4 种）。
+// 分组 C：Run 生命周期与 Agent 状态事件（5 种）。
 const (
+	EventRunNotStarted        EventKind = "run_not_started"
 	EventRunStarted           EventKind = "run_started"
 	EventRunEnded             EventKind = "run_ended"
 	EventRunExitedUncommitted EventKind = "run_exited_uncommitted"
@@ -77,15 +78,16 @@ func (v RiskVerdict) Valid() bool {
 	return v == RiskVerdictSafe || v == RiskVerdictDangerous || v == RiskVerdictUncertain
 }
 
-// EventSource 标识业务事件的会话、Agent、Run 与 Turn 来源坐标；不适用的字段留空。
+// EventSource 标识业务事件的项目、会话、Agent、Run 与 Turn 来源坐标；不适用的字段留空。
 type EventSource struct {
-	SessionID string `json:"sessionId,omitempty"`
+	ProjectID string `json:"projectId"`
+	SessionID string `json:"sessionId"`
 	AgentID   string `json:"agentId,omitempty"`
 	RunID     string `json:"runId,omitempty"`
 	TurnID    string `json:"turnId,omitempty"`
 }
 
-// EventPayload 由本包封闭定义，全部 20 种业务事件载荷均实现该接口。
+// EventPayload 由本包封闭定义，全部 21 种业务事件载荷均实现该接口。
 type EventPayload interface {
 	eventKind() EventKind
 }
@@ -102,16 +104,6 @@ func (e Event) Kind() EventKind {
 		return ""
 	}
 	return e.Payload.eventKind()
-}
-
-// EventEnvelope 是跨宿主传输层使用的统一事件 JSON 信封（SessionID 绑定在通道上下文中）。
-// Data 由宿主投影层填入去 reasoning_state、保物理 offset 的线缆载荷，避免核心层直接序列化内存结构。
-type EventEnvelope struct {
-	Kind    EventKind `json:"kind"`
-	AgentID string    `json:"agentId,omitempty"`
-	RunID   string    `json:"runId,omitempty"`
-	TurnID  string    `json:"turnId,omitempty"`
-	Data    any       `json:"data"`
 }
 
 // SessionTitleChanged 通知会话自动命名或手动改名成功。
@@ -137,6 +129,13 @@ type HistoryAppended struct {
 }
 
 func (HistoryAppended) eventKind() EventKind { return EventHistoryAppended }
+
+// RunNotStarted 通知已接纳提交但在用户消息持久化前终止，不产生历史、结算与统计。
+type RunNotStarted struct {
+	Error Failure `json:"error"`
+}
+
+func (RunNotStarted) eventKind() EventKind { return EventRunNotStarted }
 
 // RunStarted 通知目标 Agent 的新 Run 已准入并启动。
 type RunStarted struct {

@@ -2,7 +2,9 @@ package core
 
 import (
 	"errors"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // SessionState 表示会话的持久化生命周期状态。
@@ -40,7 +42,7 @@ func EffectiveApprovalMode(global ApprovalMode, session *ApprovalMode) ApprovalM
 	return global
 }
 
-// Session 保存项目下单个会话的持久化元数据。
+// Session 保存项目下单个会话的持久化元数据（不表达是否已打开）。
 type Session struct {
 	ID           string        `json:"id"`
 	ProjectID    string        `json:"projectId"`
@@ -49,6 +51,12 @@ type Session struct {
 	ApprovalMode *ApprovalMode `json:"approvalMode,omitempty"`
 	CreatedAt    time.Time     `json:"createdAt"`
 	UpdatedAt    time.Time     `json:"updatedAt"`
+}
+
+// SessionList 汇总单页会话元数据列表与可选续页位置。
+type SessionList struct {
+	Sessions []Session   `json:"sessions"`
+	Next     *PageCursor `json:"next,omitempty"`
 }
 
 // NewSession 构造处于 active 状态的新会话元数据。
@@ -66,18 +74,25 @@ func NewSession(id, projectID, title string, at time.Time) Session {
 
 // Validate 检查持久化会话元数据的最小完整性，不静默修补输入值。
 func (s Session) Validate() error {
-	if s.ID == "" {
+	if s.ID == "" || !utf8.ValidString(s.ID) {
 		return NewError(
 			ErrInvalidValue,
 			map[string]any{ErrParamField: "id", ErrParamReason: "invalid"},
 			errors.New("session id is required"),
 		)
 	}
-	if s.ProjectID == "" {
+	if s.ProjectID == "" || !utf8.ValidString(s.ProjectID) {
 		return NewError(
 			ErrInvalidValue,
 			map[string]any{ErrParamField: "projectId", ErrParamReason: "invalid"},
 			errors.New("session project id is required"),
+		)
+	}
+	if !utf8.ValidString(s.Title) || strings.ContainsAny(s.Title, "\x00\r\n") {
+		return NewError(
+			ErrInvalidValue,
+			map[string]any{ErrParamField: "title", ErrParamReason: "invalid"},
+			errors.New("session title must be valid utf-8 without control characters"),
 		)
 	}
 	if !s.State.Valid() {

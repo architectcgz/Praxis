@@ -23,6 +23,7 @@ const (
 	ErrInvalidValue             ErrorCode = "generic.invalid_value"
 	ErrNotFound                 ErrorCode = "generic.not_found"
 	ErrInternal                 ErrorCode = "generic.internal_error"
+	ErrInputRejected            ErrorCode = "input.rejected"
 	ErrConflict                 ErrorCode = "request.conflict"
 	ErrStorageError             ErrorCode = "execution.storage_error"
 	ErrProviderError            ErrorCode = "execution.provider_error"
@@ -78,6 +79,7 @@ const (
 	ErrParamField      = "field"
 	ErrParamReason     = "reason"
 	ErrParamResource   = "resource"
+	ErrParamMessage    = "message" // 仅用于 input.rejected 的受控纯文本提示
 	ErrParamHTTPStatus = "httpStatus"
 	ErrParamPath       = "path"
 	ErrParamOffset     = "offset"
