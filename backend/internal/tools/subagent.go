@@ -275,12 +275,12 @@ func waitForSubagents(
 			return ToolResult{}, ctx.Err()
 		}
 		// 单次 30s 等待超时属于正常业务状态，不取消子代理，也不返回错误码。
-		return JSONResult(waitSubagentResult{
+		return jsonResult(waitSubagentResult{
 			Status:   "timed_out",
 			Mode:     args.Mode,
 			AgentIDs: args.AgentIDs,
 			Reports:  []SubagentReport{},
-		}, nil)
+		})
 	}
 	if reports == nil {
 		reports = []SubagentReport{}
@@ -295,7 +295,7 @@ func waitForSubagents(
 
 func encodeSubagentResult(value any, err error) (ToolResult, error) {
 	if err == nil {
-		return JSONResult(value, nil)
+		return jsonResult(value)
 	}
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
@@ -311,8 +311,8 @@ func encodeSubagentResult(value any, err error) (ToolResult, error) {
 			core.ErrToolTimeout,
 			core.ErrToolInterrupted,
 			core.ErrToolOutputSaveFailed:
-			return ToolResult{}, coreErr
+			return ToolResult{}, err
 		}
 	}
-	return ToolResult{}, toolExecutionFailedError("", err)
+	return ToolResult{}, toolExecutionFailedError(err)
 }

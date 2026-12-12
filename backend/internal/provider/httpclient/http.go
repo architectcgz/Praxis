@@ -72,9 +72,7 @@ func NewClient(proxy Proxy, timeouts Timeouts) *Client {
 	case ProxyModeDirect:
 		transport.Proxy = nil
 	case ProxyModeExplicit:
-		if proxy.URL != nil {
-			transport.Proxy = http.ProxyURL(proxy.URL)
-		}
+		transport.Proxy = http.ProxyURL(proxy.URL)
 	default:
 		transport.Proxy = http.ProxyFromEnvironment
 	}
@@ -102,7 +100,7 @@ func (c *Client) DoStream(req *http.Request) (*http.Response, error) {
 
 // CloseIdleConnections 释放共享传输层上的全部空闲连接。
 func (c *Client) CloseIdleConnections() {
-	if c == nil || c.transport == nil {
+	if c == nil {
 		return
 	}
 	c.transport.CloseIdleConnections()
@@ -133,16 +131,11 @@ func (c *Client) DoJSON(
 	}
 
 	limit := int64(maxResponseBytes)
-	var body []byte
-	if limit > 0 {
-		body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	} else {
-		body, err = io.ReadAll(resp.Body)
-	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, ClassifyTransportError(ctx, err)
 	}
-	if limit > 0 && int64(len(body)) > limit {
+	if int64(len(body)) > limit {
 		return nil, ContractError(fmt.Errorf("provider JSON response exceeds %d bytes", maxResponseBytes))
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
@@ -187,18 +180,13 @@ type idleBody struct {
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
-	var timer *time.Timer
-	if b.timeout > 0 {
-		// 取消本次 HTTP 请求以中断底层读取，不依赖响应体的 Close 是否阻塞等待 Read。
-		timer = time.AfterFunc(b.timeout, func() {
-			b.timedOut.Store(true)
-			b.cancel()
-		})
-	}
+	// 取消本次 HTTP 请求以中断底层读取，不依赖响应体的 Close 是否阻塞等待 Read。
+	timer := time.AfterFunc(b.timeout, func() {
+		b.timedOut.Store(true)
+		b.cancel()
+	})
 	n, err := b.ReadCloser.Read(p)
-	if timer != nil {
-		timer.Stop()
-	}
+	timer.Stop()
 	// HTTP/2 被取消时可能只返回响应体已关闭；补回外层取消原因并保留底层错误。
 	if parentErr := b.parent.Err(); err != nil && parentErr != nil && !errors.Is(err, parentErr) {
 		return n, fmt.Errorf("provider response read interrupted: %w: %w", parentErr, err)
@@ -228,11 +216,8 @@ func (e retryableError) Error() string { return e.cause.Error() }
 
 func (e retryableError) Unwrap() error { return e.cause }
 
-// MarkRetryable 将错误标注为可由上层重试包装器按退避策略重试的瞬态故障。
+// MarkRetryable 将非空错误标注为可由上层重试包装器按退避策略重试的瞬态故障。
 func MarkRetryable(err error) error {
-	if err == nil {
-		return nil
-	}
 	if _, already := errors.AsType[retryableError](err); already {
 		return err
 	}
@@ -279,16 +264,10 @@ func ProviderError(params map[string]any, retryable bool, cause error) error {
 
 // ClassifyTransportError 将网络、EOF 与流空闲超时归一为可重试 provider 错误；外层 ctx 中止原样返回。
 func ClassifyTransportError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	if _, already := errors.AsType[*core.Error](err); already {
 		return err
 	}
 	var params map[string]any
@@ -301,16 +280,7 @@ func ClassifyTransportError(ctx context.Context, err error) error {
 // DecodeErrorResponse 限长读取非 2xx 错误响应正文仅写入内部 Cause 供诊断日志，对外只暴露 httpStatus。
 func DecodeErrorResponse(response *http.Response, maxBodyBytes int) error {
 	defer response.Body.Close()
-	limit := int64(maxBodyBytes)
-	var (
-		body []byte
-		err  error
-	)
-	if limit > 0 {
-		body, err = io.ReadAll(io.LimitReader(response.Body, limit+1))
-	} else {
-		body, err = io.ReadAll(response.Body)
-	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(maxBodyBytes)+1))
 
 	var detailErr error
 	if err != nil {
@@ -322,7 +292,7 @@ func DecodeErrorResponse(response *http.Response, maxBodyBytes int) error {
 		)
 	} else {
 		detail := strings.Join(strings.Fields(string(body)), " ")
-		if maxBodyBytes > 0 && len(detail) > maxBodyBytes {
+		if len(detail) > maxBodyBytes {
 			detail = truncateUTF8(detail, maxBodyBytes)
 		}
 		if detail != "" {

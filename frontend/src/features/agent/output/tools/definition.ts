@@ -154,14 +154,14 @@ export type RegisteredTool = {
     resolve: (base: ToolBaseState) => ResolvedTool
 }
 
-/** 组 D 7 个稳定工具错误码的编译期穷尽状态映射（严禁对工具输出做正则猜错）。 */
+/** 组 D 8 个稳定工具错误码的编译期穷尽状态映射（严禁对工具输出做正则猜错）。 */
 const TOOL_ERROR_STATUS_MAP: Record<ToolErrorCode, (failure: Failure) => { status: ToolStatus; statusLabel?: string }> = {
     invalid_tool_call: () => ({ status: 'failed', statusLabel: '参数无效' }),
     tool_not_available: () => ({ status: 'blocked', statusLabel: '不可用' }),
     tool_execution_failed: () => ({ status: 'failed', statusLabel: '失败' }),
+    tool_timeout: () => ({ status: 'timeout', statusLabel: '超时' }),
     tool_interrupted: (failure) => {
         const reason = typeof failure.params?.reason === 'string' ? failure.params.reason : ''
-        if (reason === 'timeout') return { status: 'timeout', statusLabel: '超时' }
         if (reason === 'canceled') return { status: 'cancelled', statusLabel: '已取消' }
         if (reason === 'unconfirmed') return { status: 'unknown', statusLabel: '结果未确认' }
         return { status: 'cancelled', statusLabel: '已中断' }

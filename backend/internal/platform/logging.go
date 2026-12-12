@@ -59,6 +59,11 @@ func OpenLogger(path string, opts LogOptions) (*Logger, error) {
 	}, nil
 }
 
+// Slog 返回底层带脱敏与轮转能力的 *slog.Logger，供启动装配期注册为进程默认日志器。
+func (l *Logger) Slog() *slog.Logger {
+	return l.slog
+}
+
 // Info 写入 INFO 级别单行 JSON 诊断日志。
 func (l *Logger) Info(msg string, attrs ...any) {
 	if l != nil {

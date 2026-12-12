@@ -96,7 +96,7 @@ type chatFunctionCall struct {
 type chatCompletionResponse struct {
 	ID      string                         `json:"id"`
 	Object  string                         `json:"object"`
-	Created *int64                         `json:"created"`
+	Created int64                          `json:"created"`
 	Model   string                         `json:"model"`
 	Choices []chatCompletionResponseChoice `json:"choices"`
 	Usage   *json.RawMessage               `json:"usage"`

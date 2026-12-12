@@ -23,7 +23,6 @@ type Credentials interface {
 type Dependencies struct {
 	Credentials      Credentials
 	HTTPClient       *httpclient.Client
-	Warnf            func(string, ...any)
 	StreamLimits     streaming.Limits
 	MaxResponseBytes int
 }
@@ -32,7 +31,6 @@ type Dependencies struct {
 type Router struct {
 	credentials      Credentials
 	client           *httpclient.Client
-	warnf            func(string, ...any)
 	limits           streaming.Limits
 	maxResponseBytes int
 }
@@ -42,7 +40,6 @@ func New(deps Dependencies) *Router {
 	return &Router{
 		credentials:      deps.Credentials,
 		client:           deps.HTTPClient,
-		warnf:            deps.Warnf,
 		limits:           deps.StreamLimits,
 		maxResponseBytes: deps.MaxResponseBytes,
 	}
@@ -55,9 +52,6 @@ func (r *Router) Complete(
 	ctx context.Context,
 	request provider.Request,
 ) (provider.Response, error) {
-	if err := ctx.Err(); err != nil {
-		return provider.Response{}, err
-	}
 	protocol, err := r.resolveProtocol(request.Model)
 	if err != nil {
 		return provider.Response{}, err
@@ -70,9 +64,6 @@ func (r *Router) Stream(
 	ctx context.Context,
 	request provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	protocol, err := r.resolveProtocol(request.Model)
 	if err != nil {
 		return nil, err
@@ -81,10 +72,7 @@ func (r *Router) Stream(
 }
 
 func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, error) {
-	var apiKey string
-	if r.credentials != nil {
-		apiKey = r.credentials.ProviderKey(target.ProviderID)
-	}
+	apiKey := r.credentials.ProviderKey(target.ProviderID)
 	if apiKey == "" {
 		return nil, core.NewError(
 			core.ErrConfigurationInvalid,
@@ -104,7 +92,6 @@ func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, er
 			},
 			anthropicmessages.Dependencies{
 				HTTPClient:       r.client,
-				Warnf:            r.warnf,
 				StreamLimits:     r.limits,
 				MaxResponseBytes: r.maxResponseBytes,
 			},
@@ -117,7 +104,6 @@ func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, er
 			},
 			openaichat.Dependencies{
 				HTTPClient:       r.client,
-				Warnf:            r.warnf,
 				StreamLimits:     r.limits,
 				MaxResponseBytes: r.maxResponseBytes,
 			},
@@ -130,7 +116,6 @@ func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, er
 			},
 			openairesponses.Dependencies{
 				HTTPClient:       r.client,
-				Warnf:            r.warnf,
 				StreamLimits:     r.limits,
 				MaxResponseBytes: r.maxResponseBytes,
 			},

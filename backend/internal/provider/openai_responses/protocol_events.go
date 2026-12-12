@@ -9,7 +9,7 @@ type responseEvent interface{ eventHeader() responseEventHeader }
 
 type responseEventHeader struct {
 	Type           string `json:"type"`
-	SequenceNumber *int64 `json:"sequence_number"`
+	SequenceNumber int64  `json:"sequence_number"`
 }
 
 func (h responseEventHeader) eventHeader() responseEventHeader { return h }
@@ -108,8 +108,7 @@ type responseContentPartDoneEvent struct {
 type responseOutputTextDeltaEvent struct {
 	responseEventHeader
 	responseContentReference
-	Delta       string  `json:"delta"`
-	Obfuscation *string `json:"obfuscation"`
+	Delta string `json:"delta"`
 }
 
 type responseOutputTextDoneEvent struct {
@@ -146,8 +145,7 @@ type responseReasoningSummaryPartDoneEvent struct {
 type responseReasoningSummaryTextDeltaEvent struct {
 	responseEventHeader
 	responseSummaryReference
-	Delta       string  `json:"delta"`
-	Obfuscation *string `json:"obfuscation"`
+	Delta string `json:"delta"`
 }
 
 type responseReasoningSummaryTextDoneEvent struct {
@@ -159,8 +157,7 @@ type responseReasoningSummaryTextDoneEvent struct {
 type responseReasoningTextDeltaEvent struct {
 	responseEventHeader
 	responseContentReference
-	Delta       string  `json:"delta"`
-	Obfuscation *string `json:"obfuscation"`
+	Delta string `json:"delta"`
 }
 
 type responseReasoningTextDoneEvent struct {
@@ -172,8 +169,7 @@ type responseReasoningTextDoneEvent struct {
 type responseFunctionCallArgumentsDeltaEvent struct {
 	responseEventHeader
 	responseItemReference
-	Delta       string  `json:"delta"`
-	Obfuscation *string `json:"obfuscation"`
+	Delta string `json:"delta"`
 }
 
 type responseFunctionCallArgumentsDoneEvent struct {
@@ -186,7 +182,6 @@ type responseErrorEvent struct {
 	responseEventHeader
 	Code    *string `json:"code"`
 	Message string  `json:"message"`
-	Param   *string `json:"param"`
 }
 
 // decodeResponseEvent 先分派顶层事件类型，再验证该类型的必填字段与索引范围。
@@ -208,7 +203,7 @@ func decodeResponseEvent(data []byte) (responseEvent, error) {
 	if header.Type == "" {
 		return nil, errors.New("responses invalid event type")
 	}
-	if header.SequenceNumber == nil || *header.SequenceNumber < 0 {
+	if header.SequenceNumber < 0 {
 		return nil, errors.New("responses negative sequence_number")
 	}
 	var event responseEvent

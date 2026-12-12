@@ -34,7 +34,6 @@ func (p ProviderProtocol) Valid() bool {
 // ModelThinking 保存模型的思考配置与禁用能力；推理档位由 ReasoningLevels 独立表达。
 type ModelThinking struct {
 	Mode             string `json:"mode,omitempty"`
-	BudgetTokens     int    `json:"budgetTokens,omitzero"`
 	SupportsDisabled bool   `json:"supportsDisabled,omitzero"`
 }
 

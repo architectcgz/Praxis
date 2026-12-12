@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"praxis/core"
@@ -14,8 +13,7 @@ import (
 var errRequestTimeout = errors.New("model request exceeded total timeout")
 
 // RetryPolicy 定义通用模型重试的最大尝试次数、可选总超时与逐次退避阶梯（由装配层从 config.Policy 注入）。
-// MaxAttempts <= 1 表示仅尝试 1 次不重试；RequestTimeout <= 0 表示沿用调用方 ctx 截止时间；
-// Backoffs 为空时不等待，重试序号超出阶梯长度时沿用最后一项（如 1s -> 3s -> 5s -> 10s -> 30s -> 30s -> 30s）。
+// RequestTimeout <= 0 表示沿用调用方 ctx 截止时间；重试序号超出阶梯长度时沿用 Backoffs 最后一项。
 type RetryPolicy struct {
 	MaxAttempts    int
 	RequestTimeout time.Duration
@@ -33,7 +31,6 @@ func Retry(
 		return Response{}, classifyContextError(err)
 	}
 
-	maxAttempts := max(1, policy.MaxAttempts)
 	timeoutCtx := ctx
 	if policy.RequestTimeout > 0 {
 		var cancel context.CancelFunc
@@ -65,8 +62,8 @@ func Retry(
 		resp, err := attempt(timeoutCtx, retryCount)
 		lastResp = resp
 		lastErr = err
-		totalAttempts += attemptCountOf(resp, err)
-		addAttemptUsage(&totalUsage, resp)
+		totalAttempts += resp.Attempts
+		totalUsage.AddTotals(resp.TotalUsage)
 
 		if err == nil {
 			return finalize(nil)
@@ -80,14 +77,11 @@ func Retry(
 		if errors.Is(context.Cause(timeoutCtx), errRequestTimeout) {
 			return finalize(requestTimeoutError(policy.RequestTimeout, err))
 		}
-		if !isRetryableError(err) || retryCount >= maxAttempts-1 {
+		if !provider.IsRetryable(err) || retryCount >= policy.MaxAttempts-1 {
 			return finalize(normalizeProviderError(err))
 		}
 
-		delay := retryBackoff(policy.Backoffs, retryCount)
-		if delay <= 0 {
-			continue
-		}
+		delay := policy.Backoffs[min(retryCount, len(policy.Backoffs)-1)]
 		timer := time.NewTimer(delay)
 		select {
 		case <-timeoutCtx.Done():
@@ -99,25 +93,6 @@ func Retry(
 		case <-timer.C:
 		}
 	}
-}
-
-func attemptCountOf(resp Response, err error) int {
-	if resp.Attempts > 0 {
-		return resp.Attempts
-	}
-	// 发起请求前已被 Hook 拦截或外层取消时，resp 为零值且未实际请求模型，不计入尝试次数。
-	if err == nil || resp.Usage.Reported() || resp.TotalUsage.ReportedRequests > 0 {
-		return 1
-	}
-	return 0
-}
-
-func addAttemptUsage(totals *core.UsageTotals, resp Response) {
-	if resp.TotalUsage.ReportedRequests > 0 {
-		totals.AddTotals(resp.TotalUsage)
-		return
-	}
-	totals.Add(resp.Usage)
 }
 
 func isTerminalError(err error) bool {
@@ -133,17 +108,6 @@ func isTerminalError(err error) bool {
 	default:
 		return false
 	}
-}
-
-func isRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	return provider.IsRetryable(err) ||
-		(core.CodeOf(err) == core.ErrExecutionProviderError && errors.Is(err, io.ErrUnexpectedEOF))
 }
 
 func classifyContextError(err error) error {
@@ -167,9 +131,6 @@ func requestTimeoutError(limit time.Duration, cause error) error {
 }
 
 func normalizeProviderError(err error) error {
-	if err == nil {
-		return nil
-	}
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
@@ -183,15 +144,4 @@ func normalizeProviderError(err error) error {
 		return err
 	}
 	return core.NewError(core.ErrExecutionProviderError, nil, err)
-}
-
-func retryBackoff(backoffs []time.Duration, retryCount int) time.Duration {
-	if len(backoffs) == 0 {
-		return 0
-	}
-	delay := backoffs[min(retryCount, len(backoffs)-1)]
-	if delay <= 0 {
-		return 0
-	}
-	return delay
 }

@@ -1,17 +1,12 @@
 package tools
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 
 	"praxis/core"
 )
-
-var toolNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,63}$`)
 
 // ToolRegistry 在启动装配期注册全部业务工具与系统内置工具，装配完成后冻结只读共享。
 // 同时实现 config.ToolRegistryView，供配置边界校验 tools.json。
@@ -46,28 +41,10 @@ func (r *ToolRegistry) ReserveSystem(definition ToolDefinition) error {
 }
 
 func (r *ToolRegistry) register(candidate Tool, kind ToolKind) error {
-	if candidate == nil {
-		return errors.New("tool is required")
-	}
 	return r.registerDefinition(candidate.Definition(), candidate, kind)
 }
 
 func (r *ToolRegistry) registerDefinition(definition ToolDefinition, candidate Tool, kind ToolKind) error {
-	if r == nil {
-		return errors.New("tool registry is required")
-	}
-	if !toolNamePattern.MatchString(definition.Name) || definition.Description == "" {
-		return fmt.Errorf("tool definition %q is invalid", definition.Name)
-	}
-	var schema struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(definition.InputSchema, &schema); err != nil {
-		return fmt.Errorf("tool %q input schema is invalid: %w", definition.Name, err)
-	}
-	if schema.Type != "object" {
-		return fmt.Errorf("tool %q input schema must describe a JSON object", definition.Name)
-	}
 	if _, exists := r.tools[definition.Name]; exists {
 		return fmt.Errorf("tool %q is already registered", definition.Name)
 	}
@@ -81,18 +58,12 @@ func (r *ToolRegistry) registerDefinition(definition ToolDefinition, candidate T
 
 // Get 按名称查找已绑定实现的工具；仅保留名称的系统元工具返回 false。
 func (r *ToolRegistry) Get(name string) (Tool, bool) {
-	if r == nil {
-		return nil, false
-	}
 	registered, ok := r.tools[name]
 	return registered.tool, ok && registered.tool != nil
 }
 
 // Kind 返回已注册工具的分类（业务工具或系统内置工具）。
 func (r *ToolRegistry) Kind(name string) (ToolKind, bool) {
-	if r == nil {
-		return 0, false
-	}
 	registered, ok := r.tools[name]
 	return registered.kind, ok
 }
@@ -103,11 +74,7 @@ func (r *ToolRegistry) IsSystemTool(name string) bool {
 	return ok && kind == SystemTool
 }
 
-// List 按名称升序返回全部已注册工具的只读定义。
-func (r *ToolRegistry) List() []ToolDefinition {
-	if r == nil {
-		return nil
-	}
+func (r *ToolRegistry) list() []ToolDefinition {
 	definitions := make([]ToolDefinition, 0, len(r.tools))
 	for _, candidate := range r.tools {
 		definitions = append(definitions, candidate.definition)
@@ -120,7 +87,7 @@ func (r *ToolRegistry) List() []ToolDefinition {
 
 // ConfigurableTools 按名称升序返回全部可在 tools.json 配置启停的业务工具定义。
 func (r *ToolRegistry) ConfigurableTools() []ToolDefinition {
-	return slices.DeleteFunc(r.List(), func(definition ToolDefinition) bool {
+	return slices.DeleteFunc(r.list(), func(definition ToolDefinition) bool {
 		return r.tools[definition.Name].kind == SystemTool
 	})
 }
@@ -137,11 +104,8 @@ func (r *ToolRegistry) ConfigurableToolNames() []string {
 
 // SystemTools 按名称升序返回适用于指定角色且已绑定实现的系统内置工具。
 func (r *ToolRegistry) SystemTools(role core.AgentRole) []Tool {
-	if r == nil {
-		return nil
-	}
 	result := make([]Tool, 0)
-	for _, definition := range r.List() {
+	for _, definition := range r.list() {
 		candidate := r.tools[definition.Name]
 		if candidate.kind != SystemTool || candidate.tool == nil {
 			continue

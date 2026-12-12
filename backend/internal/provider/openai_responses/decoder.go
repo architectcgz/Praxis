@@ -17,7 +17,6 @@ import (
 )
 
 type decoder struct {
-	warnf           func(string, ...any)
 	target          core.ModelConfig
 	allowTools      bool
 	allowToolSearch bool
@@ -45,7 +44,6 @@ type responseItemState struct {
 }
 
 type responseDecoderState struct {
-	warnf           func(string, ...any)
 	target          core.ModelConfig
 	allowTools      bool
 	allowToolSearch bool
@@ -62,17 +60,13 @@ func decodeResponse(
 	target core.ModelConfig,
 	allowTools bool,
 	allowToolSearch bool,
-	warnf func(string, ...any),
 ) (provider.Response, error) {
 	var snapshot responseSnapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
 		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai responses body: %w", err))
 	}
-	if snapshot.Status == nil {
-		return provider.Response{}, httpclient.ContractError(errors.New("responses missing status"))
-	}
-	status := *snapshot.Status
-	usage := decodeResponseUsage(snapshot.Usage, warnf)
+	status := snapshot.Status
+	usage := decodeResponseUsage(snapshot.Usage)
 
 	switch status {
 	case statusFailed:
@@ -268,7 +262,6 @@ func (d decoder) Decode(
 	emit streaming.EmitFunc,
 ) (provider.StopReason, error) {
 	state := responseDecoderState{
-		warnf:           d.warnf,
 		target:          d.target,
 		allowTools:      d.allowTools,
 		allowToolSearch: d.allowToolSearch,
@@ -296,12 +289,10 @@ func (d decoder) Decode(
 		if sse.Type != "" && sse.Type != header.Type {
 			return "", errors.New("responses event type mismatch")
 		}
-		if header.SequenceNumber != nil {
-			if *header.SequenceNumber <= lastSequence {
-				return "", errors.New("responses event sequence is not increasing")
-			}
-			lastSequence = *header.SequenceNumber
+		if header.SequenceNumber <= lastSequence {
+			return "", errors.New("responses event sequence is not increasing")
 		}
+		lastSequence = header.SequenceNumber
 		if e, ok := event.(*responseErrorEvent); ok {
 			return "", classifyResponsesError(stringValue(e.Code), e.Message)
 		}
@@ -309,8 +300,7 @@ func (d decoder) Decode(
 			continue
 		}
 		if e, ok := event.(*responseCreatedEvent); ok {
-			if state.Identity != nil || e.Response.Status == nil ||
-				*e.Response.Status != statusInProgress || len(e.Response.Output) != 0 {
+			if state.Identity != nil || e.Response.Status != statusInProgress || len(e.Response.Output) != 0 {
 				return "", errors.New("responses invalid or duplicate response.created")
 			}
 			state.Identity = e.Response
@@ -322,8 +312,7 @@ func (d decoder) Decode(
 
 		switch e := event.(type) {
 		case *responseInProgressEvent:
-			if state.InProgress || state.checkIdentity(e.Response) != nil ||
-				e.Response.Status == nil || *e.Response.Status != statusInProgress {
+			if state.InProgress || state.checkIdentity(e.Response) != nil || e.Response.Status != statusInProgress {
 				return "", errors.New("responses invalid response.in_progress")
 			}
 			state.InProgress = true
@@ -770,7 +759,9 @@ func validateFinalItem(current, final responseOutputValue) error {
 		if item.compactArgs == "" || snapshot.compactArgs == "" {
 			return errors.New("responses tool search arguments must be a JSON object")
 		}
-		if item.CallID != snapshot.CallID || item.Execution != snapshot.Execution || item.compactArgs != snapshot.compactArgs {
+		if item.CallID != snapshot.CallID ||
+			item.Execution != snapshot.Execution ||
+			item.compactArgs != snapshot.compactArgs {
 			return errors.New("responses terminal snapshot conflicts with tool search call")
 		}
 	}
@@ -785,7 +776,7 @@ func (s *responseDecoderState) terminal(
 	if err := s.checkIdentity(response); err != nil {
 		return "", err
 	}
-	if response.Status == nil || *response.Status != status {
+	if response.Status != status {
 		return "", errors.New("responses inconsistent terminal status")
 	}
 	for index := range s.Items {
@@ -934,16 +925,16 @@ func (s *responseDecoderState) complete(
 }
 
 func (s *responseDecoderState) emitResponseUsage(raw *json.RawMessage, emit streaming.EmitFunc) error {
-	usage := decodeResponseUsage(raw, s.warnf)
+	usage := decodeResponseUsage(raw)
 	if !usage.Reported() {
 		return nil
 	}
 	return emit(provider.StreamEvent{Kind: provider.StreamUsage, Usage: usage})
 }
 
-func decodeResponseUsage(raw *json.RawMessage, warnf func(string, ...any)) core.Usage {
+func decodeResponseUsage(raw *json.RawMessage) core.Usage {
 	var reported responseUsage
-	if !streaming.DecodeUsage(raw, &reported, string(core.ProviderProtocolOpenAIResponses), warnf) {
+	if !streaming.DecodeUsage(raw, &reported, string(core.ProviderProtocolOpenAIResponses)) {
 		return core.Usage{}
 	}
 	usage := core.Usage{
@@ -953,7 +944,11 @@ func decodeResponseUsage(raw *json.RawMessage, warnf func(string, ...any)) core.
 	if reported.InputTokensDetails != nil {
 		usage.CacheReadInputTokens = reported.InputTokensDetails.CachedTokens
 	}
-	return usage
+	validated, ok := streaming.ValidateUsage(usage, string(core.ProviderProtocolOpenAIResponses))
+	if !ok {
+		return core.Usage{}
+	}
+	return validated
 }
 
 // mapStopReason 只将官方终态与明确截断原因映射为统一结束语义。

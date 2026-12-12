@@ -68,11 +68,8 @@ func NewToolFailure(failure core.Failure, message string) ToolResult {
 	}
 }
 
-// JSONResult 将成功的结构化值编码为 JSON 工具回执，并透传执行错误。
-func JSONResult(value any, err error) (ToolResult, error) {
-	if err != nil {
-		return ToolResult{}, err
-	}
+// jsonResult 将成功的结构化值编码为 JSON 工具回执。
+func jsonResult(value any) (ToolResult, error) {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return ToolResult{}, err
@@ -270,19 +267,15 @@ func invalidToolCallError(field, reason string, cause error) error {
 }
 
 func toolNotAvailableError(reason string, cause error) error {
-	var params map[string]any
-	if reason != "" {
-		params = map[string]any{core.ErrParamReason: reason}
-	}
-	return core.NewError(core.ErrToolNotAvailable, params, cause)
+	return core.NewError(
+		core.ErrToolNotAvailable,
+		map[string]any{core.ErrParamReason: reason},
+		cause,
+	)
 }
 
-func toolExecutionFailedError(reason string, cause error) error {
-	var params map[string]any
-	if reason != "" {
-		params = map[string]any{core.ErrParamReason: reason}
-	}
-	return core.NewError(core.ErrToolExecutionFailed, params, cause)
+func toolExecutionFailedError(cause error) error {
+	return core.NewError(core.ErrToolExecutionFailed, nil, cause)
 }
 
 func toolTimeoutError(cause error) error {
@@ -323,6 +316,6 @@ func classifyPathError(field string, err error) error {
 	case errors.Is(err, platform.ErrNotRegularFile), errors.Is(err, platform.ErrInvalidPath):
 		return invalidToolCallError(field, "invalid", err)
 	default:
-		return toolExecutionFailedError("", err)
+		return toolExecutionFailedError(err)
 	}
 }

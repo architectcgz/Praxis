@@ -22,6 +22,7 @@ const (
 	cacheControlEphemeral = "ephemeral"
 	thinkingModeEnabled   = "enabled"
 	thinkingModeDisabled  = "disabled"
+	minThinkingBudget     = 1024
 	formatTypeJSONSchema  = "json_schema"
 	reasoningLevelOff     = "off"
 

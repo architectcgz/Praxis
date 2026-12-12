@@ -134,13 +134,13 @@ func readFile(
 	}
 	file, err := os.Open(realPath)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError("", fmt.Errorf("open file: %w", err))
+		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("open file: %w", err))
 	}
 	defer file.Close()
 
 	fileInfo, err := file.Stat()
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError("", fmt.Errorf("stat file: %w", err))
+		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("stat file: %w", err))
 	}
 	if !fileInfo.Mode().IsRegular() {
 		return ToolResult{}, invalidToolCallError("path", "invalid", platform.ErrNotRegularFile)
@@ -152,14 +152,14 @@ func readFile(
 	fileSize := fileInfo.Size()
 	offset := min(args.Offset, fileSize)
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return ToolResult{}, toolExecutionFailedError("", fmt.Errorf("seek file: %w", err))
+		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("seek file: %w", err))
 	}
 	available := fileSize - offset
 	// 多读最多 UTFMax-1 字节，用于识别落在读取上限边界上的多字节 UTF-8 字符。
 	readLimit := min(available, int64(*args.Limit+utf8.UTFMax-1))
 	raw, err := io.ReadAll(io.LimitReader(file, readLimit))
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError("", fmt.Errorf("read file: %w", err))
+		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("read file: %w", err))
 	}
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
@@ -167,7 +167,7 @@ func readFile(
 
 	contentEnd, err := contentEndAtLimit(raw, *args.Limit)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError("", err)
+		return ToolResult{}, toolExecutionFailedError(err)
 	}
 	encoded, err := encodeBoundedReadOutput(
 		args,
@@ -177,7 +177,7 @@ func readFile(
 		limits.InlineResultBytes,
 	)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError("", err)
+		return ToolResult{}, toolExecutionFailedError(err)
 	}
 	return NewToolSuccess(string(encoded)), nil
 }
@@ -188,7 +188,7 @@ func normalizeReadablePath(path string, env Environment) (string, string, error)
 	if projectErr == nil {
 		return normalized, env.ProjectPath, nil
 	}
-	if errors.Is(projectErr, platform.ErrPathOutsideRoot) && env.OutputDirectory != "" {
+	if errors.Is(projectErr, platform.ErrPathOutsideRoot) {
 		if spillPath, spillErr := normalizePathInRoot(env.OutputDirectory, path); spillErr == nil {
 			return spillPath, env.OutputDirectory, nil
 		}
@@ -198,7 +198,7 @@ func normalizeReadablePath(path string, env Environment) (string, string, error)
 
 // resolveReadableFile 在执行前对 Prepare 锁定的目标根目录做真实符号链接与普通文件实检。
 func resolveReadableFile(root, targetPath, outputDir string) (string, error) {
-	if outputDir != "" && root == outputDir {
+	if root == outputDir {
 		if _, err := platform.LstatDir(root); err != nil {
 			return "", classifyPathError("path", err)
 		}
@@ -207,13 +207,9 @@ func resolveReadableFile(root, targetPath, outputDir string) (string, error) {
 	if err != nil {
 		return "", classifyPathError("path", err)
 	}
-	// 打开前核验为普通文件，避免 Unix 下 os.Open 阻塞在 FIFO 等特殊文件上。
-	info, err := os.Stat(realPath)
-	if err != nil {
-		return "", toolExecutionFailedError("", fmt.Errorf("inspect file: %w", err))
-	}
-	if !info.Mode().IsRegular() {
-		return "", invalidToolCallError("path", "invalid", platform.ErrNotRegularFile)
+	// 打开前以 Lstat 核验为普通文件且非符号链接，避免 Unix 下 os.Open 阻塞在 FIFO 等特殊文件上。
+	if _, err := platform.LstatFile(realPath); err != nil {
+		return "", classifyPathError("path", err)
 	}
 	return realPath, nil
 }

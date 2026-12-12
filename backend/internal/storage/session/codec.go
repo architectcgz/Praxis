@@ -42,13 +42,13 @@ type runSummaryEntry struct {
 	core.RunSummary
 }
 
-// EncodeHeader 将 Agent 静态身份文件头编码为单行 JSON（含末尾 '\n'）。
-func EncodeHeader(header core.HistoryHeader) ([]byte, error) {
+// encodeHeader 将 Agent 静态身份文件头编码为单行 JSON（含末尾 '\n'）。
+func encodeHeader(header core.HistoryHeader) ([]byte, error) {
 	return encodeJSONLine(header)
 }
 
-// DecodeHeader 读取首行 agent_meta 的版本并按版本分发处理；不兼容版本直接返回 storage.incompatible_version。
-func DecodeHeader(path string, line []byte) (core.HistoryHeader, error) {
+// decodeHeader 读取首行 agent_meta 的版本并按版本分发处理；不兼容版本直接返回 storage.incompatible_version。
+func decodeHeader(path string, line []byte) (core.HistoryHeader, error) {
 	kind, version, err := readHeaderMeta(line)
 	if err != nil {
 		return core.HistoryHeader{}, corruptedHistoryError(path, fmt.Errorf("read history header meta: %w", err))
@@ -96,8 +96,8 @@ func decodeHeaderV1(path string, line []byte) (core.HistoryHeader, error) {
 	return header, nil
 }
 
-// EncodeEntry 将 5 类业务历史条目之一编码为单行 JSON（含末尾 '\n'）。
-func EncodeEntry(entry core.HistoryEntry) ([]byte, error) {
+// encodeEntry 将 5 类业务历史条目之一编码为单行 JSON（含末尾 '\n'）。
+func encodeEntry(entry core.HistoryEntry) ([]byte, error) {
 	switch entry.Kind {
 	case core.HistoryKindMessage:
 		return encodeJSONLine(messageEntry{
@@ -146,9 +146,9 @@ func EncodeEntry(entry core.HistoryEntry) ([]byte, error) {
 	}
 }
 
-// DecodeEntry 对单行扁平 JSONL 业务记录执行 B3 严格解码与结构不变量校验。
+// decodeEntry 对单行扁平 JSONL 业务记录执行 B3 严格解码与结构不变量校验。
 // 任意损坏均返回 storage.corrupted 并保留原文件不动。
-func DecodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, error) {
+func decodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, error) {
 	kind, err := readEntryKind(line)
 	if err != nil {
 		return core.HistoryEntry{}, corruptedHistoryError(
@@ -481,10 +481,10 @@ func encodeJSONLine(value any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// decodeJSON 解码单行 JSON 并拒绝尾随非空白数据。
-// JSONL 解码按需提取目标结构已声明字段，有意不启用 DisallowUnknownFields。
+// decodeJSON 严格解码单行 JSON：拒绝未知字段并拒绝尾随非空白数据。
 func decodeJSON(data []byte, target any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		return err
 	}

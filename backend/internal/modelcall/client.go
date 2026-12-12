@@ -5,8 +5,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"slices"
 	"strings"
 
@@ -69,9 +67,6 @@ type timedClient struct {
 }
 
 func (c timedClient) Complete(ctx context.Context, req provider.Request) (Response, error) {
-	if err := ctx.Err(); err != nil {
-		return Response{}, err
-	}
 	span := platform.StartSpan()
 	resp, err := c.base.Complete(ctx, req)
 	if err == nil {
@@ -88,9 +83,6 @@ func (c timedClient) Stream(
 	req provider.Request,
 	onDelta func(Delta),
 ) (Response, error) {
-	if err := ctx.Err(); err != nil {
-		return Response{}, err
-	}
 	span := platform.StartSpan()
 	resp, err := c.base.Stream(ctx, req, func(delta Delta) {
 		span.FirstResponse()
@@ -142,13 +134,6 @@ func (c client) Stream(
 	if err != nil {
 		return Response{Attempts: 1}, err
 	}
-	if events == nil {
-		return Response{Attempts: 1}, core.NewError(
-			core.ErrExecutionContractError,
-			nil,
-			errors.New("provider returned a nil stream"),
-		)
-	}
 	defer func() {
 		cancel()
 		for range events {
@@ -173,18 +158,15 @@ func (c client) Stream(
 					return assembleStreamResponse(parts, usage, ""), ctx.Err()
 				}
 				return assembleStreamResponse(parts, usage, ""), core.NewError(
-					core.ErrExecutionProviderError,
+					core.ErrExecutionContractError,
 					nil,
-					fmt.Errorf("provider stream ended before a terminal event: %w", io.ErrUnexpectedEOF),
+					errors.New("provider stream closed without a terminal event"),
 				)
 			}
 		}
 
 		switch event.Kind {
 		case provider.StreamTextDelta:
-			if event.Text == "" {
-				continue
-			}
 			parts = appendTextPart(parts, core.ContentBlockText, event.Text, makeOutputSlot(event.OutputIndex))
 			if onDelta != nil {
 				onDelta(Delta{
@@ -194,9 +176,6 @@ func (c client) Stream(
 			}
 
 		case provider.StreamThinkingDelta:
-			if event.Text == "" {
-				continue
-			}
 			parts = appendTextPart(parts, core.ContentBlockThinking, event.Text, makeOutputSlot(event.OutputIndex))
 			if onDelta != nil {
 				onDelta(Delta{
@@ -219,13 +198,6 @@ func (c client) Stream(
 			}
 
 		case provider.StreamReasoningState:
-			if event.ReasoningState == nil {
-				return assembleStreamResponse(parts, usage, ""), core.NewError(
-					core.ErrExecutionContractError,
-					nil,
-					errors.New("provider emitted empty reasoning state"),
-				)
-			}
 			parts = append(parts, collectedPart{
 				kind:  core.ContentBlockReasoningState,
 				state: event.ReasoningState,
@@ -236,24 +208,10 @@ func (c client) Stream(
 			usage = mergeUsage(usage, event.Usage)
 
 		case provider.StreamComplete:
-			if orderErr := validateOutputOrder(parts); orderErr != nil {
-				return assembleStreamResponse(parts, usage, event.StopReason), orderErr
-			}
 			return assembleStreamResponse(parts, usage, event.StopReason), nil
 
 		case provider.StreamError:
-			streamErr := event.Err
-			if streamErr == nil {
-				streamErr = core.NewError(core.ErrExecutionProviderError, nil, errors.New("provider stream failed"))
-			}
-			return assembleStreamResponse(parts, usage, ""), streamErr
-
-		default:
-			return assembleStreamResponse(parts, usage, ""), core.NewError(
-				core.ErrExecutionContractError,
-				nil,
-				fmt.Errorf("provider stream emitted unknown event kind %q", event.Kind),
-			)
+			return assembleStreamResponse(parts, usage, ""), event.Err
 		}
 	}
 }
@@ -297,29 +255,12 @@ func appendTextPart(
 	})
 }
 
-func validateOutputOrder(parts []collectedPart) error {
-	if len(parts) == 0 {
-		return nil
-	}
-	indexed := parts[0].slot.set
-	for _, part := range parts {
-		if part.slot.set != indexed || (part.slot.set && part.slot.index < 0) {
-			return core.NewError(
-				core.ErrExecutionContractError,
-				nil,
-				errors.New("provider emitted inconsistent output ordering"),
-			)
-		}
-	}
-	return nil
-}
-
 func assembleStreamResponse(
 	parts []collectedPart,
 	usage core.Usage,
 	stopReason provider.StopReason,
 ) Response {
-	if len(parts) > 1 && allPartsIndexed(parts) {
+	if len(parts) > 1 && parts[0].slot.set {
 		slices.SortStableFunc(parts, func(left, right collectedPart) int {
 			return cmp.Compare(left.slot.index, right.slot.index)
 		})
@@ -337,9 +278,6 @@ func assembleStreamResponse(
 		switch part.kind {
 		case core.ContentBlockText:
 			text := part.text.String()
-			if text == "" {
-				continue
-			}
 			textBuf.WriteString(text)
 			if hasLastPart && lastKind == core.ContentBlockText && lastSlot == part.slot {
 				blocks[len(blocks)-1].Text += text
@@ -349,9 +287,6 @@ func assembleStreamResponse(
 
 		case core.ContentBlockThinking:
 			text := part.text.String()
-			if text == "" {
-				continue
-			}
 			if hasLastPart && lastKind == core.ContentBlockThinking && lastSlot == part.slot {
 				blocks[len(blocks)-1].Text += text
 				continue
@@ -385,15 +320,6 @@ func assembleStreamResponse(
 		Attempts:   1,
 		TotalUsage: totalUsage,
 	}
-}
-
-func allPartsIndexed(parts []collectedPart) bool {
-	for _, part := range parts {
-		if !part.slot.set {
-			return false
-		}
-	}
-	return true
 }
 
 func mergeUsage(dst, delta core.Usage) core.Usage {

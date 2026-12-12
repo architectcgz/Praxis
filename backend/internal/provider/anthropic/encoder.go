@@ -37,28 +37,24 @@ func buildPayload(request provider.Request, stream bool) ([]byte, bool, error) {
 		Messages:  encodedContext.Messages,
 		System:    encodedContext.System,
 		Stream:    stream,
-		MaxTokens: request.MaxOutputTokens,
+		MaxTokens: request.Model.MaxOutputTokens,
 		// 自动缓存随对话增长推进断点，复用工具定义与系统提示词前缀。
 		CacheControl: anthropicCacheControl{Type: cacheControlEphemeral},
 	}
-	if request.Model.Thinking.Mode != "" {
-		body.Thinking = &anthropicThinking{
-			Type:         request.Model.Thinking.Mode,
-			BudgetTokens: request.Model.Thinking.BudgetTokens,
+	// 推理等级已在配置边界校验并固定；enabled 思考预算由协议层按上下文 10% 推算并钳位至 [1024, maxOutputTokens/2]。
+	if reasoning := request.Model.ReasoningLevel; reasoning == reasoningLevelOff {
+		body.Thinking = &anthropicThinking{Type: thinkingModeDisabled}
+	} else {
+		if request.Model.Thinking.Mode != "" {
+			thinking := &anthropicThinking{Type: request.Model.Thinking.Mode}
+			if request.Model.Thinking.Mode == thinkingModeEnabled {
+				thinking.BudgetTokens = deriveThinkingBudget(request.Model)
+			}
+			body.Thinking = thinking
 		}
-	}
-	// 推理等级已在配置边界校验并固定，此处仅映射协议字段。
-	if reasoning := request.Model.ReasoningLevel; reasoning != "" {
-		if reasoning == reasoningLevelOff {
-			body.Thinking = &anthropicThinking{Type: thinkingModeDisabled}
-		} else {
+		if reasoning != "" {
 			body.OutputConfig = &anthropicOutputConfig{Effort: reasoning}
 		}
-	}
-	// 摘要与审核等请求会缩小输出上限，需确认最终启用中的 thinking 预算严格小于 max_tokens。
-	if body.Thinking != nil && body.Thinking.Type == thinkingModeEnabled &&
-		body.Thinking.BudgetTokens >= request.MaxOutputTokens {
-		return nil, false, errors.New("thinking budget must be less than request max output tokens")
 	}
 
 	if schema := request.OutputSchema; schema != nil {
@@ -200,11 +196,17 @@ func encodeBlock(
 		if entryRole != core.MessageRoleAssistant {
 			return encodedBlock{}, false, errors.New("anthropic tool_use requires assistant role")
 		}
+		input := json.RawMessage(block.Input)
+		var object map[string]json.RawMessage
+		if json.Unmarshal(input, &object) != nil || object == nil {
+			// 历史失败工具调用的参数原文可能为空或非 JSON 对象，重放时回退为空对象以满足 Anthropic 协议。
+			input = json.RawMessage("{}")
+		}
 		content = requestToolUseBlock{
 			Type:  blockTypeToolUse,
 			ID:    ids[block.CallID],
 			Name:  block.Name,
-			Input: json.RawMessage(block.Input),
+			Input: input,
 		}
 	case core.ContentBlockToolResult:
 		messageRole = roleUser
@@ -236,14 +238,6 @@ func encodeBlock(
 			return encodedBlock{}, false, nil
 		}
 		raw = block.State.Payload
-		// 已持久化原始载荷不由编码器构造，保留用户消息原有 tool_result 排序检查。
-		if messageRole == roleUser && raw != nil {
-			var header blockHeader
-			if err := json.Unmarshal(raw, &header); err != nil {
-				return encodedBlock{}, false, err
-			}
-			toolResult = header.Type == blockTypeToolResult
-		}
 	default:
 		return encodedBlock{}, false, fmt.Errorf("unsupported block kind %q", block.Kind)
 	}
@@ -262,22 +256,8 @@ func encodeBlock(
 	}, true, nil
 }
 
-func sensitiveStateValues(entries []core.HistoryEntry) []string {
-	var values []string
-	for _, entry := range entries {
-		_, blocks := provider.DialogueOf(entry)
-		for _, block := range blocks {
-			if block.Kind != core.ContentBlockReasoningState || block.State == nil {
-				continue
-			}
-			var content struct {
-				Signature string `json:"signature"`
-				Data      string `json:"data"`
-			}
-			if json.Unmarshal(block.State.Payload, &content) == nil {
-				values = append(values, content.Signature, content.Data)
-			}
-		}
-	}
-	return values
+// deriveThinkingBudget 按上下文窗口的 10% 自动推算 Anthropic enabled 思考预算，并钳位至 [1024, MaxOutputTokens/2]。
+// 配置边界已保证 enabled 模式满足 MaxOutputTokens > 1024，结果恒满足 1024 <= budget < MaxOutputTokens。
+func deriveThinkingBudget(model core.ModelConfig) int {
+	return max(minThinkingBudget, min(model.ContextWindow/10, model.MaxOutputTokens/2))
 }

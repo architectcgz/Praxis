@@ -27,17 +27,17 @@ type OutputSchema struct {
 	Schema json.RawMessage
 }
 
-// Request 是发送给 Provider 的协议中立单次模型请求，不含 API Key 与业务运行标识。
+// Request 是发送给 Provider 的协议中立单次模型请求，不含 API Key 与业务运行标识；
+// 输出上限统一沿用配置边界已校验的 Model.MaxOutputTokens。
 type Request struct {
 	// PromptCacheKey 用于同会话多轮的 Prompt Cache 路由，留空时不发送。
-	PromptCacheKey  string
-	Model           core.ModelConfig
-	MaxOutputTokens int
-	SystemPrompt    string
-	Messages        []core.HistoryEntry
-	Tools           []tools.ToolDefinition
-	DeferredTools   []tools.ToolDefinition
-	LoadedTools     []string
+	PromptCacheKey string
+	Model          core.ModelConfig
+	SystemPrompt   string
+	Messages       []core.HistoryEntry
+	Tools          []tools.ToolDefinition
+	DeferredTools  []tools.ToolDefinition
+	LoadedTools    []string
 	// OutputSchema 非空时启用严格 JSON Schema 输出。
 	OutputSchema *OutputSchema
 }
@@ -140,14 +140,8 @@ func CanReplayReasoningState(target core.ModelConfig, state *core.ReasoningState
 func DialogueOf(entry core.HistoryEntry) (core.MessageRole, []core.ContentBlock) {
 	switch entry.Kind {
 	case core.HistoryKindMessage:
-		if entry.Message == nil {
-			return "", nil
-		}
 		return entry.Message.Role, entry.Message.Content
 	case core.HistoryKindSummary:
-		if entry.Summary == nil {
-			return "", nil
-		}
 		return core.MessageRoleUser, []core.ContentBlock{
 			core.NewTextBlock(entry.Summary.Text),
 		}

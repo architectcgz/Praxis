@@ -11,15 +11,12 @@ import (
 
 // chatCompletionChunk 保持官方流分片结构；通过 ID 关联分片，可空字段不补默认值。
 type chatCompletionChunk struct {
-	ID                string                 `json:"id"`
-	Object            string                 `json:"object"`
-	Created           *int64                 `json:"created"`
-	Model             string                 `json:"model"`
-	Choices           []chatCompletionChoice `json:"choices"`
-	Usage             *json.RawMessage       `json:"usage"`
-	ServiceTier       *string                `json:"service_tier"`
-	SystemFingerprint *string                `json:"system_fingerprint"`
-	Obfuscation       *string                `json:"obfuscation"`
+	ID      string                 `json:"id"`
+	Object  string                 `json:"object"`
+	Created int64                  `json:"created"`
+	Model   string                 `json:"model"`
+	Choices []chatCompletionChoice `json:"choices"`
+	Usage   *json.RawMessage       `json:"usage"`
 }
 
 type chatCompletionChoice struct {
@@ -61,7 +58,6 @@ type chatError struct {
 	Type    string  `json:"type"`
 	Message string  `json:"message"`
 	Code    *string `json:"code"`
-	Param   *string `json:"param"`
 }
 
 func decodeChunk(data []byte) (chatCompletionChunk, error) {
@@ -79,7 +75,7 @@ func decodeChunk(data []byte) (chatCompletionChunk, error) {
 	if err := json.Unmarshal(data, &chunk); err != nil {
 		return chunk, err
 	}
-	if chunk.Object != objectChatCompletionChunk || chunk.ID == "" || chunk.Model == "" || *chunk.Created < 0 {
+	if chunk.Object != objectChatCompletionChunk || chunk.ID == "" || chunk.Model == "" || chunk.Created < 0 {
 		return chunk, errors.New("openai chat invalid chunk identity")
 	}
 	if len(chunk.Choices) > 1 {

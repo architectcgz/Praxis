@@ -49,13 +49,6 @@ func recoverTailFile(
 	if last[0] == '\n' {
 		return size, nil
 	}
-	if backupDir == "" {
-		return 0, core.NewError(
-			core.ErrStorageCorrupted,
-			map[string]any{core.ErrParamPath: path},
-			fmt.Errorf("tail of %s: %w", path, ErrIncompleteTail),
-		)
-	}
 
 	offset, err := findLastLineStart(ctx, file, size)
 	if err != nil {
@@ -137,7 +130,7 @@ func backupAndTruncateTail(
 			fmt.Errorf("short copy of incomplete tail from %s: %d != %d", path, copied, tailLen),
 		)
 	}
-	if err := syncFile(backup); err != nil {
+	if err := backup.Sync(); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
@@ -151,7 +144,7 @@ func backupAndTruncateTail(
 			fmt.Errorf("close incomplete tail backup %s: %w", backupPath, err),
 		)
 	}
-	if err := syncDir(backupDir); err != nil {
+	if err := platform.SyncDir(backupDir); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
@@ -167,7 +160,7 @@ func backupAndTruncateTail(
 			fmt.Errorf("truncate jsonl %s to offset %d: %w", path, offset, err),
 		)
 	}
-	if err := syncFile(file); err != nil {
+	if err := file.Sync(); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,

@@ -355,24 +355,15 @@ func validateModelCapabilities(path string, item modelFile) error {
 	}
 	switch item.Thinking.Mode {
 	case "", "adaptive":
-		if item.Thinking.BudgetTokens != 0 {
-			return invalidConfigError(
-				path,
-				"models.thinking.budgetTokens",
-				"unsupported_thinking",
-				0,
-				fmt.Errorf("models config: model %q thinking budget requires enabled mode", item.ID),
-			)
-		}
 	case "enabled":
-		if item.Thinking.BudgetTokens < 1024 || item.Thinking.BudgetTokens >= item.MaxOutputTokens {
+		if item.MaxOutputTokens <= 1024 {
 			return invalidConfigError(
 				path,
-				"models.thinking.budgetTokens",
+				"models.maxOutputTokens",
 				"invalid_limits",
 				0,
 				fmt.Errorf(
-					"models config: model %q thinking budget must be in [1024, maxOutputTokens)",
+					"models config: model %q enabled thinking requires maxOutputTokens > 1024",
 					item.ID,
 				),
 			)

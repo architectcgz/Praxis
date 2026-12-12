@@ -36,11 +36,12 @@ export type RunErrorCode =
     | 'execution_cancelled'
     | 'execution_failed'
 
-/** 组 D：工具回执失败码（共 7 项）。 */
+/** 组 D：工具回执失败码（共 8 项）。 */
 export type ToolErrorCode =
     | 'invalid_tool_call'
     | 'tool_not_available'
     | 'tool_execution_failed'
+    | 'tool_timeout'
     | 'tool_interrupted'
     | 'tool_output_save_failed'
     | 'tool_risk_denied'
@@ -250,7 +251,7 @@ export const RUN_ERROR_FORMATTERS: Record<RunErrorCode, FailureFormatter> = {
     execution_failed: () => '任务执行失败，请查看上下文或 praxis.log。',
 }
 
-/** 组 D 编译期穷尽渲染表（7 项）。 */
+/** 组 D 编译期穷尽渲染表（8 项）。 */
 export const TOOL_ERROR_FORMATTERS: Record<ToolErrorCode, FailureFormatter> = {
     invalid_tool_call: (params) => {
         const field = strParam(params, 'field')
@@ -268,11 +269,10 @@ export const TOOL_ERROR_FORMATTERS: Record<ToolErrorCode, FailureFormatter> = {
         const reason = formatReason(strParam(params, 'reason'))
         return reason ? `工具执行失败：${reason}。` : '工具执行失败，请查看下方返回详情。'
     },
+    tool_timeout: () => '工具执行超过等待上限，已返回的部分输出保留在下方。',
     tool_interrupted: (params) => {
         const reason = strParam(params, 'reason')
         switch (reason) {
-            case 'timeout':
-                return '工具执行超过等待上限，已返回的输出保留在下方。'
             case 'canceled':
                 return '工具执行已取消。'
             case 'unconfirmed':

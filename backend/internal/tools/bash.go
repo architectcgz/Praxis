@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"strings"
@@ -88,6 +87,13 @@ func NewBash(shell string, limits BashLimits) Tool {
 			if strings.TrimSpace(args.Command) == "" {
 				return args, invalidToolCallError("command", "required", errors.New("bash requires command"))
 			}
+			if strings.ContainsRune(args.Command, '\x00') {
+				return args, invalidToolCallError(
+					"command",
+					"invalid",
+					errors.New("bash command must not contain NUL bytes"),
+				)
+			}
 			if len(args.Command) > limits.MaxCommandBytes {
 				return args, invalidToolCallError(
 					"command",
@@ -95,8 +101,7 @@ func NewBash(shell string, limits BashLimits) Tool {
 					fmt.Errorf("bash command must not exceed %d UTF-8 bytes", limits.MaxCommandBytes),
 				)
 			}
-			if args.Timeout == nil || math.IsNaN(*args.Timeout) || math.IsInf(*args.Timeout, 0) ||
-				*args.Timeout <= 0 || *args.Timeout > float64(limits.MaxTimeoutSeconds) {
+			if args.Timeout == nil || *args.Timeout <= 0 || *args.Timeout > float64(limits.MaxTimeoutSeconds) {
 				return args, invalidToolCallError(
 					"timeout",
 					"invalid",
@@ -137,10 +142,10 @@ func runBash(
 		return ToolResult{}, err
 	}
 	if shell == "" {
-		return ToolResult{}, toolExecutionFailedError("", errors.New("bash executable is not available"))
+		return ToolResult{}, toolExecutionFailedError(errors.New("bash executable is not available"))
 	}
 	if info, err := os.Stat(shell); err != nil || !info.Mode().IsRegular() {
-		return ToolResult{}, toolExecutionFailedError("", errors.New("bash executable is not available"))
+		return ToolResult{}, toolExecutionFailedError(errors.New("bash executable is not available"))
 	}
 	realWorkdir, err := platform.ResolveInRoot(env.ProjectPath, args.Path)
 	if err != nil {
@@ -174,7 +179,7 @@ func runBash(
 				"Do not rerun the command solely to recover its output.",
 		)
 		result.SideEffect = true
-		return result, nil
+		return result, core.NewError(core.ErrToolOutputSaveFailed, nil, saveErr)
 	}
 	if ctx.Err() != nil {
 		if file.Path != "" {
@@ -200,7 +205,7 @@ func runBash(
 				if file.Path != "" {
 					_ = os.Remove(file.Path)
 				}
-				return ToolResult{}, toolExecutionFailedError("", fmt.Errorf("start bash: %w", runErr))
+				return ToolResult{}, toolExecutionFailedError(fmt.Errorf("start bash: %w", runErr))
 			}
 			// 非零退出码属于正常交付结果，不作为工具系统错误码。
 			output.ExitCode = new(exitErr.ExitCode())
@@ -220,7 +225,7 @@ func runBash(
 				"Do not rerun the command solely to recover its output.",
 		)
 		result.SideEffect = true
-		return result, nil
+		return result, core.NewError(core.ErrToolOutputSaveFailed, nil, err)
 	}
 	if timedOut {
 		return ToolResult{
@@ -239,7 +244,7 @@ func encodeBashOutput(output bashOutput, directory string, inlineBytes int) ([]b
 	if err != nil {
 		return nil, err
 	}
-	if inlineBytes <= 0 || len(encoded) <= inlineBytes || output.OutputFile != "" {
+	if len(encoded) <= inlineBytes || output.OutputFile != "" {
 		return encoded, nil
 	}
 	// JSON 转义可能导致原本未超限的正文编码后超过内联上限，此时仍完整落盘转存。

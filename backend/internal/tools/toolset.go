@@ -23,15 +23,7 @@ type ToolSet struct {
 func NewToolSet(authorized []Tool) *ToolSet {
 	byName := make(map[string]Tool, len(authorized))
 	for _, item := range authorized {
-		if item == nil {
-			continue
-		}
-		name := item.Definition().Name
-		// list_tools / load_tools 的暴露由延迟工具集合自动决定，不由外部重复传入。
-		if name == ToolNameListTools || name == ToolNameLoadTools {
-			continue
-		}
-		byName[name] = item
+		byName[item.Definition().Name] = item
 	}
 
 	all := make([]Tool, 0, len(byName))
@@ -75,33 +67,24 @@ func NewToolSet(authorized []Tool) *ToolSet {
 // Tools 返回本授权集内全部业务与系统工具实例（按名称升序，不含自动挂载的发现元工具）。
 // 返回切片为冻结只读视图，调用方不得原地修改。
 func (s *ToolSet) Tools() []Tool {
-	if s == nil {
-		return nil
-	}
 	return s.all
 }
 
 // Immediate 返回首轮直接向模型暴露的工具定义（存在延迟工具时自动包含 list_tools 与 load_tools）。
 // 返回切片为冻结只读视图，调用方不得原地修改。
 func (s *ToolSet) Immediate() []ToolDefinition {
-	if s == nil {
-		return nil
-	}
 	return s.immediate
 }
 
 // Deferred 返回本授权集内需要经 load_tools 按需加载的工具定义列表。
 // 返回切片为冻结只读视图，调用方不得原地修改。
 func (s *ToolSet) Deferred() []ToolDefinition {
-	if s == nil {
-		return nil
-	}
 	return s.deferred
 }
 
 // FilterLoaded 按当前授权的延迟工具集合过滤历史已加载工具名，返回去重升序列表。
 func (s *ToolSet) FilterLoaded(names []string) []string {
-	if s == nil || len(names) == 0 || len(s.deferredByName) == 0 {
+	if len(names) == 0 || len(s.deferredByName) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(names))
@@ -122,15 +105,11 @@ func (s *ToolSet) FilterLoaded(names []string) []string {
 
 // Resolve 按工具名与当前轮次已加载延迟列表解析可用工具实例；未授权、已禁用或未加载返回 nil。
 func (s *ToolSet) Resolve(name string, loaded []string) Tool {
-	if s == nil || name == "" {
-		return nil
-	}
 	if len(s.deferred) > 0 {
 		switch name {
 		case ToolNameListTools:
-			snapshot := slices.Clone(loaded)
 			return NewListTools(func() []ListedTool {
-				return s.listCatalog(snapshot)
+				return s.listCatalog(loaded)
 			})
 		case ToolNameLoadTools:
 			return s.loadTool
@@ -151,18 +130,12 @@ func (s *ToolSet) Resolve(name string, loaded []string) Tool {
 
 // IsAuthorizedDeferred 判断名称是否属于当前授权集内尚未加载的延迟工具，供调用方区分拒绝原因。
 func (s *ToolSet) IsAuthorizedDeferred(name string) bool {
-	if s == nil {
-		return false
-	}
 	_, ok := s.deferredByName[name]
 	return ok
 }
 
 // ValidateDelegation 校验子代理最小只读免审批委派子集，去重并按名称升序返回共享工具实例。
 func (s *ToolSet) ValidateDelegation(names []string) ([]Tool, error) {
-	if s == nil {
-		return nil, toolNotAvailableError("unauthorized", fmt.Errorf("tool set is empty"))
-	}
 	selected := make(map[string]Tool, len(names))
 	for _, name := range names {
 		item, ok := s.byName[name]
@@ -238,9 +211,6 @@ func EnabledBusinessTools(
 	enabled map[string]bool,
 	role core.AgentRole,
 ) []Tool {
-	if registry == nil {
-		return nil
-	}
 	selected := make([]Tool, 0)
 	for _, definition := range registry.ConfigurableTools() {
 		if !enabled[definition.Name] {

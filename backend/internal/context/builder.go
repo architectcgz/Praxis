@@ -42,9 +42,6 @@ func (c ModelContext) LoadedTools() []string {
 	for _, entry := range c.Entries {
 		switch entry.Kind {
 		case core.HistoryKindSummary:
-			if entry.Summary == nil {
-				continue
-			}
 			for _, name := range entry.Summary.LoadedTools {
 				if name != "" {
 					loaded[name] = struct{}{}
@@ -52,9 +49,6 @@ func (c ModelContext) LoadedTools() []string {
 			}
 
 		case core.HistoryKindMessage:
-			if entry.Message == nil {
-				continue
-			}
 			for _, block := range entry.Message.Content {
 				if block.Kind != core.ContentBlockToolResult || block.Error != nil {
 					continue
@@ -74,19 +68,13 @@ func (c ModelContext) LoadedTools() []string {
 }
 
 // normalizeEntry 执行冷建与热演进共用的单条目规范化：
-// 仅保留有效 summary 与 message 条目，并剥离不回传模型的 thinking 块（保留 reasoning_state 交协议层判定）。
+// 仅保留 summary 与 message 条目，并剥离不回传模型的 thinking 块（保留 reasoning_state 交协议层判定）。
 func normalizeEntry(entry core.HistoryEntry) (core.HistoryEntry, bool) {
 	switch entry.Kind {
 	case core.HistoryKindSummary:
-		if entry.Summary == nil || entry.Summary.Text == "" {
-			return core.HistoryEntry{}, false
-		}
 		return entry, true
 
 	case core.HistoryKindMessage:
-		if entry.Message == nil || len(entry.Message.Content) == 0 {
-			return core.HistoryEntry{}, false
-		}
 		filtered, changed := stripThinkingBlocks(entry.Message.Content)
 		if len(filtered) == 0 {
 			return core.HistoryEntry{}, false

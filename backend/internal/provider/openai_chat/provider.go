@@ -17,10 +17,9 @@ type Config struct {
 	APIKey  string
 }
 
-// Dependencies 保存共享 HTTP 客户端、限长策略与诊断日志回调。
+// Dependencies 保存共享 HTTP 客户端与限长策略。
 type Dependencies struct {
 	HTTPClient       *httpclient.Client
-	Warnf            func(string, ...any)
 	StreamLimits     streaming.Limits
 	MaxResponseBytes int
 }
@@ -30,7 +29,6 @@ type Provider struct {
 	baseURL          string
 	apiKey           string
 	client           *httpclient.Client
-	warnf            func(string, ...any)
 	limits           streaming.Limits
 	maxResponseBytes int
 }
@@ -41,7 +39,6 @@ func New(cfg Config, deps Dependencies) *Provider {
 		baseURL:          cfg.BaseURL,
 		apiKey:           cfg.APIKey,
 		client:           deps.HTTPClient,
-		warnf:            deps.Warnf,
 		limits:           deps.StreamLimits,
 		maxResponseBytes: deps.MaxResponseBytes,
 	}
@@ -54,9 +51,6 @@ func (p *Provider) Complete(
 	ctx context.Context,
 	request provider.Request,
 ) (provider.Response, error) {
-	if err := ctx.Err(); err != nil {
-		return provider.Response{}, err
-	}
 	payload, allowTools, err := buildPayload(request, false)
 	if err != nil {
 		return provider.Response{}, httpclient.ContractError(err)
@@ -69,7 +63,7 @@ func (p *Provider) Complete(
 	if err != nil {
 		return provider.Response{}, err
 	}
-	return decodeResponse(body, allowTools, p.warnf)
+	return decodeResponse(body, allowTools)
 }
 
 // Stream 发起单次流式 SSE 请求（stream: true）并返回协议中立事件通道。
@@ -77,9 +71,6 @@ func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	payload, allowTools, err := buildPayload(request, true)
 	if err != nil {
 		return nil, httpclient.ContractError(err)
@@ -92,10 +83,7 @@ func (p *Provider) Stream(
 	if err != nil {
 		return nil, err
 	}
-	dec := decoder{
-		warnf:      p.warnf,
-		allowTools: allowTools,
-	}
+	dec := decoder{allowTools: allowTools}
 	return p.limits.Start(ctx, response, dec), nil
 }
 

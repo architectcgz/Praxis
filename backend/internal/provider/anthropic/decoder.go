@@ -15,7 +15,6 @@ import (
 )
 
 type decoder struct {
-	warnf      func(string, ...any)
 	target     core.ModelConfig
 	allowTools bool
 }
@@ -35,7 +34,6 @@ func decodeResponse(
 	data []byte,
 	target core.ModelConfig,
 	allowTools bool,
-	warnf func(string, ...any),
 ) (provider.Response, error) {
 	fields, err := parseJSONObject(data)
 	if err != nil {
@@ -79,7 +77,8 @@ func decodeResponse(
 
 	var usage core.Usage
 	var reported tokenCounts
-	if streaming.DecodeUsage(snapshot.Usage, &reported, string(core.ProviderProtocolAnthropicMessages), warnf) {
+	if streaming.DecodeUsage(snapshot.Usage, &reported, string(core.ProviderProtocolAnthropicMessages)) &&
+		validateTokenCounts(reported) {
 		usage = normalizeMessageUsage(reported)
 	}
 
@@ -298,8 +297,11 @@ func (d decoder) Decode(
 				if !ok {
 					return "", errors.New("anthropic input delta targets wrong block")
 				}
+				if delta.PartialJSON == "" {
+					continue
+				}
 				if !state.HasArgumentDelta {
-					// 官方 start 的空对象仅作占位，不能拼接到后续分片前。
+					// 官方 start 的空对象仅作占位，收到首个非空分片时清空占位再拼接。
 					var initial map[string]json.RawMessage
 					if json.Unmarshal(block.Input, &initial) != nil || initial == nil || len(initial) != 0 {
 						return "", errors.New("anthropic input delta has conflicting initial input")
@@ -469,7 +471,8 @@ func (d decoder) updateMessageUsage(
 	emit streaming.EmitFunc,
 ) (tokenCounts, error) {
 	var delta tokenCounts
-	if !streaming.DecodeUsage(raw, &delta, string(core.ProviderProtocolAnthropicMessages), d.warnf) {
+	if !streaming.DecodeUsage(raw, &delta, string(core.ProviderProtocolAnthropicMessages)) ||
+		!validateTokenCounts(delta) {
 		return previous, nil
 	}
 	next := previous
@@ -493,6 +496,19 @@ func (d decoder) updateMessageUsage(
 		return previous, err
 	}
 	return next, nil
+}
+
+func validateTokenCounts(counts tokenCounts) bool {
+	_, ok := streaming.ValidateUsage(
+		core.Usage{
+			InputTokens:              counts.InputTokens,
+			OutputTokens:             counts.OutputTokens,
+			CacheReadInputTokens:     counts.CacheReadInputTokens,
+			CacheCreationInputTokens: counts.CacheCreationInputTokens,
+		},
+		string(core.ProviderProtocolAnthropicMessages),
+	)
+	return ok
 }
 
 func normalizeMessageUsage(reported tokenCounts) core.Usage {

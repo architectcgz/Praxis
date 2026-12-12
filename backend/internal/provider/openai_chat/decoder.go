@@ -17,16 +17,11 @@ import (
 )
 
 type decoder struct {
-	warnf      func(string, ...any)
 	allowTools bool
 }
 
 // decodeResponse 解码非流式 Chat Completions JSON 响应并校验 B4 契约与工具声明边界。
-func decodeResponse(
-	data []byte,
-	allowTools bool,
-	warnf func(string, ...any),
-) (provider.Response, error) {
+func decodeResponse(data []byte, allowTools bool) (provider.Response, error) {
 	fields, err := parseJSONObject(data)
 	if err != nil {
 		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai chat response: %w", err))
@@ -41,7 +36,7 @@ func decodeResponse(
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai chat response: %w", err))
 	}
-	if raw.Object != objectChatCompletion || raw.ID == "" || raw.Model == "" || *raw.Created < 0 {
+	if raw.Object != objectChatCompletion || raw.ID == "" || raw.Model == "" || raw.Created < 0 {
 		return provider.Response{}, httpclient.ContractError(errors.New("openai chat invalid response identity"))
 	}
 	if len(raw.Choices) != 1 {
@@ -118,7 +113,7 @@ func decodeResponse(
 		Text:       textBuf.String(),
 		ToolCalls:  toolCalls,
 		StopReason: reason,
-		Usage:      decodeChatUsage(raw.Usage, warnf),
+		Usage:      decodeChatUsage(raw.Usage),
 	}, nil
 }
 
@@ -266,16 +261,16 @@ func (d decoder) finishStream(
 }
 
 func (d decoder) emitChatUsage(raw *json.RawMessage, emit streaming.EmitFunc) error {
-	usage := decodeChatUsage(raw, d.warnf)
+	usage := decodeChatUsage(raw)
 	if !usage.Reported() {
 		return nil
 	}
 	return emit(provider.StreamEvent{Kind: provider.StreamUsage, Usage: usage})
 }
 
-func decodeChatUsage(raw *json.RawMessage, warnf func(string, ...any)) core.Usage {
+func decodeChatUsage(raw *json.RawMessage) core.Usage {
 	var reported chatCompletionUsage
-	if !streaming.DecodeUsage(raw, &reported, string(core.ProviderProtocolOpenAIChatCompletions), warnf) {
+	if !streaming.DecodeUsage(raw, &reported, string(core.ProviderProtocolOpenAIChatCompletions)) {
 		return core.Usage{}
 	}
 	usage := core.Usage{
@@ -285,7 +280,11 @@ func decodeChatUsage(raw *json.RawMessage, warnf func(string, ...any)) core.Usag
 	if reported.PromptTokensDetails != nil {
 		usage.CacheReadInputTokens = reported.PromptTokensDetails.CachedTokens
 	}
-	return usage
+	validated, ok := streaming.ValidateUsage(usage, string(core.ProviderProtocolOpenAIChatCompletions))
+	if !ok {
+		return core.Usage{}
+	}
+	return validated
 }
 
 // mapStopReason 将 finish_reason 映射为统一结束语义；空值或未知值返回 StopUnknown。

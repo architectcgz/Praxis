@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"praxis/core"
 	"praxis/internal/platform"
@@ -23,23 +22,17 @@ type OutputSpill struct {
 
 // NewOutputSpill 构造基于指定临时根目录的工具输出转存管理器。
 func NewOutputSpill(baseDir string) OutputSpill {
-	if strings.TrimSpace(baseDir) == "" {
-		return OutputSpill{}
-	}
 	return OutputSpill{Root: filepath.Clean(baseDir)}
 }
 
 // SessionDir 返回指定会话私有的工具输出转存目录路径。
 func (s OutputSpill) SessionDir(sessionID string) string {
-	if s.Root == "" || sessionID == "" {
-		return ""
-	}
 	return filepath.Join(s.Root, sessionID)
 }
 
 // BoundResult 限制工具回执的内联字节体积，超出时将完整正文转存至当前会话私有临时文件并返回查阅路径。
 func (s OutputSpill) BoundResult(sessionID string, result ToolResult, inlineBytes int) (ToolResult, error) {
-	if inlineBytes <= 0 || len(result.Text) <= inlineBytes {
+	if len(result.Text) <= inlineBytes {
 		return result, nil
 	}
 	file, err := saveSpillFile(s.SessionDir(sessionID), result.Text)
@@ -83,9 +76,6 @@ func saveSpillFile(directory, content string) (spillFile, error) {
 }
 
 func createSpillFile(directory string) (*os.File, error) {
-	if directory == "" {
-		return nil, errors.New("session output directory is required")
-	}
 	if err := ensureSpillDir(directory); err != nil {
 		return nil, err
 	}

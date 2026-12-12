@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"praxis/core"
+	"praxis/internal/platform"
 )
 
 const readBlockSize = 64 * 1024
@@ -35,11 +36,19 @@ func Create(ctx context.Context, path string) error {
 	if err := contextError(ctx); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("create jsonl directory for %s: %w", path, err),
+		)
+	}
+	if _, err := platform.LstatDir(dir); err != nil {
+		return core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("verify jsonl directory %s: %w", dir, err),
 		)
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -51,11 +60,15 @@ func Create(ctx context.Context, path string) error {
 		)
 	}
 	if err := file.Close(); err != nil {
-		return core.NewError(
+		primary := core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("close created jsonl file %s: %w", path, err),
 		)
+		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return errors.Join(primary, fmt.Errorf("remove failed jsonl file %s: %w", path, removeErr))
+		}
+		return primary
 	}
 	return nil
 }
@@ -104,6 +117,9 @@ func (f *File) AppendBatch(ctx context.Context, lines [][]byte, sync bool) ([]Li
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
+	if err := f.usable(); err != nil {
+		return nil, err
+	}
 
 	var payload []byte
 	if len(lines) == 1 {
@@ -119,9 +135,6 @@ func (f *File) AppendBatch(ctx context.Context, lines [][]byte, sync bool) ([]Li
 		}
 	}
 
-	if err := f.usable(); err != nil {
-		return nil, err
-	}
 	start, err := f.appendBytes(payload, sync)
 	if err != nil {
 		return nil, err
@@ -184,7 +197,7 @@ func (f *File) appendBytes(data []byte, sync bool) (int64, error) {
 	}
 
 	if sync {
-		if syncErr := syncFile(f.file); syncErr != nil {
+		if syncErr := f.file.Sync(); syncErr != nil {
 			return 0, f.rollbackAppend(
 				start,
 				core.NewError(
@@ -302,14 +315,11 @@ func (f *File) Close(ctx context.Context) error {
 	f.closed = true
 	file := f.file
 	f.file = nil
-	if file == nil {
-		return nil
-	}
 
 	ctxErr := contextError(ctx)
 	var syncErr error
 	if ctxErr == nil && f.broken == nil {
-		if err := syncFile(file); err != nil {
+		if err := file.Sync(); err != nil {
 			syncErr = core.NewError(
 				core.ErrStorageError,
 				nil,
@@ -367,19 +377,19 @@ func ReadFirstLine(ctx context.Context, path string) (Line, bool, error) {
 	if err != nil {
 		return Line{}, false, err
 	}
-	first, ok, readErr := readFirstLineFile(ctx, file, path, size)
-	return first, ok, joinCloseError(readErr, file.Close(), path)
+	first, hasLine, readErr := readFirstLineFile(ctx, file, path, size)
+	return first, hasLine, joinCloseError(readErr, file.Close(), path)
 }
 
 // ReadFirstAndLastLine 单次只读打开文件并读取首行与末行后立即关闭句柄，不修改文件；
-// 若多行文件存在尾部半行则返回包装 ErrIncompleteTail 的错误；空文件返回 ok=false。
+// 若多行文件存在尾部半行则返回包装 ErrIncompleteTail 的错误；空文件返回 hasLines=false。
 func ReadFirstAndLastLine(ctx context.Context, path string) (Line, Line, bool, error) {
 	file, size, err := openFile(ctx, path, os.O_RDONLY)
 	if err != nil {
 		return Line{}, Line{}, false, err
 	}
-	first, last, ok, readErr := readFirstAndLastLineFile(ctx, file, path, size)
-	return first, last, ok, joinCloseError(readErr, file.Close(), path)
+	first, last, hasLines, readErr := readFirstAndLastLineFile(ctx, file, path, size)
+	return first, last, hasLines, joinCloseError(readErr, file.Close(), path)
 }
 
 // ScanBackward 单次只读打开文件以 64 KiB 块缓冲向左连续切分完整行并回调 visit（按新到旧回调），完成后立即关闭句柄，不修改文件；
@@ -416,20 +426,20 @@ func openFile(ctx context.Context, path string, flag int) (*os.File, int64, erro
 	}
 	info, err := file.Stat()
 	if err != nil {
-		_ = file.Close()
-		return nil, 0, core.NewError(
+		primary := core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("stat jsonl file %s: %w", path, err),
 		)
+		return nil, 0, joinCloseError(primary, file.Close(), path)
 	}
 	if !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, 0, core.NewError(
+		primary := core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("jsonl path %s is not a regular file", path),
 		)
+		return nil, 0, joinCloseError(primary, file.Close(), path)
 	}
 	return file, info.Size(), nil
 }
@@ -492,15 +502,15 @@ func readFirstAndLastLineFile(
 	if size == 0 {
 		return Line{}, Line{}, false, nil
 	}
-	first, ok, err := readFirstLineFile(ctx, file, path, size)
-	if err != nil || !ok {
+	first, hasFirst, err := readFirstLineFile(ctx, file, path, size)
+	if err != nil || !hasFirst {
 		return Line{}, Line{}, false, err
 	}
 	if first.Length == size {
 		return first, first, true, nil
 	}
-	last, ok, err := readLastLineFile(ctx, file, path, size)
-	if err != nil || !ok {
+	last, hasLast, err := readLastLineFile(ctx, file, path, size)
+	if err != nil || !hasLast {
 		return Line{}, Line{}, false, err
 	}
 	return first, last, true, nil
@@ -531,11 +541,11 @@ func readAtOffsetFile(
 	if err := contextError(ctx); err != nil {
 		return Line{}, err
 	}
-	ok, err := isLineBoundaryFile(file, path, offset)
+	isBoundary, err := isLineBoundaryFile(file, path, offset)
 	if err != nil {
 		return Line{}, err
 	}
-	if !ok {
+	if !isBoundary {
 		return Line{}, core.NewError(
 			core.ErrStorageCorrupted,
 			map[string]any{core.ErrParamPath: path},

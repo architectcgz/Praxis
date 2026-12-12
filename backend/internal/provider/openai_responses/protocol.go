@@ -166,10 +166,7 @@ type responseSnapshot struct {
 	Object            string                     `json:"object"`
 	CreatedAt         float64                    `json:"created_at"`
 	Model             string                     `json:"model"`
-	ParallelToolCalls bool                       `json:"parallel_tool_calls"`
-	ToolChoice        json.RawMessage            `json:"tool_choice"`
-	Tools             []json.RawMessage          `json:"tools"`
-	Status            *string                    `json:"status"`
+	Status            string                     `json:"status"`
 	Output            []responseOutput           `json:"output"`
 	IncompleteDetails *responseIncompleteDetails `json:"incomplete_details"`
 	Error             *responseError             `json:"error"`
@@ -204,12 +201,10 @@ func (r *responseSnapshot) UnmarshalJSON(data []byte) error {
 	if r.ID == "" || r.Model == "" || r.Object != objectResponse {
 		return errors.New("responses invalid snapshot identity")
 	}
-	if r.Status != nil {
-		switch *r.Status {
-		case statusQueued, statusInProgress, statusCompleted, statusFailed, statusIncomplete, statusCancelled:
-		default:
-			return errors.New("responses invalid status")
-		}
+	switch r.Status {
+	case statusQueued, statusInProgress, statusCompleted, statusFailed, statusIncomplete, statusCancelled:
+	default:
+		return errors.New("responses invalid status")
 	}
 	if r.Error != nil && (r.Error.Code == "" || r.Error.Message == "") {
 		return errors.New("responses invalid error details")

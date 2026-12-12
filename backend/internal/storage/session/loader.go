@@ -55,7 +55,7 @@ func (s *Store) OpenSession(
 	ctx context.Context,
 	sessionID string,
 	mainAgentID string,
-) (*LoadedSession, error) {
+) (loaded *LoadedSession, retErr error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -65,7 +65,9 @@ func (s *Store) OpenSession(
 	succeeded := false
 	defer func() {
 		if !succeeded {
-			_ = sessionLog.Close(context.Background())
+			if closeErr := sessionLog.Close(context.Background()); closeErr != nil {
+				retErr = errors.Join(retErr, closeErr)
+			}
 		}
 	}()
 
@@ -214,7 +216,7 @@ func probeSubagent(
 	agentID string,
 	backupDir string,
 ) (AgentProbe, bool, error) {
-	firstLine, lastLine, ok, err := jsonl.ReadFirstAndLastLine(ctx, path)
+	firstLine, lastLine, hasLines, err := jsonl.ReadFirstAndLastLine(ctx, path)
 	var header core.HistoryHeader
 	if errors.Is(err, jsonl.ErrIncompleteTail) {
 		firstOnly, hasFirst, firstErr := jsonl.ReadFirstLine(ctx, path)
@@ -224,22 +226,22 @@ func probeSubagent(
 		if !hasFirst {
 			return AgentProbe{}, false, nil
 		}
-		header, err = DecodeHeader(path, firstOnly.Data)
+		header, err = decodeHeader(path, firstOnly.Data)
 		if err != nil {
 			return AgentProbe{}, false, err
 		}
 		if recErr := jsonl.RecoverTail(ctx, path, backupDir); recErr != nil {
 			return AgentProbe{}, false, recErr
 		}
-		firstLine, lastLine, ok, err = jsonl.ReadFirstAndLastLine(ctx, path)
-		if err != nil || !ok {
+		firstLine, lastLine, hasLines, err = jsonl.ReadFirstAndLastLine(ctx, path)
+		if err != nil || !hasLines {
 			return AgentProbe{}, false, err
 		}
 	} else {
-		if err != nil || !ok {
+		if err != nil || !hasLines {
 			return AgentProbe{}, false, err
 		}
-		header, err = DecodeHeader(path, firstLine.Data)
+		header, err = decodeHeader(path, firstLine.Data)
 		if err != nil {
 			return AgentProbe{}, false, err
 		}
@@ -259,7 +261,7 @@ func probeSubagent(
 		}, true, nil
 	}
 
-	lastEntry, err := DecodeEntry(path, lastLine.Offset, lastLine.Data)
+	lastEntry, err := decodeEntry(path, lastLine.Offset, lastLine.Data)
 	if err != nil {
 		return AgentProbe{}, false, err
 	}
@@ -314,7 +316,7 @@ func scanUntilRunSummary(
 	var entriesRev []core.HistoryEntry
 	var prevTotal core.AgentTotals
 	err := scan(func(line jsonl.Line) (bool, error) {
-		entry, decodeErr := DecodeEntry(path, line.Offset, line.Data)
+		entry, decodeErr := decodeEntry(path, line.Offset, line.Data)
 		if decodeErr != nil {
 			return false, decodeErr
 		}

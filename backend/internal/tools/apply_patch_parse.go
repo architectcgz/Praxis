@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"praxis/internal/platform"
 )
@@ -36,9 +35,6 @@ type hunk struct {
 
 // parsePatch 校验补丁语法与跨平台相对路径，不访问或修改文件系统。
 func parsePatch(patch string) ([]operation, error) {
-	if !utf8.ValidString(patch) {
-		return nil, errors.New("patch must be valid UTF-8")
-	}
 	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
 	if len(lines) < 2 || lines[0] != "*** Begin Patch" {
 		return nil, errors.New("patch must start with *** Begin Patch")

@@ -17,10 +17,9 @@ type Config struct {
 	APIKey  string
 }
 
-// Dependencies 保存共享 HTTP 客户端、限长策略与诊断日志回调。
+// Dependencies 保存共享 HTTP 客户端与限长策略。
 type Dependencies struct {
 	HTTPClient       *httpclient.Client
-	Warnf            func(string, ...any)
 	StreamLimits     streaming.Limits
 	MaxResponseBytes int
 }
@@ -30,7 +29,6 @@ type Provider struct {
 	baseURL          string
 	apiKey           string
 	client           *httpclient.Client
-	warnf            func(string, ...any)
 	limits           streaming.Limits
 	maxResponseBytes int
 }
@@ -41,7 +39,6 @@ func New(cfg Config, deps Dependencies) *Provider {
 		baseURL:          cfg.BaseURL,
 		apiKey:           cfg.APIKey,
 		client:           deps.HTTPClient,
-		warnf:            deps.Warnf,
 		limits:           deps.StreamLimits,
 		maxResponseBytes: deps.MaxResponseBytes,
 	}
@@ -54,9 +51,6 @@ func (p *Provider) Complete(
 	ctx context.Context,
 	request provider.Request,
 ) (provider.Response, error) {
-	if err := ctx.Err(); err != nil {
-		return provider.Response{}, err
-	}
 	payload, allowTools, err := buildPayload(request, false)
 	if err != nil {
 		return provider.Response{}, httpclient.ContractError(err)
@@ -65,16 +59,11 @@ func (p *Provider) Complete(
 	if err != nil {
 		return provider.Response{}, httpclient.ContractError(err)
 	}
-	sensitive := sensitiveStateValues(request.Messages)
 	body, err := p.client.DoJSON(httpRequest, p.maxResponseBytes, p.limits.MaxErrorBodyBytes)
 	if err != nil {
-		return provider.Response{}, streaming.RedactError(err, sensitive)
+		return provider.Response{}, err
 	}
-	response, err := decodeResponse(body, request.Model, allowTools, p.warnf)
-	if err != nil {
-		return provider.Response{}, streaming.RedactError(err, sensitive)
-	}
-	return response, nil
+	return decodeResponse(body, request.Model, allowTools)
 }
 
 // Stream 发起单次流式 SSE 请求（stream: true）并返回协议中立事件通道。
@@ -82,9 +71,6 @@ func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	payload, allowTools, err := buildPayload(request, true)
 	if err != nil {
 		return nil, httpclient.ContractError(err)
@@ -93,17 +79,15 @@ func (p *Provider) Stream(
 	if err != nil {
 		return nil, httpclient.ContractError(err)
 	}
-	sensitive := sensitiveStateValues(request.Messages)
 	response, err := p.limits.Open(p.client, httpRequest)
 	if err != nil {
-		return nil, streaming.RedactError(err, sensitive)
+		return nil, err
 	}
 	dec := decoder{
-		warnf:      p.warnf,
 		target:     request.Model,
 		allowTools: allowTools,
 	}
-	return p.limits.Start(ctx, response, dec, sensitive...), nil
+	return p.limits.Start(ctx, response, dec), nil
 }
 
 func (p *Provider) newHTTPRequest(

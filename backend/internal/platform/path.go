@@ -62,6 +62,18 @@ func LstatFile(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
+// SyncDir 同步目录元数据至磁盘；Windows 不支持对目录句柄调用 fsync，按平台约定为空操作。
+func SyncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
 // PathKey 将路径规范化为跨平台比较键，可用于路径等值比较或 map 判重（如项目目录去重、补丁目标去重）。
 // Windows 下先清理路径再转小写以消除盘符与大小写差异；Unix 下仅清理路径并保留原始大小写。
 func PathKey(path string) string {

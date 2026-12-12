@@ -37,7 +37,7 @@ func buildPayload(request provider.Request, stream bool) (encodedRequest, error)
 		Stream:          stream,
 		Store:           false,
 		Include:         []string{includeEncryptedReasoning},
-		MaxOutputTokens: request.MaxOutputTokens,
+		MaxOutputTokens: request.Model.MaxOutputTokens,
 		// 同一会话的多轮请求共用路由 key，不随单次 Run 或请求变化。
 		PromptCacheKey: request.PromptCacheKey,
 	}
@@ -296,23 +296,4 @@ func mapInputRole(role core.MessageRole) (string, error) {
 	default:
 		return "", fmt.Errorf("responses unsupported message role %q", role)
 	}
-}
-
-func sensitiveStateValues(entries []core.HistoryEntry) []string {
-	var values []string
-	for _, entry := range entries {
-		_, blocks := provider.DialogueOf(entry)
-		for _, block := range blocks {
-			if block.Kind != core.ContentBlockReasoningState || block.State == nil {
-				continue
-			}
-			var item struct {
-				EncryptedContent string `json:"encrypted_content"`
-			}
-			if json.Unmarshal(block.State.Payload, &item) == nil && item.EncryptedContent != "" {
-				values = append(values, item.EncryptedContent)
-			}
-		}
-	}
-	return values
 }

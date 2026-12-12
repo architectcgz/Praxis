@@ -54,7 +54,7 @@ func NewListTools(list func() []ListedTool) Tool {
 			if items == nil {
 				items = []ListedTool{}
 			}
-			return JSONResult(listToolsResult{Tools: items}, nil)
+			return jsonResult(listToolsResult{Tools: items})
 		},
 	}
 }
@@ -88,7 +88,7 @@ func NewLoadTools(load func([]string) ([]Tool, error)) Tool {
 					loadedNames = append(loadedNames, itemDef.Name)
 				}
 			}
-			result, err := JSONResult(listToolsResult{Tools: listed}, nil)
+			result, err := jsonResult(listToolsResult{Tools: listed})
 			if err != nil {
 				return ToolResult{}, err
 			}

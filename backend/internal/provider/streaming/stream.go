@@ -8,7 +8,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"strings"
 
 	"praxis/core"
 	"praxis/internal/provider"
@@ -55,7 +54,6 @@ func (l Limits) Start(
 	ctx context.Context,
 	response *http.Response,
 	decoder Decoder,
-	sensitiveValues ...string,
 ) <-chan provider.StreamEvent {
 	events := make(chan provider.StreamEvent, l.EventBufferCapacity)
 	go func() {
@@ -75,10 +73,9 @@ func (l Limits) Start(
 		stopReason, err := decoder.Decode(ctx, newSSEReader(response.Body, l.MaxFrameBytes), emit)
 		_ = response.Body.Close()
 		if err != nil {
-			classified := classifyStreamError(ctx, err)
 			events <- provider.StreamEvent{
 				Kind: provider.StreamError,
-				Err:  RedactError(classified, sensitiveValues),
+				Err:  classifyStreamError(ctx, err),
 			}
 			return
 		}
@@ -92,7 +89,7 @@ func (l Limits) Start(
 
 // classifyStreamError 将流解码期间的异常按来源归类为外层取消、可重试网络/断流错或不可重试契约错。
 func classifyStreamError(ctx context.Context, err error) error {
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -112,48 +109,3 @@ func classifyStreamError(ctx context.Context, err error) error {
 	}
 	return httpclient.ContractError(err)
 }
-
-// RedactError 擦除错误日志链中可能回显的协议签名或推理密文，同时完整保留核心错误码与可重试标注。
-// 当错误链包含 *core.Error 时同步脱敏内部 Cause，防止解包 Cause 写日志时仍泄漏原始密文。
-func RedactError(err error, sensitiveValues []string) error {
-	if err == nil || len(sensitiveValues) == 0 {
-		return err
-	}
-	original := err.Error()
-	message := redactString(original, sensitiveValues)
-	if message == original {
-		return err
-	}
-	if coreErr, ok := errors.AsType[*core.Error](err); ok && coreErr != nil {
-		var cause error
-		if coreErr.Cause != nil {
-			cause = errors.New(redactString(coreErr.Cause.Error(), sensitiveValues))
-			if httpclient.IsRetryable(coreErr) {
-				cause = httpclient.MarkRetryable(cause)
-			}
-		}
-		return core.NewError(coreErr.Code, coreErr.Params, cause)
-	}
-	return redactedError{cause: err, message: message}
-}
-
-func redactString(text string, sensitiveValues []string) string {
-	result := text
-	for _, value := range sensitiveValues {
-		if value != "" {
-			result = strings.ReplaceAll(result, value, "[protocol state redacted]")
-		}
-	}
-	return result
-}
-
-type redactedError struct {
-	cause   error
-	message string
-}
-
-// Error 返回已擦除敏感密文的安全诊断字符串。
-func (e redactedError) Error() string { return e.message }
-
-// Unwrap 保留原始错误链以供核心错误码匹配、取消检测与可重试性判断。
-func (e redactedError) Unwrap() error { return e.cause }

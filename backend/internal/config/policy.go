@@ -64,14 +64,11 @@ type ContextPolicy struct {
 	MarginPercent        int
 	RequestReserveTokens int
 	SummaryTimeout       time.Duration
-	ToolResultOverhead   int
-	KeepToolResultTokens int
 }
 
 // ReviewPolicy 定义 auto 模式非流式风险审核的超时与长度上限。
 type ReviewPolicy struct {
 	Timeout           time.Duration
-	MaxOutputTokens   int
 	MaxTextBytes      int
 	TargetReasonChars int // 提示词与 Schema 说明中的理由长度目标。
 	MaxReasonBytes    int // 接纳理由时按 UTF-8 字节数执行的硬上限。
@@ -164,12 +161,9 @@ func DefaultPolicy() Policy {
 			MarginPercent:        2,
 			RequestReserveTokens: 128,
 			SummaryTimeout:       2 * time.Minute,
-			ToolResultOverhead:   32,
-			KeepToolResultTokens: 256,
 		},
 		Review: ReviewPolicy{
 			Timeout:           time.Minute,
-			MaxOutputTokens:   512,
 			MaxTextBytes:      4096,
 			TargetReasonChars: 200,
 			MaxReasonBytes:    1000,

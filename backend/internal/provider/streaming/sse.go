@@ -25,7 +25,6 @@ const initialScanBufferBytes = 1 << 10
 type SSEEvent struct {
 	Type string
 	Data string
-	ID   string
 }
 
 // SSEReader 逐帧解析 text/event-stream 并严格执行单帧字节上限。
@@ -86,10 +85,6 @@ func (r *SSEReader) Next() (SSEEvent, error) {
 			}
 			data.WriteString(value)
 			hasData = true
-		case "id":
-			if !strings.ContainsRune(value, '\x00') {
-				event.ID = value
-			}
 		}
 	}
 	if err := r.scanner.Err(); err != nil {

@@ -19,7 +19,7 @@ func buildPayload(request provider.Request, stream bool) ([]byte, bool, error) {
 		Model:               request.Model.ModelID,
 		Messages:            messages,
 		Stream:              stream,
-		MaxCompletionTokens: request.MaxOutputTokens,
+		MaxCompletionTokens: request.Model.MaxOutputTokens,
 		N:                   1,
 		// 同一会话的多轮请求共用路由 key，不随单次 Run 或请求变化。
 		PromptCacheKey: request.PromptCacheKey,

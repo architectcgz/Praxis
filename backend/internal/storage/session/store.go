@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -366,16 +365,22 @@ func (s *Store) agentsDir(sessionID string) string {
 	return filepath.Join(s.sessionsDir, sessionID, agentsDirName)
 }
 
-func (s *Store) querySessions(ctx context.Context, query string, args ...any) ([]core.Session, error) {
+func (s *Store) querySessions(
+	ctx context.Context,
+	query string,
+	args ...any,
+) (sessions []core.Session, retErr error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, s.mapDBError(ctx, "query session metadata", err)
 	}
 	defer func() {
-		_ = rows.Close()
+		if closeErr := rows.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, s.mapDBError(ctx, "close session metadata rows", closeErr))
+		}
 	}()
 
-	sessions := make([]core.Session, 0)
+	sessions = make([]core.Session, 0)
 	for rows.Next() {
 		item, err := s.scanSession(ctx, rows)
 		if err != nil {
@@ -423,6 +428,12 @@ func (s *Store) scanSession(ctx context.Context, row interface{ Scan(...any) err
 		return core.Session{}, corruptedSessionDBError(
 			s.dbPath,
 			fmt.Errorf("corrupted session metadata row %q: %w", value.ID, err),
+		)
+	}
+	if !platform.ValidResourceID(value.ID) || !platform.ValidResourceID(value.ProjectID) {
+		return core.Session{}, corruptedSessionDBError(
+			s.dbPath,
+			fmt.Errorf("corrupted session metadata resource id %q / project id %q", value.ID, value.ProjectID),
 		)
 	}
 	return value, nil
@@ -551,7 +562,7 @@ func createSessionDB(ctx context.Context, root, dbPath string) (err error) {
 		)
 	}
 	ready = true
-	if err := syncDir(root); err != nil {
+	if err := platform.SyncDir(root); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
@@ -574,17 +585,6 @@ func checkRegularDBFileIfExists(dbPath string) (os.FileInfo, bool, error) {
 		)
 	}
 	return info, true, nil
-}
-
-func syncDir(path string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
 }
 
 // configureAndVerifyDB 应用连接级 PRAGMA，并以最小只读查询验证目标字段可直接读取，避免改写异常库文件。

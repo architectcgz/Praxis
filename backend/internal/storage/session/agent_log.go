@@ -81,7 +81,7 @@ func (l *SessionLog) AppendBatchAndSync(
 	}
 	lines := make([][]byte, len(entries))
 	for i, entry := range entries {
-		line, err := EncodeEntry(entry)
+		line, err := encodeEntry(entry)
 		if err != nil {
 			return nil, err
 		}
@@ -171,7 +171,7 @@ func (l *SessionLog) appendEntry(
 	if err := contextError(ctx); err != nil {
 		return 0, err
 	}
-	entryLine, err := EncodeEntry(entry)
+	entryLine, err := encodeEntry(entry)
 	if err != nil {
 		return 0, err
 	}
@@ -187,7 +187,7 @@ func (l *SessionLog) appendEntry(
 	}
 
 	if al.headerEnd == 0 {
-		headerLine, err := EncodeHeader(header)
+		headerLine, err := encodeHeader(header)
 		if err != nil {
 			return 0, err
 		}
@@ -233,7 +233,7 @@ func (l *SessionLog) ReadContextHistory(ctx context.Context, agentID string) ([]
 	tailRev := make([]core.HistoryEntry, 0, 32)
 	var latestSummary *core.HistoryEntry
 	err = al.file.ScanBackward(ctx, al.headerEnd, nil, func(line jsonl.Line) (bool, error) {
-		entry, decodeErr := DecodeEntry(al.path, line.Offset, line.Data)
+		entry, decodeErr := decodeEntry(al.path, line.Offset, line.Data)
 		if decodeErr != nil {
 			return false, decodeErr
 		}
@@ -271,7 +271,7 @@ func (l *SessionLog) ReadContextHistory(ctx context.Context, agentID string) ([]
 		if readErr != nil {
 			return nil, readErr
 		}
-		entry, decodeErr := DecodeEntry(al.path, line.Offset, line.Data)
+		entry, decodeErr := decodeEntry(al.path, line.Offset, line.Data)
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
@@ -342,7 +342,7 @@ func (l *SessionLog) ReadBackward(
 
 	entriesRev := make([]core.HistoryEntry, 0, min(limit+1, 64))
 	err = al.file.ScanBackward(ctx, al.headerEnd, before, func(line jsonl.Line) (bool, error) {
-		entry, decodeErr := DecodeEntry(al.path, line.Offset, line.Data)
+		entry, decodeErr := decodeEntry(al.path, line.Offset, line.Data)
 		if decodeErr != nil {
 			return false, decodeErr
 		}
@@ -407,8 +407,11 @@ func (l *SessionLog) CreateAgentLogFile(ctx context.Context, agentID string) err
 	}
 	if _, exists := l.agents[agentID]; exists {
 		l.mu.Unlock()
-		_ = file.Close(context.Background())
-		return agentConflictError("already_exists", fmt.Errorf("agent %s log already open", agentID))
+		primary := agentConflictError("already_exists", fmt.Errorf("agent %s log already open", agentID))
+		if closeErr := file.Close(context.Background()); closeErr != nil {
+			return errors.Join(primary, closeErr)
+		}
+		return primary
 	}
 	l.agents[agentID] = al
 	l.mu.Unlock()
@@ -518,12 +521,17 @@ func (l *SessionLog) openAgentLog(
 	// 如果打开过程中 session 已经关闭，释放句柄并直接返回。
 	if l.closed {
 		l.mu.Unlock()
-		_ = al.file.Close(context.Background())
-		return nil, nil, core.NewError(core.ErrStorageError, nil, errSessionLogClosed)
+		primary := core.NewError(core.ErrStorageError, nil, errSessionLogClosed)
+		if closeErr := al.file.Close(context.Background()); closeErr != nil {
+			return nil, nil, errors.Join(primary, closeErr)
+		}
+		return nil, nil, primary
 	}
 	if existing, ok := l.agents[agentID]; ok {
 		l.mu.Unlock()
-		_ = al.file.Close(context.Background())
+		if closeErr := al.file.Close(context.Background()); closeErr != nil {
+			return nil, nil, closeErr
+		}
 		return existing, nil, nil
 	}
 	l.agents[agentID] = al
@@ -551,8 +559,7 @@ func openAgentLogFile(
 
 	firstLine, hasLine, err := file.ReadFirstLine(ctx)
 	if err != nil {
-		_ = file.Close(context.Background())
-		return nil, nil, err
+		return nil, nil, errors.Join(err, file.Close(context.Background()))
 	}
 	if !hasLine {
 		return &agentLog{
@@ -560,22 +567,19 @@ func openAgentLogFile(
 			file: file,
 		}, nil, nil
 	}
-	header, err := DecodeHeader(path, firstLine.Data)
+	header, err := decodeHeader(path, firstLine.Data)
 	if err != nil {
-		_ = file.Close(context.Background())
-		return nil, nil, err
+		return nil, nil, errors.Join(err, file.Close(context.Background()))
 	}
 	headerEnd := firstLine.Offset + firstLine.Length
 	if !firstLine.HasTrailingNewline() {
 		if err := file.AppendNewlineAndSync(ctx); err != nil {
-			_ = file.Close(context.Background())
-			return nil, nil, err
+			return nil, nil, errors.Join(err, file.Close(context.Background()))
 		}
 		headerEnd++
 	} else if file.Size() > headerEnd {
 		if err := file.RecoverTail(ctx, backupDir); err != nil {
-			_ = file.Close(context.Background())
-			return nil, nil, err
+			return nil, nil, errors.Join(err, file.Close(context.Background()))
 		}
 	}
 	return &agentLog{
@@ -598,26 +602,20 @@ func needMoreForPage(entriesRev []core.HistoryEntry, limit int, headerEnd int64)
 }
 
 func isToolMessage(entry core.HistoryEntry) bool {
-	return entry.Kind == core.HistoryKindMessage &&
-		entry.Message != nil &&
-		entry.Message.Role == core.MessageRoleTool
+	return entry.Kind == core.HistoryKindMessage && entry.Message.Role == core.MessageRoleTool
 }
 
 func buildPageFromRev(entriesRev []core.HistoryEntry, headerEnd int64) HistoryPage {
-	entries := slices.Clone(entriesRev)
-	slices.Reverse(entries)
-	if entries == nil {
-		entries = []core.HistoryEntry{}
-	}
+	slices.Reverse(entriesRev)
 	var nextCursor *int64
 	hasMore := false
-	if len(entries) > 0 && entries[0].Offset > headerEnd {
-		cursor := entries[0].Offset
+	if len(entriesRev) > 0 && entriesRev[0].Offset > headerEnd {
+		cursor := entriesRev[0].Offset
 		nextCursor = &cursor
 		hasMore = true
 	}
 	return HistoryPage{
-		Entries:    entries,
+		Entries:    entriesRev,
 		NextCursor: nextCursor,
 		HasMore:    hasMore,
 	}

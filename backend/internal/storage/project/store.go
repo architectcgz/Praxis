@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 
 	"praxis/core"
@@ -257,7 +256,7 @@ func (s *fileStore) Save(ctx context.Context, value core.Project) error {
 	}
 	renamed = true
 
-	if err := syncDir(dir); err != nil {
+	if err := platform.SyncDir(dir); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
@@ -298,7 +297,7 @@ func (s *fileStore) Delete(ctx context.Context, projectID string) error {
 			fmt.Errorf("remove project directory %s: %w", dir, err),
 		)
 	}
-	if err := syncDir(s.root); err != nil {
+	if err := platform.SyncDir(s.root); err != nil {
 		return core.NewError(
 			core.ErrStorageError,
 			nil,
@@ -312,7 +311,7 @@ func (s *fileStore) projectDir(projectID string) string {
 	return filepath.Join(s.root, projectID)
 }
 
-func readRegularFile(path string) ([]byte, error) {
+func readRegularFile(path string) (data []byte, retErr error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -325,7 +324,14 @@ func readRegularFile(path string) ([]byte, error) {
 		)
 	}
 	defer func() {
-		_ = file.Close()
+		if closeErr := file.Close(); closeErr != nil {
+			wrapped := core.NewError(
+				core.ErrStorageError,
+				nil,
+				fmt.Errorf("close project config %s: %w", path, closeErr),
+			)
+			retErr = errors.Join(retErr, wrapped)
+		}
 	}()
 
 	info, err := file.Stat()
@@ -339,7 +345,7 @@ func readRegularFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, corruptedError(path, errors.New("project config is not a regular file"))
 	}
-	data, err := io.ReadAll(file)
+	data, err = io.ReadAll(file)
 	if err != nil {
 		return nil, core.NewError(
 			core.ErrStorageError,
@@ -379,17 +385,6 @@ func decodeStrictJSON(data []byte, target any) error {
 		return errors.New("unexpected trailing JSON data")
 	}
 	return nil
-}
-
-func syncDir(path string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func notFoundError(cause error) *core.Error {
