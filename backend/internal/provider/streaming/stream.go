@@ -62,7 +62,15 @@ func (l Limits) Start(
 		stopClose := context.AfterFunc(ctx, func() { _ = response.Body.Close() })
 		defer stopClose()
 
+		// 只有用量或结束标记的流不能构成合法的 assistant 历史行。
+		hasContent := false
 		emit := func(event provider.StreamEvent) error {
+			switch event.Kind {
+			case provider.StreamToolCall, provider.StreamReasoningState:
+				hasContent = true
+			case provider.StreamTextDelta, provider.StreamThinkingDelta:
+				hasContent = hasContent || event.Text != ""
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -72,6 +80,9 @@ func (l Limits) Start(
 		}
 		stopReason, err := decoder.Decode(ctx, newSSEReader(response.Body, l.MaxFrameBytes), emit)
 		_ = response.Body.Close()
+		if err == nil && !hasContent {
+			err = errors.New("provider stream completed without content")
+		}
 		if err != nil {
 			events <- provider.StreamEvent{
 				Kind: provider.StreamError,
