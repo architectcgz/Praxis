@@ -1,218 +1,78 @@
+// Package bindings 将 backend/sdk 能力映射为 5 组 Wails 3 桌面绑定服务、强类型事件桥与脱敏错误编码出口。
 package bindings
 
 import (
-	"context"
-	"fmt"
-	"praxis/internal/entry"
-	coreevent "praxis/internal/event"
-	sessionservice "praxis/internal/service/session"
-
 	"github.com/wailsapp/wails/v3/pkg/application"
+
+	"praxis/core"
+	"praxis/sdk"
 )
 
-type Host interface {
-	BindingContext() (context.Context, Services, error)
-	EmitEvent(string, any)
-	SelectDirectory(string) (string, error)
-	LogError(string, ...any)
+// Bundle 聚合全部 5 组 Wails 绑定服务与静态事件桥，由桌面宿主壳在启动时统一注册。
+type Bundle struct {
+	Projects *ProjectBindings
+	Sessions *SessionBindings
+	Runs     *RunBindings
+	Models   *ModelBindings
+	System   *SystemBindings
+	events   *EventBridge
 }
 
-type Bindings struct {
-	host          Host
-	projects      *ProjectBindings
-	sessions      *SessionBindings
-	agents        *AgentBindings
-	commands      *CommandBindings
-	configuration *ConfigurationBindings
+type runtimeAccess struct {
+	desktop    *application.App
+	app        *sdk.App
+	startupErr error
 }
 
-type PageConfig struct {
-	DefaultHistorySize int
-	MaxHistorySize     int
-	ListLimit          int
+func (r runtimeAccess) readyApp() (*sdk.App, error) {
+	if r.startupErr != nil {
+		return nil, wrapStartupError(r.startupErr)
+	}
+	if r.app == nil {
+		return nil, wrapBindingError(core.NewError(core.ErrBindingUnavailable, nil, nil))
+	}
+	return r.app, nil
 }
 
-func New(host Host, pages PageConfig) *Bindings {
-	return &Bindings{
-		host: host,
-		projects: &ProjectBindings{
-			host:      host,
-			listLimit: pages.ListLimit,
-		},
-		sessions: &SessionBindings{
-			host:               host,
-			defaultHistorySize: pages.DefaultHistorySize,
-			listLimit:          pages.ListLimit,
-		},
-		agents: &AgentBindings{
-			host:               host,
-			defaultHistorySize: pages.DefaultHistorySize,
-			historyLimitRule:   fmt.Sprintf("min=1,max=%d", pages.MaxHistorySize),
-		},
-		commands:      &CommandBindings{host: host},
-		configuration: &ConfigurationBindings{host: host},
+// New 使用 Wails 应用实例、可选已就绪的 *sdk.App 与启动错误构造全部桌面绑定与事件桥。
+func New(desktop *application.App, app *sdk.App, startupErr error) *Bundle {
+	access := runtimeAccess{
+		desktop:    desktop,
+		app:        app,
+		startupErr: startupErr,
+	}
+	return &Bundle{
+		Projects: &ProjectBindings{runtime: access},
+		Sessions: &SessionBindings{runtime: access},
+		Runs:     &RunBindings{runtime: access},
+		Models:   &ModelBindings{runtime: access},
+		System:   &SystemBindings{runtime: access},
+		events:   NewEventBridge(desktop, app),
 	}
 }
 
-func (b *Bindings) All() []application.Service {
+// Services 返回显式配置受控 MarshalError 的全部 5 组 Wails 3 绑定服务。
+func (b *Bundle) Services() []application.Service {
+	opts := application.ServiceOptions{MarshalError: marshalBindingError}
 	return []application.Service{
-		application.NewService(b.projects),
-		application.NewService(b.sessions),
-		application.NewService(b.agents),
-		application.NewService(b.commands),
-		application.NewService(b.configuration),
+		application.NewServiceWithOptions(b.Projects, opts),
+		application.NewServiceWithOptions(b.Sessions, opts),
+		application.NewServiceWithOptions(b.Runs, opts),
+		application.NewServiceWithOptions(b.Models, opts),
+		application.NewServiceWithOptions(b.System, opts),
 	}
 }
 
-// EmitAgentEvent 显式映射核心载荷和条目，不向前端序列化领域对象。
-func (b *Bindings) EmitAgentEvent(event coreevent.Event) {
-	runID, turnID := event.Source.RunID.String(), event.Source.TurnID.String()
-	var data any
-	var requestInfo *coreevent.ModelRequestInfo
-	var requestResult *ModelRequestResult
-	switch payload := event.Payload.(type) {
-	case coreevent.ConfigurationUpdated:
-		b.host.EmitEvent("praxis:configuration", ConfigurationUpdatedEvent{
-			Models:       publicModelOptions(payload.Models),
-			DefaultModel: ModelSelection(payload.DefaultModel),
-		})
-		return
-	case coreevent.SessionApprovalUpdated:
-		data = AgentSessionApprovalUpdated{
-			ApprovalMode: publicApprovalMode(sessionservice.ApprovalSettings{
-				SessionID:     event.Source.SessionID,
-				GlobalMode:    payload.GlobalMode,
-				SessionMode:   payload.SessionMode,
-				EffectiveMode: payload.EffectiveMode,
-			}),
-		}
-	case coreevent.SessionTitleChanged:
-		data = AgentSessionTitleChanged{
-			Title:     payload.Title,
-			UpdatedAt: payload.UpdatedAt,
-		}
-	case coreevent.AgentStateChanged:
-		data = AgentStateChanged{State: string(payload.State)}
-	case coreevent.EntriesAppended:
-		messages := publicMessages(payload.Entries)
-		if len(messages) == 0 {
-			return
-		}
-		data = AgentMessagesAppended{Messages: messages}
-	case coreevent.TurnStarted, coreevent.TurnCompleted, coreevent.TurnFailed, coreevent.TurnInterrupted, coreevent.RunEnding, coreevent.SubagentReleased:
-		data = struct{}{}
-	case coreevent.ModelRequestStarted:
-		requestInfo = &payload.Info
-	case coreevent.ModelRequestCompleted:
-		requestInfo = &payload.Info
-		requestResult = &ModelRequestResult{
-			Status:     string(entry.RequestCompleted),
-			StopReason: payload.StopReason,
-			Usage:      (*ModelUsage)(payload.Usage),
-		}
-	case coreevent.ModelRequestFailed:
-		requestInfo = &payload.Info
-		requestResult = &ModelRequestResult{
-			Status:     string(entry.RequestFailed),
-			StopReason: payload.StopReason,
-			Error:      payload.Error,
-			Partial:    payload.Partial,
-			Usage:      (*ModelUsage)(payload.Usage),
-		}
-	case coreevent.ModelRequestInterrupted:
-		requestInfo = &payload.Info
-		requestResult = &ModelRequestResult{
-			Status:     string(entry.RequestInterrupted),
-			StopReason: payload.StopReason,
-			Error:      payload.Error,
-			Partial:    payload.Partial,
-			Usage:      (*ModelUsage)(payload.Usage),
-		}
-	case coreevent.RunStarted:
-		data = AgentRunStarted{StartedAt: payload.StartedAt}
-	case coreevent.SubagentStarted:
-		data = AgentSubagentStarted{
-			Name:          payload.Name,
-			CreatedAt:     payload.CreatedAt,
-			Messages:      publicMessages(payload.Entries),
-			ParentAgentID: payload.ParentAgentID.String(),
-			ParentRunID:   payload.ParentRunID.String(),
-			CallID:        payload.CallID,
-		}
-	case coreevent.TextDelta:
-		data = AgentTextDelta{Text: payload.Text}
-	case coreevent.ThinkingDelta:
-		data = AgentThinkingDelta{Text: payload.Text}
-	case coreevent.ToolCall:
-		data = AgentToolCall{
-			CallID:    payload.CallID,
-			Name:      payload.Name,
-			Arguments: payload.Arguments,
-		}
-	case coreevent.ToolApprovalRequired:
-		data = ToolApproval{
-			ToolDecisionRequest: ToolDecisionRequest{
-				SessionID: event.Source.SessionID.String(),
-				AgentID:   event.Source.AgentID.String(),
-				RunID:     runID,
-				CallID:    payload.CallID,
-			},
-			Name:        payload.Name,
-			RuleID:      payload.RuleID,
-			Arguments:   payload.Arguments,
-			Action:      string(payload.Action),
-			RiskVerdict: string(payload.RiskVerdict),
-			RiskReason:  payload.RiskReason,
-		}
-	case coreevent.ToolApprovalResolved:
-		data = AgentToolApprovalResolved{CallID: payload.CallID}
-	case coreevent.ToolStarted:
-		data = AgentToolStarted{
-			CallID: payload.CallID,
-			Timing: (*Timing)(payload.Timing),
-		}
-	case coreevent.ToolResult:
-		data = AgentToolResult{
-			CallID:  payload.CallID,
-			Result:  payload.Result,
-			IsError: payload.IsError,
-			Timing:  (*Timing)(payload.Timing),
-		}
-	case coreevent.RunEnded:
-		data = AgentRunEnded{
-			StartedAt:      payload.StartedAt,
-			EndedAt:        payload.EndedAt,
-			State:          string(payload.State),
-			Outcome:        string(payload.Outcome),
-			Iterations:     payload.Iterations,
-			ToolCalls:      payload.ToolCalls,
-			FailureCode:    string(payload.FailureCode),
-			FailureMessage: payload.FailureMessage,
-		}
-	case coreevent.ErrorOccurred:
-		data = AgentErrorOccurred{Message: payload.Message}
-	default:
-		b.host.LogError("unsupported agent event payload: %T", event.Payload)
-		return
+// StartEvents 在 SDK 已就绪时建立单一静态事件通道订阅。
+func (b *Bundle) StartEvents() {
+	if b != nil && b.events != nil {
+		b.events.Start()
 	}
-	if requestInfo != nil {
-		data = ModelRequestActivity{
-			RequestID:   requestInfo.RequestID.String(),
-			RunID:       runID,
-			TurnID:      turnID,
-			RequestKind: string(requestInfo.Kind),
-			RetryCount:  requestInfo.RetryCount,
-			CreatedAt:   requestInfo.CreatedAt,
-			Timing:      (*Timing)(requestInfo.Timing),
-			HistoryEnd:  requestInfo.HistoryEnd,
-			Result:      requestResult,
-		}
+}
+
+// StopEvents 幂等退订 SDK 事件并阻断后续向已关闭桌面宿主的投递。
+func (b *Bundle) StopEvents() {
+	if b != nil && b.events != nil {
+		b.events.Stop()
 	}
-	b.host.EmitEvent("praxis:session:"+event.Source.SessionID.String(), AgentEvent{
-		Kind:    string(event.Kind()),
-		AgentID: event.Source.AgentID.String(),
-		RunID:   runID,
-		TurnID:  turnID,
-		Data:    data,
-	})
 }
