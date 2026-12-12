@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"unicode/utf8"
 
 	"praxis/internal/platform"
@@ -49,8 +50,6 @@ type readFileArguments struct {
 	root   string
 }
 
-func (a *readFileArguments) PathArgument() *string { return &a.Path }
-
 // NewReadFile 构造项目目录与当前会话私有输出目录内的只读 UTF-8 文件读取工具。
 func NewReadFile(limits ReadFileLimits) Tool {
 	return Function[readFileArguments]{
@@ -74,7 +73,7 @@ func NewReadFile(limits ReadFileLimits) Tool {
 			return readFileArguments{Limit: new(limits.DefaultReadBytes)}
 		},
 		PrepareArguments: func(args readFileArguments, env Environment) (readFileArguments, error) {
-			if args.Path == "" {
+			if strings.TrimSpace(args.Path) == "" {
 				return args, invalidToolCallError("path", "required", errors.New("read_file requires path"))
 			}
 			if args.Offset < 0 {

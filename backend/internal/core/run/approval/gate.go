@@ -53,9 +53,9 @@ type Request struct {
 	FrozenInput json.RawMessage
 }
 
-// Outcome 描述单次审批门控的裁决结果以及 auto 模式风险审核累计消耗。
+// Result 描述单次审批门控的裁决结果以及 auto 模式风险审核累计消耗。
 // 无论放行、拒绝还是降级转人工，ReviewUsage 与 ReviewAttempts 均完整回传不漏账。
-type Outcome struct {
+type Result struct {
 	Approved       bool
 	Denial         *core.Failure
 	ReviewUsage    core.UsageTotals
@@ -142,31 +142,31 @@ func (g *Gate) Resolve(ctx context.Context, decision Decision) error {
 }
 
 // Authorize 按当前会话实时生效的 ApprovalMode 执行 bypass / ask / auto 审批裁决。
-func (r *RunGate) Authorize(ctx context.Context, req Request) (Outcome, error) {
+func (r *RunGate) Authorize(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
-		return Outcome{}, err
+		return Result{}, err
 	}
 	mode := r.run.ApprovalMode()
 	if mode == core.ApprovalBypass {
-		return Outcome{Approved: true}, nil
+		return Result{Approved: true}, nil
 	}
 	if mode == core.ApprovalAuto {
 		return r.authorizeAuto(ctx, req)
 	}
-	return r.waitForUserApproval(ctx, req, core.ApprovalAsk, nil, Outcome{})
+	return r.waitForUserApproval(ctx, req, core.ApprovalAsk, nil, Result{})
 }
 
-func (r *RunGate) authorizeAuto(ctx context.Context, req Request) (Outcome, error) {
+func (r *RunGate) authorizeAuto(ctx context.Context, req Request) (Result, error) {
 	review, err := r.evaluateRisk(ctx, req)
-	outcome := Outcome{
+	result := Result{
 		ReviewUsage:    review.usage,
 		ReviewAttempts: review.attempts,
 	}
 	if err != nil {
-		return outcome, err
+		return result, err
 	}
 	if !review.assessed {
-		return r.waitForUserApproval(ctx, req, core.ApprovalAuto, nil, outcome)
+		return r.waitForUserApproval(ctx, req, core.ApprovalAuto, nil, result)
 	}
 
 	slog.Info(
@@ -184,13 +184,13 @@ func (r *RunGate) authorizeAuto(ctx context.Context, req Request) (Outcome, erro
 
 	switch review.assessment.verdict {
 	case core.RiskVerdictSafe:
-		outcome.Approved = true
-		return outcome, nil
+		result.Approved = true
+		return result, nil
 	case core.RiskVerdictDangerous:
-		outcome.Denial = &core.Failure{Code: string(core.ErrToolRiskDenied)}
-		return outcome, nil
+		result.Denial = &core.Failure{Code: string(core.ErrToolRiskDenied)}
+		return result, nil
 	default:
-		return r.waitForUserApproval(ctx, req, core.ApprovalAuto, &review.assessment, outcome)
+		return r.waitForUserApproval(ctx, req, core.ApprovalAuto, &review.assessment, result)
 	}
 }
 
@@ -199,10 +199,10 @@ func (r *RunGate) waitForUserApproval(
 	req Request,
 	action core.ApprovalMode,
 	assessment *riskAssessment,
-	outcome Outcome,
-) (Outcome, error) {
+	result Result,
+) (Result, error) {
 	if err := ctx.Err(); err != nil {
-		return outcome, err
+		return result, err
 	}
 
 	key := pendingKey{
@@ -241,16 +241,16 @@ func (r *RunGate) waitForUserApproval(
 	case approved := <-ch:
 		// 若裁决到达瞬间外部 Run 已取消，优先响应取消，避免继续推进已中止任务。
 		if ctx.Err() != nil {
-			return outcome, ctx.Err()
+			return result, ctx.Err()
 		}
 		if !approved {
-			outcome.Denial = &core.Failure{Code: string(core.ErrToolApprovalDenied)}
-			return outcome, nil
+			result.Denial = &core.Failure{Code: string(core.ErrToolApprovalDenied)}
+			return result, nil
 		}
-		outcome.Approved = true
-		return outcome, nil
+		result.Approved = true
+		return result, nil
 	case <-ctx.Done():
-		return outcome, ctx.Err()
+		return result, ctx.Err()
 	}
 }
 

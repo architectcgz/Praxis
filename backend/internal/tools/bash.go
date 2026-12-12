@@ -55,8 +55,6 @@ type bashArguments struct {
 	Timeout *float64 `json:"timeout"`
 }
 
-func (a *bashArguments) PathArgument() *string { return &a.Path }
-
 // NewBash 构造仅主代理可用的项目目录本地命令执行工具（不提供操作系统级进程沙箱）。
 func NewBash(shell string, limits BashLimits) Tool {
 	return Function[bashArguments]{
@@ -107,6 +105,9 @@ func NewBash(shell string, limits BashLimits) Tool {
 					"invalid",
 					fmt.Errorf("bash timeout must be > 0 and <= %d seconds", limits.MaxTimeoutSeconds),
 				)
+			}
+			if strings.TrimSpace(args.Path) == "" {
+				args.Path = "."
 			}
 			normalizedPath, err := normalizePathInRoot(env.ProjectPath, args.Path)
 			if err != nil {

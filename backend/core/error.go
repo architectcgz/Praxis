@@ -64,6 +64,15 @@ const (
 	ErrToolApprovalDenied   ErrorCode = "tool_approval_denied"
 )
 
+// ToolInterruptReason 标识 tool_interrupted 错误的结构化中断原因，严格对齐 contract-error-protocol。
+type ToolInterruptReason string
+
+const (
+	ToolInterruptCanceled    ToolInterruptReason = "canceled"
+	ToolInterruptInterrupted ToolInterruptReason = "interrupted"
+	ToolInterruptUnconfirmed ToolInterruptReason = "unconfirmed"
+)
+
 // 错误参数白名单键常量，严格对齐 contract-error-protocol。
 const (
 	ErrParamField      = "field"

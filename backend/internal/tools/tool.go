@@ -87,12 +87,6 @@ type Environment struct {
 	CallID          string
 }
 
-// PathArguments 声明需要按项目根目录做基础规范化的路径参数字段。
-// PathArgument 返回本次解码参数对象中的路径字段指针，不得返回共享工具状态。
-type PathArguments interface {
-	PathArgument() *string
-}
-
 // PreparedCall 封装准备阶段冻结的 JSON 输入与强类型执行闭包。
 // Input 为规范化并冻结后的 JSON 原文，与 Execute 捕获的参数严格一致，审批与执行不再二次解析。
 type PreparedCall struct {
@@ -106,7 +100,7 @@ type Tool interface {
 	Definition() ToolDefinition
 	// NewArguments 返回带业务默认值的独立非 nil 参数结构体指针，供编排层严格解码模型输入。
 	NewArguments() any
-	// Prepare 接收已解码且路径已基础规范化的参数，完成业务校验并冻结 PreparedCall，不得产生副作用。
+	// Prepare 接收已解码参数，完成业务校验、路径规范化并冻结 PreparedCall，不得产生副作用。
 	Prepare(args any, env Environment) (PreparedCall, error)
 }
 

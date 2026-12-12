@@ -83,8 +83,6 @@ type searchFilesArguments struct {
 	MaxResults   *int   `json:"maxResults"`
 }
 
-func (a *searchFilesArguments) PathArgument() *string { return &a.Path }
-
 // ResolveRipgrepBinary 解析随应用分发的 ripgrep 二进制路径；优先当前可执行文件同级目录，开发期回退 PATH。
 func ResolveRipgrepBinary() string {
 	binaryName := "rg"
@@ -145,6 +143,9 @@ func NewSearchFiles(rgPath string, limits SearchFilesLimits) Tool {
 					"invalid",
 					fmt.Errorf("search_files maxResults must be between 1 and %d", limits.MaxResults),
 				)
+			}
+			if strings.TrimSpace(args.Path) == "" {
+				args.Path = "."
 			}
 			normalizedPath, err := normalizePathInRoot(env.ProjectPath, args.Path)
 			if err != nil {

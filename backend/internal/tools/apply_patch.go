@@ -39,8 +39,6 @@ type patchArguments struct {
 	operations []operation
 }
 
-func (a *patchArguments) PathArgument() *string { return &a.Path }
-
 // NewApplyPatch 构造仅主代理可用的项目目录内受审批补丁写入工具。
 func NewApplyPatch(maxPatchBytes int) Tool {
 	return Function[patchArguments]{
@@ -65,6 +63,9 @@ func NewApplyPatch(maxPatchBytes int) Tool {
 					"invalid",
 					fmt.Errorf("apply_patch patch must not exceed %d UTF-8 bytes", maxPatchBytes),
 				)
+			}
+			if strings.TrimSpace(args.Path) == "" {
+				args.Path = "."
 			}
 			normalizedPath, err := normalizePathInRoot(env.ProjectPath, args.Path)
 			if err != nil {

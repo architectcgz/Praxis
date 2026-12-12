@@ -57,7 +57,7 @@ type riskAssessment struct {
 	reason  string
 }
 
-type reviewOutcome struct {
+type reviewResult struct {
 	assessment riskAssessment
 	usage      core.UsageTotals
 	attempts   int
@@ -74,18 +74,18 @@ func newReviewFormat(targetReasonChars int) reviewFormat {
 	}
 }
 
-func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewOutcome, error) {
+func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, error) {
 	reviewReq, err := r.buildReviewRequest(req)
 	if err != nil {
 		r.logReviewFallback(req, 0, "build review request failed", err)
-		return reviewOutcome{}, nil
+		return reviewResult{}, nil
 	}
 
 	reviewCtx, cancel := context.WithTimeout(ctx, r.gate.policy.Timeout)
 	defer cancel()
 
 	resp, err := r.run.CompleteReview(reviewCtx, req.TurnID, reviewReq)
-	result := reviewOutcome{
+	result := reviewResult{
 		usage:    resp.TotalUsage,
 		attempts: resp.Attempts,
 	}
