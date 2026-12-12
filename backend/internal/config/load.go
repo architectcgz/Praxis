@@ -20,6 +20,7 @@ const maxConfigFileBytes = 4 << 20
 
 // Config 保存启动期一次性只读加载并校验完成的不可变全局配置快照，运行期间无锁共享。
 type Config struct {
+	TitleModel   *core.ModelConfig
 	Catalog      *core.ModelCatalog
 	Credentials  Credentials
 	Agents       core.AgentDefinitions
@@ -48,7 +49,16 @@ func Load(ctx context.Context, root DataRoot, registry ToolRegistryView) (*Confi
 	if err != nil {
 		return nil, err
 	}
+	var titleModel *core.ModelConfig
+	if settings.TitleModel != nil {
+		model, err := catalog.Get(*settings.TitleModel)
+		if err != nil {
+			return nil, invalidConfigError(root.SettingsFile, "titleModel", "invalid", 0, err)
+		}
+		titleModel = &model
+	}
 	return &Config{
+		TitleModel:   titleModel,
 		Catalog:      catalog,
 		Credentials:  credentials,
 		Agents:       agents,

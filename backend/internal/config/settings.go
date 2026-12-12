@@ -27,11 +27,13 @@ type Proxy struct {
 
 // Settings 保存进程级全局审批默认模式与网络代理策略。
 type Settings struct {
+	TitleModel   *core.ModelChoice
 	ApprovalMode core.ApprovalMode
 	Proxy        Proxy
 }
 
 type settingsFile struct {
+	TitleModel   *core.ModelChoice `json:"titleModel,omitempty"`
 	ApprovalMode core.ApprovalMode `json:"approvalMode,omitempty"`
 	ProxyMode    ProxyMode         `json:"proxyMode,omitempty"`
 	ProxyURL     string            `json:"proxyUrl,omitempty"`
@@ -69,6 +71,7 @@ func LoadSettings(ctx context.Context, root DataRoot) (Settings, error) {
 		return Settings{}, err
 	}
 	return Settings{
+		TitleModel:   raw.TitleModel,
 		ApprovalMode: approvalMode,
 		Proxy:        proxy,
 	}, nil

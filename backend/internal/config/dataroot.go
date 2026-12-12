@@ -13,8 +13,6 @@ import (
 type DataRoot struct {
 	Root           string
 	Config         string
-	Projects       string
-	Sessions       string
 	ApplicationLog string
 	ToolOutput     string
 	ModelsFile     string
@@ -46,8 +44,6 @@ func ResolveDataRoot() (DataRoot, error) {
 	return DataRoot{
 		Root:           absRoot,
 		Config:         configDir,
-		Projects:       filepath.Join(absRoot, "projects"),
-		Sessions:       filepath.Join(absRoot, "sessions"),
 		ApplicationLog: filepath.Join(absRoot, "praxis.log"),
 		ToolOutput:     filepath.Join(os.TempDir(), "praxis", "tool-output"),
 		ModelsFile:     filepath.Join(configDir, "models.json"),
@@ -58,13 +54,11 @@ func ResolveDataRoot() (DataRoot, error) {
 	}, nil
 }
 
-// EnsureDirectories 幂等创建 .praxis/、config/、projects/、sessions/ 与 agents/ 基础目录。
+// EnsureDirectories 仅准备数据根与配置目录，历史目录由第一次实际写入创建。
 func (d DataRoot) EnsureDirectories() error {
 	dirs := []string{
 		d.Root,
 		d.Config,
-		d.Projects,
-		d.Sessions,
 		d.AgentsDir,
 	}
 	for _, dir := range dirs {

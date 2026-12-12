@@ -34,19 +34,36 @@ func (e *Error) Unwrap() error {
 	return e.Cause
 }
 
-// UserInput 描述即将提交给会话的用户输入；处理器仅可通过返回值改写 Prompt，不可篡改 SessionID。
-type UserInput struct {
-	SessionID string
-	Prompt    string
+// InputRejection 仅供输入检查明确拒绝时使用，Message 必须是专为用户编写的非敏感纯文本。
+type InputRejection struct {
+	Message string
 }
 
-// BeforeUserInputHook 在用户输入落盘与启动 Run 前执行受控改写或前置拦截。
+func (InputRejection) Error() string { return string(core.ErrInputRejected) }
+
+// UserInput 在检查与提交后观察时共享同一份原文，不允许处理器改写。
+type UserInput struct {
+	ProjectID string
+	SessionID string
+	AgentID   string
+	RunID     string
+	Prompt    string
+	First     bool
+}
+
+// BeforeUserInputHook 在用户输入落盘前检查，首错即拒绝本次提交。
 type BeforeUserInputHook interface {
-	BeforeUserInput(ctx context.Context, input UserInput) (string, error)
+	BeforeUserInput(ctx context.Context, input UserInput) error
+}
+
+// AfterUserInputHook 只观察已经刷盘的主代理用户消息，子代理指令不进入此处。
+type AfterUserInputHook interface {
+	AfterUserInput(ctx context.Context, input UserInput) error
 }
 
 // RunStart 描述即将启动的单次主代理或子代理 Run 只读快照。
 type RunStart struct {
+	ProjectID string
 	SessionID string
 	AgentID   string
 	RunID     string
@@ -56,6 +73,12 @@ type RunStart struct {
 
 // RunResult 描述已完成终态结算的 Run 结果与本次消耗统计。
 type RunResult struct {
+	ProjectID   string
+	Role        core.AgentRole
+	Committed   bool
+	Totals      core.AgentTotals
+	UserInput   string
+	FinalOutput string
 	SessionID   string
 	AgentID     string
 	RunID       string
@@ -64,7 +87,7 @@ type RunResult struct {
 	Stats       core.RunStats
 }
 
-// BeforeRunHook 在 Run 正式启动前执行前置拦截。
+// BeforeRunHook 在正式启动后、构建模型上下文前执行，失败仍需结算。
 type BeforeRunHook interface {
 	BeforeRun(ctx context.Context, start RunStart) error
 }

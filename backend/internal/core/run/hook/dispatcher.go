@@ -9,6 +9,7 @@ import (
 
 const (
 	pointBeforeUserInput     = "BeforeUserInput"
+	pointAfterUserInput      = "AfterUserInput"
 	pointBeforeRun           = "BeforeRun"
 	pointAfterRun            = "AfterRun"
 	pointBeforeModelRequest  = "BeforeModelRequest"
@@ -23,6 +24,7 @@ const (
 // Dispatcher == nil 时所有分发方法均为空操作；回调在业务锁外同步执行，注册处理器须支持多会话并发调用。
 type Dispatcher struct {
 	beforeUserInput     []BeforeUserInputHook
+	afterUserInput      []AfterUserInputHook
 	beforeRun           []BeforeRunHook
 	afterRun            []AfterRunHook
 	beforeModelRequest  []BeforeModelRequestHook
@@ -44,6 +46,10 @@ func NewDispatcher(hooks ...any) (*Dispatcher, error) {
 		matched := false
 		if handler, ok := candidate.(BeforeUserInputHook); ok {
 			dispatcher.beforeUserInput = append(dispatcher.beforeUserInput, handler)
+			matched = true
+		}
+		if handler, ok := candidate.(AfterUserInputHook); ok {
+			dispatcher.afterUserInput = append(dispatcher.afterUserInput, handler)
 			matched = true
 		}
 		if handler, ok := candidate.(BeforeRunHook); ok {
@@ -85,21 +91,34 @@ func NewDispatcher(hooks ...any) (*Dispatcher, error) {
 	return dispatcher, nil
 }
 
-// BeforeUserInput 按注册顺序管道式分发用户输入改写钩子；任意一步报错即终止并丢弃中间值。
-// 管道返回后由调用方对改写后的 Prompt 补做非空与有效 UTF-8 校验。
-func (d *Dispatcher) BeforeUserInput(ctx context.Context, input UserInput) (string, error) {
-	if d == nil || len(d.beforeUserInput) == 0 {
-		return input.Prompt, nil
+// BeforeUserInput 按注册顺序检查原文，取消后不再进入下一个处理器。
+func (d *Dispatcher) BeforeUserInput(ctx context.Context, input UserInput) error {
+	if d == nil {
+		return ctx.Err()
 	}
-	current := input
 	for _, handler := range d.beforeUserInput {
-		nextPrompt, err := handler.BeforeUserInput(ctx, current)
-		if err != nil {
-			return "", &Error{Point: pointBeforeUserInput, Cause: err}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		current.Prompt = nextPrompt
+		if err := handler.BeforeUserInput(ctx, input); err != nil {
+			return &Error{Point: pointBeforeUserInput, Cause: err}
+		}
 	}
-	return current.Prompt, nil
+	return ctx.Err()
+}
+
+// AfterUserInput 观察失败不影响已提交消息，也不能阻断后续观察者。
+func (d *Dispatcher) AfterUserInput(ctx context.Context, input UserInput) error {
+	if d == nil {
+		return nil
+	}
+	var errs []error
+	for _, handler := range d.afterUserInput {
+		if err := handler.AfterUserInput(ctx, input); err != nil {
+			errs = append(errs, &Error{Point: pointAfterUserInput, Cause: err})
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // BeforeRun 按注册顺序分发 Run 启动前置拦截钩子，遇首个非 nil 错误立即中止。
