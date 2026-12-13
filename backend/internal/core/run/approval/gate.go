@@ -85,7 +85,7 @@ type Gate struct {
 func NewGate(emitter func(core.Event)) *Gate {
 	return &Gate{
 		emitter: emitter,
-		format:  newReviewFormat(reviewTargetReasonChars),
+		format:  newReviewFormat(),
 		pending: make(map[pendingKey]pendingEntry),
 	}
 }

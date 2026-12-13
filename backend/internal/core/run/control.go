@@ -24,14 +24,14 @@ type RuntimeSnapshot struct {
 func (c *Coordinator) ActiveSnapshot(projectID, sessionID string) RuntimeSnapshot {
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.input.ProjectID != projectID || slot.compacting {
+	if slot == nil || slot.projectID != projectID || slot.kind != slotRun {
 		c.mu.Unlock()
 		return RuntimeSnapshot{}
 	}
 	r := slot.run
 	c.mu.Unlock()
 	if r == nil {
-		return RuntimeSnapshot{Primary: &ActiveRun{AgentID: slot.input.AgentID, RunID: slot.input.RunID}}
+		return RuntimeSnapshot{Primary: &ActiveRun{AgentID: slot.agentID, RunID: slot.runID}}
 	}
 	return RuntimeSnapshot{Primary: new(r.snapshot()), Subagents: r.children.snapshots()}
 }
@@ -39,8 +39,9 @@ func (c *Coordinator) ActiveSnapshot(projectID, sessionID string) RuntimeSnapsho
 func (c *Coordinator) ResolveApproval(ctx context.Context, projectID string, decision approval.Decision) error {
 	c.mu.Lock()
 	slot := c.slots[decision.SessionID]
-	valid := slot != nil && slot.input.ProjectID == projectID && slot.run != nil && !slot.stopping &&
-		slot.input.AgentID == decision.AgentID && slot.input.RunID == decision.RunID
+	valid := slot != nil && slot.kind == slotRun && slot.projectID == projectID &&
+		slot.run != nil && !slot.stopping &&
+		slot.agentID == decision.AgentID && slot.runID == decision.RunID
 	c.mu.Unlock()
 	if !valid {
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "approval"}, nil)
@@ -55,11 +56,11 @@ func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID
 	}
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.input.ProjectID != projectID || slot.compacting {
+	if slot == nil || slot.projectID != projectID || slot.kind != slotRun {
 		c.mu.Unlock()
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
 	}
-	if slot.input.AgentID == agentID && slot.input.RunID == runID {
+	if slot.agentID == agentID && slot.runID == runID {
 		slot.stopping = true
 		c.mu.Unlock()
 		slot.cancel(errMainUserStopped)
@@ -77,12 +78,12 @@ func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID
 func (c *Coordinator) StopSession(ctx context.Context, projectID, sessionID string) error {
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.input.ProjectID != projectID {
+	if slot == nil || slot.projectID != projectID {
 		c.mu.Unlock()
 		return nil
 	}
 	slot.stopping = true
-	cancel := slot.committing
+	cancel := slot.kind == slotCompaction || slot.committing
 	c.mu.Unlock()
 	if cancel {
 		slot.cancel(errExecutionCancelled)

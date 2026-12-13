@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,9 +9,9 @@ import (
 	"praxis/internal/tools"
 )
 
-// RegisterBuiltinTools 构造并冻结全局工具注册表：注册可配置业务工具并保留全部系统元工具与主子协作工具名，
+// registerBuiltinTools 构造并冻结全局工具注册表：注册可配置业务工具并保留全部系统元工具与主子协作工具名，
 // 供 config.Load 校验 tools.json 以及运行期只读共享。
-func RegisterBuiltinTools() (*tools.ToolRegistry, error) {
+func registerBuiltinTools() *tools.ToolRegistry {
 	registry := tools.NewRegistry()
 
 	builtins := []tools.Tool{
@@ -22,25 +21,16 @@ func RegisterBuiltinTools() (*tools.ToolRegistry, error) {
 		tools.NewBash(findBash()),
 	}
 	for _, candidate := range builtins {
-		if err := registry.Register(candidate); err != nil {
-			return nil, fmt.Errorf("register builtin tool %q: %w", candidate.Definition().Name, err)
-		}
+		registry.Register(candidate)
 	}
 
 	// 仅保留系统元工具与主子协作工具名供 tools.json 禁配核验；具体实例在单次 Run/ToolSet 绑定。
-	reserved := []tools.ToolDefinition{
-		tools.ListToolsDefinition(),
-		tools.LoadToolsDefinition(),
+	registry.ReserveSystem(tools.ListToolsDefinition())
+	registry.ReserveSystem(tools.LoadToolsDefinition())
+	for _, descriptor := range tools.SubagentDescriptors("") {
+		registry.ReserveSystem(descriptor.Definition)
 	}
-	for _, subagentTool := range tools.NewSubagentTools(nil) {
-		reserved = append(reserved, subagentTool.Definition())
-	}
-	for _, definition := range reserved {
-		if err := registry.ReserveSystem(definition); err != nil {
-			return nil, fmt.Errorf("reserve system tool %q: %w", definition.Name, err)
-		}
-	}
-	return registry, nil
+	return registry
 }
 
 // findBash 仅在装配期解析 bash 可执行文件路径；缺失不阻止启动，由实际调用时报告。

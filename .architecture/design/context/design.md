@@ -41,7 +41,7 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 | `Budget` | `Check(value ModelContext, req provider.Request, shapeKey string) (BudgetCheck, error)` | 按协议口径估算输入占用（优先命中实测前缀锚点并增量估算尾部，失配即清空锚点回退全量），判定是否达到 90% 高水位或超窗并返回 `BudgetCheck`；窗口无余量或空历史固定开销超窗时直接返回 `execution_resource_limit` |
 | `Budget` | `Observe(ctx ModelContext, shapeKey string, actualInputTokens int)` | 使用上游成功响应的实测 `input_tokens` 刷新前缀锚点与条目可见内容散列 |
 | `Budget` | `Reset()` | 显式清空当前实测前缀锚点，供压缩落盘切换上下文后调用 |
-| `Compressor` | `Compress(ctx, value ModelContext, opts CompressOptions, requestSummary RequestSummaryFunc) (CompressResult, error)` | 在预算不足时执行 `BeforeCompression` -> 三档保留与滚动摘要 -> 校验容量 -> `AfterCompression`，返回待落盘 `Summary`（含 `RetainedOffsets` 与 `LoadedTools`）及 `NextContext`；必留内容或固定开销超限时返回 `execution_resource_limit` |
+| `Compressor` | `Compress(ctx, value ModelContext, opts CompressOptions, requestSummary RequestSummaryFunc) (CompressResult, error)` | 在预算不足时通过 `opts.Budget` 直接承接 `BudgetCheck`，执行 `BeforeCompression` -> 分片滚动摘要与三档保留容量验收 -> `AfterCompression`，返回待落盘 `Summary`（含 `RetainedOffsets` 与 `LoadedTools`）及已验收的 `NextContext`；`Changed=false` 时保证原上下文仍在可用预算内，超限时返回 `execution_resource_limit` |
 | `Compressor` | `Compact(ctx, value ModelContext, opts CompactOptions, requestSummary RequestSummaryFunc) (CompactResult, error)` | 在会话空闲时由用户主动触发：无新对话消息时返回 `Changed=false`，否则执行 `BeforeCompression` -> 按可选 `Focus` 滚动摘要全部活跃上下文 -> 校验容量 -> `AfterCompression`，返回待落盘 `Summary` 及前后估算 Token 数 |
 | `CompressResult` | `CommitSummaryOffset(offset int64) ModelContext` | 将 `Summary` 落盘后返回的真实物理 `offset` 回填至 `NextContext` 首条摘要项并返回就绪的下一轮 `ModelContext` |
 
@@ -52,7 +52,8 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 
 ## 4. 核心数据结构与状态不变量
 
-- **预算判定与压缩执行分离不变量**：`Budget`（内聚预算阈值常量与实测前缀锚点）唯一负责常态容量估算、硬超限拦截与 90% 高水位判定；`Compressor`（内聚压缩目标常量与 `Hooks`）不持有也不接收 `*Budget`，仅在预算不足时执行压缩，策略阈值与 Hook 编排均收敛在 `context` 包内，不向调用方泄漏。
+- **预算判定与压缩执行分离不变量**：`Budget`（内聚预算阈值常量与实测前缀锚点）唯一负责常态容量估算、硬超限拦截与 90% 高水位判定，产出 `BudgetCheck`（含实测前缀校准估算 `EstimatedTokens`、可用输入预算 `AvailableBudget` 与高水位阈值 `NearLimitTokens`）；`Compressor`（内聚压缩目标常量与 `Hooks`）不持有也不接收 `*Budget`，仅在预算不足时通过 `CompressOptions.Budget` 直接承接该 `BudgetCheck` 执行压缩，策略阈值与 Hook 编排均收敛在 `context` 包内，不向调用方泄漏。
+- **压缩交接与容量验收不变量**：`Compress` 直接消费 `CompressOptions.Budget` 中的 `EstimatedTokens`、`AvailableBudget` 与 `NearLimitTokens`；`Compress` 成功返回时，若 `Changed == true`，`NextContext` 必然已按目标请求口径通过 `<= AvailableBudget` 容量验收且 `LoadedTools` 与压缩前一致；若 `Changed == false`，原上下文必然满足 `<= AvailableBudget`，否则直接返回 `execution_resource_limit`。
 - **前缀锚点校准不变量（`Budget`）**：`Budget` 仅在 `shapeHash(model/tools/system)` 与历史前缀逐条可见内容散列全部命中时复用上次真实 `actualInputTokens` 并叠加新增尾部估算；只要发生压缩、切模型或展开新工具导致前缀失配，立即清空锚点并回退全量估算。
 - **冷建与热演进同构不变量**：
   - `Build` 内部直接复用与 `ModelContext.Append` 相同的单条目规范化逻辑（过滤 `thinking` 块，跳过 `ModelRequestError`、`ModelRequestInterrupted` 与 `RunSummary`）；
@@ -68,7 +69,7 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`Run 启动前 Build 构造初始 ModelContext -> 进入 Loop 局部栈帧初始化 budget := NewBudget() -> 每轮先调用 budget.Check(workingCtx, req, shapeKey) -> 若未达高水位且未超窗直接发起模型请求；若 check.NeedsCompression 为真，调用 compressor.Compress(ctx, workingCtx, opts, requestSummary) 执行 BeforeCompression -> 确定保留档位并分片滚动归并摘要 -> 校验压缩后总占用 <= 可用预算 -> AfterCompression -> 返回 Summary 交 Loop 落盘，经 CommitSummaryOffset 切换至 NextContext 并调用 budget.Reset() -> 发起模型请求，成功后调用 budget.Observe 校准锚点 -> 新产出的 assistant/tool 条目落盘后经 ModelContext.Append 增量进入下轮`。
+- **正常流程**：`Run 启动前 Build 构造初始 ModelContext -> 进入 Loop 局部栈帧初始化 budget := NewBudget() -> 每轮先调用 budget.Check(workingCtx, req, shapeKey) -> 若未达高水位且未超窗直接发起模型请求；若 check.NeedsCompression 为真，将 check 装入 CompressOptions.Budget 并调用 compressor.Compress(ctx, workingCtx, opts, requestSummary) 执行 BeforeCompression -> 分片滚动归并摘要并按三档保留验收总占用 <= check.AvailableBudget -> AfterCompression -> 若 Changed 为真则由 Loop 落盘 Summary、经 CommitSummaryOffset 切换至 NextContext、刷新请求消息并调用 budget.Reset()（直接承接已验收容量与不变的 LoadedTools/shapeKey）；若 Changed 为假则直接沿用已满足预算的原上下文 -> 发起模型请求，成功后调用 budget.Observe 校准锚点 -> 新产出的 assistant/tool 条目落盘后经 ModelContext.Append 增量进入下轮`。
 - **并发与锁边界**：`Compressor` 与 `Build` 无可变运行态，全进程并发安全复用；`ModelContext` 与 `Budget` 均归单次 ReAct 循环单协程栈帧独占访问，无需内部锁。
 - **失败与取消边界**：
   - 若 `BeforeCompression` 返回错误，优先核对外层 `ctx.Err()`（已取消或超时直接返回 `ctx.Err()`），否则立刻中止并返回 `generic.internal_error`；`AfterCompression` 观察失败由 `hook.Dispatcher` 汇总记 `praxis.log` 且无返回值，绝不回滚摘要；

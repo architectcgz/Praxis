@@ -150,14 +150,6 @@ type Tool interface {
 	Prepare(args any, env Environment) (PreparedCall, *CallError)
 }
 
-// ToolKind 在注册与配置边界区分可配置业务工具与不可配置系统内置工具。
-type ToolKind uint8
-
-const (
-	BusinessTool ToolKind = iota
-	SystemTool
-)
-
 // RolePolicy 声明工具适用的 Agent 角色；未声明的工具默认同时适用于主代理与子代理。
 type RolePolicy interface {
 	AppliesTo(core.AgentRole) bool
@@ -361,8 +353,8 @@ const (
 // preparePath 是所有内置工具在 Prepare 阶段共用的路径规范化入口（纯词法处理，不访问磁盘）。
 // 流程：
 // 1. 空白检查：defaultToBase 为 true 时将空路径回退为 "."（即 baseDir），否则返回必填参数错误；
-// 2. 词法归一化：调用 platform.NormalizePath 统一 / 与 \，并将相对路径锚定至 baseDir，绝对路径直接 Clean；
-// 3. 统一映射错误为组 D invalid_tool_call，成功返回的绝对路径由外层 Function.Prepare 冻结供审批与执行复用。
+// 2. 词法归一化：调用 platform.NormalizePath 统一 / 与 \，将相对路径锚定至 baseDir，绝对路径直接 Clean；
+// 3. 映射错误为组 D invalid_tool_call，成功返回的绝对路径由外层 Function.Prepare 冻结供审批与执行复用。
 func preparePath(baseDir, rawPath string, defaultToBase bool) (string, *CallError) {
 	if strings.TrimSpace(rawPath) == "" {
 		if !defaultToBase {
@@ -372,7 +364,7 @@ func preparePath(baseDir, rawPath string, defaultToBase bool) (string, *CallErro
 	}
 	normalized, err := platform.NormalizePath(baseDir, rawPath)
 	if err != nil {
-		return "", classifyPathError("path", err)
+		return "", invalidToolCallError("path", "invalid", "Path is invalid.", err)
 	}
 	return normalized, nil
 }
@@ -380,7 +372,7 @@ func preparePath(baseDir, rawPath string, defaultToBase bool) (string, *CallErro
 // statTarget 是所有内置工具在 Execute 阶段共用的磁盘实检入口（跟随符号链接，紧贴实际 I/O 前执行）。
 // 流程：
 // 1. 调用 os.Stat 读取真实元信息，将不存在、权限不足与其他 OS 错误映射为 tool_execution_failed；
-// 2. 按 want 核验目标形态（普通文件 / 目录 / 普通文件或目录），拦截目录误读或 FIFO 等特殊文件并返回 invalid_tool_call；
+// 2. 按 want 核验目标形态（普通文件 / 目录 / 普通文件或目录），拦截目录误读或 FIFO 等特殊文件；
 // 3. 直接返回 os.FileInfo 供调用方复用（如权限位、是否为目录），避免重复系统调用。
 func statTarget(targetPath string, want pathKind) (os.FileInfo, *CallError) {
 	info, err := os.Stat(targetPath)
@@ -398,11 +390,16 @@ func statTarget(targetPath string, want pathKind) (os.FileInfo, *CallError) {
 	switch want {
 	case pathKindFile:
 		if !info.Mode().IsRegular() {
-			return nil, classifyPathError("path", platform.ErrNotRegularFile)
+			return nil, invalidToolCallError(
+				"path",
+				"invalid",
+				"Path must refer to a regular file.",
+				platform.ErrNotRegularFile,
+			)
 		}
 	case pathKindDir:
 		if !info.IsDir() {
-			return nil, classifyPathError("path", platform.ErrNotDirectory)
+			return nil, notDirectoryPathError()
 		}
 	case pathKindFileOrDir:
 		if !info.IsDir() && !info.Mode().IsRegular() {
@@ -417,31 +414,11 @@ func statTarget(targetPath string, want pathKind) (os.FileInfo, *CallError) {
 	return info, nil
 }
 
-// classifyPathError 将平台路径边界哨兵错误映射为组 D 结构化工具错误，原始 cause 不对外透出。
-func classifyPathError(field string, err error) *CallError {
-	switch {
-	case errors.Is(err, platform.ErrNotDirectory):
-		return invalidToolCallError(
-			field,
-			"not_directory",
-			"Path must refer to a directory.",
-			err,
-		)
-	case errors.Is(err, platform.ErrNotRegularFile):
-		return invalidToolCallError(
-			field,
-			"invalid",
-			"Path must refer to a regular file.",
-			err,
-		)
-	case errors.Is(err, platform.ErrInvalidPath):
-		return invalidToolCallError(
-			field,
-			"invalid",
-			"Path is invalid.",
-			err,
-		)
-	default:
-		return toolExecutionFailedError("Failed to access the requested path.", err)
-	}
+func notDirectoryPathError() *CallError {
+	return invalidToolCallError(
+		"path",
+		"not_directory",
+		"Path must refer to a directory.",
+		platform.ErrNotDirectory,
+	)
 }

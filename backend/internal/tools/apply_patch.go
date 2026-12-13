@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"praxis/core"
@@ -113,15 +114,12 @@ func applyPatch(ctx context.Context, args patchArguments) ToolResult {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
-	changes, results, err := prepareChanges(ctx, args.operations)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
-		}
-		if callErr, ok := errors.AsType[*CallError](err); ok {
-			return callErr.Result()
-		}
-		return toolExecutionFailedResult("Failed to prepare patch changes.", err)
+	changes, results, callErr := prepareChanges(ctx, args.operations)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
+	}
+	if callErr != nil {
+		return callErr.Result()
 	}
 	encoded, err := json.Marshal(patchOutput{Files: results})
 	if err != nil {
@@ -129,9 +127,6 @@ func applyPatch(ctx context.Context, args patchArguments) ToolResult {
 			"Failed to encode apply_patch output.",
 			fmt.Errorf("encode apply_patch result: %w", err),
 		)
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 	if err := commitChanges(changes); err != nil {
 		return toolExecutionFailedResult("Failed to write patched files to disk.", err)
@@ -142,38 +137,37 @@ func applyPatch(ctx context.Context, args patchArguments) ToolResult {
 func prepareChanges(
 	ctx context.Context,
 	operations []operation,
-) ([]fileChange, []fileResult, error) {
+) ([]fileChange, []fileResult, *CallError) {
 	changes := make([]fileChange, 0, len(operations)+1)
 	results := make([]fileResult, 0, len(operations))
 
 	for _, op := range operations {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+		if ctx.Err() != nil {
+			return nil, nil, nil
 		}
 		switch op.kind {
 		case addFile:
-			target, err := resolveMissingWritePath(op.target)
-			if err != nil {
-				return nil, nil, err
+			if callErr := resolveMissingWritePath(op.target); callErr != nil {
+				return nil, nil, callErr
 			}
-			content, err := op.apply(nil)
-			if err != nil {
-				return nil, nil, toolExecutionFailedError("Failed to construct added file content.", err)
+			var content []byte
+			if len(op.content) > 0 {
+				content = []byte(strings.Join(op.content, "\n") + "\n")
 			}
 			changes = append(changes, fileChange{
-				path:    target,
+				path:    op.target,
 				content: content,
 				mode:    0o644,
 			})
 			results = append(results, fileResult{Path: op.path, Action: "added"})
 
 		case deleteFile:
-			target, mode, err := resolveExistingWritePath(op.target)
-			if err != nil {
-				return nil, nil, err
+			mode, callErr := resolveExistingWritePath(op.target)
+			if callErr != nil {
+				return nil, nil, callErr
 			}
 			changes = append(changes, fileChange{
-				path:    target,
+				path:    op.target,
 				mode:    mode,
 				delete:  true,
 				existed: true,
@@ -181,11 +175,11 @@ func prepareChanges(
 			results = append(results, fileResult{Path: op.path, Action: "deleted"})
 
 		case updateFile:
-			target, mode, err := resolveExistingWritePath(op.target)
-			if err != nil {
-				return nil, nil, err
+			mode, callErr := resolveExistingWritePath(op.target)
+			if callErr != nil {
+				return nil, nil, callErr
 			}
-			content, err := readPatchSourceFile(target)
+			content, err := readPatchSourceFile(op.target)
 			if err != nil {
 				cause := fmt.Errorf("update target %q: %w", op.path, err)
 				if errors.Is(err, errPatchNonUTF8) {
@@ -193,16 +187,17 @@ func prepareChanges(
 				}
 				return nil, nil, toolExecutionFailedError("Failed to read the target file for patching.", cause)
 			}
-			updated, err := op.apply(content)
+			updated, err := applyHunks(content, op.hunks)
 			if err != nil {
 				return nil, nil, toolExecutionFailedError(
-					"Patch hunk context did not match the current file content. Re-read the file and regenerate the patch.",
+					"Patch hunk context did not match the current file content. "+
+						"Re-read the file and regenerate the patch.",
 					fmt.Errorf("update target %q: %w", op.path, err),
 				)
 			}
 			if op.moveTo == "" {
 				changes = append(changes, fileChange{
-					path:    target,
+					path:    op.target,
 					content: updated,
 					mode:    mode,
 					existed: true,
@@ -211,19 +206,18 @@ func prepareChanges(
 				continue
 			}
 
-			destination, err := resolveMissingWritePath(op.moveTarget)
-			if err != nil {
-				return nil, nil, err
+			if callErr := resolveMissingWritePath(op.moveTarget); callErr != nil {
+				return nil, nil, callErr
 			}
 			changes = append(changes,
 				fileChange{
-					path:    target,
+					path:    op.target,
 					mode:    mode,
 					delete:  true,
 					existed: true,
 				},
 				fileChange{
-					path:    destination,
+					path:    op.moveTarget,
 					content: updated,
 					mode:    mode,
 				},
@@ -233,37 +227,29 @@ func prepareChanges(
 				From:   op.path,
 				Action: "moved",
 			})
-
-		default:
-			return nil, nil, invalidToolCallError(
-				"patch",
-				"invalid",
-				"Patch contains an unknown file operation.",
-				errors.New("patch contains an unknown file operation"),
-			)
 		}
 	}
 	return changes, results, nil
 }
 
 // resolveExistingWritePath 实检修改/删除目标为存在的普通文件，并复用返回的权限位供替换写盘保留。
-func resolveExistingWritePath(target string) (string, fs.FileMode, error) {
+func resolveExistingWritePath(target string) (fs.FileMode, *CallError) {
 	info, pathErr := statTarget(target, pathKindFile)
 	if pathErr != nil {
-		return "", 0, pathErr
+		return 0, pathErr
 	}
-	return target, info.Mode().Perm(), nil
+	return info.Mode().Perm(), nil
 }
 
 // resolveMissingWritePath 校验新增/移动目标尚不存在且最近已存在祖先路径为目录，确保后续建目录和写盘安全。
 // 流程：
 // 1. os.Lstat(target) 确认目标自身不存在（即使悬空符号链接也拒绝覆写）；
 // 2. 从父目录逐级向上 os.Stat，找到第一个已存在祖先并确认其为目录（不是同名普通文件）。
-func resolveMissingWritePath(target string) (string, error) {
+func resolveMissingWritePath(target string) *CallError {
 	if _, err := os.Lstat(target); err == nil {
-		return "", toolExecutionFailedError("Target path already exists.", errors.New("target path already exists"))
+		return toolExecutionFailedError("Target path already exists.", errors.New("target path already exists"))
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", toolExecutionFailedError(
+		return toolExecutionFailedError(
 			"Failed to inspect the target path.",
 			fmt.Errorf("inspect target path: %w", err),
 		)
@@ -274,19 +260,19 @@ func resolveMissingWritePath(target string) (string, error) {
 		info, err := os.Stat(current)
 		if err == nil {
 			if !info.IsDir() {
-				return "", classifyPathError("path", platform.ErrNotDirectory)
+				return notDirectoryPathError()
 			}
-			return target, nil
+			return nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return "", toolExecutionFailedError(
+			return toolExecutionFailedError(
 				"Failed to inspect target parent directory.",
 				fmt.Errorf("inspect parent directory: %w", err),
 			)
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return "", toolExecutionFailedError("Target parent volume or root does not exist.", err)
+			return toolExecutionFailedError("Target parent volume or root does not exist.", err)
 		}
 		current = parent
 	}

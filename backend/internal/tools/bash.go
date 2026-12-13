@@ -171,7 +171,7 @@ func runBash(
 	command.Dir = args.Path
 	command.WaitDelay = bashExitWait
 
-	writer := newSpillWriter(env.OutputDirectory, InlineResultBytes)
+	writer := newSpillWriter(env.OutputDirectory)
 	command.Stdout = writer
 	command.Stderr = writer
 
@@ -216,7 +216,7 @@ func runBash(
 		}
 	}
 
-	encoded, err := encodeBashOutput(output, env.OutputDirectory, InlineResultBytes)
+	encoded, err := encodeBashOutput(output, env.OutputDirectory)
 	if err != nil {
 		if file.Path != "" {
 			_ = os.Remove(file.Path)
@@ -233,12 +233,12 @@ func runBash(
 	return NewToolSuccess(string(encoded))
 }
 
-func encodeBashOutput(output bashOutput, directory string, inlineBytes int) ([]byte, error) {
+func encodeBashOutput(output bashOutput, directory string) ([]byte, error) {
 	encoded, err := json.Marshal(output)
 	if err != nil {
 		return nil, err
 	}
-	if len(encoded) <= inlineBytes || output.OutputFile != "" {
+	if len(encoded) <= InlineResultBytes || output.OutputFile != "" {
 		return encoded, nil
 	}
 	// JSON 转义可能导致原本未超限的正文编码后超过内联上限，此时仍完整落盘转存。

@@ -228,7 +228,6 @@ func runSearchFiles(
 		searchDir = filepath.Dir(args.Path)
 		rgTarget = filepath.Base(args.Path)
 	}
-	projectRoot := filepath.Clean(env.ProjectPath)
 
 	runCtx, cancelCause := context.WithCancelCause(ctx)
 	defer cancelCause(nil)
@@ -270,7 +269,7 @@ func runSearchFiles(
 		return toolExecutionFailedResult("Failed to start ripgrep.", fmt.Errorf("start ripgrep: %w", err))
 	}
 
-	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, searchDir, projectRoot)
+	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, searchDir, env.ProjectPath)
 	if truncated {
 		cancelCause(errSearchLimitReached)
 	}
@@ -319,7 +318,8 @@ func runSearchFiles(
 		if detail := strings.TrimSpace(stderr.String()); detail != "" {
 			cause = fmt.Errorf("ripgrep failed: %s", detail)
 		}
-		message := "Search failed. Verify that pattern is a valid regular expression (or set fixedStrings to true) and that path and glob are valid."
+		message := "Search failed. Verify that pattern is a valid regular expression " +
+			"(or set fixedStrings to true) and that path and glob are valid."
 		if args.FixedStrings {
 			message = "Search failed. Verify that path and glob are valid."
 		}
@@ -412,7 +412,7 @@ func formatSearchDisplayPath(rawPath, searchDir, projectRoot string) string {
 		absPath = filepath.Join(searchDir, cleaned)
 	}
 	absPath = filepath.Clean(absPath)
-	if projectRoot != "" && platform.IsWithinRoot(projectRoot, absPath) {
+	if platform.IsWithinRoot(projectRoot, absPath) {
 		if rel, err := filepath.Rel(projectRoot, absPath); err == nil {
 			return filepath.ToSlash(rel)
 		}

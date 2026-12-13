@@ -27,7 +27,7 @@ const (
 )
 
 // Authorizer 定义主代理高风险工具审批门控的最小接口。
-// 主代理注入 *approval.RunGate，子代理传入 nil，使调用方 Loop 无需直接依赖 approval 包。
+// 主代理注入 *approval.RunGate，子代理传入 nil，使调用方 loop 无需直接依赖 approval 包。
 type Authorizer interface {
 	Authorize(ctx context.Context, req approval.Request) (approval.Result, error)
 }
@@ -373,7 +373,7 @@ func (b *toolBatch) runPreparedCall(
 	result := prepared.Execute(ctx)
 	timing := span.End()
 
-	result = b.executor.spill.BoundResult(b.source.SessionID, result, tools.InlineResultBytes)
+	result = b.executor.spill.BoundResult(b.source.SessionID, result)
 	var errorCode core.ErrorCode
 	if result.Error != nil {
 		errorCode = core.ErrorCode(result.Error.Code)

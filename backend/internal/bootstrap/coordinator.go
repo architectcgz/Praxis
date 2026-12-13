@@ -17,7 +17,7 @@ import (
 	"praxis/internal/tools"
 )
 
-// assembleCoordinator 按单向拓扑组装 Naming、Hook 分发器、压缩器、审批门、工具批执行器、Loop 与 Coordinator。
+// assembleCoordinator 按单向拓扑组装 Naming、Hook 分发器、压缩器、审批门、工具批执行器与 Coordinator。
 func assembleCoordinator(
 	opts Options,
 	cfg *config.Config,
@@ -56,16 +56,12 @@ func assembleCoordinator(
 		Hooks:   hooks,
 		Spill:   spill,
 	})
-	loop := &run.Loop{
-		Emitter:    emit,
-		Compressor: compressor,
-		Executor:   executor,
-	}
 	coordinator := run.NewCoordinator(run.CoordinatorDependencies{
 		Config:       cfg,
 		Registry:     registry,
 		ModelClient:  modelClient,
-		Loop:         loop,
+		Compressor:   compressor,
+		Executor:     executor,
 		ApprovalGate: approvalGate,
 		Hooks:        hooks,
 		Emitter:      emit,

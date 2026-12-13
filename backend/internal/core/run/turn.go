@@ -13,17 +13,17 @@ import (
 )
 
 type turn struct {
-	params LoopParams
-	result TurnResult
+	params loopParams
+	result turnResult
 }
 
-func (l *Loop) executeTurn(ctx context.Context, t *turn, value *modelctx.ModelContext, budget *modelctx.Budget) error {
+func (l loop) executeTurn(ctx context.Context, t *turn, value *modelctx.ModelContext, budget *modelctx.Budget) error {
 	req, shape, err := l.prepareRequest(ctx, t, value, budget)
 	if err != nil {
 		return err
 	}
-	source := t.params.Source
-	resp, err := t.params.StreamIteration(ctx, source.TurnID, req, func(d modelcall.Delta) {
+	source := t.params.source
+	resp, err := t.params.streamIteration(ctx, source.TurnID, req, func(d modelcall.Delta) {
 		l.emitDelta(source, d)
 	})
 	t.recordUsage(resp)
@@ -46,20 +46,20 @@ func (l *Loop) executeTurn(ctx context.Context, t *turn, value *modelctx.ModelCo
 	if err := l.appendMessage(t, value, message); err != nil {
 		return err
 	}
-	t.result.AssistantMessage = &message
-	t.result.HasToolCalls = len(resp.ToolCalls) > 0
-	if !t.result.HasToolCalls {
+	t.result.assistantMessage = &message
+	t.result.hasToolCalls = len(resp.ToolCalls) > 0
+	if !t.result.hasToolCalls {
 		return ctx.Err()
 	}
 	return l.executeTools(ctx, t, value, req.LoadedTools, resp.ToolCalls)
 }
 
 func (t *turn) recordUsage(resp modelcall.Response) {
-	t.result.Stats.ModelRequests += uint64(resp.Attempts)
-	t.result.Stats.Usage.AddTotals(resp.TotalUsage)
+	t.result.stats.ModelRequests += uint64(resp.Attempts)
+	t.result.stats.Usage.AddTotals(resp.TotalUsage)
 }
 
-func (l *Loop) emitDelta(source core.EventSource, d modelcall.Delta) {
+func (l loop) emitDelta(source core.EventSource, d modelcall.Delta) {
 	var payload core.EventPayload
 	switch d.Kind {
 	case modelcall.DeltaText:
@@ -75,21 +75,21 @@ func (l *Loop) emitDelta(source core.EventSource, d modelcall.Delta) {
 	default:
 		return
 	}
-	l.Emitter(core.Event{Source: source, Payload: payload})
+	l.emitter(core.Event{Source: source, Payload: payload})
 }
 
-func (l *Loop) prepareRequest(
+func (l loop) prepareRequest(
 	ctx context.Context, t *turn, value *modelctx.ModelContext, budget *modelctx.Budget,
 ) (provider.Request, string, error) {
 	p := t.params
 	req := provider.Request{
-		PromptCacheKey: p.Source.AgentID,
-		Model:          p.Model,
+		PromptCacheKey: p.source.AgentID,
+		Model:          p.model,
 		SystemPrompt:   value.SystemPrompt,
 		Messages:       value.Entries,
-		Tools:          p.Tools.Immediate(),
-		DeferredTools:  p.Tools.Deferred(),
-		LoadedTools:    p.Tools.FilterLoaded(value.LoadedTools()),
+		Tools:          p.tools.Immediate(),
+		DeferredTools:  p.tools.Deferred(),
+		LoadedTools:    p.tools.FilterLoaded(value.LoadedTools()),
 	}
 	shape := modelctx.RequestShapeKey(req)
 	check, err := budget.Check(*value, req, shape)
@@ -97,17 +97,17 @@ func (l *Loop) prepareRequest(
 		return req, shape, err
 	}
 	opts := modelctx.CompressOptions{
-		SessionID:       p.Source.SessionID,
-		AgentID:         p.Source.AgentID,
-		RunID:           p.Source.RunID,
-		AgentRole:       p.Agent.Header().Role,
-		Request:         req,
-		EstimatedTokens: check.EstimatedTokens,
+		SessionID: p.source.SessionID,
+		AgentID:   p.source.AgentID,
+		RunID:     p.source.RunID,
+		AgentRole: p.agent.Header().Role,
+		Request:   req,
+		Budget:    check,
 	}
 	summarize := func(ctx context.Context, req provider.Request) (modelctx.SummaryResponse, error) {
 		ctx, cancel := context.WithTimeout(ctx, summaryTimeout)
 		defer cancel()
-		resp, err := p.CompleteSummary(ctx, p.Source.TurnID, req)
+		resp, err := p.completeSummary(ctx, p.source.TurnID, req)
 		t.recordUsage(resp)
 		return modelctx.SummaryResponse{
 			Text:       resp.Text,
@@ -115,13 +115,13 @@ func (l *Loop) prepareRequest(
 			Usage:      resp.Usage,
 		}, err
 	}
-	result, err := l.Compressor.Compress(ctx, *value, opts, summarize)
+	result, err := l.compressor.Compress(ctx, *value, opts, summarize)
 	if err != nil {
 		return req, shape, err
 	}
 	if result.Changed {
 		commit, cancel := context.WithTimeout(context.Background(), commitTimeout)
-		entry, err := p.Session.AppendHistory(commit, p.Agent, p.Source.RunID, result.Summary)
+		entry, err := p.sess.AppendHistory(commit, p.agent, p.source.RunID, result.Summary)
 		cancel()
 		if err != nil {
 			return req, shape, storageError(err)
@@ -129,33 +129,24 @@ func (l *Loop) prepareRequest(
 		*value = result.CommitSummaryOffset(entry.Offset)
 		budget.Reset()
 		req.Messages = value.Entries
-		req.LoadedTools = p.Tools.FilterLoaded(value.LoadedTools())
-		shape = modelctx.RequestShapeKey(req)
-		check, err = budget.Check(*value, req, shape)
-		if err != nil {
-			return req, shape, err
-		}
-	}
-	if check.ExceedsBudget {
-		return req, shape, core.NewError(core.ErrExecutionResourceLimit, nil, nil)
 	}
 	return req, shape, nil
 }
 
-func (l *Loop) executeTools(
+func (l loop) executeTools(
 	ctx context.Context, t *turn, value *modelctx.ModelContext, loaded []string, calls []provider.ToolCall,
 ) error {
 	p := t.params
-	batch, execErr := l.Executor.ExecuteBatch(ctx, toolexecution.BatchRequest{
-		Source:      p.Source,
-		ProjectPath: p.Session.ProjectPath(),
+	batch, execErr := l.executor.ExecuteBatch(ctx, toolexecution.BatchRequest{
+		Source:      p.source,
+		ProjectPath: p.sess.ProjectPath(),
 		Calls:       calls,
-		ResolveTool: func(name string) (tools.Tool, *tools.CallError) { return p.Tools.Resolve(name, loaded) },
-		Authorizer:  p.Authorizer,
+		ResolveTool: func(name string) (tools.Tool, *tools.CallError) { return p.tools.Resolve(name, loaded) },
+		Authorizer:  p.authorizer,
 	})
-	t.result.Stats.Usage.AddTotals(batch.ReviewUsage)
-	t.result.Stats.ModelRequests += uint64(batch.ReviewAttempts)
-	t.result.Stats.ToolCalls += uint64(len(calls))
+	t.result.stats.Usage.AddTotals(batch.ReviewUsage)
+	t.result.stats.ModelRequests += uint64(batch.ReviewAttempts)
+	t.result.stats.ToolCalls += uint64(len(calls))
 	// 取消时执行器也会填齐未执行项；必须保存整批回执，避免下次上下文携带悬空调用。
 	blocks := make([]core.ContentBlock, 0, len(batch.Results))
 	for _, item := range batch.Results {
@@ -167,18 +158,17 @@ func (l *Loop) executeTools(
 	if err := l.appendMessage(t, value, message); err != nil {
 		return err
 	}
-	t.result.ToolMessage = &message
 	if execErr != nil {
 		return execErr
 	}
 	return ctx.Err()
 }
 
-func (l *Loop) appendMessage(t *turn, value *modelctx.ModelContext, message core.Message) error {
+func (l loop) appendMessage(t *turn, value *modelctx.ModelContext, message core.Message) error {
 	p := t.params
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
-	entry, err := p.Session.AppendHistory(ctx, p.Agent, p.Source.RunID, core.NewMessageEntry(time.Now().UTC(), message))
+	entry, err := p.sess.AppendHistory(ctx, p.agent, p.source.RunID, core.NewMessageEntry(time.Now().UTC(), message))
 	if err != nil {
 		return storageError(err)
 	}

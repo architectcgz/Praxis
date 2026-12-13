@@ -57,14 +57,14 @@ type SubagentReport struct {
 	Error   *core.Failure   `json:"error,omitempty"`
 }
 
-// SubagentRuntime 由运行期装配注入，每次调用仅凭 Environment 定位当前所属主 Run 的子代理组。
+// SubagentRuntime 是绑定到单个主 Run 子代理组的运行期句柄，供主子协作工具查询、派发、等待、取消与回传进展。
 type SubagentRuntime interface {
-	ListSubagents(env Environment) ([]SubagentInfo, error)
-	ListSubagentDefinitions(env Environment) ([]SubagentDefinition, error)
-	StartSubagent(ctx context.Context, env Environment, assignment SubagentAssignment) (SubagentStartedResult, error)
-	WaitSubagents(ctx context.Context, env Environment, agentIDs []string, waitAll bool) ([]SubagentReport, error)
-	CancelSubagent(env Environment, agentID string) error
-	ReportToMain(ctx context.Context, env Environment, text string) error
+	ListSubagents() []SubagentInfo
+	ListSubagentDefinitions() []SubagentDefinition
+	StartSubagent(ctx context.Context, callID string, assignment SubagentAssignment) (SubagentStartedResult, error)
+	WaitSubagents(ctx context.Context, agentIDs []string, waitAll bool) ([]SubagentReport, error)
+	CancelSubagent(agentID string) bool
+	ReportToMain(ctx context.Context, agentID, runID, text string) error
 }
 
 type waitSubagentArguments struct {
@@ -87,61 +87,55 @@ type reportToMainArguments struct {
 	Text string `json:"text"`
 }
 
-// NewSubagentTools 构造全部 6 个动词开头的系统内置主子协作工具，启动装配期创建一次并只读共享。
-func NewSubagentTools(host SubagentRuntime) []Tool {
-	return []Tool{
-		Function[struct{}]{
-			Name:             ToolNameListSubagents,
-			Role:             core.AgentRolePrimary,
-			InitiallyExposed: true,
-			IsReadOnly:       true,
-			SkipApproval:     true,
+type subagentToolSpec struct {
+	definition      ToolDefinition
+	role            core.AgentRole
+	exposeInitially bool
+}
+
+var (
+	specListSubagents = subagentToolSpec{
+		definition: ToolDefinition{
+			Name: ToolNameListSubagents,
 			Description: "List status summaries of all active and finished subagents in the current main run " +
 				"(agentId, runId, name, definitionId, state, outcome, and active).",
 			InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-			Execute: func(_ context.Context, _ struct{}, env Environment) ToolResult {
-				items, err := host.ListSubagents(env)
-				if err != nil {
-					return toolExecutionFailedResult("Failed to list subagents.", err)
-				}
-				if items == nil {
-					items = []SubagentInfo{}
-				}
-				return jsonResult(map[string][]SubagentInfo{"subagents": items})
-			},
 		},
-		Function[SubagentAssignment]{
-			Name:             ToolNameStartSubagent,
-			Role:             core.AgentRolePrimary,
-			InitiallyExposed: true,
-			SkipApproval:     true,
+		role:            core.AgentRolePrimary,
+		exposeInitially: true,
+	}
+	specStartSubagent = subagentToolSpec{
+		definition: ToolDefinition{
+			Name: ToolNameStartSubagent,
 			Description: "Asynchronously start an isolated, least-privilege read-only subagent for a focused task. " +
 				"definitionId is optional (defaults to delegate; use list_subagent_definitions to inspect options). " +
-				"allowedTools must explicitly list authorized read-only, approval-free delegatable tools (or [] for none). " +
+				"allowedTools must explicitly list authorized read-only, approval-free delegatable tools " +
+				"(or [] for none). " +
 				"Subagents are bound to the current main run and are canceled when the main run ends or stops.",
 			InputSchema: []byte(
 				`{"type":"object","properties":{` +
 					`"name":{"type":"string","description":"Optional display name for the subagent"},` +
-					`"definitionId":{"type":"string","description":"Optional role definition ID; defaults to delegate"},` +
-					`"task":{"type":"string","description":"Clear, self-contained description of the delegated task"},` +
+					`"definitionId":{"type":"string",` +
+					`"description":"Optional role definition ID; defaults to delegate"},` +
+					`"task":{"type":"string",` +
+					`"description":"Clear, self-contained description of the delegated task"},` +
 					`"allowedTools":{"type":"array","items":{"type":"string"},` +
 					`"description":"Authorized read-only, approval-free tools granted to the subagent"}` +
 					`},"required":["task","allowedTools"],"additionalProperties":false}`,
 			),
-			PrepareArguments: prepareStartSubagentArguments,
-			Execute: func(ctx context.Context, args SubagentAssignment, env Environment) ToolResult {
-				return startSubagent(ctx, host, env, args)
-			},
 		},
-		Function[waitSubagentArguments]{
-			Name:             ToolNameWaitSubagent,
-			Role:             core.AgentRolePrimary,
-			InitiallyExposed: true,
-			SkipApproval:     true,
+		role:            core.AgentRolePrimary,
+		exposeInitially: true,
+	}
+	specWaitSubagent = subagentToolSpec{
+		definition: ToolDefinition{
+			Name: ToolNameWaitSubagent,
 			Description: fmt.Sprintf(
 				"Wait for specified subagents to deliver progress or final reports. "+
-					"mode=any returns on the first new report or once all finish; mode=all waits until all targets finish. "+
-					"Each call waits at most %d seconds; timed_out only ends this wait and does not cancel running subagents.",
+					"mode=any returns on the first new report or once all finish; "+
+					"mode=all waits until all targets finish. "+
+					"Each call waits at most %d seconds; timed_out only ends this wait "+
+					"and does not cancel running subagents.",
 				waitSubagentTimeout/time.Second,
 			),
 			InputSchema: []byte(
@@ -151,34 +145,22 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 					`"mode":{"type":"string","enum":["any","all"],"description":"Wait mode: any or all"}` +
 					`},"required":["agentIds","mode"],"additionalProperties":false}`,
 			),
-			PrepareArguments: prepareWaitSubagentArguments,
-			Execute: func(ctx context.Context, args waitSubagentArguments, env Environment) ToolResult {
-				return waitForSubagents(ctx, host, env, args)
-			},
 		},
-		Function[struct{}]{
-			Name:         ToolNameListSubagentDefinitions,
-			Role:         core.AgentRolePrimary,
-			IsReadOnly:   true,
-			SkipApproval: true,
+		role:            core.AgentRolePrimary,
+		exposeInitially: true,
+	}
+	specListSubagentDefinitions = subagentToolSpec{
+		definition: ToolDefinition{
+			Name: ToolNameListSubagentDefinitions,
 			Description: "List delegatable subagent role definition summaries (id, name, and optional description, " +
 				"without full instructions) for choosing start_subagent definitionId.",
 			InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-			Execute: func(_ context.Context, _ struct{}, env Environment) ToolResult {
-				definitions, err := host.ListSubagentDefinitions(env)
-				if err != nil {
-					return toolExecutionFailedResult("Failed to list subagent definitions.", err)
-				}
-				if definitions == nil {
-					definitions = []SubagentDefinition{}
-				}
-				return jsonResult(map[string][]SubagentDefinition{"definitions": definitions})
-			},
 		},
-		Function[cancelSubagentArguments]{
-			Name:         ToolNameCancelSubagent,
-			Role:         core.AgentRolePrimary,
-			SkipApproval: true,
+		role: core.AgentRolePrimary,
+	}
+	specCancelSubagent = subagentToolSpec{
+		definition: ToolDefinition{
+			Name: ToolNameCancelSubagent,
 			Description: "Cancel an active subagent in the current main run that is no longer needed; " +
 				"to change direction, cancel first and start a new subagent.",
 			InputSchema: []byte(
@@ -186,6 +168,108 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 					`"agentId":{"type":"string","description":"Target subagent agentId"}` +
 					`},"required":["agentId"],"additionalProperties":false}`,
 			),
+		},
+		role: core.AgentRolePrimary,
+	}
+	specReportToMain = subagentToolSpec{
+		definition: ToolDefinition{
+			Name: ToolNameReportToMain,
+			Description: "Send an intermediate plain-text progress report to the main agent for wait_subagent. " +
+				"Final outcomes on completion, failure, or cancellation are reported automatically; do not duplicate.",
+			InputSchema: []byte(
+				`{"type":"object","properties":{` +
+					`"text":{"type":"string","description":"Plain-text intermediate progress update"}` +
+					`},"required":["text"],"additionalProperties":false}`,
+			),
+		},
+		role:            core.AgentRoleSubagent,
+		exposeInitially: true,
+	}
+	subagentToolSpecs = [...]subagentToolSpec{
+		specListSubagents,
+		specStartSubagent,
+		specWaitSubagent,
+		specListSubagentDefinitions,
+		specCancelSubagent,
+		specReportToMain,
+	}
+)
+
+// SubagentDescriptors 返回适用于指定角色的主子协作工具只读描述符；role 为空时返回全部 6 个描述符。
+func SubagentDescriptors(role core.AgentRole) []ToolDescriptor {
+	descriptors := make([]ToolDescriptor, 0, len(subagentToolSpecs))
+	for _, spec := range subagentToolSpecs {
+		if role != "" && spec.role != role {
+			continue
+		}
+		descriptors = append(descriptors, ToolDescriptor{
+			Definition:      spec.definition,
+			ExposeInitially: spec.exposeInitially,
+		})
+	}
+	return descriptors
+}
+
+// NewSubagentTools 构造绑定到指定 SubagentRuntime 的全部 6 个主子协作工具。
+func NewSubagentTools(host SubagentRuntime) []Tool {
+	return []Tool{
+		Function[struct{}]{
+			Name:             specListSubagents.definition.Name,
+			Description:      specListSubagents.definition.Description,
+			InputSchema:      specListSubagents.definition.InputSchema,
+			Role:             specListSubagents.role,
+			InitiallyExposed: specListSubagents.exposeInitially,
+			IsReadOnly:       true,
+			SkipApproval:     true,
+			Execute: func(_ context.Context, _ struct{}, _ Environment) ToolResult {
+				return jsonResult(map[string][]SubagentInfo{"subagents": host.ListSubagents()})
+			},
+		},
+		Function[SubagentAssignment]{
+			Name:             specStartSubagent.definition.Name,
+			Description:      specStartSubagent.definition.Description,
+			InputSchema:      specStartSubagent.definition.InputSchema,
+			Role:             specStartSubagent.role,
+			InitiallyExposed: specStartSubagent.exposeInitially,
+			SkipApproval:     true,
+			PrepareArguments: prepareStartSubagentArguments,
+			Execute: func(ctx context.Context, args SubagentAssignment, env Environment) ToolResult {
+				return startSubagent(ctx, host, env.CallID, args)
+			},
+		},
+		Function[waitSubagentArguments]{
+			Name:             specWaitSubagent.definition.Name,
+			Description:      specWaitSubagent.definition.Description,
+			InputSchema:      specWaitSubagent.definition.InputSchema,
+			Role:             specWaitSubagent.role,
+			InitiallyExposed: specWaitSubagent.exposeInitially,
+			SkipApproval:     true,
+			PrepareArguments: prepareWaitSubagentArguments,
+			Execute: func(ctx context.Context, args waitSubagentArguments, _ Environment) ToolResult {
+				return waitForSubagents(ctx, host, args)
+			},
+		},
+		Function[struct{}]{
+			Name:             specListSubagentDefinitions.definition.Name,
+			Description:      specListSubagentDefinitions.definition.Description,
+			InputSchema:      specListSubagentDefinitions.definition.InputSchema,
+			Role:             specListSubagentDefinitions.role,
+			InitiallyExposed: specListSubagentDefinitions.exposeInitially,
+			IsReadOnly:       true,
+			SkipApproval:     true,
+			Execute: func(_ context.Context, _ struct{}, _ Environment) ToolResult {
+				return jsonResult(map[string][]SubagentDefinition{
+					"definitions": host.ListSubagentDefinitions(),
+				})
+			},
+		},
+		Function[cancelSubagentArguments]{
+			Name:             specCancelSubagent.definition.Name,
+			Description:      specCancelSubagent.definition.Description,
+			InputSchema:      specCancelSubagent.definition.InputSchema,
+			Role:             specCancelSubagent.role,
+			InitiallyExposed: specCancelSubagent.exposeInitially,
+			SkipApproval:     true,
 			PrepareArguments: func(args cancelSubagentArguments, _ Environment) (cancelSubagentArguments, *CallError) {
 				if strings.TrimSpace(args.AgentID) == "" {
 					return args, invalidToolCallError(
@@ -197,15 +281,13 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 				}
 				return args, nil
 			},
-			Execute: func(_ context.Context, args cancelSubagentArguments, env Environment) ToolResult {
-				if err := host.CancelSubagent(env, args.AgentID); err != nil {
-					if errors.Is(err, core.ErrNotFound) {
-						return toolExecutionFailedResult(
-							"The target subagent is not active or was not found. Use list_subagents to inspect subagent states.",
-							err,
-						)
-					}
-					return toolExecutionFailedResult("Failed to cancel the subagent.", err)
+			Execute: func(_ context.Context, args cancelSubagentArguments, _ Environment) ToolResult {
+				if !host.CancelSubagent(args.AgentID) {
+					return toolExecutionFailedResult(
+						"The target subagent is not active or was not found. "+
+							"Use list_subagents to inspect subagent states.",
+						core.ErrNotFound,
+					)
 				}
 				return jsonResult(map[string]string{
 					"status":  "cancel_requested",
@@ -214,17 +296,12 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			},
 		},
 		Function[reportToMainArguments]{
-			Name:             ToolNameReportToMain,
-			Role:             core.AgentRoleSubagent,
-			InitiallyExposed: true,
+			Name:             specReportToMain.definition.Name,
+			Description:      specReportToMain.definition.Description,
+			InputSchema:      specReportToMain.definition.InputSchema,
+			Role:             specReportToMain.role,
+			InitiallyExposed: specReportToMain.exposeInitially,
 			SkipApproval:     true,
-			Description: "Send an intermediate plain-text progress report to the main agent for wait_subagent. " +
-				"Final outcomes on completion, failure, or cancellation are reported automatically; do not duplicate.",
-			InputSchema: []byte(
-				`{"type":"object","properties":{` +
-					`"text":{"type":"string","description":"Plain-text intermediate progress update"}` +
-					`},"required":["text"],"additionalProperties":false}`,
-			),
 			PrepareArguments: func(args reportToMainArguments, _ Environment) (reportToMainArguments, *CallError) {
 				if strings.TrimSpace(args.Text) == "" {
 					return args, invalidToolCallError("text", "required", "report_to_main requires text.", nil)
@@ -232,7 +309,7 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 				return args, nil
 			},
 			Execute: func(ctx context.Context, args reportToMainArguments, env Environment) ToolResult {
-				if err := host.ReportToMain(ctx, env, args.Text); err != nil {
+				if err := host.ReportToMain(ctx, env.AgentID, env.RunID, args.Text); err != nil {
 					if ctxErr := ctx.Err(); ctxErr != nil {
 						return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 					}
@@ -243,7 +320,10 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 							err,
 						).Result()
 					}
-					return toolExecutionFailedResult("Failed to deliver the progress report to the main agent.", err)
+					return toolExecutionFailedResult(
+						"Failed to deliver the progress report to the main agent.",
+						err,
+					)
 				}
 				return jsonResult(map[string]string{"status": "accepted"})
 			},
@@ -300,10 +380,10 @@ func prepareWaitSubagentArguments(args waitSubagentArguments, _ Environment) (wa
 func startSubagent(
 	ctx context.Context,
 	host SubagentRuntime,
-	env Environment,
+	callID string,
 	args SubagentAssignment,
 ) ToolResult {
-	started, err := host.StartSubagent(ctx, env, args)
+	started, err := host.StartSubagent(ctx, callID, args)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
@@ -315,14 +395,16 @@ func startSubagent(
 			return invalidToolCallError(
 				"definitionId",
 				"invalid",
-				"The requested subagent definition is invalid or not delegatable. Use list_subagent_definitions to inspect available definitions.",
+				"The requested subagent definition is invalid or not delegatable. "+
+					"Use list_subagent_definitions to inspect available definitions.",
 				err,
 			).Result()
 		}
 		if errors.Is(err, core.ErrToolNotAvailable) {
 			return toolNotAvailableError(
 				"",
-				"Cannot start another subagent right now. Wait for or cancel an active subagent before starting a new one.",
+				"Cannot start another subagent right now. "+
+					"Wait for or cancel an active subagent before starting a new one.",
 				err,
 			).Result()
 		}
@@ -335,13 +417,12 @@ func startSubagent(
 func waitForSubagents(
 	ctx context.Context,
 	host SubagentRuntime,
-	env Environment,
 	args waitSubagentArguments,
 ) ToolResult {
 	waitCtx, cancel := context.WithTimeoutCause(ctx, waitSubagentTimeout, errSubagentWaitTimeout)
 	defer cancel()
 
-	reports, err := host.WaitSubagents(waitCtx, env, args.AgentIDs, args.Mode == "all")
+	reports, err := host.WaitSubagents(waitCtx, args.AgentIDs, args.Mode == "all")
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
@@ -359,7 +440,8 @@ func waitForSubagents(
 			return invalidToolCallError(
 				"agentIds",
 				"invalid",
-				"One or more requested subagent IDs were not found in this run. Use list_subagents to inspect active and finished subagents.",
+				"One or more requested subagent IDs were not found in this run. "+
+					"Use list_subagents to inspect active and finished subagents.",
 				err,
 			).Result()
 		}

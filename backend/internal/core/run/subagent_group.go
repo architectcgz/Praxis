@@ -39,7 +39,7 @@ func newSubagentGroup(parent *Run) *SubagentGroup {
 	}
 }
 
-func (g *SubagentGroup) ListSubagentDefinitions(_ tools.Environment) ([]tools.SubagentDefinition, error) {
+func (g *SubagentGroup) ListSubagentDefinitions() []tools.SubagentDefinition {
 	defs := g.parent.deps.Config.Agents.Delegatable()
 	result := make([]tools.SubagentDefinition, 0, len(defs))
 	for _, def := range defs {
@@ -49,17 +49,17 @@ func (g *SubagentGroup) ListSubagentDefinitions(_ tools.Environment) ([]tools.Su
 			Description: def.Description,
 		})
 	}
-	return result, nil
+	return result
 }
 
-func (g *SubagentGroup) ListSubagents(_ tools.Environment) ([]tools.SubagentInfo, error) {
+func (g *SubagentGroup) ListSubagents() []tools.SubagentInfo {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	result := make([]tools.SubagentInfo, 0, len(g.order))
 	for _, id := range g.order {
 		result = append(result, g.slots[id].info)
 	}
-	return result, nil
+	return result
 }
 
 func (g *SubagentGroup) snapshots() []ActiveRun {
@@ -75,7 +75,7 @@ func (g *SubagentGroup) snapshots() []ActiveRun {
 }
 
 func (g *SubagentGroup) StartSubagent(
-	ctx context.Context, env tools.Environment, a tools.SubagentAssignment,
+	ctx context.Context, callID string, a tools.SubagentAssignment,
 ) (tools.SubagentStartedResult, error) {
 	parent := g.parent
 	definition := parent.deps.Config.Agents.Delegate()
@@ -86,9 +86,9 @@ func (g *SubagentGroup) StartSubagent(
 			return tools.SubagentStartedResult{}, core.NewError(core.ErrInvalidToolCall, nil, nil)
 		}
 	}
-	authorized, err := parent.tools.ValidateDelegation(a.AllowedTools)
-	if err != nil {
-		return tools.SubagentStartedResult{}, err
+	authorized, callErr := parent.tools.ValidateDelegation(a.AllowedTools)
+	if callErr != nil {
+		return tools.SubagentStartedResult{}, callErr
 	}
 	g.mu.Lock()
 	if g.closed || g.active >= maxActiveSubagents {
@@ -153,7 +153,7 @@ func (g *SubagentGroup) StartSubagent(
 		CreatedAt:      now,
 		ParentAgentID:  parent.agent.ID(),
 		ParentRunID:    parent.id,
-		CallID:         env.CallID,
+		CallID:         callID,
 		InitialHistory: []core.HistoryEntry{first},
 	})
 	go g.execute(slot)
@@ -195,33 +195,40 @@ func (g *SubagentGroup) execute(slot *subagentSlot) {
 	r.emit("", core.SubagentReleased{})
 }
 
-func (g *SubagentGroup) CancelSubagent(_ tools.Environment, id string) error {
-	return g.stop(id, "", errExecutionCancelled)
+func (g *SubagentGroup) CancelSubagent(agentID string) bool {
+	return g.cancel(agentID, "", errExecutionCancelled)
 }
 
 func (g *SubagentGroup) stop(id, runID string, cause error) error {
+	if !g.cancel(id, runID, cause) {
+		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
+	}
+	return nil
+}
+
+func (g *SubagentGroup) cancel(id, runID string, cause error) bool {
 	g.mu.Lock()
 	slot := g.slots[id]
 	if slot == nil || !slot.info.Active || (runID != "" && slot.info.RunID != runID) {
 		g.mu.Unlock()
-		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
+		return false
 	}
 	g.mu.Unlock()
 	slot.cancel(cause)
-	return nil
+	return true
 }
 
-func (g *SubagentGroup) ReportToMain(ctx context.Context, env tools.Environment, text string) error {
+func (g *SubagentGroup) ReportToMain(ctx context.Context, agentID, runID, text string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	slot := g.slots[env.AgentID]
-	if g.closed || slot == nil || !slot.info.Active || slot.info.RunID != env.RunID {
+	slot := g.slots[agentID]
+	if g.closed || slot == nil || !slot.info.Active || slot.info.RunID != runID {
 		return core.NewError(core.ErrToolNotAvailable, nil, nil)
 	}
-	g.reportLocked(tools.SubagentReport{AgentID: env.AgentID, Text: text})
+	g.reportLocked(tools.SubagentReport{AgentID: agentID, Text: text})
 	return nil
 }
 
@@ -233,7 +240,7 @@ func (g *SubagentGroup) reportLocked(report tools.SubagentReport) {
 
 // WaitSubagents 只在整次等待满足时取走报告。超时保留已到达的部分，多个等待者不能重复消费。
 func (g *SubagentGroup) WaitSubagents(
-	ctx context.Context, _ tools.Environment, ids []string, all bool,
+	ctx context.Context, ids []string, all bool,
 ) ([]tools.SubagentReport, error) {
 	wanted := make(map[string]bool, len(ids))
 	for _, id := range ids {

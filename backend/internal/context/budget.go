@@ -46,7 +46,7 @@ func resolveInputBudget(model core.ModelConfig) (int, error) {
 	return availableBudget, nil
 }
 
-// BudgetCheck 描述单轮上下文预算检查结果，供调用方判定是否需要触发压缩并透传估算值给 Compressor。
+// BudgetCheck 描述单轮上下文预算检查结果，供调用方判定是否需要触发压缩并交接给 CompressOptions。
 type BudgetCheck struct {
 	EstimatedTokens  int
 	AvailableBudget  int

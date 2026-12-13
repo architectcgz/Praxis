@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// ListedTool 描述 list_tools 与 load_tools 返回的单条工具目录项。
-type ListedTool struct {
+// listedTool 描述 list_tools 与 load_tools 返回的单条工具目录项。
+type listedTool struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Delegatable bool   `json:"delegatable"`
@@ -39,8 +39,8 @@ func LoadToolsDefinition() ToolDefinition {
 	}
 }
 
-// NewListTools 构造绑定当前工具目录快照的 list_tools 系统元工具。
-func NewListTools(list func() []ListedTool) Tool {
+// newListTools 构造绑定当前工具目录快照的 list_tools 系统元工具。
+func newListTools(list func() []listedTool) Tool {
 	definition := ListToolsDefinition()
 	return Function[struct{}]{
 		Name:             definition.Name,
@@ -50,17 +50,13 @@ func NewListTools(list func() []ListedTool) Tool {
 		SkipApproval:     true,
 		InitiallyExposed: true,
 		Execute: func(_ context.Context, _ struct{}, _ Environment) ToolResult {
-			items := list()
-			if items == nil {
-				items = []ListedTool{}
-			}
-			return jsonResult(listToolsResult{Tools: items})
+			return jsonResult(listToolsResult{Tools: list()})
 		},
 	}
 }
 
-// NewLoadTools 构造原子加载延迟工具的 load_tools 系统元工具；load 须返回去重升序的工具列表。
-func NewLoadTools(load func([]string) ([]Tool, *CallError)) Tool {
+// newLoadTools 构造原子加载延迟工具的 load_tools 系统元工具；load 须返回去重升序的工具列表。
+func newLoadTools(load func([]string) ([]Tool, *CallError)) Tool {
 	definition := LoadToolsDefinition()
 	return Function[loadToolsArguments]{
 		Name:             definition.Name,
@@ -74,11 +70,11 @@ func NewLoadTools(load func([]string) ([]Tool, *CallError)) Tool {
 			if callErr != nil {
 				return callErr.Result()
 			}
-			listed := make([]ListedTool, 0, len(loadedTools))
+			listed := make([]listedTool, 0, len(loadedTools))
 			loadedNames := make([]string, 0, len(loadedTools))
 			for _, item := range loadedTools {
 				itemDef := item.Definition()
-				listed = append(listed, ListedTool{
+				listed = append(listed, listedTool{
 					Name:        itemDef.Name,
 					Description: itemDef.Description,
 					Delegatable: IsDelegatable(item),
@@ -98,7 +94,7 @@ func NewLoadTools(load func([]string) ([]Tool, *CallError)) Tool {
 }
 
 type listToolsResult struct {
-	Tools []ListedTool `json:"tools"`
+	Tools []listedTool `json:"tools"`
 }
 
 type loadToolsArguments struct {

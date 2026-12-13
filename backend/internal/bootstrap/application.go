@@ -109,10 +109,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	logger.Info("application assemble started", "root", root.Root)
 
 	spill := tools.NewOutputSpill(root.ToolOutput)
-	registry, err := RegisterBuiltinTools()
-	if err != nil {
-		return nil, err
-	}
+	registry := registerBuiltinTools()
 
 	cfg, err := LoadInitialConfig(startupCtx, root, registry)
 	if err != nil {

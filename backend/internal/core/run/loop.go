@@ -13,38 +13,37 @@ import (
 	"praxis/internal/tools"
 )
 
-// Loop 的组件可跨会话共享；预算锚点与当前消息序列只属于一次 Execute。
-type Loop struct {
-	Emitter    func(core.Event)
-	Compressor *modelctx.Compressor
-	Executor   *toolexecution.Executor
+// loop 封装单 Agent 多轮 ReAct 迭代；组件只读共享，预算锚点与当前消息序列只属于一次 execute。
+type loop struct {
+	emitter    func(core.Event)
+	compressor *modelctx.Compressor
+	executor   *toolexecution.Executor
 }
 
-type LoopParams struct {
-	Source          core.EventSource
-	Session         *session.Session
-	Agent           *session.Agent
-	Model           core.ModelConfig
-	Tools           *tools.ToolSet
-	Authorizer      toolexecution.Authorizer
-	StreamIteration func(context.Context, string, provider.Request, func(modelcall.Delta)) (modelcall.Response, error)
-	CompleteSummary func(context.Context, string, provider.Request) (modelcall.Response, error)
+type loopParams struct {
+	source          core.EventSource
+	sess            *session.Session
+	agent           *session.Agent
+	model           core.ModelConfig
+	tools           *tools.ToolSet
+	authorizer      toolexecution.Authorizer
+	streamIteration func(context.Context, string, provider.Request, func(modelcall.Delta)) (modelcall.Response, error)
+	completeSummary func(context.Context, string, provider.Request) (modelcall.Response, error)
 }
 
-type TurnResult struct {
-	TurnID           string
-	Status           core.TurnStatus
-	AssistantMessage *core.Message
-	ToolMessage      *core.Message
-	Stats            core.RunStats
-	HasToolCalls     bool
+type turnResult struct {
+	status           core.TurnStatus
+	assistantMessage *core.Message
+	stats            core.RunStats
+	hasToolCalls     bool
 }
 
-type LoopCallback interface {
-	OnTurnEnded(context.Context, TurnResult) error
-}
-
-func (l *Loop) Execute(ctx context.Context, value modelctx.ModelContext, p LoopParams, cb LoopCallback) error {
+func (l loop) execute(
+	ctx context.Context,
+	value modelctx.ModelContext,
+	p loopParams,
+	recordTurn func(turnResult),
+) error {
 	budget := modelctx.NewBudget()
 	for range maxTurns {
 		if err := ctx.Err(); err != nil {
@@ -52,27 +51,26 @@ func (l *Loop) Execute(ctx context.Context, value modelctx.ModelContext, p LoopP
 		}
 		// 只在本轮的值副本上补齐 TurnID，运行级事件不携带轮次。
 		t := turn{params: p}
-		t.params.Source.TurnID = platform.NewTurnID()
-		t.result.TurnID = t.params.Source.TurnID
-		l.Emitter(core.Event{Source: t.params.Source, Payload: core.TurnStarted{}})
+		t.params.source.TurnID = platform.NewTurnID()
+		l.emitter(core.Event{Source: t.params.source, Payload: core.TurnStarted{}})
 		err := l.executeTurn(ctx, &t, &value, budget)
 		switch {
 		case err == nil:
-			t.result.Status = core.TurnStatusCompleted
-			t.result.Stats.Turns = 1
+			t.result.status = core.TurnStatusCompleted
+			t.result.stats.Turns = 1
 		case interrupted(ctx, err):
-			t.result.Status = core.TurnStatusInterrupted
+			t.result.status = core.TurnStatusInterrupted
 		default:
-			t.result.Status = core.TurnStatusFailed
+			t.result.status = core.TurnStatusFailed
 		}
 		// 一旦开始，无论有无可用答复，都必须交接已发生的请求和工具开销。
-		l.Emitter(core.Event{Source: t.params.Source, Payload: core.TurnEnded{Status: t.result.Status}})
-		callbackErr := cb.OnTurnEnded(ctx, t.result)
+		l.emitter(core.Event{Source: t.params.source, Payload: core.TurnEnded{Status: t.result.status}})
+		recordTurn(t.result)
 		if err != nil {
 			return err
 		}
-		if callbackErr != nil || !t.result.HasToolCalls {
-			return callbackErr
+		if !t.result.hasToolCalls {
+			return nil
 		}
 	}
 	return core.NewError(core.ErrExecutionResourceLimit, nil, nil)

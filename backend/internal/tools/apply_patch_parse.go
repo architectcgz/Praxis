@@ -296,21 +296,6 @@ func isOperationHeader(line string) bool {
 		strings.HasPrefix(line, "*** Delete File: ")
 }
 
-// apply 计算新增或修改后的文件内容，不访问文件系统；上下文不匹配时返回错误。
-func (o operation) apply(content []byte) ([]byte, error) {
-	switch o.kind {
-	case addFile:
-		if len(o.content) == 0 {
-			return nil, nil
-		}
-		return []byte(strings.Join(o.content, "\n") + "\n"), nil
-	case updateFile:
-		return applyHunks(content, o.hunks)
-	default:
-		return nil, errors.New("file operation does not produce content")
-	}
-}
-
 func applyHunks(content []byte, hunks []hunk) ([]byte, error) {
 	newline := "\n"
 	if strings.Contains(string(content), "\r\n") {

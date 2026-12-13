@@ -50,10 +50,10 @@ read_when: 开发或修改主代理审批策略（ask/auto/bypass）、冻结参
 - **审批单一次性与唯一键不变量**：
   - 内存待决表按 `(RunID, CallID)` 唯一索引，每条挂起记录持有容量为 1 的结果通道与校验归属字段（`SessionID`/`AgentID`），均直接取自 `req.Source`；
   - 同一 `(RunID, CallID)` 至多被裁决一次，裁决成功或 `ctx` 取消离开时**先在锁内从映射删除并关闭/发送通道，再在锁外经 `Gate.emitter` 发射 `core.ToolApprovalResolved` 并调用 `OnWaitingChanged(false)`**；重复裁决或针对已取消/已结束任务的裁决直接返回 `generic.not_found`。
-- **冻结输入防漂移不变量**：`core.ToolApprovalRequired` 与风险审核提示词均消费同一份 `FrozenInput json.RawMessage`（已由 `tools.Prepare` 归一化冻结），用户与审核模型所见即批准后实际执行内容。
+- **冻结输入防漂移不变量**：`core.ToolApprovalRequired` 与风险审核请求构造均直接消费同一份已由 `tools.Prepare` 序列化冻结的 `FrozenInput json.RawMessage`（`buildReviewRequest` 零异常构造 `provider.Request`），用户与审核模型所见即批准后实际执行内容。
 - **风险审核非流式结构化输出不变量（B5）**：
-  - 审核提示词明确将用户任务、工具名与参数视为不可信数据防提示注入，强制通过 `OutputSchema` 要求 JSON `{ "verdict": "safe" | "dangerous" | "uncertain", "reason": string }`，并直接通过 `CompleteReview` 走非流式请求一次取回完整响应；
-  - `approval/review.go` 在 `CompleteReview` 返回后校验 `StopReason == completed`、严格 JSON 解码（拒绝多余字段、重复键与尾随数据）、枚举合法性及 `reason` 长度/UTF-8 裁剪（上限 1000 字节）；
+  - 审核提示词与 `OutputSchema` 在 `NewGate` 时按包内常量直接初始化，明确将用户任务、工具名与参数视为不可信数据防提示注入，强制要求 JSON `{ "verdict": "safe" | "dangerous" | "uncertain", "reason": string }`，并直接通过 `CompleteReview` 走非流式请求一次取回完整响应；
+  - `approval/review.go` 在 `CompleteReview` 返回后由 `parseRiskAssessment` 校验 `StopReason == completed`、严格 JSON 解码（拒绝多余字段、重复键与尾随数据）、枚举合法性及 `reason` 按包内常量上限（1000 字节）执行 UTF-8 裁剪；
   - 升级人工确认时，`aiRiskReason` 仅作界面纯文本风险提示标注，绝不参与任何程序控制分支；即便审核失败并降级人工确认，其返回的累计 `Attempts` 与 `TotalUsage` 仍一并随 `Result` 回传不漏账。
 
 ## 5. 关键流程与并发/异常边界

@@ -12,8 +12,10 @@ import (
 
 	"praxis/core"
 	"praxis/internal/config"
+	modelctx "praxis/internal/context"
 	"praxis/internal/core/run/approval"
 	"praxis/internal/core/run/hook"
+	"praxis/internal/core/run/toolexecution"
 	"praxis/internal/core/session"
 	"praxis/internal/modelcall"
 	"praxis/internal/platform"
@@ -43,7 +45,8 @@ type CoordinatorDependencies struct {
 	Config       *config.Config
 	Registry     *tools.ToolRegistry
 	ModelClient  modelcall.Client
-	Loop         *Loop
+	Compressor   *modelctx.Compressor
+	Executor     *toolexecution.Executor
 	ApprovalGate *approval.Gate
 	Hooks        *hook.Dispatcher
 	Emitter      func(core.Event)
@@ -56,16 +59,26 @@ type Coordinator struct {
 	slots  map[string]*mainSlot
 }
 
-// 主槽从接纳一直占用至 AfterRun 返回。所有可变字段归 Coordinator.mu，不跨外部调用。
+type slotKind uint8
+
+const (
+	slotRun slotKind = iota + 1
+	slotCompaction
+)
+
+// 主槽从接纳一直占用至 AfterRun 返回或主动压缩退出。所有可变字段归 Coordinator.mu，不跨外部调用。
 type mainSlot struct {
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
 	done       chan struct{}
+	kind       slotKind
+	projectID  string
+	sessionID  string
+	agentID    string
+	runID      string
 	sess       *session.Session
-	input      hook.UserInput
 	model      core.ModelConfig
 	committing bool
-	compacting bool
 	stopping   bool
 	run        *Run
 }
@@ -83,55 +96,77 @@ func NewCoordinator(deps CoordinatorDependencies) *Coordinator {
 	return &Coordinator{deps: deps, slots: make(map[string]*mainSlot)}
 }
 
-func (c *Coordinator) CurrentConfig() *config.Config { return c.deps.Config }
-
 // StartMainRun 由 SDK 持会话短操作资格调用，接纳后请求取消不再影响任务。
 func (c *Coordinator) StartMainRun(
 	ctx context.Context, sess *session.Session, req StartMainRunRequest,
 ) (SubmitResult, error) {
-	model, err := c.deps.Config.Catalog.Get(req.Model)
+	slot, err := c.acquireMainSlot(ctx, sess, req.Model, slotRun)
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	input := hook.UserInput{
-		ProjectID: sess.ProjectID(),
-		SessionID: sess.ID(),
-		AgentID:   sess.Primary().ID(),
-		RunID:     platform.NewRunID(),
-		Prompt:    req.Prompt,
+	go c.submit(slot, req.Prompt)
+	return SubmitResult{RunID: slot.runID}, nil
+}
+
+func (c *Coordinator) acquireMainSlot(
+	ctx context.Context,
+	sess *session.Session,
+	modelChoice core.ModelChoice,
+	kind slotKind,
+) (*mainSlot, error) {
+	model, err := c.deps.Config.Catalog.Get(modelChoice)
+	if err != nil {
+		return nil, err
 	}
+	projectID := sess.ProjectID()
+	sessionID := sess.ID()
+	agentID := sess.Primary().ID()
+	var runID string
+	if kind == slotRun {
+		runID = platform.NewRunID()
+	}
+
 	c.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		return SubmitResult{}, err
+		return nil, err
 	}
 	if c.closed {
 		c.mu.Unlock()
-		return SubmitResult{}, core.NewError(core.ErrConflict, nil, nil)
+		return nil, core.NewError(core.ErrConflict, nil, nil)
 	}
-	if c.slots[input.SessionID] != nil {
+	if c.slots[sessionID] != nil {
 		c.mu.Unlock()
-		return SubmitResult{}, core.NewError(core.ErrAgentExecuting, nil, nil)
+		return nil, core.NewError(core.ErrAgentExecuting, nil, nil)
 	}
 	task, cancel := context.WithCancelCause(context.Background())
 	slot := &mainSlot{
-		ctx:    task,
-		cancel: cancel,
-		done:   make(chan struct{}),
-		sess:   sess,
-		input:  input,
-		model:  model,
+		ctx:       task,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		kind:      kind,
+		projectID: projectID,
+		sessionID: sessionID,
+		agentID:   agentID,
+		runID:     runID,
+		sess:      sess,
+		model:     model,
 	}
-	c.slots[input.SessionID] = slot
+	c.slots[sessionID] = slot
 	c.mu.Unlock()
-	go c.submit(slot)
-	return SubmitResult{RunID: input.RunID}, nil
+	return slot, nil
 }
 
-func (c *Coordinator) submit(slot *mainSlot) {
+func (c *Coordinator) submit(slot *mainSlot, prompt string) {
 	defer c.release(slot)
-	input := slot.input
-	input.First = !slot.sess.Primary().HasHistory()
+	input := hook.UserInput{
+		ProjectID: slot.projectID,
+		SessionID: slot.sessionID,
+		AgentID:   slot.agentID,
+		RunID:     slot.runID,
+		Prompt:    prompt,
+		First:     !slot.sess.Primary().HasHistory(),
+	}
 	if err := c.commitInput(slot, input); err != nil {
 		c.deps.Emitter(core.Event{
 			Source: core.EventSource{
@@ -144,7 +179,7 @@ func (c *Coordinator) submit(slot *mainSlot) {
 		})
 		return
 	}
-	r := c.newMainRun(slot)
+	r := c.newMainRun(slot, prompt)
 	c.mu.Lock()
 	slot.run = r
 	c.mu.Unlock()
@@ -214,7 +249,7 @@ func inputError(err error, prompt string) error {
 func (c *Coordinator) release(slot *mainSlot) {
 	slot.cancel(errExecutionCancelled)
 	c.mu.Lock()
-	delete(c.slots, slot.input.SessionID)
+	delete(c.slots, slot.sessionID)
 	close(slot.done)
 	c.mu.Unlock()
 }

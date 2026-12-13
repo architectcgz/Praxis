@@ -26,14 +26,14 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
 ### 构造与装配依赖
 
 - `NewExecutor(deps Dependencies) *Executor`
-  - 注入依赖：`Emitter func(core.Event)`（跨会话共享的事件出口）、`Hooks *hook.Dispatcher`、`Spill tools.OutputSpill`；只读最大并发度（8）为包内常量，工具回执内联上限复用 `tools.InlineResultBytes`（50 KiB）；运行期异常诊断直接经进程默认 `slog` 写入 `praxis.log`；构造完成后内部状态完全只读、无可变请求态，全进程并发安全复用。
+  - 注入依赖：`Emitter func(core.Event)`（跨会话共享的事件出口）、`Hooks *hook.Dispatcher`、`Spill tools.OutputSpill`；只读最大并发度（8）为包内常量，工具回执内联上限内聚于 `tools.OutputSpill.BoundResult`；运行期异常诊断直接经进程默认 `slog` 写入 `praxis.log`；构造完成后内部状态完全只读、无可变请求态，全进程并发安全复用。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `Executor` | `ExecuteBatch(ctx context.Context, req BatchRequest) (BatchResult, error)` | 按“不可用项即时回执、只读免审批项有界并行、写或需审批项等待在途并行收尾再串行”执行单轮全部工具调用并按原序返回 `BatchResult`；`BatchRequest` 含 `Source core.EventSource`、`ProjectPath string`、`Calls []provider.ToolCall`、`ResolveTool func(name string) (tools.Tool, *tools.CallError)` 与可选 `Authorizer Authorizer`（主代理注入 `*approval.RunGate`，子代理为 `nil`）；`BatchResult` 含 1:1 对齐的 `Results []CallResult`（`CallID`/`ToolName`/`Result`/`Timing`）及汇聚后的 `ReviewUsage`/`ReviewAttempts` |
-| `Authorizer`（入参接口） | `Authorize(ctx context.Context, req approval.Request) (approval.Result, error)` | 审批门控最小接口，由主代理的 `*approval.RunGate` 直接实现、子代理传 `nil`，使调用方 `Loop` 无需直接依赖 `approval` 包 |
+| `Authorizer`（入参接口） | `Authorize(ctx context.Context, req approval.Request) (approval.Result, error)` | 审批门控最小接口，由主代理的 `*approval.RunGate` 直接实现、子代理传 `nil`，使调用方 `loop` 无需直接依赖 `approval` 包 |
 
 ## 3. 依赖契约
 
@@ -51,7 +51,7 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
   2. **B5 严格参数解码与准备**：从 `tool.NewArguments()` 严格解码单个 JSON 对象（`DisallowUnknownFields`、拒绝尾随脏字节），交由 `tool.Prepare` 完成路径规范化、业务校验并产出冻结 `PreparedCall`；返回 `*tools.CallError` 时直接产出回执并发射 `core.ToolResult`。
   3. **审批门控（仅主代理且 `tools.RequiresApproval(tool)`）**：调用 `Authorizer.Authorize`；按 `approval.Outcome` 显式分支——`OutcomeApproved` 放行，`OutcomeRiskDenied` / `OutcomeApprovalDenied` 分别产出 `tool_risk_denied` / `tool_approval_denied` 回执并发射 `core.ToolResult`（子代理工具由上游 `ToolSet` 与系统工具注册保证全为免审批，不会进入本步）。
   4. **前置扩展钩子**：位于审批之后，调用 `Hooks.BeforeToolExecution(ctx, hook.ToolCall{ ... })`；首先核对外层 `ctx.Err()`，外层已取消时优先按 `tool_interrupted{reason:"canceled"}` 终止批；外层有效时的非取消错误仅阻断当前单个工具调用（记 `praxis.log`、产出 `tool_execution_failed` 并发射 `core.ToolResult`，不进入执行与后置钩子），不影响同批其他工具调用。
-  5. **执行与输出截断**：发射 `core.ToolStarted` -> 执行 `PreparedCall.Execute(ctx) tools.ToolResult` -> 经 `Spill.BoundResult` 限制内联体积并转存超长正文 -> 若存在非取消诊断 `Cause` 仅按错误码记安全告警 -> 发射 `core.ToolResult`。
+  5. **执行与输出截断**：发射 `core.ToolStarted` -> 执行 `PreparedCall.Execute(ctx) tools.ToolResult` -> 经 `Spill.BoundResult(sessionID, result)` 限制内联体积并转存超长正文 -> 若存在非取消诊断 `Cause` 仅按错误码记安全告警 -> 发射 `core.ToolResult`。
   6. **后置扩展钩子**：仅对实际进入执行路径的调用，在结果定型后同步触发 `Hooks.AfterToolExecution`（错误仅记 `praxis.log`，不影响已产出结果）。
 - **并发与串行屏障不变量**：
   - 单层顺序遍历 `req.Calls`，以通道信号量（包内只读并发上限 8）和 `sync.WaitGroup` 跟踪在途并行只读调用：不可用项当场回执；只读且免审批项直接有界并发执行；遇到非只读或需审批项时先 `wg.Wait()` 等待在途并行调用收尾，再按声明顺序独占串行执行；
@@ -67,7 +67,7 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
 - **失败与取消边界**：
   - 若 `ctx` 在某批中途被取消，在途工具直接随外层 `ctx` 中断，尚未启动的后续调用不再启动并补齐为 `tool_interrupted{reason:"canceled"}`；
   - 审批异常中存储故障优先于外层取消，确保 `abortErr` 与跳过槽位 `reason` 与 `run` 终态结算口径一致；
-  - 工具回执内联体积受 `tools.InlineResultBytes` 限制，超出部分由 `Spill.BoundResult` 完整落盘至当前会话私有临时目录并返回查阅路径；写入临时文件失败时产出 `tool_output_save_failed` 并记 `praxis.log`，不破坏主历史日志。
+  - 工具回执内联体积上限内聚于 `Spill.BoundResult(sessionID, result)`，超出部分完整落盘至当前会话私有临时目录并返回查阅路径；写入临时文件失败时产出 `tool_output_save_failed` 并记 `praxis.log`，不破坏主历史日志。
 
 ## 6. 代码落点
 

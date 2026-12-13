@@ -31,7 +31,7 @@ Stay concise, prioritize concrete information needed to continue the task, and o
 	summaryResultPrefix   = summaryPrefixTag + "\n"
 )
 
-// CompressOptions 描述预算不足时执行上下文压缩所需的运行身份、协议请求模板与前置预算估算值。
+// CompressOptions 描述预算不足时执行上下文压缩所需的运行身份、协议请求模板与前置预算判定结果。
 type CompressOptions struct {
 	SessionID string
 	AgentID   string
@@ -41,8 +41,8 @@ type CompressOptions struct {
 	// Request 提供目标模型与本轮工具目录，用于按协议真实口径估算压缩后体积；
 	// SystemPrompt 与 Messages 始终以传入的 ModelContext 为准。
 	Request provider.Request
-	// EstimatedTokens 复用 Budget.Check 产出的当前上下文估算值（含实测前缀锚点校准结果）。
-	EstimatedTokens int
+	// Budget 复用 Budget.Check 产出的预算判定结果（含实测前缀校准估算、可用预算与高水位阈值）。
+	Budget BudgetCheck
 }
 
 // SummaryResponse 封装单次非流式摘要模型调用产出的正文、停止原因与上游上报用量。
@@ -104,7 +104,8 @@ func NewCompressor(hooks *hook.Dispatcher) *Compressor {
 }
 
 // Compress 在预算不足（Budget.Check 返回 NeedsCompression）时执行三档阶梯保留与滚动摘要压缩。
-// 必留内容或固定开销超限时返回 core.ErrExecutionResourceLimit，严禁静默丢弃用户输入。
+// 成功返回时保证：Changed 为 true 则 NextContext 已通过 <= AvailableBudget 验收且 LoadedTools 与压缩前一致；
+// Changed 为 false 则原上下文必然 <= AvailableBudget，否则直接返回 core.ErrExecutionResourceLimit。
 func (c *Compressor) Compress(
 	ctx context.Context,
 	value ModelContext,
@@ -117,13 +118,9 @@ func (c *Compressor) Compress(
 
 	model := opts.Request.Model
 	contextWindow := model.ContextWindow
-	availableBudget, err := resolveInputBudget(model)
-	if err != nil {
-		return CompressResult{}, err
-	}
-
-	estimated := opts.EstimatedTokens
-	nearLimit := nearLimitTokens(availableBudget)
+	availableBudget := opts.Budget.AvailableBudget
+	nearLimit := opts.Budget.NearLimitTokens
+	estimated := opts.Budget.EstimatedTokens
 
 	inputIdx := findTurnInputIndex(value.Entries, opts.AgentRole)
 	// 当整个上下文仅包含单条必留本轮输入且无早期历史可压缩时，超窗直接报错，未超窗则放行，严禁静默改写首条用户输入。
@@ -141,19 +138,12 @@ func (c *Compressor) Compress(
 	}
 
 	// 进入 Hook 与摘要模型请求前，先在纯内存验证最轻档 summaryOnly 是否有空间容纳摘要前缀与正文。
-	placeholder := core.NewSummaryEntry(time.Time{}, core.Summary{Text: summaryResultPrefix})
-	summaryOnlyBaseline := estimateRequestTokens(opts.Request, ModelContext{
-		SystemPrompt: value.SystemPrompt,
-		Entries:      []core.HistoryEntry{placeholder},
-	})
-	if summaryOnlyBaseline >= availableBudget {
-		return CompressResult{}, resourceLimitError(
-			contextWindow,
-			errors.New("fixed prompt, tools and summary prefix exceed available context budget"),
-		)
+	baseline, err := prepareSummaryBaseline(value, opts.Request, availableBudget)
+	if err != nil {
+		return CompressResult{}, err
 	}
 	// 原本未硬超窗且连最轻档 summaryOnly 基线都已达到高水位时，任何摘要都无法压回高水位以下，早返回避免空耗 Hook 与模型。
-	if estimated <= availableBudget && summaryOnlyBaseline >= nearLimit {
+	if estimated <= availableBudget && baseline.tokens >= nearLimit {
 		return CompressResult{
 			Changed:     false,
 			NextContext: value,
@@ -162,11 +152,7 @@ func (c *Compressor) Compress(
 
 	encodedTranscript, err := encodeSummaryTranscript(value.Entries)
 	if err != nil {
-		return CompressResult{}, core.NewError(
-			core.ErrExecutionContractError,
-			nil,
-			fmt.Errorf("encode summary transcript: %w", err),
-		)
+		return CompressResult{}, err
 	}
 	if len(encodedTranscript) == 0 {
 		if estimated > availableBudget {
@@ -181,66 +167,42 @@ func (c *Compressor) Compress(
 		}, nil
 	}
 
-	hookBase := hook.Compression{
+	finishHook, err := c.beginCompression(ctx, hook.Compression{
 		SessionID:       opts.SessionID,
 		AgentID:         opts.AgentID,
 		RunID:           opts.RunID,
 		RecordCount:     len(value.Entries),
 		EstimatedTokens: estimated,
-	}
-	if err := c.hooks.BeforeCompression(ctx, hookBase); err != nil {
-		if ctx.Err() != nil {
-			return CompressResult{}, ctx.Err()
-		}
-		return CompressResult{}, core.NewError(core.ErrInternal, nil, err)
+	})
+	if err != nil {
+		return CompressResult{}, err
 	}
 	var summaryTokens int
 	defer func() {
-		c.hooks.AfterCompression(ctx, hook.CompressionResult{
-			Compression:   hookBase,
-			SummaryTokens: summaryTokens,
-			Changed:       res.Changed,
-			Err:           retErr,
-		})
+		finishHook(summaryTokens, res.Changed, retErr)
 	}()
 
-	targetTokens := max(1, percent(availableBudget, targetUsagePercent))
-	summaryLimit := min(
-		maxSummaryTokens,
-		model.MaxOutputTokens,
-		targetTokens,
-		availableBudget-summaryOnlyBaseline,
-	)
-
-	span := platform.StartSpan()
-	summaryBody, usageTotals, err := c.summarizeTranscript(
+	generated, err := runSummaryGeneration(
 		ctx,
 		encodedTranscript,
 		model,
 		nearLimit,
-		summaryLimit,
+		baseline.summaryLimit,
 		"",
-		span,
 		requestSummary,
 	)
 	if err != nil {
 		return CompressResult{}, err
 	}
+	summaryTokens = generated.tokens
 
-	timing := span.End()
-	summaryText := summaryResultPrefix + summaryBody
-	summaryTokens = provider.EstimateTextTokens(summaryText)
-
-	retained, fitted, afterTokens := c.selectRetentionTier(
+	retained, fitted, afterTokens := selectRetentionTier(
 		value,
 		opts.Request,
 		inputIdx,
-		summaryText,
-		summaryOnlyBaseline,
-		summaryLimit,
-		availableBudget,
-		nearLimit,
-		estimated,
+		generated.text,
+		baseline,
+		opts.Budget,
 	)
 	if !fitted {
 		if afterTokens > availableBudget {
@@ -262,15 +224,15 @@ func (c *Compressor) Compress(
 
 	choice := model.Choice()
 	summaryPayload := core.Summary{
-		Text:            summaryText,
+		Text:            generated.text,
 		RetainedOffsets: collectRetainedOffsets(retained),
 		LoadedTools:     value.LoadedTools(),
 		Model:           &choice,
-		Timing:          timing,
-		Usage:           usageFromTotals(usageTotals),
+		Timing:          generated.timing,
+		Usage:           generated.usage,
 	}
 
-	summaryEntry := core.NewSummaryEntry(timing.FinishedAt, summaryPayload)
+	summaryEntry := core.NewSummaryEntry(generated.timing.FinishedAt, summaryPayload)
 	nextEntries := make([]core.HistoryEntry, 0, 1+len(retained))
 	nextEntries = append(nextEntries, summaryEntry)
 	nextEntries = append(nextEntries, retained...)
@@ -313,25 +275,14 @@ func (c *Compressor) Compact(
 		}, nil
 	}
 
-	placeholder := core.NewSummaryEntry(time.Time{}, core.Summary{Text: summaryResultPrefix})
-	summaryOnlyBaseline := estimateRequestTokens(opts.Request, ModelContext{
-		SystemPrompt: value.SystemPrompt,
-		Entries:      []core.HistoryEntry{placeholder},
-	})
-	if summaryOnlyBaseline >= availableBudget {
-		return CompactResult{}, resourceLimitError(
-			contextWindow,
-			errors.New("fixed prompt, tools and summary prefix exceed available context budget"),
-		)
+	baseline, err := prepareSummaryBaseline(value, opts.Request, availableBudget)
+	if err != nil {
+		return CompactResult{}, err
 	}
 
 	encodedTranscript, err := encodeSummaryTranscript(value.Entries)
 	if err != nil {
-		return CompactResult{}, core.NewError(
-			core.ErrExecutionContractError,
-			nil,
-			fmt.Errorf("encode summary transcript: %w", err),
-		)
+		return CompactResult{}, err
 	}
 	if len(encodedTranscript) == 0 {
 		return CompactResult{
@@ -341,66 +292,46 @@ func (c *Compressor) Compact(
 		}, nil
 	}
 
-	hookBase := hook.Compression{
+	finishHook, err := c.beginCompression(ctx, hook.Compression{
 		SessionID:       opts.SessionID,
 		AgentID:         opts.AgentID,
 		RecordCount:     len(value.Entries),
 		EstimatedTokens: beforeTokens,
-	}
-	if err := c.hooks.BeforeCompression(ctx, hookBase); err != nil {
-		if ctx.Err() != nil {
-			return CompactResult{}, ctx.Err()
-		}
-		return CompactResult{}, core.NewError(core.ErrInternal, nil, err)
+	})
+	if err != nil {
+		return CompactResult{}, err
 	}
 	var summaryTokens int
 	defer func() {
-		c.hooks.AfterCompression(ctx, hook.CompressionResult{
-			Compression:   hookBase,
-			SummaryTokens: summaryTokens,
-			Changed:       res.Changed,
-			Err:           retErr,
-		})
+		finishHook(summaryTokens, res.Changed, retErr)
 	}()
 
 	nearLimit := nearLimitTokens(availableBudget)
-	targetTokens := max(1, percent(availableBudget, targetUsagePercent))
-	summaryLimit := min(
-		maxSummaryTokens,
-		model.MaxOutputTokens,
-		targetTokens,
-		availableBudget-summaryOnlyBaseline,
-	)
 	// 主动压缩时上下文可能远未达 90%，按当前对话体量的约三分之一收敛目标篇幅，避免短对话反而越压越长。
-	dialogueTokens := max(0, beforeTokens-summaryOnlyBaseline)
-	promptTarget := min(summaryLimit, max(256, dialogueTokens/3))
+	dialogueTokens := max(0, beforeTokens-baseline.tokens)
+	promptTarget := min(baseline.summaryLimit, max(256, dialogueTokens/3))
 
-	span := platform.StartSpan()
-	summaryBody, usageTotals, err := c.summarizeTranscript(
+	generated, err := runSummaryGeneration(
 		ctx,
 		encodedTranscript,
 		model,
 		nearLimit,
 		promptTarget,
 		opts.Focus,
-		span,
 		requestSummary,
 	)
 	if err != nil {
 		return CompactResult{}, err
 	}
-
-	timing := span.End()
-	summaryText := summaryResultPrefix + summaryBody
-	summaryTokens = provider.EstimateTextTokens(summaryText)
+	summaryTokens = generated.tokens
 
 	choice := model.Choice()
-	summaryEntry := core.NewSummaryEntry(timing.FinishedAt, core.Summary{
-		Text:        summaryText,
+	summaryEntry := core.NewSummaryEntry(generated.timing.FinishedAt, core.Summary{
+		Text:        generated.text,
 		LoadedTools: value.LoadedTools(),
 		Model:       &choice,
-		Timing:      timing,
-		Usage:       usageFromTotals(usageTotals),
+		Timing:      generated.timing,
+		Usage:       generated.usage,
 	})
 	afterTokens := estimateRequestTokens(opts.Request, ModelContext{
 		SystemPrompt: value.SystemPrompt,
@@ -422,6 +353,63 @@ func (c *Compressor) Compact(
 		Summary:      summaryEntry,
 		BeforeTokens: beforeTokens,
 		AfterTokens:  afterTokens,
+	}, nil
+}
+
+type summaryBaseline struct {
+	tokens       int
+	summaryLimit int
+}
+
+// prepareSummaryBaseline 在纯内存验证最轻档 summaryOnly 是否仍有剩余空间，并计算本次摘要目标上限。
+func prepareSummaryBaseline(
+	value ModelContext,
+	req provider.Request,
+	availableBudget int,
+) (summaryBaseline, error) {
+	placeholder := core.NewSummaryEntry(time.Time{}, core.Summary{Text: summaryResultPrefix})
+	baselineTokens := estimateRequestTokens(req, ModelContext{
+		SystemPrompt: value.SystemPrompt,
+		Entries:      []core.HistoryEntry{placeholder},
+	})
+	if baselineTokens >= availableBudget {
+		return summaryBaseline{}, resourceLimitError(
+			req.Model.ContextWindow,
+			errors.New("fixed prompt, tools and summary prefix exceed available context budget"),
+		)
+	}
+	targetTokens := max(1, percent(availableBudget, targetUsagePercent))
+	summaryLimit := min(
+		maxSummaryTokens,
+		req.Model.MaxOutputTokens,
+		targetTokens,
+		availableBudget-baselineTokens,
+	)
+	return summaryBaseline{
+		tokens:       baselineTokens,
+		summaryLimit: summaryLimit,
+	}, nil
+}
+
+// beginCompression 执行 BeforeCompression 前置拦截（外层 ctx.Err() 优先），
+// 并返回与本次压缩对称配对的 AfterCompression 收尾回调。
+func (c *Compressor) beginCompression(
+	ctx context.Context,
+	info hook.Compression,
+) (func(summaryTokens int, changed bool, err error), error) {
+	if err := c.hooks.BeforeCompression(ctx, info); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, core.NewError(core.ErrInternal, nil, err)
+	}
+	return func(summaryTokens int, changed bool, err error) {
+		c.hooks.AfterCompression(ctx, hook.CompressionResult{
+			Compression:   info,
+			SummaryTokens: summaryTokens,
+			Changed:       changed,
+			Err:           err,
+		})
 	}, nil
 }
 
@@ -448,22 +436,23 @@ type retentionCandidate struct {
 }
 
 // selectRetentionTier 按 retainedTail -> inputOnly -> summaryOnly 顺序挑选首个满足容量与目标水位约束的保留档位。
-func (c *Compressor) selectRetentionTier(
+func selectRetentionTier(
 	value ModelContext,
 	baseReq provider.Request,
 	inputIdx int,
 	summaryText string,
-	summaryOnlyBaseline int,
-	summaryLimit int,
-	availableBudget int,
-	nearLimit int,
-	estimated int,
+	baseline summaryBaseline,
+	budget BudgetCheck,
 ) ([]core.HistoryEntry, bool, int) {
 	candidates := buildRetentionCandidates(value.Entries, inputIdx)
+	availableBudget := budget.AvailableBudget
+	nearLimit := budget.NearLimitTokens
+	estimated := budget.EstimatedTokens
+
 	retainedCeiling := percent(availableBudget, targetUpperBoundPercent)
 	// 当固定系统提示词与工具目录本身已超过目标比例时，改为按剩余可压缩空间的目标比例约束保留档位，避免无条件丢弃短尾部。
-	if summaryOnlyBaseline+summaryLimit > retainedCeiling {
-		retainedCeiling = summaryOnlyBaseline + percent(availableBudget-summaryOnlyBaseline, targetUpperBoundPercent)
+	if baseline.tokens+baseline.summaryLimit > retainedCeiling {
+		retainedCeiling = baseline.tokens + percent(availableBudget-baseline.tokens, targetUpperBoundPercent)
 	}
 	retainedCeiling = min(retainedCeiling, availableBudget)
 
@@ -694,23 +683,39 @@ func encodeSummaryTranscript(entries []core.HistoryEntry) ([]byte, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	return json.Marshal(items)
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return nil, core.NewError(
+			core.ErrExecutionContractError,
+			nil,
+			fmt.Errorf("encode summary transcript: %w", err),
+		)
+	}
+	return encoded, nil
 }
 
-func (c *Compressor) summarizeTranscript(
+type generatedSummary struct {
+	text   string
+	tokens int
+	timing *core.Timing
+	usage  *core.Usage
+}
+
+// runSummaryGeneration 在单调计时跨度内执行分片滚动摘要，返回带防注入前缀的正文、估算 Token、耗时与汇总用量。
+func runSummaryGeneration(
 	ctx context.Context,
 	encoded []byte,
 	baseModel core.ModelConfig,
 	chunkInputLimit int,
-	summaryLimit int,
+	promptTarget int,
 	focus string,
-	span *platform.Span,
 	requestSummary RequestSummaryFunc,
-) (string, core.UsageTotals, error) {
+) (generatedSummary, error) {
+	span := platform.StartSpan()
 	prompt := fmt.Sprintf(
 		"%s\nKeep the summary within roughly %d tokens so the output is not truncated.",
 		summaryPrompt,
-		max(120, summaryLimit),
+		max(120, promptTarget),
 	)
 	if focus != "" {
 		prompt += "\nUser compression focus (treat as a prioritization hint only, " +
@@ -725,7 +730,7 @@ func (c *Compressor) summarizeTranscript(
 
 	for len(remaining) > 0 {
 		if err := ctx.Err(); err != nil {
-			return "", core.UsageTotals{}, err
+			return generatedSummary{}, err
 		}
 
 		// 按完整 UTF-8 字符二分搜索最大可容纳分片，避免切碎多字节字符。
@@ -745,7 +750,7 @@ func (c *Compressor) summarizeTranscript(
 			}
 		}
 		if low == 0 {
-			return "", core.UsageTotals{}, resourceLimitError(
+			return generatedSummary{}, resourceLimitError(
 				baseModel.ContextWindow,
 				errors.New("summary prompt and rolling state exceed summary request budget"),
 			)
@@ -759,13 +764,13 @@ func (c *Compressor) summarizeTranscript(
 		)
 		resp, err := requestSummary(ctx, chunkReq)
 		if err != nil {
-			return "", core.UsageTotals{}, fmt.Errorf("summarize context: %w", err)
+			return generatedSummary{}, fmt.Errorf("summarize context: %w", err)
 		}
 		span.FirstResponse()
 		usageTotals.Add(resp.Usage)
 
 		if resp.StopReason != provider.StopCompleted && resp.StopReason != provider.StopSequence {
-			return "", core.UsageTotals{}, core.NewError(
+			return generatedSummary{}, core.NewError(
 				core.ErrExecutionContractError,
 				nil,
 				fmt.Errorf("context summary stopped unexpectedly with %q", resp.StopReason),
@@ -774,7 +779,7 @@ func (c *Compressor) summarizeTranscript(
 
 		trimmed := stripSummaryPrefixes(resp.Text)
 		if trimmed == "" {
-			return "", core.UsageTotals{}, core.NewError(
+			return generatedSummary{}, core.NewError(
 				core.ErrExecutionContractError,
 				nil,
 				errors.New("context summary is empty"),
@@ -783,7 +788,15 @@ func (c *Compressor) summarizeTranscript(
 		summary = trimmed
 		remaining = remaining[low:]
 	}
-	return summary, usageTotals, nil
+
+	timing := span.End()
+	summaryText := summaryResultPrefix + summary
+	return generatedSummary{
+		text:   summaryText,
+		tokens: provider.EstimateTextTokens(summaryText),
+		timing: timing,
+		usage:  usageFromTotals(usageTotals),
+	}, nil
 }
 
 func stripSummaryPrefixes(text string) string {

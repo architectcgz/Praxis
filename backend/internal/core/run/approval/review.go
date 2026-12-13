@@ -63,22 +63,18 @@ type reviewResult struct {
 	assessed   bool
 }
 
-func newReviewFormat(targetReasonChars int) reviewFormat {
+func newReviewFormat() reviewFormat {
 	return reviewFormat{
-		prompt: fmt.Sprintf(riskReviewPrompt, targetReasonChars),
+		prompt: fmt.Sprintf(riskReviewPrompt, reviewTargetReasonChars),
 		schema: provider.OutputSchema{
 			Name:   "risk_assessment",
-			Schema: json.RawMessage(fmt.Sprintf(riskReviewSchema, targetReasonChars)),
+			Schema: json.RawMessage(fmt.Sprintf(riskReviewSchema, reviewTargetReasonChars)),
 		},
 	}
 }
 
 func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, error) {
-	reviewReq, err := r.buildReviewRequest(req)
-	if err != nil {
-		r.logReviewFallback(req, 0, "build review request failed", err)
-		return reviewResult{}, nil
-	}
+	reviewReq := r.buildReviewRequest(req)
 
 	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
@@ -122,7 +118,7 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 		return result, nil
 	}
 
-	assessment, parseErr := parseRiskAssessment(resp.Text, reviewMaxReasonBytes)
+	assessment, parseErr := parseRiskAssessment(resp.Text)
 	if parseErr != nil {
 		r.logReviewFallback(req, result.attempts, "invalid structured assessment", parseErr)
 		return result, nil
@@ -132,8 +128,9 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 	return result, nil
 }
 
-func (r *RunGate) buildReviewRequest(req Request) (provider.Request, error) {
-	payload, err := json.Marshal(struct {
+func (r *RunGate) buildReviewRequest(req Request) provider.Request {
+	// req.FrozenInput 已由 tools.Prepare 经 json.Marshal 冻结为合法 JSON，外层纯字符串结构体序列化必然成功。
+	payload, _ := json.Marshal(struct {
 		Task        string          `json:"task"`
 		Tool        string          `json:"tool"`
 		Arguments   json.RawMessage `json:"arguments"`
@@ -144,9 +141,6 @@ func (r *RunGate) buildReviewRequest(req Request) (provider.Request, error) {
 		Arguments:   req.FrozenInput,
 		ProjectPath: r.run.ProjectPath,
 	})
-	if err != nil {
-		return provider.Request{}, fmt.Errorf("marshal risk review input: %w", err)
-	}
 
 	return provider.Request{
 		PromptCacheKey: req.Source.SessionID,
@@ -161,11 +155,11 @@ func (r *RunGate) buildReviewRequest(req Request) (provider.Request, error) {
 			}),
 		},
 		OutputSchema: &r.gate.format.schema,
-	}, nil
+	}
 }
 
 // parseRiskAssessment 在模型输出 B5 不可信边界严格解码并校验结构化风险判定，拒绝多余字段、重复键与非法枚举。
-func parseRiskAssessment(text string, maxReasonBytes int) (riskAssessment, error) {
+func parseRiskAssessment(text string) (riskAssessment, error) {
 	dec := json.NewDecoder(strings.NewReader(text))
 	startTok, err := dec.Token()
 	if err != nil {
@@ -236,7 +230,7 @@ func parseRiskAssessment(text string, maxReasonBytes int) (riskAssessment, error
 	if !verdict.Valid() {
 		return riskAssessment{}, fmt.Errorf("risk review verdict %q is invalid", rawVerdict)
 	}
-	reason := truncateUTF8Bytes(strings.TrimSpace(rawReason), maxReasonBytes)
+	reason := truncateUTF8Bytes(strings.TrimSpace(rawReason), reviewMaxReasonBytes)
 	if reason == "" {
 		return riskAssessment{}, errors.New("risk review reason must be non-empty")
 	}

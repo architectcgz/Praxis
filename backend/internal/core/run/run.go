@@ -40,16 +40,16 @@ type Run struct {
 	finalText    string
 }
 
-func (c *Coordinator) newMainRun(slot *mainSlot) *Run {
+func (c *Coordinator) newMainRun(slot *mainSlot, prompt string) *Run {
 	r := &Run{
 		deps:         &c.deps,
 		ctx:          slot.ctx,
-		id:           slot.input.RunID,
+		id:           slot.runID,
 		sess:         slot.sess,
 		agent:        slot.sess.Primary(),
 		model:        slot.model,
 		instructions: c.deps.Config.Agents.Primary().Instructions,
-		input:        slot.input.Prompt,
+		input:        prompt,
 	}
 	r.startClock()
 	r.children = newSubagentGroup(r)
@@ -68,7 +68,6 @@ func (c *Coordinator) newMainRun(slot *mainSlot) *Run {
 
 func (r *Run) bindTools(authorized []tools.Tool, group *SubagentGroup) {
 	role := r.agent.Header().Role
-	authorized = append(authorized, r.deps.Registry.SystemTools(role)...)
 	for _, tool := range tools.NewSubagentTools(group) {
 		if tools.AppliesToRole(tool, role) {
 			authorized = append(authorized, tool)
@@ -149,27 +148,32 @@ func (r *Run) iterate() error {
 		}
 		return storageError(err)
 	}
-	params := LoopParams{
-		Source:          r.eventSource(""),
-		Session:         r.sess,
-		Agent:           r.agent,
-		Model:           r.model,
-		Tools:           r.tools,
-		Authorizer:      r.authorizer,
-		StreamIteration: r.stream,
-		CompleteSummary: r.complete(core.ModelStageSummary),
+	params := loopParams{
+		source:          r.eventSource(""),
+		sess:            r.sess,
+		agent:           r.agent,
+		model:           r.model,
+		tools:           r.tools,
+		authorizer:      r.authorizer,
+		streamIteration: r.stream,
+		completeSummary: r.complete(core.ModelStageSummary),
 	}
-	return r.deps.Loop.Execute(r.ctx, modelctx.Build(r.instructions, entries), params, r)
+	l := loop{
+		emitter:    r.deps.Emitter,
+		compressor: r.deps.Compressor,
+		executor:   r.deps.Executor,
+	}
+	return l.execute(r.ctx, modelctx.Build(r.instructions, entries), params, r.recordTurn)
 }
 
-// OnTurnEnded 主任务只交付最后一轮答复；子任务中断也要保留最近一次可读的阶段成果。
-func (r *Run) OnTurnEnded(_ context.Context, result TurnResult) error {
+// recordTurn 主任务只交付最后一轮答复；子任务中断也要保留最近一次可读的阶段成果。
+func (r *Run) recordTurn(result turnResult) {
 	stats := *r.stats.Load()
-	stats.Add(result.Stats)
+	stats.Add(result.stats)
 	r.stats.Store(&stats)
-	if result.AssistantMessage != nil {
+	if result.assistantMessage != nil {
 		var text strings.Builder
-		for _, block := range result.AssistantMessage.Content {
+		for _, block := range result.assistantMessage.Content {
 			if block.Kind == core.ContentBlockText {
 				text.WriteString(block.Text)
 			}
@@ -178,7 +182,6 @@ func (r *Run) OnTurnEnded(_ context.Context, result TurnResult) error {
 			r.finalText = text.String()
 		}
 	}
-	return nil
 }
 
 func (r *Run) complete(stage core.ModelRequestStage) func(

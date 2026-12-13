@@ -7,7 +7,6 @@ import (
 
 	"praxis/core"
 	modelctx "praxis/internal/context"
-	"praxis/internal/core/run/hook"
 	"praxis/internal/core/session"
 	"praxis/internal/modelcall"
 	"praxis/internal/provider"
@@ -60,46 +59,13 @@ func (c *Coordinator) StartCompaction(
 	sess *session.Session,
 	req CompactSessionRequest,
 ) (*CompactionOp, error) {
-	model, err := c.deps.Config.Catalog.Get(req.Model)
+	slot, err := c.acquireMainSlot(ctx, sess, req.Model, slotCompaction)
 	if err != nil {
 		return nil, err
 	}
-	input := hook.UserInput{
-		ProjectID: sess.ProjectID(),
-		SessionID: sess.ID(),
-		AgentID:   sess.Primary().ID(),
-	}
-
-	c.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		c.mu.Unlock()
-		return nil, err
-	}
-	if c.closed {
-		c.mu.Unlock()
-		return nil, core.NewError(core.ErrConflict, nil, nil)
-	}
-	if c.slots[input.SessionID] != nil {
-		c.mu.Unlock()
-		return nil, core.NewError(core.ErrAgentExecuting, nil, nil)
-	}
-	task, cancel := context.WithCancelCause(context.Background())
-	slot := &mainSlot{
-		ctx:        task,
-		cancel:     cancel,
-		done:       make(chan struct{}),
-		sess:       sess,
-		input:      input,
-		model:      model,
-		committing: true,
-		compacting: true,
-	}
-	c.slots[input.SessionID] = slot
-	c.mu.Unlock()
-
 	op := &CompactionOp{
 		done:   make(chan struct{}),
-		cancel: cancel,
+		cancel: slot.cancel,
 	}
 	go c.runCompaction(slot, req.Focus, op)
 	return op, nil
@@ -125,15 +91,17 @@ func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction
 
 	instructions := c.deps.Config.Agents.Primary().Instructions
 	modelCtx := modelctx.Build(instructions, entries)
-	toolSet := c.primaryToolSet()
+	catalog := tools.DescribeToolSet(
+		tools.EnabledBusinessTools(c.deps.Registry, c.deps.Config.EnabledTools, core.AgentRolePrimary),
+		tools.SubagentDescriptors(core.AgentRolePrimary),
+	)
 	baseReq := provider.Request{
-		PromptCacheKey: primary.ID(),
-		Model:          slot.model,
-		SystemPrompt:   modelCtx.SystemPrompt,
-		Messages:       modelCtx.Entries,
-		Tools:          toolSet.Immediate(),
-		DeferredTools:  toolSet.Deferred(),
-		LoadedTools:    toolSet.FilterLoaded(modelCtx.LoadedTools()),
+		Model:         slot.model,
+		SystemPrompt:  modelCtx.SystemPrompt,
+		Messages:      modelCtx.Entries,
+		Tools:         catalog.Immediate,
+		DeferredTools: catalog.Deferred,
+		LoadedTools:   catalog.FilterLoaded(modelCtx.LoadedTools()),
 	}
 
 	var (
@@ -168,12 +136,12 @@ func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction
 		}, callErr
 	}
 
-	res, err := c.deps.Loop.Compressor.Compact(
+	res, err := c.deps.Compressor.Compact(
 		slot.ctx,
 		modelCtx,
 		modelctx.CompactOptions{
-			SessionID: slot.sess.ID(),
-			AgentID:   primary.ID(),
+			SessionID: slot.sessionID,
+			AgentID:   slot.agentID,
 			Request:   baseReq,
 			Focus:     focus,
 		},
@@ -228,15 +196,4 @@ func compactionCancelError(ctx context.Context) error {
 		return context.Canceled
 	}
 	return core.NewError(core.ErrExecutionCancelled, nil, cause)
-}
-
-func (c *Coordinator) primaryToolSet() *tools.ToolSet {
-	authorized := tools.EnabledBusinessTools(c.deps.Registry, c.deps.Config.EnabledTools, core.AgentRolePrimary)
-	authorized = append(authorized, c.deps.Registry.SystemTools(core.AgentRolePrimary)...)
-	for _, candidate := range tools.NewSubagentTools(nil) {
-		if tools.AppliesToRole(candidate, core.AgentRolePrimary) {
-			authorized = append(authorized, candidate)
-		}
-	}
-	return tools.NewToolSet(authorized)
 }

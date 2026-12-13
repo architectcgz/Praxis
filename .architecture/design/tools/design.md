@@ -13,8 +13,8 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 
 - **负责**：
   - 定义 Provider 中立的工具接口 `Tool`、`ToolDefinition`、`PreparedCall`、结构化 `ToolResult` 与准备/解析阶段轻量业务错误 `*CallError`，严格拆分“参数解码与冻结准备（B5）”与“真实执行（B6）”两阶段。
-  - 维护启动期冻结的全局 `ToolRegistry`（区分 `BusinessTool` 可配置业务工具与 `SystemTool` 不可配置系统内置工具），向 `config` 提供只读注册视图。
-  - 实现授权工具集 `ToolSet` 与按需延迟加载元工具（`list_tools` / `load_tools`），在当前 Agent 授权且未禁用的子集内提供初始/延迟目录视图、已加载工具过滤、带精准不可用原因的按名解析、原子加载与最小权限委派校验。
+  - 维护启动期冻结的全局 `ToolRegistry`（区分可配置业务工具与不可配置系统内置保留名），向 `config` 提供只读注册视图。
+  - 实现授权工具集 `ToolSet`、只读工具目录视图 `ToolCatalog`（`ToolDescriptor` / `DescribeToolSet` / `SubagentDescriptors`）与按需延迟加载元工具（`list_tools` / `load_tools`），在当前 Agent 授权且未禁用的子集内提供初始/延迟目录视图、已加载工具过滤、带精准不可用原因的按名解析、原子加载与最小权限委派校验。
   - 实现核心内置工具（`read_file`、`search_files`、`apply_patch`、`bash`）、动词开头的主子协作工具（`list_subagents`、`start_subagent`、`wait_subagent`、`list_subagent_definitions`、`cancel_subagent`、`report_to_main`）以及超长输出流式截断转存（`OutputSpill`）。
 - **不负责**：
   - 不承担审批策略裁决、人工挂起或 `auto` 风险审核（归属 `run/approval`，仅由主代理绑定）。
@@ -25,10 +25,11 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 
 ### 构造与装配依赖
 
-- `NewRegistry() *ToolRegistry`：启动期注册全部业务工具与系统保留名，装配完成后只读共享。
+- `NewRegistry() *ToolRegistry`：启动期注册全部业务工具并保留系统内置工具名，装配完成后只读共享。
 - `NewToolSet(authorized []Tool) *ToolSet`：按冻结授权工具列表构造只读 `ToolSet`，存在延迟工具时自动挂载 `list_tools` / `load_tools`。
+- `DescribeToolSet(business []Tool, extra []ToolDescriptor) ToolCatalog`：按授权业务工具与附加只读描述符构造不含执行句柄的只读工具目录视图，与 `NewToolSet` 共享首轮可见/延迟加载划分及已加载过滤逻辑。
 - `NewOutputSpill(baseDir string) OutputSpill`：构造基于临时根目录的会话私有输出转存管理器。
-- 内置工具工厂：`NewReadFile()`、`NewSearchFiles(rgPath)`、`NewApplyPatch()`、`NewBash(shell)`、`NewSubagentTools(host SubagentRuntime)`、`NewListTools(list)`、`NewLoadTools(load)`；各工具内置读写/超时/补丁护栏常量，并共享包级常量 `InlineResultBytes`（50 KiB）。
+- 内置工具工厂与元信息：`NewReadFile()`、`NewSearchFiles(rgPath)`、`NewApplyPatch()`、`NewBash(shell)`、`NewSubagentTools(host SubagentRuntime)`、`SubagentDescriptors(role core.AgentRole)`、`ListToolsDefinition()`、`LoadToolsDefinition()`；各工具内置读写/超时/补丁护栏常量，并共享包级常量 `InlineResultBytes`（50 KiB）。
 - `ResolveRipgrepBinary() string`：解析随桌面应用打包的 `rg`（Windows 下 `rg.exe`）路径——优先定位当前可执行文件同级目录随包分发的 `rg` 二进制，开发期可回退至 `PATH` 中的 `rg`。
 
 ### 方法清单
@@ -38,24 +39,26 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 | `Tool`（接口） | `Definition() ToolDefinition` | 返回只读共享的工具元数据定义（名称、描述、JSON Schema） |
 | `Tool`（接口） | `NewArguments() any` | 返回带业务默认值的独立非 nil 参数结构体指针，供编排层严格解码 |
 | `Tool`（接口） | `Prepare(args any, env Environment) (PreparedCall, *CallError)` | 校验已解码参数、规范化路径并冻结 `PreparedCall{Input, Execute}`，不得产生副作用；失败直接返回结构化 `*CallError` |
-| `ToolRegistry` | `Register(candidate Tool) error` | 启动期注册可在 `tools.json` 启停的可配置业务工具 |
-| `ToolRegistry` | `RegisterSystem(candidate Tool) error` | 启动期注册不可禁用的系统内置工具 |
-| `ToolRegistry` | `ReserveSystem(definition ToolDefinition) error` | 保留系统元工具名称与只读定义（如 `list_tools`/`load_tools`），运行期按 `ToolSet` 绑定 |
-| `ToolRegistry` | `Get(name string) (Tool, bool)` | 按名称查找已绑定实现的工具；仅保留名称的元工具返回 `false` |
-| `ToolRegistry` | `Kind(name string) (ToolKind, bool)` | 查询已注册工具的分类（`BusinessTool` 或 `SystemTool`） |
+| `ToolRegistry` | `Register(candidate Tool)` | 启动期注册可在 `tools.json` 启停的可配置业务工具；重名直接 `panic` |
+| `ToolRegistry` | `ReserveSystem(definition ToolDefinition)` | 保留系统内置工具名称与只读定义（如 `list_tools`/`load_tools` 及主子协作工具），运行期按 `ToolSet` 绑定；重名直接 `panic` |
 | `ToolRegistry` | `IsSystemTool(name string) bool` | 判断指定名称是否已注册为不可配置的系统内置工具 |
-| `ToolRegistry` | `ConfigurableTools() []ToolDefinition` | 按名称升序返回全部可配置业务工具定义 |
 | `ToolRegistry` | `ConfigurableToolNames() []string` | 按名称升序返回全部可配置业务工具名称，供配置加载边界校验 |
-| `ToolRegistry` | `SystemTools(role core.AgentRole) []Tool` | 按名称升序返回适用于指定角色且已绑定实现的系统内置工具 |
-| `ToolSet` | `Tools() []Tool` | 返回授权集内全部已绑定工具的冻结只读视图（不含自动挂载的发现元工具） |
+| `ToolCatalog` | `FilterLoaded(names []string) []string` | 按当前目录的延迟工具集合过滤历史已加载工具名，返回去重升序列表 |
 | `ToolSet` | `Immediate() []ToolDefinition` | 返回首轮直出工具定义（存在延迟工具时自动包含 `list_tools` 与 `load_tools`） |
 | `ToolSet` | `Deferred() []ToolDefinition` | 返回本授权集内需经 `load_tools` 按需加载的延迟工具定义列表 |
-| `ToolSet` | `FilterLoaded(names []string) []string` | 按当前授权延迟集过滤历史已加载工具名，返回去重升序列表 |
+| `ToolSet` | `FilterLoaded(names []string) []string` | 委托内部 `ToolCatalog` 过滤历史已加载工具名，返回去重升序列表 |
 | `ToolSet` | `Resolve(name string, loaded []string) (Tool, *CallError)` | 按名与本轮已加载列表解析可用工具；不可用时按当前上下文精准返回 `tool_not_available`（区分 `reason: "not_loaded"` 与无发现工具上下文） |
-| `ToolSet` | `ValidateDelegation(names []string) ([]Tool, error)` | 校验子代理最小只读免审批委派子集，去重升序返回共享工具实例 |
+| `ToolSet` | `ValidateDelegation(names []string) ([]Tool, *CallError)` | 校验子代理最小只读免审批委派子集，去重升序返回共享工具实例；越权或不可委派直接返回 `*CallError` |
+| `SubagentRuntime`（接口） | `ListSubagents() []SubagentInfo` | 返回当前主 Run 全部活跃与已结束子代理的状态摘要（无错且非 nil） |
+| `SubagentRuntime`（接口） | `ListSubagentDefinitions() []SubagentDefinition` | 返回当前可委派子代理模板的身份摘要（无错且非 nil） |
+| `SubagentRuntime`（接口） | `StartSubagent(ctx context.Context, callID string, assignment SubagentAssignment) (SubagentStartedResult, error)` | 启动受当前主 Run 生命周期约束的隔离只读子代理，关联发起调用 `callID` |
+| `SubagentRuntime`（接口） | `WaitSubagents(ctx context.Context, agentIDs []string, waitAll bool) ([]SubagentReport, error)` | 等待目标子代理产出阶段性进展或终态汇报，单次超时或全部结束无新汇报由调用方收口 |
+| `SubagentRuntime`（接口） | `CancelSubagent(agentID string) bool` | 请求取消指定活跃子代理；目标不存在或已非活跃返回 `false` |
+| `SubagentRuntime`（接口） | `ReportToMain(ctx context.Context, agentID, runID, text string) error` | 由指定子代理实例向所属主代理提交阶段性纯文本进展 |
 | `OutputSpill` | `SessionDir(sessionID string) string` | 返回指定会话私有的工具输出转存目录路径 |
-| `OutputSpill` | `BoundResult(sessionID string, result ToolResult, inlineBytes int) ToolResult` | 限制工具回执内联体积，超长正文落盘并返回查阅路径；转存失败直接产出带勿重跑提示的 `tool_output_save_failed` 回执 |
-| `tools` | `NewLoadTools(load func([]string) ([]Tool, *CallError)) Tool` | 构造原子加载延迟工具的 `load_tools` 系统元工具，加载失败直接消费 `*CallError` |
+| `OutputSpill` | `BoundResult(sessionID string, result ToolResult) ToolResult` | 按 `InlineResultBytes` 限制工具回执内联体积，超长正文落盘并返回查阅路径；转存失败直接产出带勿重跑提示的 `tool_output_save_failed` 回执 |
+| `tools` | `SubagentDescriptors(role core.AgentRole) []ToolDescriptor` | 返回适用于指定角色的主子协作工具只读描述符（`role == ""` 返回全部 6 个），与 `NewSubagentTools` 共享同一套定义元信息 |
+| `tools` | `DescribeToolSet(business []Tool, extra []ToolDescriptor) ToolCatalog` | 基于业务工具与只读描述符构造不含执行句柄的 `ToolCatalog`，供装配保留与上下文压缩预算估算复用 |
 | `tools` | `EnabledBusinessTools(registry *ToolRegistry, enabled map[string]bool, role core.AgentRole) []Tool` | 按启用配置与 Agent 角色从注册表筛选授权业务工具列表 |
 
 > 声明式能力接口：`ReadOnlyTool`、`InitialExposure`、`ApprovalPolicy`、`DelegationPolicy`、`RolePolicy` 及对应包级查询辅助 `IsReadOnly`、`ExposeInitially`、`RequiresApproval`、`IsDelegatable`、`AppliesToRole` 供泛型适配器 `Function[Arguments]` 与调用方查询。

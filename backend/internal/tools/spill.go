@@ -35,13 +35,10 @@ func (s OutputSpill) SessionDir(sessionID string) string {
 	return filepath.Join(s.Root, sessionID)
 }
 
-// BoundResult 限制工具回执的内联字节体积，超出时将完整正文转存至当前会话私有临时文件并返回查阅路径。
-// 已是 tool_output_save_failed 的回执直接原样返回避免二次转存；转存失败时统一产出带勿重跑提示的回执。
-func (s OutputSpill) BoundResult(sessionID string, result ToolResult, inlineBytes int) ToolResult {
-	if result.Error != nil && result.Error.Code == string(core.ErrToolOutputSaveFailed) {
-		return result
-	}
-	if len(result.Text) <= inlineBytes {
+// BoundResult 按 InlineResultBytes 限制工具回执内联字节体积，超限时将完整正文转存至当前会话私有临时文件；
+// 转存失败时统一产出带勿重跑提示的 tool_output_save_failed 回执。
+func (s OutputSpill) BoundResult(sessionID string, result ToolResult) ToolResult {
+	if len(result.Text) <= InlineResultBytes {
 		return result
 	}
 	file, err := saveSpillFile(s.SessionDir(sessionID), result.Text)
@@ -116,21 +113,19 @@ func ensureSpillDir(directory string) error {
 	return nil
 }
 
-// spillWriter 在达到内联上限前保留内存缓冲，超过上限后将已有与后续字节流式转存到临时文件。
+// spillWriter 在达到 InlineResultBytes 前保留内存缓冲，超限后将已有与后续字节流式转存到临时文件。
 // 同一实例同时作为 exec.Cmd 的 stdout 与 stderr 时，由 os/exec 内部保证串行写入。
 type spillWriter struct {
-	directory   string
-	inlineBytes int
-	buffer      bytes.Buffer
-	file        *os.File
-	size        int64
-	err         error
+	directory string
+	buffer    bytes.Buffer
+	file      *os.File
+	size      int64
+	err       error
 }
 
-func newSpillWriter(directory string, inlineBytes int) *spillWriter {
+func newSpillWriter(directory string) *spillWriter {
 	return &spillWriter{
-		directory:   directory,
-		inlineBytes: inlineBytes,
+		directory: directory,
 	}
 }
 
@@ -138,7 +133,7 @@ func (w *spillWriter) Write(value []byte) (int, error) {
 	if w.err != nil {
 		return 0, w.err
 	}
-	if w.file == nil && w.buffer.Len()+len(value) <= w.inlineBytes {
+	if w.file == nil && w.buffer.Len()+len(value) <= InlineResultBytes {
 		return w.buffer.Write(value)
 	}
 	if w.file == nil {
