@@ -43,29 +43,29 @@ const searchFilesInputSchema = `{
     "pattern": {
       "type": "string",
       "minLength": 1,
-      "description": "要搜索的正则表达式或纯文本模式（fixedStrings 为 true 时按字面文本匹配）"
+      "description": "Regex or literal pattern to search for (literal when fixedStrings is true)"
     },
     "path": {
       "type": "string",
-      "description": "搜索根目录或目标文件，可以是任意本地绝对路径或相对于当前项目根目录的路径；省略时搜索当前项目根目录"
+      "description": "Directory or file to search (absolute or project-relative); defaults to the project root"
     },
     "glob": {
       "type": "string",
-      "description": "可选的文件路径通配符过滤（例如 *.go 或 !vendor/**）"
+      "description": "Optional file path glob filter (for example *.go or !vendor/**)"
     },
     "fixedStrings": {
       "type": "boolean",
-      "description": "为 true 时将 pattern 视为字面文本而非正则表达式"
+      "description": "Treat pattern as a literal string rather than a regular expression when true"
     },
     "ignoreCase": {
       "type": "boolean",
-      "description": "为 true 时忽略大小写匹配"
+      "description": "Perform case-insensitive matching when true"
     },
     "maxResults": {
       "type": "integer",
       "minimum": 1,
       "maximum": %d,
-      "description": "最多返回的匹配行条数，省略时为 %d，上限为 %d"
+      "description": "Maximum number of matching lines to return; defaults to %d and allows up to %d"
     }
   },
   "required": ["pattern"],
@@ -105,10 +105,12 @@ func ResolveRipgrepBinary() string {
 func NewSearchFiles(rgPath string) Tool {
 	return Function[searchFilesArguments]{
 		Name: ToolNameSearchFiles,
-		Description: "首选的代码与文本内容只读搜索工具：基于随包 ripgrep 按正则或纯文本搜索本地文件（比在 bash 中调用 grep/find 更快、免审批且可并发），" +
-			"自动遵循 .gitignore（含非 Git 目录）且不跟随符号链接。" +
-			"相对 path 按当前项目根目录解析，也支持任意本机绝对路径；支持 glob、fixedStrings、ignoreCase 和 maxResults 参数，" +
-			"返回包含路径（项目内为相对路径，项目外为绝对路径）、行号与匹配行的 JSON 对象。",
+		Description: "Preferred read-only code and text search tool powered by bundled ripgrep " +
+			"(faster than bash grep/find, approval-free, and safe to run concurrently). " +
+			"Respects .gitignore (including outside git repos) and does not follow symlinks. " +
+			"Relative paths resolve from project root; absolute paths are also supported. Supports glob, " +
+			"fixedStrings, ignoreCase, and maxResults; returns JSON matches with path (relative inside project, " +
+			"absolute outside), line, and text.",
 		InputSchema: json.RawMessage(
 			fmt.Sprintf(
 				searchFilesInputSchema,

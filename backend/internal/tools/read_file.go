@@ -24,28 +24,28 @@ const readFileInputSchema = `{
   "properties": {
     "path": {
       "type": "string",
-      "description": "要读取的文件路径，可以是任意本地绝对路径或相对于当前项目根目录的路径"
+      "description": "File path to read (absolute or relative to the active project root)"
     },
     "startLine": {
       "type": "integer",
       "minimum": 1,
-      "description": "按行读取的 1 基起始行号（含该行）；不可与 offset 同时指定"
+      "description": "1-based inclusive start line for line-range reading; cannot be combined with offset"
     },
     "endLine": {
       "type": "integer",
       "minimum": 1,
-      "description": "1 基结束行号（含该行，省略时读至末尾或上限）；仅传 endLine 时默认从第 1 行开始，不可与 offset 同用"
+      "description": "1-based inclusive end line (omitted reads to EOF or limit; defaults startLine to 1); no offset"
     },
     "offset": {
       "type": "integer",
       "minimum": 0,
-      "description": "按字节分段读取时的 UTF-8 零基字节偏移量；不可与 startLine/endLine 同时指定"
+      "description": "0-based UTF-8 byte offset for byte-range reading; cannot be combined with startLine/endLine"
     },
     "limit": {
       "type": "integer",
       "minimum": %d,
       "maximum": %d,
-      "description": "单次读取原文的最大 UTF-8 字节数，省略时为 %d 字节；编码后结果仍受内联上限约束"
+      "description": "Maximum UTF-8 bytes to read (defaults to %d); encoded output is still capped by inline limit"
     }
   },
   "required": ["path"],
@@ -70,15 +70,16 @@ type readFileArguments struct {
 func NewReadFile() Tool {
 	return Function[readFileArguments]{
 		Name: ToolNameReadFile,
-		Description: "首选的本地 UTF-8 普通文件读取工具（优先于在 bash 中调用 cat/head/tail/sed）；不要用它列目录。" +
-			"支持两种互斥定位模式：1) 按行读取：传入 startLine/endLine（1 基闭区间），适合已知行号精准查看代码片段；" +
-			"2) 按字节分段读取：传入 offset（0 基 UTF-8 字节偏移），适合续读超大单行或转存日志。" +
-			"两者均省略时默认从第 1 行起按整行读取；均可通过 limit 控制单次最大字节数。" +
-			"相对 path 按项目根目录解析，也支持任意本机绝对路径。" +
-			"按行模式返回含 startLine/endLine、size、content 及未读完时的 nextLine（单行超限时给 nextOffset）的 JSON；" +
-			"字节模式返回含 offset、size、content 及未读完时的 nextOffset 的 JSON。" +
+		Description: "Preferred tool for reading local UTF-8 regular files (use instead of bash cat/head/tail/sed); " +
+			"do not use it to list directories. Supports two mutually exclusive modes: " +
+			"1) Line mode: pass startLine/endLine (1-based inclusive) to inspect exact line ranges; " +
+			"2) Byte mode: pass offset (0-based UTF-8 bytes) to continue very long lines or spilled logs. " +
+			"Omitting both reads complete lines from line 1 up to limit. Relative paths resolve from project root; " +
+			"absolute paths are also supported. Line mode returns JSON with startLine/endLine, size, content, and " +
+			"nextLine (or nextOffset if a single line exceeds limit). Byte mode returns offset, size, content, and " +
+			"nextOffset when truncated. " +
 			fmt.Sprintf(
-				"单次最多读取 %d 字节原文，编码后的结果最多内联 %d 字节。",
+				"Reads up to %d raw bytes per call; encoded output is capped at %d inline bytes.",
 				readFileMaxBytes,
 				InlineResultBytes,
 			),

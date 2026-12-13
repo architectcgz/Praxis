@@ -96,8 +96,9 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			InitiallyExposed: true,
 			IsReadOnly:       true,
 			SkipApproval:     true,
-			Description:      "查看当前主任务下所有活跃及已结束子代理的状态摘要（agentId、runId、name、definitionId、state、outcome 与 active）。",
-			InputSchema:      []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
+			Description: "List status summaries of all active and finished subagents in the current main run " +
+				"(agentId, runId, name, definitionId, state, outcome, and active).",
+			InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
 			Execute: func(_ context.Context, _ struct{}, env Environment) ToolResult {
 				items, err := host.ListSubagents(env)
 				if err != nil {
@@ -114,16 +115,17 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			Role:             core.AgentRolePrimary,
 			InitiallyExposed: true,
 			SkipApproval:     true,
-			Description: "异步委派一个上下文隔离的最小权限只读子代理执行明确子任务。" +
-				"definitionId 可选（默认 delegate，可用 list_subagent_definitions 查看模板）；" +
-				"allowedTools 必须显式指定授权给子代理的只读免审批可委派工具（无需工具时传空数组）。" +
-				"子代理生命周期严格绑定当前主任务，主任务结束或停止时所有活跃子代理都会同步取消并收尾。",
+			Description: "Asynchronously start an isolated, least-privilege read-only subagent for a focused task. " +
+				"definitionId is optional (defaults to delegate; use list_subagent_definitions to inspect options). " +
+				"allowedTools must explicitly list authorized read-only, approval-free delegatable tools (or [] for none). " +
+				"Subagents are bound to the current main run and are canceled when the main run ends or stops.",
 			InputSchema: []byte(
 				`{"type":"object","properties":{` +
-					`"name":{"type":"string","description":"可选的子代理展示名称"},` +
-					`"definitionId":{"type":"string","description":"可选的角色定义 ID，省略时默认 delegate"},` +
-					`"task":{"type":"string","description":"清晰完整的子任务目标说明"},` +
-					`"allowedTools":{"type":"array","items":{"type":"string"},"description":"授权给子代理的只读免审批工具名称列表"}` +
+					`"name":{"type":"string","description":"Optional display name for the subagent"},` +
+					`"definitionId":{"type":"string","description":"Optional role definition ID; defaults to delegate"},` +
+					`"task":{"type":"string","description":"Clear, self-contained description of the delegated task"},` +
+					`"allowedTools":{"type":"array","items":{"type":"string"},` +
+					`"description":"Authorized read-only, approval-free tools granted to the subagent"}` +
 					`},"required":["task","allowedTools"],"additionalProperties":false}`,
 			),
 			PrepareArguments: prepareStartSubagentArguments,
@@ -137,15 +139,16 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			InitiallyExposed: true,
 			SkipApproval:     true,
 			Description: fmt.Sprintf(
-				"等待指定子代理返回阶段性进展或终态汇报。mode 为 any 时收到新汇报或全部结束即返回，为 all 时等待全部目标结束。"+
-					"单次最多等待 %d 秒；返回 timed_out 仅表示本次等待到期，不会取消仍在运行的子代理。",
+				"Wait for specified subagents to deliver progress or final reports. "+
+					"mode=any returns on the first new report or once all finish; mode=all waits until all targets finish. "+
+					"Each call waits at most %d seconds; timed_out only ends this wait and does not cancel running subagents.",
 				waitSubagentTimeout/time.Second,
 			),
 			InputSchema: []byte(
 				`{"type":"object","properties":{` +
 					`"agentIds":{"type":"array","minItems":1,"items":{"type":"string"},` +
-					`"description":"要等待的子代理 agentId 列表"},` +
-					`"mode":{"type":"string","enum":["any","all"],"description":"等待模式：any 或 all"}` +
+					`"description":"List of target subagent agentIds to wait for"},` +
+					`"mode":{"type":"string","enum":["any","all"],"description":"Wait mode: any or all"}` +
 					`},"required":["agentIds","mode"],"additionalProperties":false}`,
 			),
 			PrepareArguments: prepareWaitSubagentArguments,
@@ -158,8 +161,9 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			Role:         core.AgentRolePrimary,
 			IsReadOnly:   true,
 			SkipApproval: true,
-			Description:  "列出可委派的子代理角色定义模板摘要（id、name 与可选 description，不含完整指令），供 start_subagent 的 definitionId 选用。",
-			InputSchema:  []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
+			Description: "List delegatable subagent role definition summaries (id, name, and optional description, " +
+				"without full instructions) for choosing start_subagent definitionId.",
+			InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
 			Execute: func(_ context.Context, _ struct{}, env Environment) ToolResult {
 				definitions, err := host.ListSubagentDefinitions(env)
 				if err != nil {
@@ -175,10 +179,11 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			Name:         ToolNameCancelSubagent,
 			Role:         core.AgentRolePrimary,
 			SkipApproval: true,
-			Description:  "取消当前主任务下不再需要的活跃子代理；若需调整子任务方向，应先取消再重新委派。",
+			Description: "Cancel an active subagent in the current main run that is no longer needed; " +
+				"to change direction, cancel first and start a new subagent.",
 			InputSchema: []byte(
 				`{"type":"object","properties":{` +
-					`"agentId":{"type":"string","description":"目标子代理 agentId"}` +
+					`"agentId":{"type":"string","description":"Target subagent agentId"}` +
 					`},"required":["agentId"],"additionalProperties":false}`,
 			),
 			PrepareArguments: func(args cancelSubagentArguments, _ Environment) (cancelSubagentArguments, *CallError) {
@@ -213,10 +218,11 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			Role:             core.AgentRoleSubagent,
 			InitiallyExposed: true,
 			SkipApproval:     true,
-			Description:      "向主代理提交阶段性纯文本进展，供主代理通过 wait_subagent 接收。任务正常完成、失败或被取消时系统自动回流终态结论，无需重复汇报。",
+			Description: "Send an intermediate plain-text progress report to the main agent for wait_subagent. " +
+				"Final outcomes on completion, failure, or cancellation are reported automatically; do not duplicate.",
 			InputSchema: []byte(
 				`{"type":"object","properties":{` +
-					`"text":{"type":"string","description":"阶段性进展纯文本正文"}` +
+					`"text":{"type":"string","description":"Plain-text intermediate progress update"}` +
 					`},"required":["text"],"additionalProperties":false}`,
 			),
 			PrepareArguments: func(args reportToMainArguments, _ Environment) (reportToMainArguments, *CallError) {

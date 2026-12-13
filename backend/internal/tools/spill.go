@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	spillOutputNotice           = "完整工具输出已保存到临时文件，请使用 read_file 按 offset 和 limit 分段读取；临时文件可能被系统清理。"
+	spillOutputNotice = "Full tool output was saved to a temporary file. " +
+		"Use read_file with startLine/endLine or offset/limit to inspect it; temporary files may be cleaned up."
 	toolOutputSaveFailedMessage = "The tool has already run, but saving its output failed. " +
 		"Do not rerun the operation solely to recover its output."
 )

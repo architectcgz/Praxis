@@ -25,11 +25,11 @@ const patchInputSchema = `{
       "type": "string",
       "minLength": 1,
       "maxLength": %[1]d,
-      "description": "使用 apply_patch 格式描述的文件补丁；maxLength 按字符计，实际 UTF-8 输入不得超过 %[1]d 字节"
+      "description": "Patch text in apply_patch format; maxLength is in chars, UTF-8 input must not exceed %[1]d bytes"
     },
     "path": {
       "type": "string",
-      "description": "补丁相对路径的基准目录，可以是任意本地绝对路径或相对于当前项目根目录的路径；省略时使用项目根目录"
+      "description": "Base directory for relative patch paths (absolute or project-relative); defaults to project root"
     }
   },
   "required": ["patch"],
@@ -48,10 +48,10 @@ func NewApplyPatch() Tool {
 		Name:             ToolNameApplyPatch,
 		Role:             core.AgentRolePrimary,
 		InitiallyExposed: true,
-		Description: "对本地文件应用一个或多个补丁。" +
-			"patch 必须使用 *** Begin Patch、*** Update File、*** Add File、*** Delete File 和 *** End Patch 格式；" +
-			"path 可选，省略时按项目根目录解析，也支持任意本机绝对路径或补丁头绝对路径。" +
-			"所有目标文件会先完成格式与内容校验，任一目标无效时不会写入文件。",
+		Description: "Apply one or more patches to local files (preferred over shell redirects or sed for edits). " +
+			"The patch must use *** Begin Patch, *** Update File, *** Add File, *** Delete File, and *** End Patch. " +
+			"Optional path sets the base directory (defaults to the project root); absolute paths are also allowed. " +
+			"All targets are validated before writing; no file is modified if any target is invalid.",
 		InputSchema: json.RawMessage(fmt.Sprintf(patchInputSchema, applyPatchMaxBytes)),
 		DefaultArguments: func() patchArguments {
 			return patchArguments{Path: "."}

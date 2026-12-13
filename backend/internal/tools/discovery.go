@@ -17,9 +17,9 @@ type ListedTool struct {
 func ListToolsDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name: ToolNameListTools,
-		Description: "列出本次执行获准使用的工具目录，包含名称、用途、delegatable 和 loaded。" +
-			"loaded 为 false 的工具需先通过 load_tools 加载后才可在后续轮次调用；" +
-			"delegatable 表示该工具满足只读免审批约束，可授权给子代理。",
+		Description: "List tools authorized for this run, including name, description, delegatable, and loaded. " +
+			"Tools with loaded=false must be loaded via load_tools before calling in subsequent turns; " +
+			"delegatable=true indicates read-only, approval-free tools that may be granted to subagents.",
 		InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
 	}
 }
@@ -28,11 +28,12 @@ func ListToolsDefinition() ToolDefinition {
 func LoadToolsDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name: ToolNameLoadTools,
-		Description: "按名称原子加载本次执行获准使用的延迟工具。" +
-			"传入非空工具名称数组，加载成功后从下一轮开始可直接调用；任一名称不可用时整批拒绝。",
+		Description: "Atomically load deferred tools authorized for this run by name. " +
+			"Pass a non-empty array of tool names to make them callable from the next turn; " +
+			"the whole batch is rejected if any tool name is unavailable.",
 		InputSchema: []byte(
 			`{"type":"object","properties":{"names":{"type":"array","minItems":1,` +
-				`"items":{"type":"string"},"description":"要加载的延迟工具名称列表"}},` +
+				`"items":{"type":"string"},"description":"List of deferred tool names to load"}},` +
 				`"required":["names"],"additionalProperties":false}`,
 		),
 	}

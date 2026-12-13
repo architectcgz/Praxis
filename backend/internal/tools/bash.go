@@ -22,17 +22,17 @@ const bashInputSchema = `{
       "type": "string",
       "minLength": 1,
       "maxLength": %[1]d,
-      "description": "要执行的 Bash 命令或多行脚本；maxLength 按字符计，实际 UTF-8 输入不得超过 %[1]d 字节"
+      "description": "Bash command or script to run; maxLength is in chars, UTF-8 input must not exceed %[1]d bytes"
     },
     "path": {
       "type": "string",
-      "description": "脚本起始工作目录，可以是任意本地绝对路径或相对于当前项目根目录的路径；省略时使用项目根目录"
+      "description": "Working directory (absolute or project-relative); defaults to the project root"
     },
     "timeout": {
       "type": "number",
       "exclusiveMinimum": 0,
       "maximum": %[2]d,
-      "description": "超时时间，单位为秒；省略时为 %[3]d 秒，最长 %[2]d 秒"
+      "description": "Timeout in seconds; defaults to %[3]d and allows up to %[2]d"
     }
   },
   "required": ["command"],
@@ -58,15 +58,17 @@ func NewBash(shell string) Tool {
 		Name:             ToolNameBash,
 		Role:             core.AgentRolePrimary,
 		InitiallyExposed: true,
-		Description: "仅用于执行构建、检查、git 或专用工具无法覆盖的本地 Bash 命令与脚本，返回合并后的 stdout 和 stderr；" +
-			"搜索文件内容请优先使用 search_files，读取文件请优先使用 read_file，修改文件请优先使用 apply_patch。" +
-			"输入 command，可选 path 和 timeout（秒）；相对 path 按项目根目录解析，也支持任意本机绝对路径。" +
-			"不限制路径且不提供操作系统级进程沙箱，只在用户显式授权或审批通过时执行。" +
+		Description: "Run local Bash commands or scripts only for builds, checks, git, or tasks without a " +
+			"dedicated tool; returns combined stdout and stderr. Prefer search_files for searching code, " +
+			"read_file for inspecting files, and apply_patch for editing files. Accepts command plus optional " +
+			"path (project-relative or absolute) and timeout (seconds). Paths are unrestricted and no OS-level " +
+			"process sandbox is provided; execution requires authorization or approval. " +
 			fmt.Sprintf(
-				"输出或编码结果超过 %d 字节时，将完整正文写入当前会话临时文件并返回 outputFile 与 size，可用 read_file 分段读取。",
+				"If output or encoded result exceeds %d bytes, full output is saved to a session temp file "+
+					"with outputFile and size returned for reading via read_file. ",
 				InlineResultBytes,
 			) +
-			"脚本受当前执行的取消和超时控制；不适合启动长期后台进程。",
+			"Subject to cancellation and timeout; not suitable for long-running background daemons.",
 		InputSchema: json.RawMessage(fmt.Sprintf(
 			bashInputSchema,
 			bashMaxCommandBytes,
