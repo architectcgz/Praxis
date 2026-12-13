@@ -13,10 +13,19 @@ tasks:
       LINK_FLAGS: '{{if ne .DEV "true"}}-s -w{{if eq OS "windows"}} -H windowsgui{{end}}{{end}}'
     cmds:
       - task: frontend
+      - task: ripgrep
       - defer: node -e "require('node:fs').rmSync('wails_windows_{{ARCH}}.syso', {force:true})"
       - cmd: wails3 generate syso -arch {{ARCH}} -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out wails_windows_{{ARCH}}.syso
         platforms: [windows]
       - go build {{.BUILD_FLAGS}} -trimpath -buildvcs=false -ldflags="{{.LINK_FLAGS}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}{{exeExt}}" .
+
+  ripgrep:
+    desc: 按目标架构下载官方 ripgrep 并校验 SHA256，提取随包二进制至输出目录
+    vars:
+      TARGET_OS: '{{.TARGET_OS | default OS}}'
+      TARGET_ARCH: '{{.TARGET_ARCH | default ARCH}}'
+    cmds:
+      - go run ./build/prepare_ripgrep.go -os {{.TARGET_OS}} -arch {{.TARGET_ARCH}} -out {{.BIN_DIR}} -cache .task/ripgrep
 
   bindings:
     desc: 生成 Wails 3 TypeScript 接口及服务绑定
