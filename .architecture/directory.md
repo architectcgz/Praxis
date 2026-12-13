@@ -38,7 +38,7 @@ read_when: 从目标代码路径反查所属设计与需求，或从需求/设�
 | `frontend/src/styles/`, `frontend/src/styles/workspace/` | `design-frontend-foundation` | `REQ-UI-01..02`, `NFR-05` | - | 双主题设计 token、窄窗抽屉布局与可继承减少动效规则（零 `!important`） |
 | `frontend/src/features/workspace/` | `design-frontend-workspace` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-UI-01..03`, `NFR-05` | `contract-error-protocol`, `contract-validation` | 工作区外壳、精简左导轨（无空占位页）、窄窗抽屉、多页签保活、关闭确认与三态主题偏好 |
 | `frontend/src/features/project/` | `design-frontend-workspace` | `REQ-WS-01..02`, `REQ-UI-03` | `contract-error-protocol`, `contract-validation` | 项目分页、归档区与重新启用、归档和删除前置检查、异常项目提示 |
-| `frontend/src/features/session/` | `design-frontend-session` | `REQ-WS-02..03`, `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-COLLAB-02..03`, `REQ-HIST-01..03`, `REQ-UI-03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 按会话隔离的双通道状态仓库、21 种事件归约、历史偏移排序和目录命令 |
+| `frontend/src/features/session/` | `design-frontend-session` | `REQ-WS-02..03`, `REQ-EXEC-01..03`, `REQ-TOOL-03`, `REQ-COLLAB-02..03`, `REQ-HIST-01..03`, `REQ-UI-03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 双坐标 Query Cache、21 种事件分派与归约、生命周期和目录写操作 |
 | `frontend/src/features/run/` | `design-frontend-session` | `REQ-EXEC-01..03`, `REQ-COLLAB-02..03` | `contract-error-protocol`, `contract-events` | 提交回执关联、用户消息确认后清草稿、提交期停止意图、按 Run 停止及流增量拼接 |
 | `frontend/src/features/agent/`, `frontend/src/features/agent/history/`, `frontend/src/features/agent/output/`, `frontend/src/features/agent/output/tools/` | `design-frontend-agent` | `REQ-EXEC-01..04`, `REQ-MODEL-02`, `REQ-TOOL-01`, `REQ-TOOL-03`, `REQ-COLLAB-01..03`, `REQ-HIST-01..03`, `REQ-UI-01`, `REQ-UI-03`, `NFR-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 主/子代理对话流与锚点保活分页、输入与模型/审批选择器、纯监控懒加载 `SubagentDeck`、主代理冻结审批卡片、通用工具面板与各工具专属实现及全量未知/零值统计 |
 | `frontend/src/features/timing/` | `design-frontend-agent` | `REQ-EXEC-02` | - | 独立毫秒耗时格式化与等宽数字展示组件（零 `agent/` 反向依赖） |
@@ -295,13 +295,13 @@ frontend/
     │   │   ├── styles.css               # 项目面板样式
     │   │   └── theme.css                # 项目面板主题变量
     │   ├── session/                     # [design-frontend-session | contract-history-jsonl, contract-events | REQ-WS-02..03, REQ-EXEC-01..02, REQ-HIST-01..03]
-    │   │   ├── sessionStore.ts          # 多会话隔离双通道内存仓库（草稿/模型/历史/名册/双轨统计/审批）
-    │   │   ├── applySessionEvent.ts     # 21 种事件归约、真实历史去重与三种主任务终态处理
+    │   │   ├── sessionQueries.ts        # 会话查询键、首屏缓存、实时历史追加、按代理订阅输出与销毁
+    │   │   ├── applySessionEvent.ts     # 事件纯归约、名册、统计和三种主任务终态处理
     │   │   ├── SessionPanel.tsx         # 单个已打开会话主容器（AsyncStateView 三态承载）
     │   │   ├── SessionEmptyState.tsx    # 空工作区或新建会话引导态
     │   │   ├── useSessionCatalog.ts     # 全局会话目录加载与搜索 Hook
     │   │   ├── useSessionData.ts        # 单会话先订后开、失败重试与事件订阅 Hook
-    │   │   ├── useSessionCommands.ts    # 会话新建/条件改名/确认关闭/删除/审批切换 Hook
+    │   │   ├── useSessionCommands.ts    # 会话新建、条件改名、日志定位、关闭和删除操作
     │   │   └── styles.css               # 会话容器样式
     │   ├── run/                         # [design-frontend-session | contract-events | REQ-EXEC-01..03, REQ-COLLAB-02..03]
     │   │   ├── useRunSubmission.ts      # 关联 RunID、保留草稿至用户消息确认、处理事件早于回执
@@ -315,7 +315,7 @@ frontend/
     │   │   ├── SlashCommandMenu.tsx     # 输入区 /new 快捷指令菜单
     │   │   ├── SubagentDeck.tsx         # 纯监控子代理名册总览、按需懒加载详情与独立停子（无审批）
     │   │   ├── ToolApprovals.tsx        # 主代理冻结参数全量确认卡片（含忙碌态与错误反馈）
-    │   │   ├── useAgentData.ts          # 按 offset 历史分页、历史子代理懒加载与单 Agent 请求代次 Hook
+    │   │   ├── useAgentData.ts          # 按代理分页查询、实时增量合并、历史子代理懒加载及回收
     │   │   ├── useAgentTaskInput.ts     # 输入草稿、快捷键与斜杠指令处理 Hook
     │   │   ├── useInputPickers.ts       # Provider/模型/推理档位选择 Hook（空目录不虚构预选）
     │   │   ├── modelUsage.ts            # 会话及各 Agent 全量累计用量与未知/零值区分格式化

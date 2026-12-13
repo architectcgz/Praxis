@@ -35,7 +35,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 | `ProjectWorkspace` | `ProjectWorkspace(): ReactNode` | 工作区根布局外壳，组装精简左导轨、桌面侧栏/窄窗 `Overlay` 抽屉、顶栏、项目概览、保活多页签区、启动配置故障引导及各类确认弹窗 |
 | `WorkspaceRail` | `WorkspaceRail(props: WorkspaceRailProps): ReactNode` | 左侧精简功能导轨：仅承载目录开关（`Ctrl+K`）、新建项目与浅/深/跟随系统主题切换，无任何空占位入口 |
 | `WorkspaceHeader` | `WorkspaceHeader(props: WorkspaceHeaderProps): ReactNode` | 42px 顶部一体化栏：窄窗目录入口、滚轮横滑会话页签栏（状态点、`closing` 禁用关闭键）、非破坏性目录刷新与活动会话子代理微型进度入口 |
-| `SessionWorkspace` | `SessionWorkspace(props: SessionWorkspaceProps): ReactNode` | 单会话页签保活容器：以 `hidden={!active}` 保活独立 `SessionStore`、草稿、模型选择与事件订阅，并组装主面板与可收起 `SubagentDeck` |
+| `SessionWorkspace` | `SessionWorkspace(props: SessionWorkspaceProps): ReactNode` | 单会话页签保活容器：以 `hidden={!active}` 保活双坐标查询订阅、草稿、模型选择与事件订阅，并组装主面板与可收起 `SubagentDeck` |
 | `useProjectWorkspace` | `useProjectWorkspace(): WorkspaceController` | 工作区总编排 Hook：管理打开页签集、活动视图（会话/项目概览/空台）、窄窗抽屉开关（含弹窗开启时延迟折叠保护）、`closing`/`deleting` 集合与二次确认弹窗状态 |
 | `useWorkspaceData` | `useWorkspaceData(): WorkspaceDataController` | 启动并行拉取只读 `getRuntimeCatalog`、项目列表与会话目录；区分启动配置损坏与合法空目录；提供非破坏性目录刷新不清空任何草稿 |
 | `useWorkspaceCommands` | `useWorkspaceCommands(deps: WorkspaceCommandDeps): WorkspaceCommands` | 页签去重、关闭确认、会话删除和项目操作协调 |
@@ -56,7 +56,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`design-frontend-foundation`（`api/projects`、`api/sessions`、`api/models`、`api/commands`、`shared/errors`、`components/ui/{Overlay,AsyncStateView,Toast}`）、`design-frontend-session`（`SessionStore`、`useSessionCatalog`、`useSessionData`、`useSessionCommands`、`useRunSubmission`、`useRunControl`、`SessionPanel`）、`design-frontend-agent`（`AgentSessionPanel`、`AgentTaskInput`、`SubagentDeck`、`useAgentData`、`modelUsage`）。
+- 消费的下层端口：`design-frontend-foundation`（`api/projects`、`api/sessions`、`api/models`、`api/commands`、`shared/errors`、`components/ui/{Overlay,AsyncStateView,Toast}`）、`design-frontend-session`（`SessionAddress`、`useSessionCatalog`、`useSessionData`、`useSessionCommands`、`useRunSubmission`、`useRunControl`、`SessionPanel`）、`design-frontend-agent`（`AgentSessionPanel`、`AgentTaskInput`、`SubagentDeck`、`useAgentData`、`modelUsage`）。
 - 遵守的共享契约：
   - `contract-error-protocol`：按稳定码精准区分配置读取/校验错误、重复目录冲突（`request.conflict`）、项目路径非法或已归档（`project.invalid`）、关闭/删除中冲突（`request.conflict`）与目录损坏（`storage.corrupted`）；
   - `contract-validation`：仅做前端防呆（如禁用空白提交、`archived` 禁建会话、`closing`/`deleting` 禁点），真实规则与目录判重由 `backend/sdk` B1 权威把关。
@@ -64,7 +64,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 ## 4. 核心数据结构与状态不变量
 
 - **多页签保活与去重不变量**：
-  - `openSessionIds: string[]` 严禁出现重复 `sessionId`；再次打开已在页签栏中的会话时仅切换 `activeSessionId`，不重建 `SessionStore`、不重新调 `openSession`；
+  - `openSessions` 固定保存项目与会话双坐标，按全局唯一会话 ID 去重。重复点击激活原页签，不重新打开，不从当前目录页反推项目。
   - 所有已打开 `SessionWorkspace` 始终保留挂载在工作舞台内，仅通过 `hidden={!active}` 控制显示，保障后台页签草稿、模型选择、滚动状态与按 `sessionId` 路由的实时事件同步零中断；
   - 仅当前 `active` 页签才渲染其错误横幅与 `Toast`（且位于 `#root` 内，受 `Overlay` 的 `#root` `inert` 完整隔离）。
 - **`closing` 与 `deleting` 交互禁点不变量**：
@@ -90,7 +90,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
   - 关闭：二次确认后标记 closing，调用 `closeSession(projectId, sessionId)`；完成后卸载页签、激活相邻页签，保留目录和历史。空会话仅由 SDK 正常退出时按条件清理。
   - 删除项目：提示删除范围与本地代码目录保护，二次确认后提交。仅在成功时移除项目；部分失败刷新剩余会话及归档状态并允许重试，不自动关闭关联页签。
 - **并发与异步边界**：
-  - 非破坏性目录刷新使用请求代次 ref 防过期覆盖，且仅更新项目列表与会话元数据目录，绝不重置已打开 `SessionWorkspace` 的 `SessionStore`、输入草稿或对话滚动位置；
+  - 运行目录和项目详情使用 `useQuery`，项目列表、项目会话以及跨项目搜索使用独立的 `useInfiniteQuery`。写操作通过 `useMutation` 提交，显式更新或失效受影响的目录键；刷新保留当前内容和页签，不预载后续页。
   - 同一会话的“关闭页签”与“目录删除”共享 `closingSessionIds` 互斥集合，阻止同时发出冲突操作；
   - 目录元数据事件只更新标题与时间等相关字段；分页重排时刷新受影响页，不重置已打开会话。
 - **失败与异常边界**：
@@ -104,6 +104,6 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（用 `hidden={!active}` 保活多页签实例，而非切页销毁重挂载或引入全局多会话单一巨型 Store）**：前提是桌面单用户同时打开页签数量有限（通常 2–8 个）；收益是切换页签零闪烁、滚动位置与草稿天然零代码保活且页签间内存完全隔离，代价是保持较多页签时占用略多 DOM 与内存（由用户显式确认关闭回收）。
+- **取舍 1（用 `hidden={!active}` 保活多页签实例）**：前提是桌面单用户同时打开页签数量有限（通常 2–8 个）；收益是切换页签零闪烁、滚动位置与草稿天然零代码保活且页签间内存完全隔离，代价是保持较多页签时占用略多 DOM 与内存（由用户显式确认关闭回收）。
 - **取舍 2（桌面侧栏与窄窗抽屉复用同一个 `ProjectsPanel` 组件并统一经 `Overlay` 挂载抽屉）**：避免维护两套项目树与搜索过滤逻辑，且免费获得 `#root` `inert` 焦点隔离与嵌套弹窗栈管理；代价是需在 `860px` 断点处处理内层弹窗开启时的延迟折叠衔接。
 - **取舍 3（彻底移除界面配置页与占位入口，以结构化启动故障引导承接本地文件配置流程）**：严格对齐“本地文件是唯一配置真相源”的产品定位，降低前端表单与后端配置校验双份维护成本，前提是 `configuration.*` 错误码持续提供准确的出错文件路径与字段参数。

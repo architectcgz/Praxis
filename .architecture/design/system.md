@@ -39,7 +39,7 @@ backend/wails -> backend/sdk -> internal/bootstrap（装配）
 - `storage/sqlite` 和 `storage/history` 互不依赖。数据库 `~/.praxis/praxis.db` 是项目和会话元数据来源；每个 Agent 的日志是历史与已确认累计的来源。数据损坏不自动重建，已有不兼容格式不导入或清除。
 - ID 使用普通 `string`。具体会话请求显式传入项目和会话 ID，SDK 在 B1 一次校验外部格式，按两级坐标核对归属。状态所有者负责动态准入。跨层共享值不得暴露内部可变实体、密钥、系统提示或私有续传数据。
 - 子代理只获得最小只读免审批工具，不走主审批门或递归委派。工具调用按冻结参数执行。前端只按稳定错误码分支，遵循 `contract-error-protocol`、`contract-validation`、`contract-events` 和 `contract-history-jsonl`。
-- 前端 `app` 为挂载根，特性只向下依赖。工作区负责页签和目录，SessionStore 按页签独立持有状态，流增量只通知局部订阅者。基础层不依赖业务特性，`timing` 不反向依赖 `agent`。
+- 前端 `app` 挂载 TanStack Query v5，Query Cache 统一持有服务端状态。目录和页签分键；会话快照按项目与会话隔离，历史与实时输出再按 Agent 隔离。React 管草稿、模型选择与视图，业务 Hook 管提交和关闭协调。基础层不依赖业务特性，`timing` 不反向依赖 `agent`。
 
 ## 3. 端到端主链路
 

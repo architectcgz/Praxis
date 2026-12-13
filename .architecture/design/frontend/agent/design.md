@@ -12,7 +12,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 ## 1. 职责与非职责
 
 - **负责**：
-  - 渲染主代理与子代理对话流（`features/agent/` 与 `features/agent/output/`）：仅在对话区域局部订阅 `SessionStore` 高频流式通道，实现基于物理 `offset` 游标的**锚点保活向上翻页**、工具调用与回执配对、连续助手回复分组、5 类历史条目（`message` / `summary` / `error` / `interrupted` / `run_summary`）与未确认落盘警示渲染。
+  - 渲染主代理与子代理对话流（`features/agent/` 与 `features/agent/output/`）：仅在对话区域局部订阅 对应代理的输出查询键，实现基于物理 `offset` 游标的**锚点保活向上翻页**、工具调用与回执配对、连续助手回复分组、5 类历史条目（`message` / `summary` / `error` / `interrupted` / `run_summary`）与未确认落盘警示渲染。
   - 提供高保真工具与协作呈现：严格依据组 D 结构化错误码渲染工具状态、`read_file` 准确标注 UTF-8 **字节单位**、`apply_patch` 兼容 Windows `\` 与 POSIX `/` 路径规范化及仪器域 Diff 渲染、`bash` 区分非零退出码与工具故障、超长输出展示完整转存路径并支持本地定位，以及将 `origin === "directive"` 与 `wait_subagent` 回执渲染为独立委派/汇报卡片（区分等待超时与已汇合结果，杜绝伪造用户消息）。
   - 实现**仅主代理的冻结参数审批卡片**（`ToolApprovals`）：固定贴附主输入区正上方，一次展示 1 条待决审批及队列计数，完整呈现冻结命令或完整补丁差异、显式标注纯文本 `aiRiskReason`、单条防连点裁决及失效收敛。
   - 实现**纯监控、按需懒加载的可收起子代理面板**（`SubagentDeck`）：集中展示全部活跃与历史子代理的状态与全历史统计、点选历史子代理时按需懒加载正文并支持向上翻页，以及对单个仍在运行的子代理提供独立停止控制（零审批入口、零输入框或追问指令）。
@@ -27,20 +27,20 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 
 ### 构造与装配依赖
 
-- 由 `design-frontend-workspace`（`SessionWorkspace`）将当前页签独占的 `SessionStore`、只读 `ModelCatalog`、`useRunSubmission` / `useRunControl` 动作与 `useSessionCommands` 审批切换回调注入至 `AgentSessionPanel`、`AgentTaskInput` 与 `SubagentDeck`；组件内部只通过 `useSyncExternalStore` 局部消费所需切片。
+- 工作区传入当前会话双坐标、模型目录及操作回调。主面板使用 `useQuery` 订阅主代理输出，子代理面板通过 `useQueries` 读取子代理输出；输入区通过 Mutation 修改审批模式。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `AgentSessionPanel` | `AgentSessionPanel(props: AgentSessionPanelProps): ReactNode` | 主代理面板包装器，通过 `useSyncExternalStore(subscribeOutput, getOutput)` 局部订阅高频流增量，组合对话流、主审批卡与输入区 |
+| `AgentSessionPanel` | `AgentSessionPanel(props: AgentSessionPanelProps): ReactNode` | 主代理面板包装器，通过 输出查询键 局部订阅高频流增量，组合对话流、主审批卡与输入区 |
 | `AgentConversation` | `AgentConversation(props: AgentConversationProps): ReactNode` | 单 Agent 唯一滚动容器（L2 Scroll），实现向上翻页锚点保活、贴底跟随策略与持久化历史 + 实时流无缝衔接 |
 | `SubagentDeck` | `SubagentDeck(props: SubagentDeckProps): ReactNode` | 可收起右侧纯监控子代理面板：固定“总览”Tab + 子代理标签轨、点选按需懒加载历史、独立停单个运行中子代理、`Esc` 返回总览 |
 | `ToolApprovals` | `ToolApprovals(props: ToolApprovalsProps): ReactNode` | 仅主代理的冻结参数审批闸口卡片：完整展示冻结命令/补丁差异与纯文本 `aiRiskReason`，防连点提交 `resolveApproval` |
 | `AgentTaskInput` | `AgentTaskInput(props: AgentTaskInputProps): ReactNode` | 主输入区容器，集成多行草稿框、快捷键发送/换行、模型与推理选择器、`ApprovalModeSelect`、斜杠指令菜单及停止主任务按钮 |
 | `ApprovalModeSelect` | `ApprovalModeSelect(props: ApprovalModeSelectProps): ReactNode` | 会话级审批策略选择器（`ask` / `auto` / `bypass` / 继承全局），变更立即持久化并作用于本会话后续新操作 |
 | `SlashCommandMenu` | `SlashCommandMenu(props: SlashCommandMenuProps): ReactNode` | 输入 `/` 唤起的锚定快捷指令菜单（如 `/new` 新建会话），支持上下方向键、回车执行与 `Escape` 关闭 |
-| `useAgentData` | `useAgentData(store: SessionStore): AgentDataController` | 管理单 Agent 按物理 `offset` 游标向上翻页、点选历史子代理首屏按需懒加载、局部失败重试与按 Agent 维度的请求代次防并发 |
+| `useAgentData` | `useAgentData(addr: SessionAddress)` | 订阅名册和快照；按 Agent 独立使用 `useInfiniteQuery` 向上翻页、懒加载历史和局部重试 |
 | `useAgentTaskInput` | `useAgentTaskInput(options: TaskInputOptions): TaskInputController` | 编排输入草稿、`Enter`/`Shift+Enter` 键盘行为、斜杠菜单开关与指令派发 |
 | `useInputPickers` | `useInputPickers(catalog: ModelCatalog \| null, selection: ModelChoice \| null, onChange): InputPickerState` | 依据只读模型目录派生可选 Provider、模型与推理档位；执行“全局默认 -> 首个模型 -> 空”策略，目录为空绝不虚构预选 |
 | `history/entries` | `buildConversationBlocks(entries: readonly HistoryEntry[]): ConversationBlock[]` | 纯变换函数：按记录顺序配对 `tool_call` 与 `tool_result`、将相邻未被隔断的 `assistant` 消息合并为连续回复组 |
@@ -60,7 +60,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`design-frontend-foundation`（`api/agents`、`api/commands`、`api/externalLinks`、`api/errors`、`shared/errors`、`components/ui/AsyncStateView`）、`design-frontend-session`（`SessionStore`、`SessionData`、`SessionOutput`、`SessionAgent`、`AgentHistory`、`PendingApproval`）。
+- 消费的下层端口：`design-frontend-foundation`（`api/agents`、`api/commands`、`api/externalLinks`、`api/errors`、`shared/errors`、`components/ui/AsyncStateView`）、`design-frontend-session`（`SessionAddress`、`SessionData`、`sessionKeys`、`SessionAgent`、`AgentHistory`、`PendingApproval`）。
 - 遵守的共享契约：
   - `contract-history-jsonl`：物理 `offset` 稳定列表 `key`、工具分页边界对齐保证、5 类历史条目结构、`Usage` 指针语义与 `UsageTotals.*Reports` 计数口径；
   - `contract-error-protocol`：组 C 与组 D 编译期穷尽错误码映射，以及非错误状态边界（`wait_subagent` `timed_out`、`bash` 非零 `exitCode`、`aiRiskReason` 纯文本提示）；
@@ -96,14 +96,14 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 ## 5. 关键流程与并发/异常边界
 
 - **正常流程**：
-  - 向上翻页：`点击/滚动触顶加载更早历史 -> useAgentData 记录单 Agent 请求代次并设 loading -> AgentConversation 采样首条可见 offset 锚点 -> readHistoryPage(before: nextCursor) -> store.mergeHistoryPage -> useLayoutEffect 修正 scrollTop 保持视口静止`。
+  - 向上翻页：记录首条可见偏移锚点 → `fetchNextPage` 按 `nextCursor` 读更早记录 → 与实时增量按物理偏移去重 → `useLayoutEffect` 恢复视口位置。
   - 主代理审批：`收到 tool_approval_required -> 主输入区上方亮出 ToolApprovals 冻结全文卡片 -> 用户点击批准/拒绝 -> 置 resolving 防连点调 resolveApproval -> 收到 tool_approval_resolved 移除卡片露出下一条`。
   - 历史子代理回看：`在 SubagentDeck 点选历史子代理 -> selectAgent(id) -> 检测 !loaded 触发懒加载首屏 -> AsyncStateView 渲染历史正文 -> 按 Esc 返回总览`。
 - **并发与异步边界**：
-  - `useAgentData` 为每个 `agentId` 维护独立的加载锁与请求代次 ref：快速切换不同子代理或连续触顶翻页时，只接受最新代次响应，避免旧子代理响应污染当前页；
+  - `useAgentData` 以双坐标和代理 ID 隔离分页查询。连续触顶使用 `cancelRefetch: false` 复用在途读取；切离已结束代理时取消查询并清理正文。
   - 归档页签保留浏览，禁用发送和审批模式修改；项目启用后直接恢复。提交与运行中共用停止入口，回执到达前可登记停止意图，等待停止时禁用重复点击。
-  - `useInputPickers` 允许在主 Run 执行期间自由切换模型与推理档位，变更只更新 `SessionStore.modelSelection` 供下次提交使用，绝不干扰后端已冻结快照的运行中 Run；
-  - `AgentSessionPanel` 与 `SubagentDeck` 详情各自仅订阅自身 `agentId` 对应的流式切片，主代理与子代理并行输出互不拖慢。
+  - `useInputPickers` 允许在主 Run 执行期间自由切换模型与推理档位，变更只更新 当前页签的 React 模型选择状态 供下次提交使用，绝不干扰后端已冻结快照的运行中 Run；
+  - 主代理与子代理输出按 ID 分键；子代理面板按需组合总览与详情，不订阅主代理的高频输出。
 - **失败与异常边界**：
   - 模型目录为空（`catalog.providers.length === 0`）时，选择器明确显示“未配置可用模型”（不虚构默认项），点击发送或提交前阻断并给出配置文件修复指引；
   - 历史分页或子代理懒加载失败时，仅在当前对话区顶部/局部 `AsyncStateView` 展示 `AppError` 与就地重试按钮，保留已渲染历史与输入草稿；
