@@ -68,7 +68,8 @@ func Retry(
 		if err == nil {
 			return finalize(nil)
 		}
-		if isTerminalError(err) {
+		// 仅持久化主错压过取消与超时，其余失败一律优先响应外层取消与总超时。
+		if core.CodeOf(err) == core.ErrExecutionStorageError {
 			return finalize(err)
 		}
 		if ctx.Err() != nil {
@@ -95,21 +96,6 @@ func Retry(
 	}
 }
 
-func isTerminalError(err error) bool {
-	switch core.CodeOf(err) {
-	case core.ErrConfigurationInvalid,
-		core.ErrExecutionContractError,
-		core.ErrContractError,
-		core.ErrInternal,
-		core.ErrExecutionStorageError,
-		core.ErrStorageError,
-		core.ErrExecutionResourceLimit:
-		return true
-	default:
-		return false
-	}
-}
-
 func classifyContextError(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return core.NewError(core.ErrExecutionTimeout, nil, err)
@@ -117,31 +103,25 @@ func classifyContextError(err error) error {
 	return err
 }
 
-func requestTimeoutError(limit time.Duration, cause error) error {
+func requestTimeoutError(limit time.Duration, lastErr error) error {
 	var wrapped error
-	switch {
-	case cause == nil:
-		wrapped = fmt.Errorf("model request exceeded %s: %w", limit, context.DeadlineExceeded)
-	case errors.Is(cause, context.DeadlineExceeded):
-		wrapped = fmt.Errorf("model request exceeded %s: %w", limit, cause)
-	default:
-		wrapped = fmt.Errorf("model request exceeded %s: %w: %w", limit, context.DeadlineExceeded, cause)
+	if lastErr == nil {
+		wrapped = fmt.Errorf("model request exceeded %s: %w", limit, errRequestTimeout)
+	} else {
+		wrapped = fmt.Errorf("model request exceeded %s: %w (last error: %v)", limit, errRequestTimeout, lastErr)
 	}
 	return core.NewError(core.ErrExecutionTimeout, nil, wrapped)
 }
 
 func normalizeProviderError(err error) error {
+	if core.CodeOf(err) != "" {
+		return err
+	}
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		if core.CodeOf(err) == core.ErrExecutionTimeout {
-			return err
-		}
 		return core.NewError(core.ErrExecutionTimeout, nil, err)
-	}
-	if core.CodeOf(err) != "" {
-		return err
 	}
 	return core.NewError(core.ErrExecutionProviderError, nil, err)
 }

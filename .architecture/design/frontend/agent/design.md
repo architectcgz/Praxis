@@ -39,7 +39,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 | `ToolApprovals` | `ToolApprovals(props: ToolApprovalsProps): ReactNode` | 仅主代理的冻结参数审批闸口卡片：完整展示冻结命令/补丁差异与纯文本 `aiRiskReason`，防连点提交 `resolveApproval` |
 | `AgentTaskInput` | `AgentTaskInput(props: AgentTaskInputProps): ReactNode` | 主输入区容器，集成多行草稿框、快捷键发送/换行、模型与推理选择器、`ApprovalModeSelect`、斜杠指令菜单及停止主任务按钮 |
 | `ApprovalModeSelect` | `ApprovalModeSelect(props: ApprovalModeSelectProps): ReactNode` | 会话级审批策略选择器（`ask` / `auto` / `bypass` / 继承全局），变更立即持久化并作用于本会话后续新操作 |
-| `SlashCommandMenu` | `SlashCommandMenu(props: SlashCommandMenuProps): ReactNode` | 输入 `/` 唤起的锚定快捷指令菜单（如 `/new` 新建会话），支持上下方向键、回车执行与 `Escape` 关闭 |
+| `SlashCommandMenu` | `SlashCommandMenu(props: SlashCommandMenuProps): ReactNode` | 输入 `/` 唤起的锚定快捷指令菜单（`/new` 新建会话、`/compact [focus]` 主动压缩上下文），支持上下方向键、`Tab` 补全、回车执行与 `Escape` 关闭 |
 | `useAgentData` | `useAgentData(addr: SessionAddress)` | 订阅名册和快照；按 Agent 独立使用 `useInfiniteQuery` 向上翻页、懒加载历史和局部重试 |
 | `useAgentTaskInput` | `useAgentTaskInput(options: TaskInputOptions): TaskInputController` | 编排输入草稿、`Enter`/`Shift+Enter` 键盘行为、斜杠菜单开关与指令派发 |
 | `useInputPickers` | `useInputPickers(catalog: ModelCatalog \| null, selection: ModelChoice \| null, onChange): InputPickerState` | 依据只读模型目录派生可选 Provider、模型与推理档位；执行“全局默认 -> 首个模型 -> 空”策略，目录为空绝不虚构预选 |
@@ -101,11 +101,11 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
   - 历史子代理回看：`在 SubagentDeck 点选历史子代理 -> selectAgent(id) -> 检测 !loaded 触发懒加载首屏 -> AsyncStateView 渲染历史正文 -> 按 Esc 返回总览`。
 - **并发与异步边界**：
   - `useAgentData` 以双坐标和代理 ID 隔离分页查询。连续触顶使用 `cancelRefetch: false` 复用在途读取；切离已结束代理时取消查询并清理正文。
-  - 归档页签保留浏览，禁用发送和审批模式修改；项目启用后直接恢复。提交与运行中共用停止入口，回执到达前可登记停止意图，等待停止时禁用重复点击。
+  - 归档页签保留浏览，禁用发送和审批模式修改；项目启用后直接恢复。快捷命令（如 `/compact [focus]`）执行期间经 `busy` 锁定输入与发送防并发重复触发。提交与运行中共用停止入口，回执到达前可登记停止意图，等待停止时禁用重复点击。
   - `useInputPickers` 允许在主 Run 执行期间自由切换模型与推理档位，变更只更新 当前页签的 React 模型选择状态 供下次提交使用，绝不干扰后端已冻结快照的运行中 Run；
   - 主代理与子代理输出按 ID 分键；子代理面板按需组合总览与详情，不订阅主代理的高频输出。
 - **失败与异常边界**：
-  - 模型目录为空（`catalog.providers.length === 0`）时，选择器明确显示“未配置可用模型”（不虚构默认项），点击发送或提交前阻断并给出配置文件修复指引；
+  - 模型目录为空（`catalog.providers.length === 0`）时，选择器明确显示“未配置可用模型”（不虚构默认项），点击发送或触发 `/compact` 前均阻断并统一复用 `AppError('model.not_configured')` 给出配置文件修复指引；
   - 历史分页或子代理懒加载失败时，仅在当前对话区顶部/局部 `AsyncStateView` 展示 `AppError` 与就地重试按钮，保留已渲染历史与输入草稿；
   - 主代理收到 `run_exited_uncommitted` 时，在对话流底部呈现醒目的“任务已退出但历史未确认落盘”终态卡片（`OutputStatus`），与正常 `completed` / `failed` / `interrupted` 明确区隔；
   - 审批裁决返回 `request.conflict` / `generic.not_found` 时在审批卡片内提示原因（如任务已中止或已被裁决），防止静默无反应。

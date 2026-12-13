@@ -54,6 +54,7 @@ export function useRunSubmission(
         if (!request || !('agentId' in event) || event.agentId !== agentId) return
         if (request.runId && request.runId !== event.runId) return
         if (event.kind === 'history_appended') {
+            if (!event.runId) return
             if (!event.data.entries.some((entry) => entry.kind === 'message' && entry.role === 'user')) return
             request.saved.add(event.runId)
         } else if (event.kind === 'run_not_started') {

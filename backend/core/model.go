@@ -172,16 +172,9 @@ func (c *ModelCatalog) Get(choice ModelChoice) (ModelConfig, error) {
 			return config, nil
 		}
 	}
-	params := map[string]any{}
-	if choice.ProviderID != "" {
-		params[ErrParamProviderID] = choice.ProviderID
-	}
-	if choice.ModelID != "" {
-		params[ErrParamModelID] = choice.ModelID
-	}
 	return ModelConfig{}, NewError(
 		ErrModelNotConfigured,
-		params,
+		nil,
 		fmt.Errorf(
 			"model %q for provider %q with reasoning level %q is not configured",
 			choice.ModelID,

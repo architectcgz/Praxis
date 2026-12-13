@@ -24,7 +24,7 @@ read_when: 只读输入检查、拒绝与取消分类、主消息提交后观察
 ### 构造与装配依赖
 
 - `NewDispatcher(hooks ...any) (*Dispatcher, error)`
-  - 装配期冻结注册顺序，要求每个注册项非 nil 且至少实现下列 1 个业务切入点接口；`Dispatcher == nil` 时所有分发方法为空操作，主流程零额外开销。
+  - 装配期冻结注册顺序，要求每个注册项非 nil 且至少实现下列 1 个业务切入点接口；`Dispatcher == nil` 时跳过处理器调用（全部 `Before*` 仍核对外层 `ctx.Err()`，全部 `After*` 直接返回）。
 
 ### 方法清单
 
@@ -41,7 +41,7 @@ read_when: 只读输入检查、拒绝与取消分类、主消息提交后观察
 | `AfterToolExecutionHook` | `AfterToolExecution(ctx, ToolCallResult) error` | 单个工具执行后置只读观察（`ToolCallResult{ ToolCall, ErrorCode, Timing, Err }`） |
 | `BeforeCompressionHook` | `BeforeCompression(ctx, Compression) error` | 上下文压缩前置拦截（`Compression{ SessionID, AgentID, RunID, RecordCount, EstimatedTokens }`） |
 | `AfterCompressionHook` | `AfterCompression(ctx, CompressionResult) error` | 上下文压缩后置只读观察（`CompressionResult{ Compression, SummaryTokens, Changed, Err }`） |
-| `hook` | `NewDispatcher(hooks ...any) (*Dispatcher, error)` | 按注册顺序构造分发器；各切入点分发方法与上列对应接口同签名 |
+| `hook` | `NewDispatcher(hooks ...any) (*Dispatcher, error)` | 按注册顺序构造分发器；全部 5 组 `Before*` 在 `Dispatcher` 内统一实施外层 `ctx.Err()` 取消/超时优先并返回 `error`，全部 5 组 `After*` 观察失败汇总记 `praxis.log` 且无返回值 |
 
 ## 3. 依赖契约
 
@@ -58,15 +58,14 @@ read_when: 只读输入检查、拒绝与取消分类、主消息提交后观察
 ## 5. 关键流程与并发/异常边界
 
 - **正常流程**：
-  - `BeforeUserInput` 只在持有主槽后调用。不同处理器之间观察任务取消；耗时回调必须传递 ctx 或主动检查，取消不能强杀任意函数。输入被拒或写入失败时不调用 `AfterUserInput` 或 `AfterRun`。
-  - 其余 `Before*`：按注册顺序同步执行，首个返回非 nil 错误的处理器立即中止当前操作；
-  - 全部 `After*`：按注册顺序同步执行全部已注册处理器，单处理器失败不阻断后续处理器，通过 `errors.Join` 汇总返回。
+  - 全部 5 组 `Before*`（含 `Dispatcher == nil`）：在 `Dispatcher` 内统一按注册顺序同步执行，并在进入分发、各处理器之间、处理器返回错误后及遍历结束时统一检查外层 `ctx.Err()`——外层已取消或超时优先直接返回 `ctx.Err()`，外层有效时遇首个非 nil 错误立即中止当前操作；`BeforeUserInput` 只在持有主槽后调用，耗时回调须传递 `ctx` 或主动检查，取消不能强杀任意函数，输入被拒或写入失败时不调用 `AfterUserInput` 或 `AfterRun`。
+  - 全部 5 组 `After*`：按注册顺序同步执行全部已注册处理器且无返回值，单处理器失败不阻断后续处理器，由 `Dispatcher` 统一通过 `errors.Join` 汇总并附带切入点及身份字段写入 `praxis.log`。
 - **并发与锁边界**：`Dispatcher` 装配完成后内部切片不可变，无锁并发读；回调在业务锁外同步执行，注册处理器自身须支持多会话并发调用。
 - **失败与取消策略**：
-  - 所有 Hook 错误均包装为 `*hook.Error{ Point, Cause }`；
-  - 首先核对外层任务 Context。外层已取消或超时按 `request_canceled` 或 `request_timeout`；外层有效时，仅 `BeforeUserInput` 返回的专用 `InputRejection` 映射为 `input.rejected`，`params.message` 按 `contract-error-protocol` 限制。普通错误（含内部局部超时）为 `generic.internal_error`。
+  - 非取消的 Hook 错误包装为 `*hook.Error{ Point, Cause }`；
+  - 全部 5 组 `Before*` 均遵循外层任务 Context 取消/超时优先（`Dispatcher` 与调用边界均优先核对 `ctx.Err()`）：提交阶段外层取消或超时按 `request_canceled` / `request_timeout`，运行期按取消/超时收敛；外层有效时，仅 `BeforeUserInput` 返回的专用 `InputRejection` 映射为 `input.rejected`（`params.message` 按 `contract-error-protocol` 限制），普通错误（含 Hook 内部局部超时）为 `generic.internal_error`。
   - `BeforeRun`、`BeforeModelRequest`、`BeforeCompression` 故障归 `generic.internal_error`，不进入 Provider 重试。`BeforeToolExecution` 非取消失败只阻断当前工具并生成 `tool_execution_failed`。
-  - `After*` 汇总错误仅记录至 `praxis.log`，绝不改变已提交的业务事实或触发重试。
+  - 全部 5 组 `After*` 汇总错误由 `Dispatcher` 直接记录至 `praxis.log` 且无返回值，绝不改变已提交的业务事实或触发重试。
 
 ## 6. 代码落点
 

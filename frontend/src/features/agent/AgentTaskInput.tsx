@@ -143,7 +143,7 @@ export function AgentTaskInput({
                             ? '当前会话正在关闭或所属项目正在删除，暂不可提交'
                             : active
                                 ? '主任务执行中，可点击停止或先编写草稿（/new 新建会话）'
-                                : '向主代理发送任务（Enter 发送，Shift+Enter 换行，/new 新建会话）'
+                                : '向主代理发送任务（Enter 发送，Shift+Enter 换行，/new 新建，/compact 压缩）'
                     }
                     disabled={interactionDisabled}
                     rows={1}

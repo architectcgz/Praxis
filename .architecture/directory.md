@@ -155,6 +155,7 @@ backend/
     │   │   └── history.go               # 冷开恢复与未闭合运行补写、历史分页、上下文读取、写入成功后的历史事件
     │   └── run/                         # [design-run, design-run-loop | REQ-WS-03, REQ-EXEC-01..04, REQ-COLLAB-01..03]
     │       ├── coordinator.go               # 主任务独占槽、提交检查、用户消息强制刷盘与正式运行交接
+    │       ├── compact.go                   # 会话空闲期主动上下文压缩占槽（StartCompaction）与同步刷盘
     │       ├── subagent_group.go            # 绑定当次主 Run 的 subagents map、配额、汇报队列（供 report_to_main 与 wait_subagent）与同生共死收尾
     │       ├── control.go                   # 按 Run 停止、按 Session 停运与主代理审批裁决路由
     │       ├── run.go                       # 主子 Run、冻结工具与审批、运行期事件、模型尝试与结算
@@ -172,7 +173,7 @@ backend/
     ├── context/                         # [design-context | REQ-EXEC-04]
     │   ├── builder.go                   # 初始 ModelContext 构建（Build）、增量演进（Append）与已加载延迟工具清单（LoadedTools）
     │   ├── budget.go                    # 单 Run 预算检查（Budget.Check/Observe/Reset：实测 input_tokens 锚点、前缀散列缓存与 90% 高水位判定）
-    │   └── compress.go                  # 无状态压缩器 Compressor（Compress：预算不足时按三档保留与滚动摘要压至 10%-20% 目标并编排压缩 Hook）
+    │   └── compress.go                  # 无状态压缩器 Compressor（自动 Compress 与主动 Compact：滚动摘要与压缩 Hook 编排）
     ├── modelcall/                       # [design-modelcall | REQ-MODEL-02, REQ-EXEC-02]
     │   ├── client.go                    # 纯净抽象模型请求接口 Client（非流式 Complete、流式 Stream、增量回调与块保序组装）及非侵入计时装饰器 WithTiming
     │   └── retry.go                     # 通用重试函数 Retry（可选总超时、MaxAttempts、阶梯退避、传参 retryCount 与跨尝试用量聚合）
@@ -275,7 +276,7 @@ frontend/
     │   │   ├── WorkspaceRail.tsx        # 左侧精简导航导轨（无空占位入口）
     │   │   ├── useProjectWorkspace.ts   # 工作区整体状态、closing/deleting 与确认弹窗编排 Hook
     │   │   ├── useWorkspaceData.ts      # 工作区初始化、启动故障识别与非破坏性目录刷新 Hook
-    │   │   ├── useWorkspaceCommands.ts  # 工作区级操作命令（开关页签与联动清理）
+    │   │   ├── useWorkspaceCommands.ts  # 会话输入区快捷命令（/new 新建会话、/compact [focus] 主动压缩上下文）
     │   │   ├── useSessionPage.ts        # 单会话页签状态衔接 Hook
     │   │   ├── useColorTheme.ts         # 浅/深/跟随系统三态主题 Hook
     │   │   ├── themePreference.ts       # 本地主题偏好持久化

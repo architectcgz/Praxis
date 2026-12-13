@@ -21,6 +21,19 @@ type SubmitResult struct {
 	RunID string `json:"runId"`
 }
 
+type CompactSessionRequest struct {
+	ProjectID string           `json:"projectId"`
+	SessionID string           `json:"sessionId"`
+	Model     core.ModelChoice `json:"model"`
+	Focus     string           `json:"focus,omitempty"`
+}
+
+type CompactResult struct {
+	Changed      bool `json:"changed"`
+	BeforeTokens int  `json:"beforeTokens"`
+	AfterTokens  int  `json:"afterTokens"`
+}
+
 type ApprovalDecision struct {
 	ProjectID string `json:"projectId"`
 	SessionID string `json:"sessionId"`
@@ -67,8 +80,41 @@ func (a *App) SubmitUserInput(ctx context.Context, req SubmitUserInputRequest) (
 		return SubmitResult{}, err
 	}
 	defer release()
-	result, err := a.rt.Coordinator.StartMainRun(ctx, s, run.StartMainRunRequest{Prompt: req.Prompt, Model: req.Model})
-	return SubmitResult(result), err
+	result, err := a.rt.Coordinator.StartMainRun(ctx, s, run.StartMainRunRequest{
+		Prompt: req.Prompt,
+		Model:  req.Model,
+	})
+	if err != nil {
+		return SubmitResult{}, requestError(err)
+	}
+	return SubmitResult(result), nil
+}
+
+func (a *App) CompactSession(ctx context.Context, req CompactSessionRequest) (CompactResult, error) {
+	if err := a.enter(ctx); err != nil {
+		return CompactResult{}, err
+	}
+	defer a.leave()
+	if err := validateCompaction(req); err != nil {
+		return CompactResult{}, err
+	}
+	s, release, err := a.acquireSession(req.ProjectID, req.SessionID, true)
+	if err != nil {
+		return CompactResult{}, err
+	}
+	op, err := a.rt.Coordinator.StartCompaction(ctx, s, run.CompactSessionRequest{
+		Model: req.Model,
+		Focus: strings.TrimSpace(req.Focus),
+	})
+	release()
+	if err != nil {
+		return CompactResult{}, requestError(err)
+	}
+	result, err := op.Wait(ctx)
+	if err != nil {
+		return CompactResult{}, requestError(err)
+	}
+	return CompactResult(result), nil
 }
 
 func (a *App) StopRun(ctx context.Context, pid, id, agentID, runID string) error {
@@ -79,7 +125,7 @@ func (a *App) StopRun(ctx context.Context, pid, id, agentID, runID string) error
 	if err := checkRun(pid, id, agentID, runID); err != nil {
 		return err
 	}
-	return a.rt.Coordinator.StopRun(ctx, pid, id, agentID, runID)
+	return requestError(a.rt.Coordinator.StopRun(ctx, pid, id, agentID, runID))
 }
 
 func (a *App) ResolveApproval(ctx context.Context, d ApprovalDecision) error {
@@ -94,11 +140,11 @@ func (a *App) ResolveApproval(ctx context.Context, d ApprovalDecision) error {
 	if !singleLine(d.CallID) || strings.TrimSpace(d.CallID) == "" {
 		return invalid("callId")
 	}
-	return a.rt.Coordinator.ResolveApproval(ctx, d.ProjectID, approval.Decision{
+	return requestError(a.rt.Coordinator.ResolveApproval(ctx, d.ProjectID, approval.Decision{
 		SessionID: d.SessionID,
 		AgentID:   d.AgentID,
 		RunID:     d.RunID,
 		CallID:    d.CallID,
 		Approved:  d.Approved,
-	})
+	}))
 }

@@ -1,5 +1,5 @@
 import { queryOptions, skipToken, useQuery, type InfiniteData, type QueryClient } from '@tanstack/react-query'
-import type { HistoryEntry, HistoryPage, OpenedSession, SessionEvent } from '../../api'
+import type { AgentTotals, HistoryEntry, HistoryPage, OpenedSession, SessionEvent } from '../../api'
 import type { AgentStreamingOutput } from '../run/streaming'
 import { applySessionEvent, initialSnapshot, type SessionData } from './applySessionEvent'
 
@@ -54,10 +54,24 @@ export function receiveSessionEvent(client: QueryClient, event: SessionEvent, se
             client.setQueryData<HistoryEntry[]>(sessionKeys.appended(event, id), (previous = []) =>
                 previous.concat(event.data.entries))
         }
-        if (event.data.entries.some((entry) => entry.kind === 'message' && entry.role === 'assistant')) {
+        let summaryTotal: AgentTotals | undefined
+        for (const entry of event.data.entries) {
+            if (entry.kind === 'summary' && entry.total) summaryTotal = entry.total
+        }
+        const target = summaryTotal ? data.agentsById[id] : undefined
+        if (summaryTotal && target) {
+            client.setQueryData<SessionData>(key, {
+                ...data,
+                agentsById: {
+                    ...data.agentsById,
+                    [id]: { ...target, stats: { ...target.stats, baseTotal: summaryTotal } },
+                },
+            })
+        }
+        if (event.runId && event.data.entries.some((entry) => entry.kind === 'message' && entry.role === 'assistant')) {
             // 同一代理串行执行回合。正文定稿后由历史接管，审批和工具进度仍更新同一张历史卡片。
             client.setQueryData<AgentStreamingOutput | null>(outputKey, (output) => {
-                if (output?.runId !== event.runId) return
+                if (!event.runId || output?.runId !== event.runId) return
                 const turns = output.turns.map((turn) => ({
                     ...turn, assistantSaved: true, segments: turn.segments.filter((s) => s.kind === 'tool'),
                 }))

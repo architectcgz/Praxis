@@ -50,6 +50,7 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 | `SessionBindings` | `CloseSession(ctx, projectID, sessionID) error` | 等待关闭结果，不发关闭完成事件 |
 | `SessionBindings` | `ReadHistoryPage(ctx, projectID, sessionID, agentID, before, limit) (HistoryPage, error)` | 仅已打开会话 |
 | `RunBindings` | `SubmitUserInput(ctx, req) (SubmitResult, error)` | 请求含项目、会话 ID，回执仅 runId |
+| `RunBindings` | `CompactSession(ctx, req) (CompactResult, error)` | 在已打开且启用项目的空闲会话中主动压缩主代理上下文，透传请求级 `ctx` 并返回 `Changed` 与前后估算 Token |
 | `RunBindings` | `StopRun(ctx, projectID, sessionID, agentID, runID) error` | 精确停止提交或运行 |
 | `RunBindings` | `ResolveApproval(ctx, decision) error` | 裁决含项目、会话、主代理、运行与调用身份 |
 | `ModelBindings` | `GetRuntimeCatalog(ctx) (RuntimeCatalog, error)` | 返回只读模型分组目录 `ModelCatalog` 与全局默认审批模式；若存在 `startupError` 直接返回对应安全错误 |
@@ -74,7 +75,7 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
   - 所有绑定入口先检查 `startupError`：若启动失败导致 `sdk.App == nil`，立即返回 `wrapBindingError(startupError)`，不触发空指针 panic，同时前端可在界面上清晰看到具体启动错误。
 - **静态注册事件信封不变量（`events.go`）**：
   - 在 `init()` 中调用 `application.RegisterEvent[SessionEventEnvelope]("praxis:session_event")` 注册唯一业务事件名，使 `wails3 generate bindings -ts -i -d ../frontend/bindings` 自动生成前端强类型事件定义；
-  - 事件按 `contract-events` 投影两级身份，历史事件、子代理初始历史及打开、分页快照只使用已过滤 `reasoning_state` 的展示值。
+  - 事件按 `contract-events` 投影两级身份，历史事件、子代理初始历史及打开、分页快照只使用已过滤 `reasoning_state` 的展示值；扁平投影 `HistoryEntry.Total` 同时承载 `run_summary` 与空闲主动压缩独立 `summary` 的 `AgentTotals` 累计快照。
 - **单次请求上下文透传不变量**：
   - 绑定首参为 Wails 注入的请求级 `ctx context.Context`。保留 `CancellablePromise`；取消已接纳的关闭或删除只停止等待，已接纳任务由 StopRun 控制。
 - **跨平台原生调用安全不变量**：

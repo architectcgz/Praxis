@@ -61,11 +61,13 @@ read_when: 开发或修改纯净模型请求接口 Client（非流式 Complete /
   - **`Complete(ctx, req)`**：调用 `provider.Complete(ctx, req)` -> 返回单次 `Response{ ..., Usage, Attempts: 1, TotalUsage }`（失败时仍保留 `Attempts: 1` 与可能已上报的 `Usage` 并原样返回 `core.Error`）；外层 `WithTiming` 负责起停 `platform.Span` 填充 `Timing`。
   - **`Stream(ctx, req, onDelta)`**：调用 `provider.Stream(ctx, req)` -> 消费 `<-chan provider.StreamEvent`：收到 `text_delta`/`thinking_delta`/`tool_call` 且 `onDelta != nil` 时同步回调，收到 `reasoning_state` 直接入块但不回调（来源身份已由 `provider` 解码边界绑定），收到 `usage` 归并用量，收到 `complete` 闭合流，收到 `error` 或 `ctx` 取消时排空通道并保留已收 `Partial` 块与已上报 `Usage` -> 返回单次 `Response` 与错误；外层 `WithTiming` 通过包裹 `onDelta` 在首次有效增量记录 `FirstResponseMS` 并在退出时填充 `Timing`。
 - **通用重试流程（`Retry`）**：
-  - 当 `RequestTimeout > 0` 时派生总超时 `timeoutCtx`（否则直接沿用调用方 `ctx`），循环 `retryCount = 0 .. MaxAttempts-1`：调用 `attempt(timeoutCtx, retryCount)` -> 无论成败均将本次 `attemptResp.Usage` 并入 `totalUsage` 并按实际发起次数递增 `totalAttempts`；
+  - 当 `RequestTimeout > 0` 时派生总超时 `timeoutCtx`（否则直接沿用调用方 `ctx`），循环 `retryCount = 0 .. MaxAttempts-1`：调用 `attempt(timeoutCtx, retryCount)` -> 无论成败均将本次 `attemptResp.TotalUsage` 并入 `totalUsage` 并按实际发起次数累加 `totalAttempts`；
   - 成功时回填 `Attempts` 与 `TotalUsage` 立即返回；
-  - 仅对 `provider` 标注为**可重试瞬态错误**（网络连接/断流、意外 EOF、流空闲超时、HTTP 408/429/5xx）在未超 `MaxAttempts`、未耗尽 `RequestTimeout` 且外部 `ctx` 未取消时按配置的退避阶梯等待重试（默认 `1s -> 3s -> 5s -> 10s -> 30s -> 30s -> 30s`，等待期间响应 `ctx` 取消）；
-  - 以下错误**立即终止、绝不重试**：HTTP 400/401/403/404/422、`configuration.invalid`（缺凭据）、`execution_contract_error`（协议校验失败）、以及上层尝试闭包返回的 `generic.internal_error`（Hook 拦截）与 `execution_storage_error`（失败写盘错误）及外部 `ctx` 取消；
-  - 达到总超时或重试耗尽时，收口为 `execution_timeout` / `execution_provider_error` 返回，同时返回累计的 `Attempts` 与 `TotalUsage`，绝不漏账。
+  - 失败时严格按优先级决策：
+    1. **持久化主错优先**：错误码为 `execution_storage_error` 时优先于取消与总超时，立即终止并原样返回；
+    2. **外层取消与总超时优先**：检查外层 `ctx.Err()`（取消原样返回 `context.Canceled`，截止超时归 `execution_timeout`）及 `RequestTimeout` 总超时（归 `execution_timeout`，以 `%v` 附末次错误供诊断而不污染错误链），优先于普通重试；
+    3. **重试判定与非重试错透传**：仅当 `provider.IsRetryable(err)` 为真（网络连接/断流、意外 EOF、流空闲超时、HTTP 408/429/5xx）且未达 `MaxAttempts` 时按配置的退避阶梯等待重试（默认 `1s -> 3s -> 5s -> 10s -> 30s -> 30s -> 30s`，退避等待期间继续响应外层取消与总超时）；不可重试错误或重试耗尽时，已编码业务错误（`core.CodeOf(err) != ""`）原样透传，未编码的 `context.Canceled` / `context.DeadlineExceeded` 分别透传或归 `execution_timeout`，其余未编码错误归 `execution_provider_error`；
+  - 任意退出路径均保真回填累计的 `Attempts` 与 `TotalUsage`，绝不漏账。
 - **并发与锁边界**：纯净单次请求器与 `Retry` 函数均零可变请求态、无内部锁，可跨会话、跨子代理并发复用；单次调用内各次重试严格串行。
 
 ## 6. 代码落点

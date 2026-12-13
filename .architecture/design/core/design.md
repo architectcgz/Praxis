@@ -33,6 +33,8 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 | `HistoryEntry` | `WithoutReasoningState() HistoryEntry` | 构造不含私有续传内容的展示值 |
 | `UsageTotals` | `Add(value Usage)` | 仅累计已报告分项 |
 | `AgentTotals` | `AddRun(stats RunStats)` | 累加单次结算 |
+| `AgentTotals` | `AddModelUsage(requests uint64, usage UsageTotals)` | 累加独立模型请求（如空闲主动压缩）的请求次数与用量，`Runs`/`Turns`/`ToolCalls` 不变 |
+| `ModelCatalog` | `Get(choice ModelChoice) (ModelConfig, error)` | 按坐标查询配置模型与推理档位；未命中返回无参 `model.not_configured`（不回显未验证入参） |
 | `Event` | `Kind() EventKind` | 从封闭载荷推导事件种类 |
 | `core` | `CodeOf(err error) ErrorCode` | 匹配稳定业务码 |
 | `core` | `ParamsOf(err error) map[string]any` | 取得受控参数 |
@@ -47,9 +49,9 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
   - `ModelChoice`（`ProviderID`, `ModelID`, `ReasoningLevel`）、`Usage`（4 个 `*int64` 指针分项）、`Timing`（`StartedAt`, `FinishedAt`, `DurationMS`, `FirstResponseMS`）
 - **历史模型（严格对齐 `contract-history-jsonl`）**：
   - `HistoryHeader`：历史文件第 1 行静态身份头（`Version`, `At`, `Role`, `Name`, `DefinitionID`, `ParentAgentID`），不混入历史分页列表。
-  - `HistoryEntry`：单条带物理偏移的业务历史项（`Offset int64` 不落盘、`Kind HistoryKind`、`At time.Time` 及对应负载 `Message` / `Summary`（含可选 `RetainedOffsets []int64`） / `ModelRequestError` / `ModelRequestInterrupted` / `RunSummary`）。
+  - `HistoryEntry`：单条带物理偏移的业务历史项（`Offset int64` 不落盘、`Kind HistoryKind`、`At time.Time` 及对应负载 `Message` / `Summary`（含可选 `RetainedOffsets []int64` 及仅空闲主动压缩携带的 `Total *AgentTotals`） / `ModelRequestError` / `ModelRequestInterrupted` / `RunSummary`）。
   - `ContentBlock`：`kind` 判别 5 类内容块（`text`、`thinking`、`reasoning_state`、`tool_call`、`tool_result`）。
-  - `UsageTotals`、`RunStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 同时携带本次 `Run RunStats` 与累计前缀和 `Total AgentTotals`。
+  - `UsageTotals`、`RunStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 同时携带本次 `Run RunStats` 与累计前缀和 `Total AgentTotals`，空闲主动压缩落盘的独立 `Summary` 亦通过可选 `Total *AgentTotals` 记录截至本次压缩的累计前缀和。
 - **事件与错误原语**：
   - `Event` 使用 `EventSource` 和封闭的 `EventPayload`，始终包含 `ProjectID`、`SessionID`，按层级追加 Agent、Run、Turn 身份。`RunNotStarted` 与两个正式运行终态不同，见 `contract-events`。
   - `ErrorCode`、`Error`（承载 `Code string`、受控白名单 `Params map[string]any`、`Cause error`），支持 `errors.Is` / `errors.AsType`、`CodeOf(err)` 与 `ParamsOf(err)`；不携带自由文案 `PublicMessage`。
@@ -68,7 +70,7 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`core` 仅包含值对象构造、校验与纯计算（如 `UsageTotals.Add`、`AgentTotals.AddRun`），无 I/O 与后台协程。
+- **正常流程**：`core` 仅包含值对象构造、校验与纯计算（如 `UsageTotals.Add`、`AgentTotals.AddRun`、`AgentTotals.AddModelUsage`），无 I/O 与后台协程。
 - **并发与锁边界**：所有发布后的结构体按不可变只读约定跨协程共享；无锁、无全局可变状态。
 - **失败与取消策略**：`Validate()` 仅做纯值不变量检查并返回带 `core.ErrorCode` 的错误，不静默修补输入值。
 

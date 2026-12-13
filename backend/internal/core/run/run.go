@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -138,6 +137,9 @@ func (r *Run) iterate() error {
 		Model:     r.model.Choice(),
 	}
 	if err := r.deps.Hooks.BeforeRun(r.ctx, start); err != nil {
+		if r.ctx.Err() != nil {
+			return r.ctx.Err()
+		}
 		return core.NewError(core.ErrInternal, nil, err)
 	}
 	entries, err := r.sess.ReadContextHistory(r.ctx, r.agent.ID())
@@ -208,10 +210,10 @@ func (r *Run) request(
 			Model:      req.Model.Choice(),
 		}
 		if err := r.deps.Hooks.BeforeModelRequest(attempt, call); err != nil {
+			if attempt.Err() != nil {
+				return modelcall.Response{}, attempt.Err()
+			}
 			return modelcall.Response{}, core.NewError(core.ErrInternal, nil, err)
-		}
-		if err := attempt.Err(); err != nil {
-			return modelcall.Response{}, err
 		}
 		r.emit(turnID, core.ModelRequestStarted{
 			RequestID:  call.RequestID,
@@ -269,9 +271,7 @@ func (r *Run) finishAttempt(ctx context.Context, call hook.ModelCall, resp model
 	if resp.Timing != nil {
 		result.Timing = *resp.Timing
 	}
-	if hookErr := r.deps.Hooks.AfterModelRequest(ctx, result); hookErr != nil {
-		slog.Warn("model observer failed", "request", call.RequestID, "code", core.CodeOf(hookErr))
-	}
+	r.deps.Hooks.AfterModelRequest(ctx, result)
 	return err
 }
 

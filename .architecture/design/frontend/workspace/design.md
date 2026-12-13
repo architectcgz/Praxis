@@ -26,7 +26,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 
 ### 构造与装配依赖
 
-- 由 `design-frontend-foundation` 的 `App.tsx` 挂载唯一顶层组件 `<ProjectWorkspace />`；`ProjectWorkspace` 内部组合 `useProjectWorkspace`、`useWorkspaceData`、`useWorkspaceCommands`、`useColorTheme`、`useProjectData`、`useSessionCatalog` 与 `SessionWorkspace`（按 `openSessionIds` 稳定 key 渲染）。
+- 由 `design-frontend-foundation` 的 `App.tsx` 挂载唯一顶层组件 `<ProjectWorkspace />`；`ProjectWorkspace` 内部组合 `useProjectWorkspace`、`useWorkspaceData`、`useColorTheme`、`useProjectData`、`useSessionCatalog` 与 `SessionWorkspace`（按 `openSessionIds` 稳定 key 渲染；各页签经 `useSessionPage` 组合 `useWorkspaceCommands` 处理输入区快捷命令）。
 
 ### 方法清单
 
@@ -38,8 +38,8 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 | `SessionWorkspace` | `SessionWorkspace(props: SessionWorkspaceProps): ReactNode` | 单会话页签保活容器：以 `hidden={!active}` 保活双坐标查询订阅、草稿、模型选择与事件订阅，并组装主面板与可收起 `SubagentDeck` |
 | `useProjectWorkspace` | `useProjectWorkspace(): WorkspaceController` | 工作区总编排 Hook：管理打开页签集、活动视图（会话/项目概览/空台）、窄窗抽屉开关（含弹窗开启时延迟折叠保护）、`closing`/`deleting` 集合与二次确认弹窗状态 |
 | `useWorkspaceData` | `useWorkspaceData(): WorkspaceDataController` | 启动并行拉取只读 `getRuntimeCatalog`、项目列表与会话目录；区分启动配置损坏与合法空目录；提供非破坏性目录刷新不清空任何草稿 |
-| `useWorkspaceCommands` | `useWorkspaceCommands(deps: WorkspaceCommandDeps): WorkspaceCommands` | 页签去重、关闭确认、会话删除和项目操作协调 |
-| `useSessionPage` | `useSessionPage(options: SessionPageOptions): SessionPageController` | 衔接单页签的 `useSessionData`、`useAgentData`、`useRunSubmission`、`useRunControl` 与 `useSessionCommands`，向顶栏回传状态与标题摘要 |
+| `useWorkspaceCommands` | `useWorkspaceCommands(options: WorkspaceCommandOptions)` | 解析并执行会话输入区快捷命令（`/new` 新建会话、`/compact [focus]` 主动压缩上下文），维护单次命令忙态、前置模型校验（复用 `AppError('model.not_configured')`）及命令错误与通知反馈 |
+| `useSessionPage` | `useSessionPage(options: SessionPageOptions): SessionPageController` | 衔接单页签的 `useSessionData`、`useAgentData`、`useRunSubmission`、`useRunControl` 与 `useWorkspaceCommands`，汇总命令/关闭忙态与页签操作反馈清理，向顶栏回传状态与标题摘要 |
 | `useColorTheme` | `useColorTheme(): ColorThemeController` | 管理 `light` / `dark` / `system` 三态主题偏好，同步 `<html data-theme>` 并监听 `prefers-color-scheme` 系统变化 |
 | `themePreference` | `readThemePreference(): ThemePreference` | 安全读取持久化主题偏好（缺失或存储不可用时回退 `'system'`） |
 | `themePreference` | `writeThemePreference(pref: ThemePreference): void` | 持久化用户显式选择的主题偏好至 `localStorage` |
@@ -56,7 +56,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`design-frontend-foundation`（`api/projects`、`api/sessions`、`api/models`、`api/commands`、`shared/errors`、`components/ui/{Overlay,AsyncStateView,Toast}`）、`design-frontend-session`（`SessionAddress`、`useSessionCatalog`、`useSessionData`、`useSessionCommands`、`useRunSubmission`、`useRunControl`、`SessionPanel`）、`design-frontend-agent`（`AgentSessionPanel`、`AgentTaskInput`、`SubagentDeck`、`useAgentData`、`modelUsage`）。
+- 消费的下层端口：`design-frontend-foundation`（`api/projects`、`api/sessions`、`api/agents`、`api/models`、`api/commands`、`shared/errors`、`components/ui/{Overlay,AsyncStateView,Toast}`）、`design-frontend-session`（`SessionAddress`、`useSessionCatalog`、`useSessionData`、`useSessionCommands`、`useRunSubmission`、`useRunControl`、`SessionPanel`）、`design-frontend-agent`（`AgentSessionPanel`、`AgentTaskInput`、`SubagentDeck`、`useAgentData`、`modelUsage`）。
 - 遵守的共享契约：
   - `contract-error-protocol`：按稳定码精准区分配置读取/校验错误、重复目录冲突（`request.conflict`）、项目路径非法或已归档（`project.invalid`）、关闭/删除中冲突（`request.conflict`）与目录损坏（`storage.corrupted`）；
   - `contract-validation`：仅做前端防呆（如禁用空白提交、`archived` 禁建会话、`closing`/`deleting` 禁点），真实规则与目录判重由 `backend/sdk` B1 权威把关。
@@ -66,7 +66,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 - **多页签保活与去重不变量**：
   - `openSessions` 固定保存项目与会话双坐标，按全局唯一会话 ID 去重。重复点击激活原页签，不重新打开，不从当前目录页反推项目。
   - 所有已打开 `SessionWorkspace` 始终保留挂载在工作舞台内，仅通过 `hidden={!active}` 控制显示，保障后台页签草稿、模型选择、滚动状态与按 `sessionId` 路由的实时事件同步零中断；
-  - 仅当前 `active` 页签才渲染其错误横幅与 `Toast`（且位于 `#root` 内，受 `Overlay` 的 `#root` `inert` 完整隔离）。
+  - 仅当前 `active` 页签才渲染其错误横幅与 `Toast`（且位于 `#root` 内，受 `Overlay` 的 `#root` `inert` 完整隔离）；单页签内的快捷命令（`/new`、`/compact [focus]`）隔离维护命令忙态、错误与结果通知，缺模型前置校验统一复用 `AppError('model.not_configured')`，且在发起新提交、触发新命令或关闭提示时统一清理过期的页签操作反馈（提交错误、停止错误、命令错误/通知与关闭错误），避免跨操作残留误导。
 - **`closing` 与 `deleting` 交互禁点不变量**：
   - 会话关闭与删除分别展示“正在关闭”和“正在删除”，共享互斥禁点；禁止相互升级或重开。关闭等待 RPC 真实结果，不增设关闭事件或轮询。
   - 任意关联页签（含加载、空闲、关闭或删除中）均阻止项目归档、删除。前端提示先关闭，SDK 负责最终判定；项目变更中禁用冲突操作。

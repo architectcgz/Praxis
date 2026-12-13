@@ -4,7 +4,6 @@ package run
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +65,7 @@ type mainSlot struct {
 	input      hook.UserInput
 	model      core.ModelConfig
 	committing bool
+	compacting bool
 	stopping   bool
 	run        *Run
 }
@@ -151,20 +151,14 @@ func (c *Coordinator) submit(slot *mainSlot) {
 	r.emit("", core.RunStarted{StartedAt: r.startedAt})
 	// 写入中收到停止也必须观察本次成功提交，普通命名不受该停止信号撤销。
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
-	err := c.deps.Hooks.AfterUserInput(ctx, input)
+	c.deps.Hooks.AfterUserInput(ctx, input)
 	cancel()
-	if err != nil {
-		slog.Warn("input observer failed", "run", input.RunID, "code", core.CodeOf(err))
-	}
 	r.execute()
 }
 
 func (c *Coordinator) commitInput(slot *mainSlot, input hook.UserInput) error {
 	err := c.deps.Hooks.BeforeUserInput(slot.ctx, input)
 	if cause := slot.ctx.Err(); cause != nil {
-		if errors.Is(cause, context.DeadlineExceeded) {
-			return core.NewError(core.ErrRequestTimeout, nil, cause)
-		}
 		return cause
 	}
 	if err != nil {

@@ -80,9 +80,7 @@ func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
 	}
 	observe, stop := context.WithTimeout(context.Background(), commitTimeout)
 	defer stop()
-	if hookErr := r.deps.Hooks.AfterRun(observe, result); hookErr != nil {
-		slog.Warn("run observer failed", "run", r.id, "code", core.CodeOf(hookErr))
-	}
+	r.deps.Hooks.AfterRun(observe, result)
 	return summary.Outcome, summary.Error
 }
 
@@ -123,14 +121,10 @@ func submitFailure(err error) core.Failure {
 			Params: core.ParamsOf(err),
 		}
 	}
-	switch {
-	case errors.Is(err, context.Canceled):
+	if errors.Is(err, context.Canceled) {
 		return core.Failure{Code: string(core.ErrRequestCanceled)}
-	case errors.Is(err, context.DeadlineExceeded):
-		return core.Failure{Code: string(core.ErrRequestTimeout)}
-	default:
-		return core.Failure{Code: string(core.ErrInternal)}
 	}
+	return core.Failure{Code: string(core.ErrInternal)}
 }
 
 // runFailure 按错误协议将正式运行与模型尝试失败显式归约为组 C 错误码与白名单参数。

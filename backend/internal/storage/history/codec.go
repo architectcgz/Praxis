@@ -375,6 +375,11 @@ func validateDecodedSummary(at time.Time, sum *core.Summary) error {
 	if err := validateUsage(sum.Usage); err != nil {
 		return err
 	}
+	if sum.Total != nil {
+		if err := validateUsageTotals(sum.Total.Usage); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

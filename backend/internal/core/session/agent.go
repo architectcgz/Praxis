@@ -72,6 +72,25 @@ func (a *Agent) RecordSettlement(outcome core.RunOutcome, totals core.AgentTotal
 	})
 }
 
+// RecordTotals 在空闲期主动压缩等非 Run 结算落盘成功后原子更新累计前缀和并保留原终态结果。
+func (a *Agent) RecordTotals(totals core.AgentTotals) {
+	a.hasHistory.Store(true)
+	for {
+		prev := a.lastResult.Load()
+		var outcome core.RunOutcome
+		if prev != nil {
+			outcome = prev.outcome
+		}
+		next := &agentLastResult{
+			outcome: outcome,
+			totals:  totals,
+		}
+		if a.lastResult.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}
+
 func (a *Agent) markHasHistory() {
 	a.hasHistory.Store(true)
 }

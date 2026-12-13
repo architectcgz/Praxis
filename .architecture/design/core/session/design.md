@@ -46,12 +46,13 @@ read_when: 涉及实体生命周期、在途保护、冷开恢复、审批发布
 | `Session` | `ReadHistoryPage(ctx, agentID, before, limit) (HistoryPage, error)` | 已打开会话的展示分页，覆盖懒打开到读取结束的整个区间 |
 | `Session` | `ReadContextHistory(ctx, agentID) ([]core.HistoryEntry, error)` | 回扫模型上下文，保留同源续传状态 |
 | `Session` | `AppendHistory(ctx, agent, runID, entry) (core.HistoryEntry, error)` | 追加普通事实，回填真实偏移并投影事件 |
-| `Session` | `AppendHistoryAndSync(ctx, agent, runID, entry) (core.HistoryEntry, error)` | 同步提交用户输入或终态汇总 |
+| `Session` | `AppendHistoryAndSync(ctx, agent, runID, entry) (core.HistoryEntry, error)` | 同步提交用户输入、空闲主动压缩独立摘要或终态汇总 |
 | `Agent` | `ID() string` | 不可变身份 |
 | `Agent` | `Header() core.HistoryHeader` | 身份头值拷贝 |
 | `Agent` | `Totals() core.AgentTotals` | 最近已刷盘的累计值 |
 | `Agent` | `LastOutcome() core.RunOutcome` | 无结算时为空 |
 | `Agent` | `RecordSettlement(outcome, totals)` | 只在冷开恢复或结算刷盘成功后整体发布 |
+| `Agent` | `RecordTotals(totals core.AgentTotals)` | 仅在空闲主动压缩摘要落盘成功后原子刷新累计值并保持原 `outcome` 不变 |
 
 ## 3. 依赖契约
 
@@ -62,7 +63,7 @@ read_when: 涉及实体生命周期、在途保护、冷开恢复、审批发布
 
 - 每个实体一把短锁，保护状态、装载完成信号、短操作计数、单次关闭或删除结果、审批变更准入和普通 `[]*Agent` 名册。锁内不执行 I/O、Hook、外部回调或等待。
 - `atomic.Uint32` 存储审批覆盖（继承、ask、auto、bypass）；读不查库。每个 Agent 用 `atomic.Pointer[agentLastResult]` 发布不可变的终态与累计值，组合快照只读一次指针。
-- 主 Run 串行登记成员；每个 Agent 的正式运行只由自己的 Run 写；主消息提交与正式运行通过同一主槽串行交接。长期任务不占短操作计数，已接纳任务的结算和日志访问在关门后仍可完成，直至停运回调返回。
+- 主 Run 串行登记成员；每个 Agent 的正式运行只由自己的 Run 写；主消息提交、空闲主动压缩与正式运行通过同一主槽串行交接。长期任务不占短操作计数，已接纳任务的结算和日志访问在关门后仍可完成，直至停运回调返回。
 
 | 当前状态 | Open | Close | Delete | 新增运行期操作 |
 | --- | --- | --- | --- | --- |
@@ -88,7 +89,7 @@ read_when: 涉及实体生命周期、在途保护、冷开恢复、审批发布
 - 关闭或删除的唯一执行者先关门，等待装载与短操作排空，再执行 `stopRuns` 等主子任务退出，最后关闭日志。未打开会话的删除直接调用 `remove`。关闭只释放资源，删除在删除占位下先删历史后删元数据。两者绝不互相升级。
 - SDK 托管执行者和等待者的分离：操作使用应用管理的上下文，同类等待者共享该轮结果，调用方取消只结束自己的等待。SDK 配合 Project 完成按身份注销后才通知外部完成；不得让旧回调移除重开实例。
 - 停运失败且资源仍有效时恢复 open 并停止删除。日志关闭失败不得复用失效句柄、不得删除数据；资源已释放时注销实例，持久化清理失败保留元数据供重试。主错误独占错误链，清理错误另记诊断。
-- 追加成功才回填 `Offset`；对外分页与事件过滤 `reasoning_state`。运行中的用户消息事件必须绑定本次 RunID；写失败不发追加事件。
+- 追加成功才回填 `Offset`；对外分页与事件过滤 `reasoning_state`。运行中的用户消息事件必须绑定本次 RunID；空闲主动压缩独立摘要允许空 RunID；写失败不发追加事件。
 
 ## 6. 代码落点
 

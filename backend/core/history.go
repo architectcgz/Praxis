@@ -231,7 +231,7 @@ func (s *RunStats) Add(other RunStats) {
 	s.Usage.AddTotals(other.Usage)
 }
 
-// AgentTotals 记录截至某次 Run 结束该 Agent 的全历史累计前缀和。
+// AgentTotals 记录截至某次 Run 结算或独立摘要该 Agent 的全历史累计前缀和。
 type AgentTotals struct {
 	Runs          uint64      `json:"runs"`
 	Turns         uint64      `json:"turns"`
@@ -249,6 +249,12 @@ func (t *AgentTotals) AddRun(stats RunStats) {
 	t.Usage.AddTotals(stats.Usage)
 }
 
+// AddModelUsage 将独立模型请求（如空闲期主动压缩）的请求次数与用量累加进全历史前缀和。
+func (t *AgentTotals) AddModelUsage(requests uint64, usage UsageTotals) {
+	t.ModelRequests += requests
+	t.Usage.AddTotals(usage)
+}
+
 // Message 记录对话与工具交互事实，是唯一参与模型重放的正文条目载荷。
 type Message struct {
 	Role       MessageRole    `json:"role"`
@@ -261,6 +267,7 @@ type Message struct {
 }
 
 // Summary 记录上下文压缩检查点，同时保留原样续接的历史偏移与已加载延迟工具清单。
+// 仅空闲期主动压缩落盘的独立摘要携带 Total，Run 内自动压缩摘要保持 nil。
 type Summary struct {
 	Text            string       `json:"text"`
 	RetainedOffsets []int64      `json:"retainedOffsets,omitempty"`
@@ -268,6 +275,7 @@ type Summary struct {
 	Model           *ModelChoice `json:"model,omitempty"`
 	Timing          *Timing      `json:"timing,omitempty"`
 	Usage           *Usage       `json:"usage,omitempty"`
+	Total           *AgentTotals `json:"total,omitempty"`
 }
 
 // Validate 检查上下文压缩摘要载荷的最小格式完整性。

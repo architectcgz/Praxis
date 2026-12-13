@@ -64,7 +64,11 @@ export function initialSnapshot(opened: OpenedSession): SessionData {
 }
 
 /** 只变更受影响的快照与单个代理输出。历史正文独立分页，不随每次增量重建。 */
-export function applySessionEvent(data: SessionData, output: AgentStreamingOutput | null, event: SessionEvent) {
+export function applySessionEvent(
+    data: SessionData,
+    output: AgentStreamingOutput | null,
+    event: Exclude<SessionEvent, { kind: 'history_appended' }>,
+) {
     const session = data.session
     if (event.kind === 'session_title_changed') {
         return { data: { ...data, session: { ...session, ...event.data } }, output }
@@ -125,7 +129,6 @@ export function applySessionEvent(data: SessionData, output: AgentStreamingOutpu
             return { data, output: null }
         }
         case 'subagent_released':
-        case 'history_appended':
             return { data, output }
     }
     if (run.activeRunId !== runId) return { data, output }

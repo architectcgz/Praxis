@@ -27,6 +27,22 @@ func (b *RunBindings) SubmitUserInput(
 	return result, nil
 }
 
+// CompactSession 在已打开且启用项目下的空闲会话中主动压缩主代理上下文并落盘摘要。
+func (b *RunBindings) CompactSession(
+	ctx context.Context,
+	req sdk.CompactSessionRequest,
+) (sdk.CompactResult, error) {
+	app, err := b.runtime.readyApp()
+	if err != nil {
+		return sdk.CompactResult{}, err
+	}
+	result, err := app.CompactSession(ctx, req)
+	if err != nil {
+		return sdk.CompactResult{}, wrapBindingError(err)
+	}
+	return result, nil
+}
+
 // StopRun 按项目、会话、Agent 与 RunID 精确取消提交或请求停止运行，不等待结算完成。
 func (b *RunBindings) StopRun(
 	ctx context.Context,

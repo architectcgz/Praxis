@@ -44,6 +44,8 @@ export function useSessionPage({
     const effectiveProjectID = agent.session?.projectId || projectID
     const commands = useWorkspaceCommands({
         projectID: effectiveProjectID,
+        sessionID,
+        modelChoice: taskInput.modelChoice,
         createNewSession,
         setInput: taskInput.setInput,
     })
@@ -54,28 +56,10 @@ export function useSessionPage({
     const mainActiveRunId = primaryAgent?.run.activeRunId
     const mainActive = runSubmission.submitting || Boolean(mainActiveRunId)
 
-    const submitInput = useCallback(async () => {
-        if (disabled) return
-        const trimmed = taskInput.input.trim()
-        if (!trimmed) return
-        if (trimmed.startsWith('/')) {
-            await commands.runCommand(trimmed)
-            return
-        }
-        await runSubmission.submit(taskInput.modelChoice)
-    }, [commands, disabled, runSubmission, taskInput.input, taskInput.modelChoice])
-
-    const stopSubagent = useCallback(async (agentId: string, runId: string) => {
-        await runControl.stop(agentId, runId)
-    }, [runControl])
-
-    const { mutateAsync: changeApprovalMode } = useMutation({
-        mutationFn: (mode: ApprovalMode | null) => setSessionApprovalMode(projectID, sessionID, mode),
-    })
-
     const clearSubmissionError = runSubmission.clearError
     const clearRunControlError = runControl.clearError
     const clearCommandError = commands.clearError
+    const clearCommandNotice = commands.clearCommandNotice
     const clearCloseError = sessionData.reset
     const clearError = useCallback(() => {
         clearCloseError()
@@ -84,9 +68,57 @@ export function useSessionPage({
         clearCommandError()
     }, [clearCloseError, clearCommandError, clearRunControlError, clearSubmissionError])
 
+    // 发起新页签操作前统一清理各路陈旧错误与命令提示，避免旧错遮蔽新失败或吞掉成功 Toast。
+    const clearOperationFeedback = useCallback(() => {
+        clearError()
+        clearCommandNotice()
+    }, [clearCommandNotice, clearError])
+
+    const executeCommand = commands.runCommand
+    const runCommand = useCallback(async (command: string): Promise<boolean> => {
+        if (disabled || !command.trim()) return false
+        clearOperationFeedback()
+        return executeCommand(command)
+    }, [clearOperationFeedback, disabled, executeCommand])
+
+    const submitInput = useCallback(async () => {
+        if (disabled) return
+        const trimmed = taskInput.input.trim()
+        if (!trimmed) return
+        if (trimmed.startsWith('/')) {
+            await runCommand(trimmed)
+            return
+        }
+        clearOperationFeedback()
+        await runSubmission.submit(taskInput.modelChoice)
+    }, [clearOperationFeedback, disabled, runCommand, runSubmission, taskInput.input, taskInput.modelChoice])
+
+    const stopMain = useCallback(async () => {
+        if (!mainActive) return
+        clearOperationFeedback()
+        await runSubmission.stopMain()
+    }, [clearOperationFeedback, mainActive, runSubmission])
+
+    const stopRunControl = runControl.stop
+    const stopSubagent = useCallback(async (agentId: string, runId: string) => {
+        if (!agentId || !runId) return
+        clearOperationFeedback()
+        await stopRunControl(agentId, runId)
+    }, [clearOperationFeedback, stopRunControl])
+
+    const releaseSession = sessionData.releaseSession
+    const close = useCallback(() => {
+        clearOperationFeedback()
+        return releaseSession()
+    }, [clearOperationFeedback, releaseSession])
+
+    const { mutateAsync: changeApprovalMode } = useMutation({
+        mutationFn: (mode: ApprovalMode | null) => setSessionApprovalMode(projectID, sessionID, mode),
+    })
+
     const operationError = runSubmission.error?.message
         || runControl.error?.message
-        || commands.error
+        || commands.error?.message
         || ''
     const bannerError = operationError
         || (agent.session && sessionData.error ? sessionData.error.message : '')
@@ -132,7 +164,7 @@ export function useSessionPage({
         sessionError: sessionData.error,
         reloadSession: sessionData.reload,
         closing: sessionData.closing,
-        close: sessionData.releaseSession,
+        close,
         mainActive,
         submitting: runSubmission.submitting && !mainActiveRunId,
         mainStopping: runSubmission.stopping || Boolean(primaryAgent && runControl.isStopping(primaryAgent.id)),
@@ -144,11 +176,11 @@ export function useSessionPage({
         clearError,
         submitInput,
         submissionRevision,
-        stopMain: runSubmission.stopMain,
+        stopMain,
         stopSubagent,
         changeApprovalMode,
-        runCommand: commands.runCommand,
+        runCommand,
         commandNotice: commands.commandNotice,
-        clearCommandNotice: commands.clearCommandNotice,
+        clearCommandNotice,
     }
 }

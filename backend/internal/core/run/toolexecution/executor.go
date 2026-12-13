@@ -391,15 +391,13 @@ func (b *toolBatch) runPreparedCall(
 	}
 	b.emitToolResult(callResult)
 
-	// 仅对实际进入执行路径的调用同步触发后置扩展钩子，错误仅记 praxis.log，不影响已产出结果。
-	if err := b.executor.hooks.AfterToolExecution(ctx, hook.ToolCallResult{
+	// 仅对实际进入执行路径的调用同步触发后置扩展钩子，错误由分发器记 praxis.log，不影响已产出结果。
+	b.executor.hooks.AfterToolExecution(ctx, hook.ToolCallResult{
 		ToolCall:  hookCall,
 		ErrorCode: errorCode,
 		Timing:    *callResult.Timing,
 		Err:       result.Cause,
-	}); err != nil {
-		b.logWarn("after tool execution hook failed", hookCall.CallID, hookCall.Name, slog.Any("error", err))
-	}
+	})
 
 	return callResult
 }

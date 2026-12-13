@@ -24,7 +24,7 @@ type RuntimeSnapshot struct {
 func (c *Coordinator) ActiveSnapshot(projectID, sessionID string) RuntimeSnapshot {
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.input.ProjectID != projectID {
+	if slot == nil || slot.input.ProjectID != projectID || slot.compacting {
 		c.mu.Unlock()
 		return RuntimeSnapshot{}
 	}
@@ -55,7 +55,7 @@ func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID
 	}
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.input.ProjectID != projectID {
+	if slot == nil || slot.input.ProjectID != projectID || slot.compacting {
 		c.mu.Unlock()
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
 	}

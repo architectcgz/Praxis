@@ -46,7 +46,7 @@ type HistoryEntry struct {
 	Error   *core.Failure          `json:"error,omitempty"`
 	Partial []ContentBlock         `json:"partial,omitempty"`
 
-	// run_summary 扁平字段（DurationMS 用指针区分 0ms 结算与非 run_summary 省略）。
+	// run_summary 扁平字段（DurationMS 用指针区分 0ms 结算与非 run_summary 省略；Total 亦供独立 summary 共用）。
 	Outcome    core.RunOutcome   `json:"outcome,omitempty"`
 	DurationMS *int64            `json:"durationMs,omitempty"`
 	Run        *core.RunStats    `json:"run,omitempty"`
@@ -108,6 +108,7 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			out.Model = cloneModelChoice(sum.Model)
 			out.Timing = cloneTiming(sum.Timing)
 			out.Usage = cloneUsage(sum.Usage)
+			out.Total = cloneAgentTotals(sum.Total)
 		}
 
 	case core.HistoryKindError:
@@ -171,6 +172,13 @@ func cloneModelChoice(value *core.ModelChoice) *core.ModelChoice {
 }
 
 func cloneTiming(value *core.Timing) *core.Timing {
+	if value == nil {
+		return nil
+	}
+	return new(*value)
+}
+
+func cloneAgentTotals(value *core.AgentTotals) *core.AgentTotals {
 	if value == nil {
 		return nil
 	}

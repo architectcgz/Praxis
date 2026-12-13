@@ -44,6 +44,7 @@ read_when: 开发或修改纯 Go SDK 公开应用门面、B1 外部入参校验�
 | `App` | `MainLogPath(ctx, projectID, sessionID) (string, error)` | 核验归属及日志存在性，缺失不创建 |
 | `App` | `ResolveRevealPath(ctx, projectID, sessionID, rawPath) (string, error)` | 解析相对项目路径或任意本机绝对路径并核验存在性（命中工具转存目录时仍严格隔离至当前会话私有目录） |
 | `App` | `SubmitUserInput(ctx, req SubmitUserInputRequest) (SubmitResult, error)` | 含两级 ID、Prompt、Model；接纳仅返回 RunID |
+| `App` | `CompactSession(ctx, req CompactSessionRequest) (CompactResult, error)` | 在已打开且启用项目下的空闲会话中主动压缩主代理上下文并同步刷盘摘要，返回 `Changed` 与前后估算 Token |
 | `App` | `StopRun(ctx, projectID, sessionID, agentID, runID) error` | 按精确身份取消提交或停止运行，不等待结算 |
 | `App` | `ResolveApproval(ctx, decision ApprovalDecision) error` | 核验两级 ID、主代理、Run 及调用归属，委托单次裁决 |
 | `App` | `ModelCatalog() core.ModelCatalog` | 冻结的公开模型目录，不含凭据 |
@@ -77,8 +78,10 @@ read_when: 开发或修改纯 Go SDK 公开应用门面、B1 外部入参校验�
 
 ### 提交与退出
 
-- SDK 在取得 Session 短操作资格后检查共享 `Project.Active()`；归档拒绝提交和审批变更，允许读历史。元数据改名独立于打开，成功仅发标题事件。审批写入函数注入 Session，成功后由 Session 更新内存和发事件。两种修改的 RPC 均只返回错误。
+- SDK 在取得 Session 短操作资格后检查共享 `Project.Active()`；归档拒绝提交、主动压缩和审批变更，允许读历史。元数据改名独立于打开，成功仅发标题事件。审批写入函数注入 Session，成功后由 Session 更新内存和发事件。两种修改的 RPC 均只返回错误。
 - `SubmitUserInput` 直接调用 Coordinator，同步确认模型和独占槽位、冻结配置、登记任务后交付 RunID，释放短操作资格；拒绝同步返回错误。异步阶段及取消边界见 `design-run`，提交不会自动打开会话。
+- `CompactSession` 完成 B1 校验（双坐标与可选 `Focus` UTF-8/长度并裁剪空白）并取得可写 Session 短操作资格后，调用 `Coordinator.StartCompaction` 同步核验模型并独占主槽，取得 `*CompactionOp` 后**立即释放 Session 短操作资格**（不阻塞会话关门排空），再在资格外调用 `op.Wait(ctx)` 等待完成：调用方取消或超时会同步取消后台摘要请求并映射为 `request_canceled` / `request_timeout`（已进入独立提交超时的刷盘操作不因调用方取消撤销）；会话关闭或应用退出触发的中止返回 `execution_cancelled`。
+- 同步运行入口（`SubmitUserInput`、`CompactSession`、`StopRun`、`ResolveApproval`）统一经 `requestError` 将下层未编码的 `context.Canceled` / `context.DeadlineExceeded` 映射为 `request_canceled` / `request_timeout`，已编码业务错误原样保留。
 - 退出共用 30 秒总预算：关外部准入 -> `Coordinator.Shutdown` 停止提交及主子任务并等待结算 -> 排空全部已接纳的外部调用、冷开及独立关闭/删除执行者 -> `Naming.Shutdown` -> 遍历各 Project 关闭剩余 Session -> 清理新建空会话 -> 关闭 SQLite、事件分发器和诊断资源。内部收尾不再走外部准入。
 - 仅正常退出时检查本次创建集合（含从未打开者）。已删除跳过；无历史且标题为空才清理，单独改变审批不保留。先确认空且无标题，再清残留空目录并以空标题条件删除；检查出错保留数据。普通 Close 不清理。
 - 互不依赖的清理失败继续收集；有主次时仅主错进入错误链。尚有使用者时不能强关句柄。预算用尽记录未完成阶段并返回 `request_timeout`，由宿主决定进程退出，恢复只在下次显式打开。

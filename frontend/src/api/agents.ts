@@ -1,5 +1,5 @@
 import type { AgentTotals, RunStats, UsageTotals } from '../../bindings/praxis/core'
-import type { ApprovalDecision, SubmitUserInputRequest } from '../../bindings/praxis/sdk'
+import type { ApprovalDecision, CompactSessionRequest, SubmitUserInputRequest } from '../../bindings/praxis/sdk'
 import { RunBindings, SessionBindings } from '../../bindings/praxis/wails/bindings'
 import type { HistoryEntry as WireEntry } from '../../bindings/praxis/wails/bindings'
 import { callBinding } from './bindings'
@@ -17,7 +17,13 @@ export type {
     UsageTotals,
 } from '../../bindings/praxis/core'
 export type { AgentSnapshot, ContentBlock } from '../../bindings/praxis/wails/bindings'
-export type { ApprovalDecision, SubmitResult, SubmitUserInputRequest } from '../../bindings/praxis/sdk'
+export type {
+    ApprovalDecision,
+    CompactResult,
+    CompactSessionRequest,
+    SubmitResult,
+    SubmitUserInputRequest,
+} from '../../bindings/praxis/sdk'
 
 // 同一扁平历史结构按 kind 收窄；字段值与可空性均来源于生成绑定。
 type Entry<K extends string, Fields extends keyof WireEntry> = Omit<WireEntry, 'kind' | Fields> & {
@@ -25,7 +31,7 @@ type Entry<K extends string, Fields extends keyof WireEntry> = Omit<WireEntry, '
 } & { [P in Fields]-?: NonNullable<WireEntry[P]> }
 
 export type MessageHistoryEntry = Entry<'message', 'role' | 'content'>
-export type SummaryHistoryEntry = Entry<'summary', 'text'>
+export type SummaryHistoryEntry = Omit<Entry<'summary', 'text'>, 'total'> & { total?: AgentTotals }
 export type ModelErrorHistoryEntry = Entry<'error', 'stage' | 'error'> | Entry<'interrupted', 'stage'>
 export type RunSummaryHistoryEntry = Entry<'run_summary', 'outcome' | 'run' | 'total' | 'durationMs'>
 export type HistoryEntry = MessageHistoryEntry | SummaryHistoryEntry | ModelErrorHistoryEntry
@@ -37,7 +43,7 @@ export function decodeEntry(entry: WireEntry): HistoryEntry {
             if (entry.role) return { ...entry, kind: entry.kind, role: entry.role, content: entry.content ?? [] }
             break
         case 'summary':
-            return { ...entry, kind: entry.kind, text: entry.text ?? '' }
+            return { ...entry, kind: entry.kind, text: entry.text ?? '', total: entry.total ?? undefined }
         case 'error':
             if (entry.stage && entry.error) {
                 return { ...entry, kind: entry.kind, stage: entry.stage, error: entry.error }
@@ -81,6 +87,10 @@ export type HistoryPage = Awaited<ReturnType<typeof readHistoryPage>>
 
 export function submitUserInput(req: SubmitUserInputRequest) {
     return callBinding(() => RunBindings.SubmitUserInput(req))
+}
+
+export function compactSession(req: CompactSessionRequest) {
+    return callBinding(() => RunBindings.CompactSession(req))
 }
 
 export function stopRun(projectId: string, sessionId: string, agentId: string, runId: string) {

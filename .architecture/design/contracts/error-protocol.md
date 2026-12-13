@@ -80,8 +80,8 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
 | `configuration.read_failed` | 配置文件缺失、无权限或读取失败 | `path` |
 | `configuration.invalid` | 配置文件语法错、字段非法、缺必需角色或所选 Provider 缺凭据 | `path?`, `field?`, `reason?`, `offset?`, `providerId?` |
 | `project.invalid` | 项目路径非法、非目录或请求要求启用而项目已归档 | `field?`, `reason?` |
-| `agent.executing` | 目标会话的主任务从提交到收尾期间已占槽 | 无 |
-| `model.not_configured` | 未配置可用模型或所选模型/推理档位不存在 | `providerId?`, `modelId?` |
+| `agent.executing` | 目标会话的主任务从提交到收尾期间或空闲主动压缩已占槽 | 无 |
+| `model.not_configured` | 未配置可用模型或所选模型/推理档位不存在（`ModelCatalog.Get` 未命中返回无参错误，不回显未验证入参） | 无 |
 | `storage.incompatible_version` | 数据库或历史文件版本不受支持（保留原文件不动） | `path?`, `version?` |
 | `storage.corrupted` | 历史含损坏完整行、元数据损坏、库损坏或缺表（保留原文件不动） | `path?` |
 
@@ -131,6 +131,7 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
   - `sdk` 直接返回 `*core.Error`；`wails/bindings` 将其编码为脱敏安全错误并经 `ServiceOptions.MarshalError` 序列化 `*core.Failure` 至 `RuntimeError.cause`；
   - RPC 点分码与 Run 下划线终态码之间仅通过显式映射表互转，禁止字符串替换。
 - **提交边界**：接纳前错误直接由 RPC 返回；接纳后未能提交用户消息，由 `run_not_started.error` 携带同一失败结构。检查任务 Context：外层取消或超时优先；会话已关门拒绝进入写入时为 `request.conflict`。仅 `BeforeUserInput` 的显式拒绝映射 `input.rejected`。用户消息同步写入失败为 `execution.storage_error`。提交后的失败按 Run 结算，普通 Hook 故障从 `generic.internal_error` 映射为 `execution_failed`。
+- **主动压缩边界（`CompactSession`）**：调用方占槽前或等待期间上下文取消/超时归类为 `request_canceled` / `request_timeout`；内部摘要模型请求超时归类为 `execution_timeout`（`stage: "summary"`）；会话关闭或应用退出触发的中止归类为 `execution_cancelled`；历史读盘或摘要同步刷盘失败归类为 `execution_storage_error`；`ModelCatalog.Get` 未命中返回无参 `model.not_configured`（不回显未验证入参）。
 - **专用提示白名单**：只从类型化拒绝值的专用字段取 `params.message`，不得从错误字符串解析。仅允许有效、非空、长度受限的 UTF-8 纯文本，不含敏感值、原始输入、日志或诊断。无效时省略该键，界面回退到本地化默认拒绝文案。禁止 HTML/Markdown 渲染、按文本分支或将本例外扩展至其他错误码。
 - **取消等待**：关闭会话、删除会话或项目一旦接纳，`request_canceled` 只说明调用方不再等待，不代表操作撤销。应用退出预算耗尽返回 `request_timeout` 并记录未完成阶段。
 - **未确认落盘**：终态写入失败发 `run_exited_uncommitted`（`execution_storage_error`），仍须释放槽位，不伪造 `run_ended`。

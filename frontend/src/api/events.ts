@@ -8,9 +8,12 @@ export const SESSION_EVENT_NAME = 'praxis:session_event'
 
 type Kind = keyof SessionEventPayloads
 type Address = Pick<SessionEventEnvelope, 'projectId' | 'sessionId'>
+type AgentAddress = Required<Pick<SessionEventEnvelope, 'agentId'>>
 type RunAddress = Required<Pick<SessionEventEnvelope, 'agentId' | 'runId'>>
 type TurnAddress = Required<Pick<SessionEventEnvelope, 'turnId'>>
+// 四档事件坐标：会话级、Agent 历史级（独立摘要无 runId）、模型请求级（摘要/风控可无 turnId）、Run/Turn 级。
 type Scope<K extends Kind> = K extends 'session_title_changed' | 'session_approval_updated' ? Address
+    : K extends 'history_appended' ? Address & AgentAddress & Partial<Pick<SessionEventEnvelope, 'runId'>>
     : K extends 'model_request_started' | 'model_request_ended' ? Address & RunAddress & Partial<TurnAddress>
     : K extends `turn_${string}` | `tool_${string}` | 'text_delta' | 'thinking_delta'
         ? Address & RunAddress & TurnAddress : Address & RunAddress
@@ -42,9 +45,9 @@ function isRouted(event: Envelope): event is Routed<SessionEventPayloads> {
         return typeof body.title === 'string' && typeof body.updatedAt === 'string'
     }
     if (event.kind === 'session_approval_updated') return typeof body.effectiveMode === 'string'
+    if (event.kind === 'history_appended') return Boolean(event.agentId) && Array.isArray(body.entries)
     if (!event.agentId || !event.runId) return false
     switch (event.kind) {
-        case 'history_appended': return Array.isArray(body.entries)
         case 'subagent_started': return Array.isArray(body.initialHistory)
         case 'run_started': return typeof body.startedAt === 'string'
         case 'run_not_started': case 'run_exited_uncommitted': return Boolean(body.error)

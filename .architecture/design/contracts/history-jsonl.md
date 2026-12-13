@@ -29,7 +29,7 @@ read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分�
 
 | 存储 / 层级 | 职责边界 |
 | --- | --- |
-| `<agentID>.jsonl` | 单个 Agent 的持久化事实明细、静态身份头（第 1 行）与按 Run 结算的累计前缀和；同时服务模型上下文重放与前端分页浏览。 |
+| `<agentID>.jsonl` | 单个 Agent 的持久化事实明细、静态身份头（第 1 行）与按 Run 结算或空闲主动压缩落盘的累计前缀和；同时服务模型上下文重放与前端分页浏览。 |
 | `praxis.db`（SQLite） | 项目与会话目录见 `design-storage`。不维护跨日志双写的 token 用量、轮次或历史存在标记。 |
 | 运行期内存与实时事件 | 承载 `RunID`、`TurnID`、`RequestID`、流式输出增量、工具等待/审批状态与执行控制句柄；执行结束即释放，不写入 JSONL。 |
 | `praxis.log` | 进程诊断日志（含请求追踪、成功的风险审核记录与故障根因）；不参与历史回放或前端展示。 |
@@ -107,6 +107,7 @@ read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分�
 | `model` | `ModelChoice` | 否 | 生成摘要所使用的模型坐标。 |
 | `timing` | `Timing` | 否 | 本次压缩整体耗时快照。 |
 | `usage` | `Usage` | 否 | 本次压缩全部摘要请求的合计用量（多片摘要时汇总为单份已知分项）。 |
+| `total` | `AgentTotals` | 否 | 仅空闲期主动压缩落盘的独立摘要携带，记录截至本次压缩的全历史累计前缀和（`ModelRequests` 与 `Usage` 累加本次全部摘要请求与重试消耗，`Runs`/`Turns`/`ToolCalls` 保持不变）；Run 内自动压缩摘要省略。 |
 
 ### 2.4 `error` —— 失败的模型请求事实
 
@@ -147,7 +148,7 @@ read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分�
 | `durationMs` | `int64` | 是 | 本次执行总耗时（毫秒）。 |
 | `error` | `Failure` | 否 | 仅 `outcome` 为 `"failed"` 或 `"interrupted"` 时携带 Run 终态稳定码与受控参数。 |
 | `run` | `RunStats` | 是 | 本次 Run 的轮数、实际模型请求数、工具步数与汇总用量。 |
-| `total` | `AgentTotals` | 是 | 截至本次 Run 结束的累计前缀和（`上一条 run_summary.total + 本次 run`）。 |
+| `total` | `AgentTotals` | 是 | 截至本次 Run 结束的累计前缀和（`上一条累计检查点（run_summary 或带 total 的独立 summary）的 total + 本次 run`）。 |
 
 ### 2.7 公共子结构定义
 
@@ -214,7 +215,7 @@ AgentTotals {
 - **每 Agent 独占读写句柄**：同一日志文件的追加、刷盘、读取与关闭由专属互斥锁串行化，读取不会看到半截写入。
 - **首次写入**：在 Agent 的一次追加内创建必要目录及文件，合并 `agent_meta` 与首条记录，首条业务偏移从 `headerEnd` 开始。未写记录不提前建空文件；元数据或只读查询不触碰磁盘布局。
 - **失败回滚与熔断**：单次追加若发生写入或同步错误，立即 `Truncate` 回滚至写入前偏移；若连截断回滚也失败，标记该句柄进入不可信错误态并拒绝后续读写，保留主/次双错。
-- **同步提交**：主代理每轮真实用户消息、`run_summary` 和恢复补写必须同步刷盘；写入及 Sync 成功才交付偏移。持久化开始后不继承用户停止信号，独立提交超时不保证强制中断系统调用。其他事实按写入成功发布，关闭时同步刷盘。
+- **同步提交**：主代理每轮真实用户消息、空闲主动压缩独立 `summary`、`run_summary` 和恢复补写必须同步刷盘；写入及 Sync 成功才交付偏移。持久化开始后不继承用户停止信号，独立提交超时不保证强制中断系统调用。其他事实按写入成功发布，关闭时同步刷盘。
 - 用户消息持久化前拒绝或失败不生成运行记录；成功后，即使立即中断或 `BeforeRun` 失败也保留消息并结算。用户消息写入错误或同步失败走回退和诊断，不能当作已发送。
 
 ### 3.2 尾部半行修复（`RecoverTail`）
@@ -241,14 +242,15 @@ AgentTotals {
 ### 3.4 未闭合 Run 恢复与模型上下文装载
 
 1. **存储层检测与扫描**（文件长度等于 `headerEnd` 时视为空历史）：
-   - **正常态（最后 1 条是 `run_summary`）**：
-     - 上次执行已干净收尾，工具交互必然已闭合，无需任何恢复补写。
-     - 直接以该行的 `total` 作为 Agent 累计基准，不常驻缓存模型上下文切片；每次 Run 启动前由 `SessionLog.ReadContextHistory` 反向读至最近一条 `summary`（或 `headerEnd`），按 `[summary] + retainedOffsets 原文 + 后续 message` 直接组装初始模型上下文。
-   - **崩溃未闭合态（最后 1 条不是 `run_summary`）**：
-     - 存储层从文件尾（主代理直接复用首屏后继续向左）反向扫描至上一条 `run_summary`（或 `headerEnd`），取得 `prevTotal` 并将未完结 Run 的散落记录按从旧到新顺序交付业务层。
+   - **正常闭合态（最后 1 条是 `run_summary`，或尾部为带 `total` 的独立 `summary` 检查点）**：
+     - 上次执行或空闲主动压缩已干净收尾，工具交互必然已闭合，无需任何恢复补写。
+     - 末条为 `run_summary` 时直接以该行的 `total` 作为 Agent 累计基准并取其 `outcome`；尾部遇到带 `total` 的独立 `summary` 时直接视作已闭合检查点，复用最新非空 `summary.total` 作为累计基准，并向前取最近一条 `run_summary` 恢复 `lastOutcome`（无前序 `run_summary` 时为空）。
+     - 不常驻缓存模型上下文切片；每次 Run 启动前由 `SessionLog.ReadContextHistory` 反向读至最近一条 `summary`（或 `headerEnd`），按 `[summary] + retainedOffsets 原文 + 后续 message` 直接组装初始模型上下文。
+   - **崩溃未闭合态（尾部存在未结算的运行记录）**：
+     - 存储层从文件尾（主代理直接复用首屏后继续向左）反向扫描，遇上一条 `run_summary` 或带 `total` 的独立 `summary` 边界（或 `headerEnd`）即停止，取得该检查点的 `prevTotal` 并将未完结 Run 的散落记录按从旧到新顺序交付业务层，防止前置空闲主动压缩摘要串账入下一次中断 Run。
 2. **业务层计算与原子补写**（由 `internal/core/session` 在冷加载时执行）：
    - **工具交互闭合**：检查本次未完结 Run 里的**最后一条 `message`**（跳过尾部可能存在的 `error` / `interrupted` 行）。如果该 `message` 的 `role == "assistant"` 且包含 `tool_call` 块，按声明顺序生成 1 条 `message(role: "tool")` 补写回执（每块带 `error: { code: "tool_interrupted", params: { reason: "interrupted" } }`）。
-   - **补写终态汇总**：统计上一条 `run_summary` 之后散落记录的增量（`assistant` 计入 `turns`/`modelRequests` 与其中 `tool_call` 计入 `toolCalls`，`summary`、`error` 与 `interrupted` 计入 `modelRequests`，`assistant` 与 `summary` 中全部已上报 `usage` 累加进 `run.usage`），计算 `total = prevTotal + delta`，构造 `run_summary(outcome: "interrupted", error: { code: "execution_interrupted" })`，将补写回执（如有）与 `run_summary` 一起通过 `SessionLog.AppendBatchAndSync` 原子落盘并刷盘，将 `total` 设为内存基准 `baseTotal`。
+   - **补写终态汇总**：统计上一条累计检查点（`run_summary` 或带 `total` 的独立 `summary`）之后散落记录的增量（`assistant` 计入 `turns`/`modelRequests` 与其中 `tool_call` 计入 `toolCalls`，`summary`、`error` 与 `interrupted` 计入 `modelRequests`，`assistant` 与 `summary` 中全部已上报 `usage` 累加进 `run.usage`），计算 `total = prevTotal + delta`，构造 `run_summary(outcome: "interrupted", error: { code: "execution_interrupted" })`，将补写回执（如有）与 `run_summary` 一起通过 `SessionLog.AppendBatchAndSync` 原子落盘并刷盘，将 `total` 设为内存基准 `baseTotal`。
 
 ### 3.5 后端反向分页（`ReadBackward`）
 
@@ -267,9 +269,9 @@ AgentTotals {
   - 保留本次 Run 的输入消息：从历史尾部自动倒找最近一条本轮输入（主代理：`role == "user"` 且 `origin == ""`；子代理：`origin == "directive"`）；
   - 保留最近一组完整工具交互：直接取活跃窗口末尾成对的 `assistant(tool_call)` 与其后的 `tool(tool_result)`，并将所留条目的物理偏移写入 `summary.retainedOffsets`。
 - **运行期与实时同步**：
-  - 运行中实时事件按 `contract-events` 携带 `projectId`、`sessionId`、`agentId`、`runId` 及适用的 `turnId`；
+  - 运行中实时事件按 `contract-events` 携带 `projectId`、`sessionId`、`agentId`、`runId` 及适用的 `turnId`；空闲主动压缩落盘的独立 `summary` 不属于任何 Run，推送不带 `runId` 的 `history_appended`（含 `summary.total`），前端据此即时更新对话流与 Agent 累计用量；
   - 正常运行中每条事实按约定写入或刷盘成功后，`history_appended` 推送该记录及其物理 `offset`，前端以 `offset` 与历史分页结果去重并排序。冷开恢复补写只通过刷新快照交付，不重放实时事件；
-  - 运行期实时累计统计由 `baseTotal + activeRunProgress` 计算；Run 结束后以新落盘的 `run_summary.total` 刷新 `baseTotal`。
+  - 运行期实时累计统计由 `baseTotal + activeRunProgress` 计算；Run 结束后以新落盘的 `run_summary.total` 刷新 `baseTotal`，空闲主动压缩落盘成功后以独立 `summary.total` 刷新 `baseTotal`。
 - **前端纯历史渲染**：
   - **工具配对**：按记录顺序扫描，每条 `tool` 消息中的 `tool_result` 与其前方最近一条未闭合 `assistant` 消息中的同 `callId` 声明配对；
   - **连续回复分组**：相邻且中间未被 `user`、`summary`、`run_summary` 隔开的 `assistant` 消息自动合并为一组连续回复（隐藏后续头像并提供整组复制）；

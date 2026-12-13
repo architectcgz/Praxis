@@ -39,7 +39,9 @@ func (l *Loop) executeTurn(ctx context.Context, t *turn, value *modelctx.ModelCo
 		Model:      new(req.Model.Choice()),
 		StopReason: resp.StopReason,
 		Timing:     resp.Timing,
-		Usage:      &resp.Usage,
+	}
+	if resp.Usage.Reported() {
+		message.Usage = &resp.Usage
 	}
 	if err := l.appendMessage(t, value, message); err != nil {
 		return err

@@ -113,16 +113,54 @@ func (s *Store) OpenSession(
 			return nil, err
 		}
 		if len(page.Entries) > 0 {
-			last := page.Entries[len(page.Entries)-1]
-			if last.Kind == core.HistoryKindRunSummary {
-				mainLastOutcome = last.RunSummary.Outcome
-				mainTotals = last.RunSummary.Total
-			} else {
+			// 会话空闲期主动压缩会在上一条 run_summary 之后写入独立 summary；
+			// 向前跳过尾部连续 summary 并记录最新非空 Total：命中 run_summary 或首屏全为 summary
+			// 且末条携带 Total 时均视为已闭合，仅在前面存在未结算记录时按未闭合 Run 恢复。
+			var latestTotal *core.AgentTotals
+			tail := len(page.Entries) - 1
+			last := page.Entries[tail]
+			for tail >= 0 && page.Entries[tail].Kind == core.HistoryKindSummary {
+				if latestTotal == nil && page.Entries[tail].Summary.Total != nil {
+					latestTotal = page.Entries[tail].Summary.Total
+				}
+				tail--
+			}
+			switch {
+			case tail >= 0 && page.Entries[tail].Kind == core.HistoryKindRunSummary:
+				mainLastOutcome = page.Entries[tail].RunSummary.Outcome
+				if latestTotal != nil {
+					mainTotals = *latestTotal
+				} else {
+					mainTotals = page.Entries[tail].RunSummary.Total
+				}
+			case tail < 0 && last.Kind == core.HistoryKindSummary && last.Summary.Total != nil:
+				mainTotals = *latestTotal
+				if page.HasMore {
+					outcome, _, err := scanLastSettled(ctx, mainLog, page.NextCursor, latestTotal)
+					if err != nil {
+						return nil, err
+					}
+					mainLastOutcome = outcome
+				}
+			default:
 				unfinished, err := collectMainUnfinished(ctx, mainLog, page)
 				if err != nil {
 					return nil, err
 				}
 				mainUnfinished = unfinished
+				if mainUnfinished == nil {
+					if latestTotal != nil {
+						mainTotals = *latestTotal
+					}
+					if page.HasMore {
+						outcome, totals, err := scanLastSettled(ctx, mainLog, page.NextCursor, latestTotal)
+						if err != nil {
+							return nil, err
+						}
+						mainLastOutcome = outcome
+						mainTotals = totals
+					}
+				}
 			}
 		}
 	}
@@ -154,8 +192,8 @@ func collectMainUnfinished(
 	foundPrev := false
 	for i := len(page.Entries) - 1; i >= 0; i-- {
 		entry := page.Entries[i]
-		if entry.Kind == core.HistoryKindRunSummary {
-			prevTotal = entry.RunSummary.Total
+		if total, ok := isTotalBoundary(entry); ok {
+			prevTotal = total
 			foundPrev = true
 			break
 		}
@@ -175,10 +213,53 @@ func collectMainUnfinished(
 		prevTotal = prev
 	}
 	slices.Reverse(unfinishedRev)
+	unfinishedRev = trimLeadingSummaries(unfinishedRev)
+	if len(unfinishedRev) == 0 {
+		return nil, nil
+	}
 	return &UnfinishedRun{
 		PrevTotal: prevTotal,
 		Entries:   unfinishedRev,
 	}, nil
+}
+
+// scanLastSettled 从指定游标向左扫描最近的累计边界与最近一条 run_summary 终态。
+func scanLastSettled(
+	ctx context.Context,
+	mainLog *agentLog,
+	before *int64,
+	latestTotal *core.AgentTotals,
+) (core.RunOutcome, core.AgentTotals, error) {
+	var outcome core.RunOutcome
+	var totals core.AgentTotals
+	hasTotal := false
+	if latestTotal != nil {
+		totals = *latestTotal
+		hasTotal = true
+	}
+	err := mainLog.file.scanBackward(
+		ctx,
+		mainLog.headerEnd,
+		before,
+		func(line logLine) (bool, error) {
+			entry, decodeErr := decodeEntry(mainLog.path, line.offset, line.data)
+			if decodeErr != nil {
+				return false, decodeErr
+			}
+			if !hasTotal {
+				if total, ok := isTotalBoundary(entry); ok {
+					totals = total
+					hasTotal = true
+				}
+			}
+			if entry.Kind == core.HistoryKindRunSummary {
+				outcome = entry.RunSummary.Outcome
+				return false, nil
+			}
+			return true, nil
+		},
+	)
+	return outcome, totals, err
 }
 
 func (s *Store) probeSubagents(
@@ -336,13 +417,18 @@ func scanUnfinishedRunFromPath(
 		return nil, err
 	}
 	slices.Reverse(unfinishedRev)
+	unfinishedRev = trimLeadingSummaries(unfinishedRev)
+	if len(unfinishedRev) == 0 {
+		return nil, nil
+	}
 	return &UnfinishedRun{
 		PrevTotal: prevTotal,
 		Entries:   unfinishedRev,
 	}, nil
 }
 
-// scanUntilRunSummary 反向扫描日志直至遇到上一条 run_summary，返回倒序未闭合条目与前序累计。
+// scanUntilRunSummary 反向扫描日志直至遇到上一条 run_summary 或带 Total 的独立 summary，
+// 返回倒序未闭合条目与前序累计。
 func scanUntilRunSummary(
 	path string,
 	scan func(func(logLine) (bool, error)) error,
@@ -354,12 +440,32 @@ func scanUntilRunSummary(
 		if decodeErr != nil {
 			return false, decodeErr
 		}
-		if entry.Kind == core.HistoryKindRunSummary {
-			prevTotal = entry.RunSummary.Total
+		if total, ok := isTotalBoundary(entry); ok {
+			prevTotal = total
 			return false, nil
 		}
 		entriesRev = append(entriesRev, entry)
 		return true, nil
 	})
 	return entriesRev, prevTotal, err
+}
+
+// isTotalBoundary 判断条目是否为累计前缀和结算边界（run_summary 或带 Total 的独立 summary）。
+func isTotalBoundary(entry core.HistoryEntry) (core.AgentTotals, bool) {
+	if entry.Kind == core.HistoryKindRunSummary {
+		return entry.RunSummary.Total, true
+	}
+	if entry.Kind == core.HistoryKindSummary && entry.Summary.Total != nil {
+		return *entry.Summary.Total, true
+	}
+	return core.AgentTotals{}, false
+}
+
+// trimLeadingSummaries 裁去未闭合片段开头连续的独立 summary，避免历史旧文件无 Total 的独立摘要串账。
+func trimLeadingSummaries(entries []core.HistoryEntry) []core.HistoryEntry {
+	start := 0
+	for start < len(entries) && entries[start].Kind == core.HistoryKindSummary {
+		start++
+	}
+	return entries[start:]
 }

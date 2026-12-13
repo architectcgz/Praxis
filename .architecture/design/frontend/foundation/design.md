@@ -60,6 +60,7 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
 | `api/sessions` | `closeSession(projectId: string, sessionId: string): CancellablePromise<void>` | 调用生成的 `SessionBindings.CloseSession` 停运活动任务、刷盘并释放后端会话句柄 |
 | `api/agents` | `readHistoryPage(projectId: string, sessionId: string, agentId: string, before?: number, limit?: number): CancellablePromise<HistoryPage>` | 调用生成的 `SessionBindings.ReadHistoryPage` 按物理字节 `offset` 游标倒序分页读取主/子代理历史 |
 | `api/agents` | `submitUserInput(req: SubmitUserInputRequest): CancellablePromise<SubmitResult>` | 请求含 projectId、sessionId；接纳只返回 `{ runId }` |
+| `api/agents` | `compactSession(req: CompactSessionRequest): CancellablePromise<CompactResult>` | 调用生成的 `RunBindings.CompactSession` 在空闲会话中主动压缩主代理上下文并保留取消链路 |
 | `api/agents` | `stopRun(projectId: string, sessionId: string, agentId: string, runId: string): CancellablePromise<void>` | 调用生成的 `RunBindings.StopRun` 按精确归属取消提交、活动主 Run 或指定子代理 |
 | `api/agents` | `resolveApproval(decision: ApprovalDecision): CancellablePromise<void>` | 调用生成的 `RunBindings.ResolveApproval` 携带项目、会话坐标，提交主代理单次人工批准或拒绝裁决 |
 | `api/models` | `getRuntimeCatalog(): CancellablePromise<RuntimeCatalog>` | 调用生成的 `ModelBindings.GetRuntimeCatalog` 读取启动期只读模型分组目录与全局默认审批模式；若启动失败则经 `callBinding` 抛出结构化 `startupError` |
@@ -89,7 +90,7 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
   - 组 A+B（20 码）、组 C（9 码）、组 D（8 码）分别定义为独立 TypeScript 字符串联合类型并绑定 `Record<Code, FailureFormatter>` 映射表，确保契约增删任意错误码时 TypeScript 编译即强制同步补齐文案，零运行时遗漏；
   - 文案只消费 `contract-error-protocol` 中每码独立的白名单。仅 `input.rejected` 允许 `params.message` 作为纯文本展示；缺失或无效时显示本地化拒绝提示，禁止 Markdown、HTML 和按文案分支。配置或存储故障提示受影响路径与处理方式。
 - **静态事件通道按会话路由不变量（`api/events.ts`）**：
-  - 直接从生成的 `SessionEventEnvelope` 和 `SessionEventPayloads` 派生事件联合。自定义 JSON 的 `data` 在桥接入口按 `kind` 与作用域收窄，复用首屏历史投影；业务层不另写同构 DTO。
+  - 直接从生成的 `SessionEventEnvelope` 和 `SessionEventPayloads` 派生事件联合。自定义 JSON 的 `data` 在桥接入口按 `kind` 与作用域收窄，复用首屏历史投影；其中 `history_appended` 仅要求 `agentId` 必填并允许省略 `runId`（承接空闲主动压缩独立 `summary` 的实时推送），其余 Run/Turn 级事件仍严格要求 `agentId` 与 `runId`；业务层不另写同构 DTO。
   - 全局仅一条 `Events.On("praxis:session_event", ...)`，首位监听创建，最后一个页签及目录监听均退出后才注销。按 sessionId 路由并核对 projectId；标题同时通知独立目录订阅。遍历快照派发，异常隔离、退订幂等。
 - **焦点隔离与嵌套模态栈不变量（`components/ui/Overlay.tsx`）**：
   - 模块级维护打开层栈 `openOverlays: Set<HTMLElement>`，全部挂载至独立于 `#root` 的 `#overlay-root`；

@@ -26,6 +26,9 @@ func conflict(reason string) error {
 }
 
 func requestError(err error) error {
+	if err == nil || core.CodeOf(err) != "" {
+		return err
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return core.NewError(core.ErrRequestTimeout, nil, err)
 	}
@@ -97,8 +100,15 @@ func validateSubmission(req SubmitUserInputRequest) error {
 		strings.ContainsRune(req.Prompt, 0) {
 		return invalid("prompt")
 	}
-	if !singleLine(req.Model.ModelID) || !singleLine(req.Model.ProviderID) || !singleLine(req.Model.ReasoningLevel) {
-		return invalid("model")
+	return nil
+}
+
+func validateCompaction(req CompactSessionRequest) error {
+	if err := coordinates(req.ProjectID, req.SessionID); err != nil {
+		return err
+	}
+	if len(req.Focus) > maxInputBytes || !utf8.ValidString(req.Focus) || strings.ContainsRune(req.Focus, 0) {
+		return invalid("focus")
 	}
 	return nil
 }
