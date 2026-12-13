@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,16 +26,26 @@ const readFileInputSchema = `{
       "type": "string",
       "description": "要读取的文件路径，可以是任意本地绝对路径或相对于当前项目根目录的路径"
     },
+    "startLine": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "按行读取的 1 基起始行号（含该行）；不可与 offset 同时指定"
+    },
+    "endLine": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1 基结束行号（含该行，省略时读至末尾或上限）；仅传 endLine 时默认从第 1 行开始，不可与 offset 同用"
+    },
     "offset": {
       "type": "integer",
       "minimum": 0,
-      "description": "以 UTF-8 字节计的零基偏移量"
+      "description": "按字节分段读取时的 UTF-8 零基字节偏移量；不可与 startLine/endLine 同时指定"
     },
     "limit": {
       "type": "integer",
       "minimum": %d,
       "maximum": %d,
-      "description": "读取原文的最大 UTF-8 字节数，省略时为 %d 字节；编码后结果仍受内联上限约束"
+      "description": "单次读取原文的最大 UTF-8 字节数，省略时为 %d 字节；编码后结果仍受内联上限约束"
     }
   },
   "required": ["path"],
@@ -42,23 +53,30 @@ const readFileInputSchema = `{
 }`
 
 const (
-	readFileDefaultBytes = 32 * 1024
-	readFileMaxBytes     = 50 * 1024
+	readFileDefaultBytes    = 32 * 1024
+	readFileMaxBytes        = 50 * 1024
+	readFileLineBufferBytes = 32 * 1024
 )
 
 type readFileArguments struct {
-	Path   string `json:"path"`
-	Offset int64  `json:"offset,omitzero"`
-	Limit  *int   `json:"limit"`
+	Path      string `json:"path"`
+	StartLine *int   `json:"startLine,omitempty"`
+	EndLine   *int   `json:"endLine,omitempty"`
+	Offset    *int64 `json:"offset,omitempty"`
+	Limit     *int   `json:"limit"`
 }
 
-// NewReadFile 构造本地只读 UTF-8 文件读取工具，相对路径默认以当前项目根目录解析，支持绝对与跨目录路径。
+// NewReadFile 构造本地只读 UTF-8 文件读取工具，支持按 1 基行号区间或 UTF-8 字节偏移分段读取。
 func NewReadFile() Tool {
 	return Function[readFileArguments]{
 		Name: ToolNameReadFile,
-		Description: "读取本地已知 UTF-8 普通文件；不要用它列目录。" +
-			"输入 path，可选 offset 和 limit（单位均为 UTF-8 字节）；相对路径按项目根目录解析，也支持任意本机绝对路径。" +
-			"返回包含 path、offset、limit、size 和 content 的 JSON 对象；内容未读完时提供 nextOffset。" +
+		Description: "首选的本地 UTF-8 普通文件读取工具（优先于在 bash 中调用 cat/head/tail/sed）；不要用它列目录。" +
+			"支持两种互斥定位模式：1) 按行读取：传入 startLine/endLine（1 基闭区间），适合已知行号精准查看代码片段；" +
+			"2) 按字节分段读取：传入 offset（0 基 UTF-8 字节偏移），适合续读超大单行或转存日志。" +
+			"两者均省略时默认从第 1 行起按整行读取；均可通过 limit 控制单次最大字节数。" +
+			"相对 path 按项目根目录解析，也支持任意本机绝对路径。" +
+			"按行模式返回含 startLine/endLine、size、content 及未读完时的 nextLine（单行超限时给 nextOffset）的 JSON；" +
+			"字节模式返回含 offset、size、content 及未读完时的 nextOffset 的 JSON。" +
 			fmt.Sprintf(
 				"单次最多读取 %d 字节原文，编码后的结果最多内联 %d 字节。",
 				readFileMaxBytes,
@@ -75,7 +93,40 @@ func NewReadFile() Tool {
 			return readFileArguments{Limit: new(readFileDefaultBytes)}
 		},
 		PrepareArguments: func(args readFileArguments, env Environment) (readFileArguments, *CallError) {
-			if args.Offset < 0 {
+			hasLineRange := args.StartLine != nil || args.EndLine != nil
+			if args.Offset != nil && hasLineRange {
+				return args, invalidToolCallError(
+					"startLine",
+					"invalid",
+					"read_file cannot combine offset with startLine or endLine.",
+					nil,
+				)
+			}
+			if args.StartLine != nil && *args.StartLine < 1 {
+				return args, invalidToolCallError(
+					"startLine",
+					"invalid",
+					"read_file startLine must be at least 1.",
+					nil,
+				)
+			}
+			if args.EndLine != nil && *args.EndLine < 1 {
+				return args, invalidToolCallError(
+					"endLine",
+					"invalid",
+					"read_file endLine must be at least 1.",
+					nil,
+				)
+			}
+			if args.StartLine != nil && args.EndLine != nil && *args.EndLine < *args.StartLine {
+				return args, invalidToolCallError(
+					"endLine",
+					"invalid",
+					"read_file endLine cannot be less than startLine.",
+					nil,
+				)
+			}
+			if args.Offset != nil && *args.Offset < 0 {
 				return args, invalidToolCallError(
 					"offset",
 					"invalid",
@@ -109,16 +160,26 @@ func NewReadFile() Tool {
 	}
 }
 
-type readFileOutput struct {
-	Path       string `json:"path"`
+// readFileOffsetOutput 是显式按字节偏移读取模式的返回结构。
+type readFileOffsetOutput struct {
 	Offset     int64  `json:"offset"`
-	Limit      int    `json:"limit"`
 	Size       int64  `json:"size"`
 	Content    string `json:"content"`
 	NextOffset *int64 `json:"nextOffset,omitempty"`
 }
 
-// readFile 分段读取本地普通 UTF-8 文件。
+// readFileLineOutput 是按 1 基行号区间读取模式的返回结构；
+// 整行截断时返回 nextLine，仅当单行自身超限被拦腰截断时返回 nextOffset 供字节模式续读。
+type readFileLineOutput struct {
+	StartLine  *int   `json:"startLine,omitempty"`
+	EndLine    *int   `json:"endLine,omitempty"`
+	Size       int64  `json:"size"`
+	Content    string `json:"content"`
+	NextLine   *int   `json:"nextLine,omitempty"`
+	NextOffset *int64 `json:"nextOffset,omitempty"`
+}
+
+// readFile 分段读取本地普通 UTF-8 文件；显式传 offset 时走字节随机读，否则走按行顺序读。
 func readFile(ctx context.Context, args readFileArguments) ToolResult {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
@@ -157,14 +218,21 @@ func readFile(ctx context.Context, args readFileArguments) ToolResult {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 
-	fileSize := fileInfo.Size()
-	offset := min(args.Offset, fileSize)
+	if args.Offset != nil {
+		return readFileByOffset(ctx, file, fileInfo.Size(), *args.Offset, *args.Limit)
+	}
+	return readFileByLines(ctx, file, fileInfo.Size(), args.StartLine, args.EndLine, *args.Limit)
+}
+
+// readFileByOffset 按 UTF-8 字节偏移直接 Seek 并读取，供大文件或单行超长文本续读使用。
+func readFileByOffset(ctx context.Context, file *os.File, fileSize, rawOffset int64, limit int) ToolResult {
+	offset := min(rawOffset, fileSize)
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return toolExecutionFailedResult("Failed to seek within the requested file.", fmt.Errorf("seek file: %w", err))
 	}
 	available := fileSize - offset
 	// 多读最多 UTFMax-1 字节，用于识别落在读取上限边界上的多字节 UTF-8 字符。
-	readLimit := min(available, int64(*args.Limit+utf8.UTFMax-1))
+	readLimit := min(available, int64(limit+utf8.UTFMax-1))
 	raw, err := io.ReadAll(io.LimitReader(file, readLimit))
 	if err != nil {
 		return toolExecutionFailedResult("Failed to read the requested file.", fmt.Errorf("read file: %w", err))
@@ -173,24 +241,290 @@ func readFile(ctx context.Context, args readFileArguments) ToolResult {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 
-	contentEnd, err := contentEndAtLimit(raw, *args.Limit)
+	contentEnd, err := contentEndAtLimit(raw, limit)
 	if err != nil {
 		return toolExecutionFailedResult("read_file supports UTF-8 text files only.", err)
 	}
-	encoded, err := encodeBoundedReadOutput(
-		args,
-		offset,
-		fileSize,
-		raw[:contentEnd],
-		InlineResultBytes,
-	)
+	output := readFileOffsetOutput{
+		Offset: offset,
+		Size:   fileSize,
+	}
+	encoded, err := output.encode(raw[:contentEnd])
 	if err != nil {
-		if errors.Is(err, errReadMetadataTooLarge) {
-			return toolExecutionFailedResult("read_file result metadata exceeds the inline size limit.", err)
-		}
-		return toolExecutionFailedResult("Failed to encode read_file output.", err)
+		return encodeReadFileErrorResult(err)
 	}
 	return NewToolSuccess(string(encoded))
+}
+
+// readFileByLines 按 1 基行号区间顺序读取整行；当首行自身超过字节上限时按合法 UTF-8 边界截断。
+func readFileByLines(
+	ctx context.Context,
+	file *os.File,
+	fileSize int64,
+	rawStartLine *int,
+	endLine *int,
+	limit int,
+) ToolResult {
+	startLine := 1
+	if rawStartLine != nil {
+		startLine = *rawStartLine
+	}
+	explicitLineRange := rawStartLine != nil || endLine != nil
+
+	reader := bufio.NewReaderSize(file, readFileLineBufferBytes)
+	startOffset := int64(0)
+	currentLine := 1
+	for currentLine < startLine {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
+		}
+		fragment, err := reader.ReadSlice('\n')
+		startOffset += int64(len(fragment))
+		switch {
+		case err == nil:
+			currentLine++
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF):
+			output := readFileLineOutput{
+				StartLine: new(startLine),
+				Size:      max(fileSize, startOffset),
+			}
+			encoded, encodeErr := output.marshalInline()
+			if encodeErr != nil {
+				return encodeReadFileErrorResult(encodeErr)
+			}
+			return NewToolSuccess(string(encoded))
+		default:
+			return toolExecutionFailedResult("Failed to read the requested file.", fmt.Errorf("read file: %w", err))
+		}
+	}
+
+	remainingBytes := max(fileSize-startOffset, 0)
+	buf := make([]byte, 0, int(min(remainingBytes, int64(limit))))
+	lineEnds := make([]int, 0, 64)
+	partialLine := false
+	reachedEOF := false
+
+	for endLine == nil || currentLine <= *endLine {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
+		}
+		remaining := limit - len(buf)
+		if remaining <= 0 {
+			break
+		}
+		lineBytes, complete, eof, err := readNextLineBounded(reader, remaining+utf8.UTFMax-1)
+		if err != nil {
+			return toolExecutionFailedResult("Failed to read the requested file.", fmt.Errorf("read file: %w", err))
+		}
+		if len(lineBytes) == 0 && eof {
+			reachedEOF = true
+			break
+		}
+		if complete && len(buf)+len(lineBytes) <= limit {
+			buf = append(buf, lineBytes...)
+			lineEnds = append(lineEnds, len(buf))
+			currentLine++
+			if eof {
+				reachedEOF = true
+				break
+			}
+			continue
+		}
+		// 已收集至少 1 个完整行时直接按整行边界收口，不把下一行拦腰截断。
+		if len(lineEnds) > 0 {
+			break
+		}
+		// 单行自身超出 limit：在当前行内按完整 UTF-8 字符边界截断，并通过 nextOffset 允许续读。
+		contentEnd, utf8Err := contentEndAtLimit(lineBytes, limit)
+		if utf8Err != nil {
+			return toolExecutionFailedResult("read_file supports UTF-8 text files only.", utf8Err)
+		}
+		buf = append(buf, lineBytes[:contentEnd]...)
+		partialLine = true
+		break
+	}
+
+	output := readFileLineOutput{
+		Size: max(fileSize, startOffset+int64(len(buf))),
+	}
+	var (
+		encoded   []byte
+		encodeErr error
+	)
+	switch {
+	case len(buf) == 0:
+		if explicitLineRange {
+			output.StartLine = new(startLine)
+		}
+		encoded, encodeErr = output.marshalInline()
+	case partialLine:
+		encoded, encodeErr = output.encodePartialLine(buf, startLine, startOffset)
+	default:
+		if !utf8.Valid(buf) {
+			return toolExecutionFailedResult("read_file supports UTF-8 text files only.", errReadNonUTF8)
+		}
+		encoded, encodeErr = output.encodeLines(buf, startLine, startOffset, lineEnds, reachedEOF)
+	}
+	if encodeErr != nil {
+		return encodeReadFileErrorResult(encodeErr)
+	}
+	return NewToolSuccess(string(encoded))
+}
+
+// readNextLineBounded 读取下一行至换行符、EOF 或达到 maxBytes 上限。
+func readNextLineBounded(reader *bufio.Reader, maxBytes int) ([]byte, bool, bool, error) {
+	var line []byte
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		line = append(line, fragment...)
+		switch {
+		case err == nil:
+			return line, true, false, nil
+		case errors.Is(err, io.EOF):
+			return line, true, true, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			if len(line) >= maxBytes {
+				return line, false, false, nil
+			}
+		default:
+			return nil, false, false, err
+		}
+	}
+}
+
+func encodeReadFileErrorResult(err error) ToolResult {
+	if errors.Is(err, errReadMetadataTooLarge) {
+		return toolExecutionFailedResult("read_file result metadata exceeds the inline size limit.", err)
+	}
+	return toolExecutionFailedResult("Failed to encode read_file output.", err)
+}
+
+func (o readFileOffsetOutput) encode(content []byte) ([]byte, error) {
+	return encodeBoundedUTF8(content, func(text string) ([]byte, error) {
+		candidate := o
+		candidate.Content = text
+		if contentEnd := o.Offset + int64(len(text)); contentEnd < o.Size {
+			candidate.NextOffset = new(contentEnd)
+		}
+		return marshalReadFileJSON(candidate)
+	})
+}
+
+func (o readFileLineOutput) marshalInline() ([]byte, error) {
+	encoded, err := marshalReadFileJSON(o)
+	if err != nil {
+		return nil, err
+	}
+	if len(encoded) > InlineResultBytes {
+		return nil, errReadMetadataTooLarge
+	}
+	return encoded, nil
+}
+
+// encodeLines 优先按完整行边界控制编码后字节不超过内联上限，仅当首行超限时回退按 UTF-8 字符二分。
+func (o readFileLineOutput) encodeLines(
+	content []byte,
+	startLine int,
+	startOffset int64,
+	lineEnds []int,
+	reachedEOF bool,
+) ([]byte, error) {
+	marshalLines := func(lineCount int, hasMore bool) ([]byte, error) {
+		endLine := startLine + lineCount - 1
+		candidate := o
+		candidate.StartLine = new(startLine)
+		candidate.EndLine = new(endLine)
+		candidate.Content = string(content[:lineEnds[lineCount-1]])
+		if hasMore {
+			candidate.NextLine = new(endLine + 1)
+		}
+		return marshalReadFileJSON(candidate)
+	}
+
+	// 快速路径：绝大多数情况下全部完整行编码后直接落在内联上限内，无需二分。
+	hasMoreAll := !reachedEOF && startOffset+int64(len(content)) < o.Size
+	fullEncoded, err := marshalLines(len(lineEnds), hasMoreAll)
+	if err != nil {
+		return nil, err
+	}
+	if len(fullEncoded) <= InlineResultBytes {
+		return fullEncoded, nil
+	}
+
+	// 按完整行边界二分，保留不超出内联上限的最大整行数。
+	low, high, best := 1, len(lineEnds)-1, 0
+	var bestEncoded []byte
+	for low <= high {
+		middle := low + (high-low)/2
+		candidate, encodeErr := marshalLines(middle, true)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		if len(candidate) <= InlineResultBytes {
+			best, bestEncoded, low = middle, candidate, middle+1
+			continue
+		}
+		high = middle - 1
+	}
+	if best > 0 {
+		return bestEncoded, nil
+	}
+	// 首行经 JSON 转义后仍超内联上限，回退到首行内的 UTF-8 字符边界二分。
+	return o.encodePartialLine(content[:lineEnds[0]], startLine, startOffset)
+}
+
+func (o readFileLineOutput) encodePartialLine(content []byte, lineNumber int, startOffset int64) ([]byte, error) {
+	return encodeBoundedUTF8(content, func(text string) ([]byte, error) {
+		candidate := o
+		candidate.StartLine = new(lineNumber)
+		candidate.EndLine = new(lineNumber)
+		candidate.Content = text
+		if contentEnd := startOffset + int64(len(text)); contentEnd < o.Size {
+			candidate.NextOffset = new(contentEnd)
+		}
+		return marshalReadFileJSON(candidate)
+	})
+}
+
+func marshalReadFileJSON(value any) ([]byte, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("encode read_file output: %w", err)
+	}
+	return encoded, nil
+}
+
+// encodeBoundedUTF8 优先直出完整文本，仅在 JSON 编码超出内联上限时按 UTF-8 字符边界二分截断。
+func encodeBoundedUTF8(content []byte, marshal func(string) ([]byte, error)) ([]byte, error) {
+	fullEncoded, err := marshal(string(content))
+	if err != nil {
+		return nil, err
+	}
+	if len(fullEncoded) <= InlineResultBytes {
+		return fullEncoded, nil
+	}
+
+	ends := utf8RuneEnds(content)
+	low, high, best := 0, len(ends)-1, -1
+	var bestEncoded []byte
+	for low <= high {
+		middle := low + (high-low)/2
+		candidate, encodeErr := marshal(string(content[:ends[middle]]))
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		if len(candidate) <= InlineResultBytes {
+			best, bestEncoded, low = middle, candidate, middle+1
+			continue
+		}
+		high = middle - 1
+	}
+	if best < 0 || (len(content) > 0 && ends[best] == 0) {
+		return nil, errReadMetadataTooLarge
+	}
+	return bestEncoded, nil
 }
 
 // contentEndAtLimit 返回不超过 limit 字节的完整 UTF-8 字符边界。
@@ -210,36 +544,6 @@ func contentEndAtLimit(content []byte, limit int) (int, error) {
 	return end, nil
 }
 
-// encodeBoundedReadOutput 保留 JSON 编码总字节不超过内联上限的最长 UTF-8 前缀。
-func encodeBoundedReadOutput(
-	args readFileArguments,
-	offset int64,
-	fileSize int64,
-	content []byte,
-	inlineBytes int,
-) ([]byte, error) {
-	ends := utf8RuneEnds(content)
-	low, high, best := 0, len(ends)-1, -1
-	var encoded []byte
-	for low <= high {
-		middle := low + (high-low)/2
-		contentEnd := ends[middle]
-		candidate, err := encodeReadFileOutput(args, offset, fileSize, string(content[:contentEnd]))
-		if err != nil {
-			return nil, fmt.Errorf("encode read_file output: %w", err)
-		}
-		if len(candidate) <= inlineBytes {
-			best, encoded, low = middle, candidate, middle+1
-			continue
-		}
-		high = middle - 1
-	}
-	if best < 0 {
-		return nil, errReadMetadataTooLarge
-	}
-	return encoded, nil
-}
-
 func utf8RuneEnds(content []byte) []int {
 	ends := make([]int, 1, len(content)+1)
 	for index := 0; index < len(content); {
@@ -248,24 +552,4 @@ func utf8RuneEnds(content []byte) []int {
 		ends = append(ends, index)
 	}
 	return ends
-}
-
-func encodeReadFileOutput(
-	args readFileArguments,
-	offset int64,
-	fileSize int64,
-	content string,
-) ([]byte, error) {
-	contentEnd := offset + int64(len(content))
-	output := readFileOutput{
-		Path:    args.Path,
-		Offset:  offset,
-		Limit:   *args.Limit,
-		Size:    fileSize,
-		Content: content,
-	}
-	if contentEnd < fileSize {
-		output.NextOffset = new(contentEnd)
-	}
-	return json.Marshal(output)
 }

@@ -14,6 +14,8 @@ import {
 const INPUT_FIELD_LABELS: Record<string, string> = {
     path: '路径',
     workdir: '工作目录',
+    startLine: '起始行号',
+    endLine: '结束行号',
     offset: '起始偏移（字节）',
     limit: '读取上限（字节）',
     command: '命令',
@@ -44,6 +46,9 @@ const RESULT_FIELD_LABELS: Record<string, string> = {
     savedPath: '转存文件路径',
     fullOutputPath: '转存文件路径',
     size: '大小（字节）',
+    startLine: '起始行号',
+    endLine: '结束行号',
+    nextLine: '下一行号',
     offset: '起始偏移（字节）',
     nextOffset: '下一偏移（字节）',
     loaded: '已加载工具',

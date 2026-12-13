@@ -58,7 +58,8 @@ func NewBash(shell string) Tool {
 		Name:             ToolNameBash,
 		Role:             core.AgentRolePrimary,
 		InitiallyExposed: true,
-		Description: "执行本地 Bash 命令或多行脚本，返回合并后的 stdout 和 stderr。" +
+		Description: "仅用于执行构建、检查、git 或专用工具无法覆盖的本地 Bash 命令与脚本，返回合并后的 stdout 和 stderr；" +
+			"搜索文件内容请优先使用 search_files，读取文件请优先使用 read_file，修改文件请优先使用 apply_patch。" +
 			"输入 command，可选 path 和 timeout（秒）；相对 path 按项目根目录解析，也支持任意本机绝对路径。" +
 			"不限制路径且不提供操作系统级进程沙箱，只在用户显式授权或审批通过时执行。" +
 			fmt.Sprintf(

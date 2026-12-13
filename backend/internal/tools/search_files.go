@@ -105,7 +105,8 @@ func ResolveRipgrepBinary() string {
 func NewSearchFiles(rgPath string) Tool {
 	return Function[searchFilesArguments]{
 		Name: ToolNameSearchFiles,
-		Description: "按正则表达式或纯文本只读搜索本地文件内容，自动遵循 .gitignore（含非 Git 目录）且不跟随符号链接。" +
+		Description: "首选的代码与文本内容只读搜索工具：基于随包 ripgrep 按正则或纯文本搜索本地文件（比在 bash 中调用 grep/find 更快、免审批且可并发），" +
+			"自动遵循 .gitignore（含非 Git 目录）且不跟随符号链接。" +
 			"相对 path 按当前项目根目录解析，也支持任意本机绝对路径；支持 glob、fixedStrings、ignoreCase 和 maxResults 参数，" +
 			"返回包含路径（项目内为相对路径，项目外为绝对路径）、行号与匹配行的 JSON 对象。",
 		InputSchema: json.RawMessage(
