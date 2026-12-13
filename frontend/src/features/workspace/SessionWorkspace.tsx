@@ -10,6 +10,7 @@ import type { AgentDirectory } from '../agent/types'
 import { SubagentDeck } from '../agent/SubagentDeck'
 import { SessionPanel } from '../session/SessionPanel'
 import { useSessionPage, type SubagentProgressSummary } from './useSessionPage'
+import { ProjectIdContext } from '../agent/output/MarkdownViews'
 import { WORKSPACE_COMMANDS } from './useWorkspaceCommands'
 
 export type SessionPageControls = {
@@ -25,7 +26,8 @@ export type SessionPageControls = {
 
 export type SessionWorkspaceProps = {
     sessionID: string
-    projectID?: string
+    projectID: string
+    readOnly: boolean
     title?: string
     projectName?: string
     catalog: ModelCatalog | null
@@ -40,13 +42,14 @@ export type SessionWorkspaceProps = {
 
 /**
  * 单会话页签保活容器：
- * - 非活动页签通过 hidden={!active} 保持挂载，保活独立 SessionStore、草稿、模型选择与后台实时事件同步；
+ * - 非活动页签通过 hidden={!active} 保持挂载，保活独立草稿、模型选择与后台实时事件同步；
  * - 错误横幅与 Toast 均渲染在 #root 内，受 Overlay 的 #root inert 完整焦点隔离。
  */
 export function SessionWorkspace({
     sessionID,
     projectID,
     title,
+    readOnly,
     projectName,
     catalog,
     active,
@@ -60,9 +63,8 @@ export function SessionWorkspace({
     const page = useSessionPage({
         sessionID,
         projectID,
-        title,
         catalog,
-        disabled,
+        disabled: disabled || readOnly,
         createNewSession,
     })
     const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -165,13 +167,16 @@ export function SessionWorkspace({
             )}
 
             <div className="workbench-sheets">
+                <ProjectIdContext value={effectiveProjectID}>
                 <main className={`main-panel workbench-sheet ${showDeck ? 'main-sheet' : ''}`}>
                     {hasLoadedSession && primaryAgent && (
                         <div className="workbench-sheet-head">
                             <div className="workbench-sheet-head-left">
                                 <span className={`deck-dot ${mainActive ? 'is-live' : 'is-done'}`} aria-hidden="true" />
                                 <strong className="workbench-sheet-title">{primaryAgent.name || 'Main Agent'}</strong>
-                                <span className="workbench-sheet-subtitle">主对话与任务编排</span>
+                                <span className="workbench-sheet-subtitle">
+                                    {readOnly ? '只读' : page.submitting ? '正在提交…' : '主对话与任务编排'}
+                                </span>
                             </div>
                             <div className="workbench-sheet-head-right">
                                 {projectName && <span className="workbench-sheet-meta">{projectName}</span>}
@@ -187,8 +192,8 @@ export function SessionWorkspace({
 
                     <SessionPanel
                         loading={page.sessionLoading}
-                        error={page.sessionError ?? agent.loadError}
-                        onRetry={() => void page.reloadSession()}
+                        error={page.sessionError}
+                        onRetry={disabled ? undefined : () => void page.reloadSession()}
                         hasSession={hasLoadedSession}
                         sessionsCount={sessionsCount}
                         projectsCount={projectsCount}
@@ -196,19 +201,18 @@ export function SessionWorkspace({
                     >
                         {hasLoadedSession && primaryAgent && (
                             <AgentSessionPanel
-                                store={page.store}
+                                address={page.address}
                                 submissionRevision={page.submissionRevision}
                                 agent={primaryAgent}
                                 history={agent.primaryHistory}
                                 agentDirectory={agentDirectory}
                                 pendingApprovals={agent.pendingApprovals}
                                 approvalStates={agent.approvalStates}
-                                outputStore={agent.outputStore}
                                 onOpenSubagent={openSubagent}
                                 onLoadEarlier={agent.loadPrimaryEarlier}
                                 onRetryHistory={agent.retryPrimaryHistory}
                                 busy={page.busy}
-                                disabled={disabled}
+                                disabled={disabled || readOnly}
                                 composer={(
                                     <AgentTaskInput
                                         inputRef={inputRef}
@@ -216,6 +220,7 @@ export function SessionWorkspace({
                                         approvalState={agent.approvalState}
                                         onChangeApprovalMode={page.changeApprovalMode}
                                         active={mainActive}
+                                        readOnly={readOnly}
                                         input={taskInput.input}
                                         setInput={taskInput.setInput}
                                         catalog={catalog}
@@ -224,7 +229,7 @@ export function SessionWorkspace({
                                         selectedModelID={taskInput.selectedModelID}
                                         reasoning={taskInput.reasoning}
                                         busy={page.busy}
-                                        disabled={disabled}
+                                        disabled={disabled || readOnly}
                                         stopping={page.mainStopping}
                                         onSend={() => void page.submitInput()}
                                         onStop={() => void page.stopMain()}
@@ -241,7 +246,7 @@ export function SessionWorkspace({
                     {hasLoadedSession && (
                         <footer className="workbench-sheet-footer">
                             <span className="workbench-footer-hint">
-                                Enter 发送 · Shift+Enter 换行
+                                {readOnly ? '项目启用后可发送消息和修改审批模式' : 'Enter 发送 · Shift+Enter 换行'}
                             </span>
                             {agent.sessionTotals.modelRequests > 0 && (
                                 <div className="usage-inline" title={sessionUsage.details} aria-label={sessionUsage.details}>
@@ -280,12 +285,11 @@ export function SessionWorkspace({
                     >
                         <SubagentDeck
                             subagents={agent.subagents}
-                            historyByAgentId={agent.historyByAgentId}
+                            address={page.address}
                             agentDirectory={agentDirectory}
                             activeView={rightView}
                             inspectedSubagent={agent.inspectedSubagent}
                             inspectedHistory={agent.inspectedHistory}
-                            outputStore={agent.outputStore}
                             stoppingAgentIds={page.stoppingAgentIds}
                             disabled={disabled}
                             onSelectOverview={openOverview}
@@ -297,8 +301,8 @@ export function SessionWorkspace({
                         />
                     </ErrorBoundary>
                 )}
+                </ProjectIdContext>
             </div>
-
             {active && <Toast message={page.bannerError ? '' : page.commandNotice} onDismiss={page.clearCommandNotice} />}
         </div>
     )

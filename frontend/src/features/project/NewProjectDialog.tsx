@@ -1,29 +1,40 @@
 import { useId, useState, type SubmitEvent } from 'react'
+import { useMutation } from '@tanstack/react-query'
 import { FolderOpen } from 'lucide-react'
 import { ModalDialog } from '../../components/ui'
-import { createProject, pickProjectDirectory, type Project } from '../../api'
+import {
+    pickProjectDirectory,
+    type CreateProjectRequest,
+    type Project,
+} from '../../api'
 import { readableError } from '../../shared/errors'
 
 export type NewProjectDialogProps = {
+    creating: boolean
+    onCreate: (req: CreateProjectRequest) => Promise<Project>
     onCreated: (project: Project) => void
     onClose: () => void
 }
 
 /** 本地项目注册弹窗：支持原生目录选择或手填路径，失败（如重复路径或无效目录）保留表单内容并高亮原因。 */
-export function NewProjectDialog({ onCreated, onClose }: NewProjectDialogProps) {
+export function NewProjectDialog({ creating, onCreate, onCreated, onClose }: NewProjectDialogProps) {
     const nameID = useId()
     const pathID = useId()
     const [projectName, setProjectName] = useState('')
     const [projectPath, setProjectPath] = useState('')
-    const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
+
+    const pickMutation = useMutation({
+        mutationFn: () => pickProjectDirectory(),
+    })
+
+    const busy = pickMutation.isPending || creating
 
     const chooseProjectPath = async () => {
         if (busy) return
-        setBusy(true)
         setError('')
         try {
-            const selectedPath = await pickProjectDirectory()
+            const selectedPath = await pickMutation.mutateAsync()
             if (selectedPath) {
                 setProjectPath(selectedPath)
                 if (!projectName.trim()) {
@@ -33,8 +44,6 @@ export function NewProjectDialog({ onCreated, onClose }: NewProjectDialogProps) 
             }
         } catch (err) {
             setError(readableError(err))
-        } finally {
-            setBusy(false)
         }
     }
 
@@ -43,16 +52,13 @@ export function NewProjectDialog({ onCreated, onClose }: NewProjectDialogProps) 
         const name = projectName.trim()
         const path = projectPath.trim()
         if (!name || !path || busy) return
-        setBusy(true)
         setError('')
         try {
-            const created = await createProject({ name, path })
+            const created = await onCreate({ name, path })
             onCreated(created)
             onClose()
         } catch (err) {
             setError(readableError(err))
-        } finally {
-            setBusy(false)
         }
     }
 
@@ -108,7 +114,7 @@ export function NewProjectDialog({ onCreated, onClose }: NewProjectDialogProps) 
                         type="submit"
                         disabled={busy || !projectName.trim() || !projectPath.trim()}
                     >
-                        {busy ? '注册中…' : '创建项目'}
+                        {creating ? '注册中…' : '创建项目'}
                     </button>
                 </div>
             </form>

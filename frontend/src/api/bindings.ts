@@ -2,9 +2,6 @@ import { Call, CancelError, CancellablePromise } from '@wailsio/runtime'
 import {
     AppError,
     failureToAppError,
-    isRpcErrorCode,
-    isRunErrorCode,
-    isToolErrorCode,
     type Failure,
 } from './errors'
 
@@ -35,28 +32,22 @@ function parseFailureRecord(raw: unknown): Failure | null {
         : { code: record.code.trim() }
 }
 
-function isBridgeUnavailableError(error: unknown): boolean {
-    if (error instanceof ReferenceError) {
-        return true
+/** 查询被替换或页签销毁时同时取消 Wails 请求；写操作不绑定视图生命周期。 */
+export async function withSignal<T>(signal: AbortSignal, request: CancellablePromise<T>): Promise<T> {
+    const cancel = () => { void request.cancel() }
+    if (signal.aborted) cancel()
+    else signal.addEventListener('abort', cancel, { once: true })
+    try {
+        return await request
+    } finally {
+        signal.removeEventListener('abort', cancel)
     }
-    if (error instanceof TypeError) {
-        const message = error.message.toLowerCase()
-        return (
-            message.includes('failed to fetch')
-            || message.includes('networkerror')
-            || message.includes('load failed')
-            || message.includes('fetch')
-            || message.includes('network')
-            || message.includes('invalid url')
-        )
-    }
-    return false
 }
 
 /**
  * 唯一 Wails 绑定入站错误归约入口：
  * - 从 RuntimeError.cause（或结构化 cause）提取受控 { code, params? } 转为 AppError；
- * - 将 ReferenceError 与明确的网络/桥接故障归一为 binding_unavailable；
+ * - 将桥接引用缺失归一为 binding_unavailable；
  * - 其余未知异常统一归一为 generic.internal_error，绝不透传原始错误正文。
  */
 export function normalizeBindingError(error: unknown): AppError {
@@ -71,10 +62,6 @@ export function normalizeBindingError(error: unknown): AppError {
         if (causeFailure) {
             return failureToAppError(causeFailure)
         }
-        const codeCandidate = error.message.trim()
-        if (isRpcErrorCode(codeCandidate) || isRunErrorCode(codeCandidate) || isToolErrorCode(codeCandidate)) {
-            return failureToAppError({ code: codeCandidate })
-        }
         return new AppError('generic.internal_error')
     }
     if (error && typeof error === 'object' && 'cause' in error) {
@@ -83,7 +70,7 @@ export function normalizeBindingError(error: unknown): AppError {
             return failureToAppError(causeFailure)
         }
     }
-    if (isBridgeUnavailableError(error)) {
+    if (error instanceof ReferenceError) {
         return new AppError('binding_unavailable')
     }
     return new AppError('generic.internal_error')

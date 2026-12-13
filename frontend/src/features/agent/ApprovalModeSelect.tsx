@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type RefObject } from 'react'
 import { ChevronDown, ShieldCheck } from 'lucide-react'
-import type { ApprovalMode, SessionApprovalState } from '../../api'
+import { ApprovalMode, type SessionApprovalState } from '../../api'
 import { readableError } from '../../shared/errors'
 
 export type ApprovalModeSelectProps = {
@@ -14,6 +14,7 @@ export type ApprovalModeSelectProps = {
 }
 
 const modeShortLabels: Record<ApprovalMode, string> = {
+    '': '审批不可用',
     ask: 'ask',
     auto: 'auto',
     bypass: 'bypass',
@@ -57,9 +58,9 @@ export function ApprovalModeSelect({
     const label = saving ? '保存中…' : settings ? modeShortLabels[settings.effectiveMode] : '审批不可用'
     const options: { mode: ApprovalMode | null; label: string; description: string }[] = [
         { mode: null, label: '继承全局', description: settings?.globalMode ?? '' },
-        { mode: 'ask', label: 'ask', description: '人工确认' },
-        { mode: 'auto', label: 'auto', description: '模型自动评估' },
-        { mode: 'bypass', label: 'bypass', description: '跳过审批' },
+        { mode: ApprovalMode.ApprovalAsk, label: 'ask', description: '人工确认' },
+        { mode: ApprovalMode.ApprovalAuto, label: 'auto', description: '模型自动评估' },
+        { mode: ApprovalMode.ApprovalBypass, label: 'bypass', description: '跳过审批' },
     ]
 
     return (

@@ -1,8 +1,8 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useContext, useState } from 'react'
 import { FolderOpen } from 'lucide-react'
 import { revealPath } from '../../../../api'
 import { readableError } from '../../../../shared/errors'
-import { DiffCode, isDiffContent, MessageMarkdown } from '../MarkdownViews'
+import { DiffCode, isDiffContent, MessageMarkdown, ProjectIdContext } from '../MarkdownViews'
 import {
     formatJsonValue,
     isJsonObject,
@@ -53,6 +53,7 @@ const RESULT_FIELD_LABELS: Record<string, string> = {
 
 /** 超长输出转存路径横幅，提供本地文件管理器一键定位能力。 */
 export function SpillPathBanner({ sessionId, path }: { sessionId?: string; path: string }) {
+    const projectId = useContext(ProjectIdContext)
     const [error, setError] = useState('')
     const [opening, setOpening] = useState(false)
 
@@ -61,7 +62,7 @@ export function SpillPathBanner({ sessionId, path }: { sessionId?: string; path:
         setOpening(true)
         setError('')
         try {
-            await revealPath(sessionId, path)
+            await revealPath(projectId, sessionId, path)
         } catch (reason) {
             setError(readableError(reason))
         } finally {

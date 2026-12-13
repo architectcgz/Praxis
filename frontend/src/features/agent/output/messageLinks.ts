@@ -35,10 +35,11 @@ export function parseMessageLink(href: string, basePath = ''): MessageLink {
     }
 }
 
-/** 安全分派消息正文链接：外部链接走 openExternalURL，项目内路径走 revealPath(sessionId, path)。 */
+/** 外部链接走系统浏览器；本地文件必须按当前项目和会话核验。 */
 export async function handleMessageLink(
     href: string,
     kind: 'external' | 'path',
+    projectId: string,
     sessionId?: string,
 ): Promise<void> {
     if (kind === 'external') {
@@ -46,6 +47,6 @@ export async function handleMessageLink(
         return
     }
     if (sessionId) {
-        await revealPath(sessionId, href)
+        await revealPath(projectId, sessionId, href)
     }
 }

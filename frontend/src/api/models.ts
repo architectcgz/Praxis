@@ -1,22 +1,29 @@
-import type { CancellablePromise } from '@wailsio/runtime'
-import type { ModelOption } from '../../bindings/praxis/core'
-import {
-    ModelBindings,
-    type ModelCatalog,
-    type RuntimeCatalog,
-} from '../../bindings/praxis/wails/bindings'
+import { ModelBindings } from '../../bindings/praxis/wails/bindings'
 import { callBinding } from './bindings'
 
-export type { ModelOption } from '../../bindings/praxis/core'
-export type { ModelCatalog, ProviderCatalogGroup, RuntimeCatalog } from '../../bindings/praxis/wails/bindings'
-
-/** 读取启动期只读模型分组目录与全局默认审批模式；若启动配置损坏，经 callBinding 抛出结构化 AppError。 */
-export function getRuntimeCatalog(): CancellablePromise<RuntimeCatalog> {
-    return callBinding(() => ModelBindings.GetRuntimeCatalog())
+/** Go 的可空切片只在桥接入口归一，界面始终遍历真实目录数组。 */
+export function getRuntimeCatalog() {
+    return callBinding(() => ModelBindings.GetRuntimeCatalog()).then(({ catalog, defaultApprovalMode }) => ({
+        defaultApprovalMode,
+        catalog: {
+            ...catalog,
+            groups: catalog.groups ?? [],
+            providers: (catalog.providers ?? []).map((provider) => ({
+                ...provider,
+                models: (provider.models ?? []).map((model) => ({
+                    ...model,
+                    reasoningLevels: model.reasoningLevels ?? [],
+                })),
+            })),
+        },
+    }))
 }
 
-/** 展平全部可选模型列表，供模型选择器与默认回退计算使用。 */
+export type RuntimeCatalog = Awaited<ReturnType<typeof getRuntimeCatalog>>
+export type ModelCatalog = RuntimeCatalog['catalog']
+export type ProviderCatalogGroup = ModelCatalog['providers'][number]
+export type ModelOption = ProviderCatalogGroup['models'][number]
+
 export function flattenCatalogModels(catalog: ModelCatalog | null): ModelOption[] {
-    if (!catalog) return []
-    return catalog.providers.flatMap((provider) => provider.models)
+    return catalog?.providers.flatMap((provider) => provider.models) ?? []
 }

@@ -1,278 +1,122 @@
 import { Events } from '@wailsio/runtime'
 import '../../bindings/events'
-import type { SessionEventEnvelope } from '../../bindings/praxis/wails/bindings'
-import type {
-    AgentState,
-    AgentTotals,
-    ApprovalMode,
-    Failure,
-    HistoryEntry,
-    ModelChoice,
-    RunOutcome,
-    RunStats,
-    Timing,
-    Usage,
-} from '../../bindings/praxis/core'
-import type { ModelRequestStage } from './agents'
+import type { SessionEventEnvelope, SessionEventPayloads } from '../../bindings/praxis/wails/bindings'
+import { decodeEntry, type HistoryEntry } from './agents'
 
-export type { SessionEventEnvelope } from '../../bindings/praxis/wails/bindings'
-
+export type { SessionEventEnvelope }
 export const SESSION_EVENT_NAME = 'praxis:session_event'
 
-/**
- * 后端经单一静态事件通道 praxis:session_event 推送的全部 20 种业务事件，
- * 严格对齐 contract-events 线缆 JSON 契约。
- */
-export type SessionEvent =
-    // 分组 A：会话元数据事件（2 种）
-    | {
-        kind: 'session_title_changed'
-        data: { title: string; updatedAt: string }
-    }
-    | {
-        kind: 'session_approval_updated'
-        data: { globalMode: ApprovalMode; sessionMode?: ApprovalMode | null; effectiveMode: ApprovalMode }
-    }
-    // 分组 B：已持久化历史交付事件（1 种）
-    | {
-        kind: 'history_appended'
-        agentId: string
-        runId?: string
-        data: { entries: HistoryEntry[] }
-    }
-    // 分组 C：Run 生命周期与 Agent 状态事件（4 种）
-    | {
-        kind: 'run_started'
-        agentId: string
-        runId: string
-        data: { startedAt: string }
-    }
-    | {
-        kind: 'run_ended'
-        agentId: string
-        runId: string
-        data: {
-            startedAt: string
-            endedAt: string
-            durationMs: number
-            state: AgentState
-            outcome: RunOutcome
-            error?: Failure
-            run: RunStats
-            total: AgentTotals
-        }
-    }
-    | {
-        kind: 'run_exited_uncommitted'
-        agentId: string
-        runId: string
-        data: {
-            state: AgentState
-            error: Failure
-        }
-    }
-    | {
-        kind: 'agent_state_changed'
-        agentId: string
-        runId: string
-        data: { state: AgentState }
-    }
-    // 分组 D：子代理协作事件（2 种）
-    | {
-        kind: 'subagent_started'
-        agentId: string
-        runId: string
-        data: {
-            name: string
-            definitionId: string
-            createdAt: string
-            parentAgentId: string
-            parentRunId: string
-            callId: string
-            initialHistory: HistoryEntry[]
-        }
-    }
-    | {
-        kind: 'subagent_released'
-        agentId: string
-        runId: string
-        data: Record<string, never>
-    }
-    // 分组 E：运行期流式活动与主代理审批事件（11 种）
-    | {
-        kind: 'turn_started'
-        agentId: string
-        runId: string
-        turnId: string
-        data: Record<string, never>
-    }
-    | {
-        kind: 'turn_ended'
-        agentId: string
-        runId: string
-        turnId: string
-        data: { status: 'completed' | 'failed' | 'interrupted' }
-    }
-    | {
-        kind: 'model_request_started'
-        agentId: string
-        runId: string
-        turnId?: string
-        data: {
-            requestId: string
-            stage: ModelRequestStage
-            retryCount: number
-            model: ModelChoice
-            startedAt: string
-        }
-    }
-    | {
-        kind: 'model_request_ended'
-        agentId: string
-        runId: string
-        turnId?: string
-        data: {
-            requestId: string
-            stage: ModelRequestStage
-            status: 'completed' | 'failed' | 'interrupted'
-            retryCount: number
-            timing?: Timing
-            usage?: Usage
-            error?: Failure
-        }
-    }
-    | {
-        kind: 'text_delta'
-        agentId: string
-        runId: string
-        turnId: string
-        data: { text: string }
-    }
-    | {
-        kind: 'thinking_delta'
-        agentId: string
-        runId: string
-        turnId: string
-        data: { text: string }
-    }
-    | {
-        kind: 'tool_call'
-        agentId: string
-        runId: string
-        turnId: string
-        data: { callId: string; name: string; input: string }
-    }
-    | {
-        kind: 'tool_started'
-        agentId: string
-        runId: string
-        turnId: string
-        data: { callId: string; timing: Timing }
-    }
-    | {
-        kind: 'tool_approval_required'
-        agentId: string
-        runId: string
-        turnId: string
-        data: {
-            callId: string
-            name: string
-            input: string
-            action: ApprovalMode
-            riskVerdict?: string
-            aiRiskReason?: string
-        }
-    }
-    | {
-        kind: 'tool_approval_resolved'
-        agentId: string
-        runId: string
-        turnId: string
-        data: { callId: string }
-    }
-    | {
-        kind: 'tool_result'
-        agentId: string
-        runId: string
-        turnId: string
-        data: {
-            callId: string
-            name: string
-            text: string
-            error?: Failure
-            timing?: Timing
-        }
-    }
+type Kind = keyof SessionEventPayloads
+type Address = Pick<SessionEventEnvelope, 'projectId' | 'sessionId'>
+type RunAddress = Required<Pick<SessionEventEnvelope, 'agentId' | 'runId'>>
+type TurnAddress = Required<Pick<SessionEventEnvelope, 'turnId'>>
+type Scope<K extends Kind> = K extends 'session_title_changed' | 'session_approval_updated' ? Address
+    : K extends 'model_request_started' | 'model_request_ended' ? Address & RunAddress & Partial<TurnAddress>
+    : K extends `turn_${string}` | `tool_${string}` | 'text_delta' | 'thinking_delta'
+        ? Address & RunAddress & TurnAddress : Address & RunAddress
 
-export type SessionEventListener = (event: SessionEvent) => void
-
-const listenersBySession = new Map<string, Set<SessionEventListener>>()
-let unsubscribeGlobal: (() => void) | null = null
-
-function dispatchSessionEnvelope(envelope: SessionEventEnvelope | undefined): void {
-    if (
-        !envelope
-        || typeof envelope !== 'object'
-        || typeof envelope.sessionId !== 'string'
-        || !envelope.sessionId
-        || typeof envelope.kind !== 'string'
-    ) {
-        return
-    }
-    const listeners = listenersBySession.get(envelope.sessionId)
-    if (!listeners || listeners.size === 0) {
-        return
-    }
-    const event = envelope as unknown as SessionEvent
-    for (const subscriber of Array.from(listeners)) {
-        try {
-            subscriber(event)
-        } catch (err) {
-            console.error('会话事件订阅回调异常。', err)
-        }
+type Payloads = Omit<SessionEventPayloads, 'history_appended' | 'subagent_started'> & {
+    history_appended: { entries: HistoryEntry[] }
+    subagent_started: Omit<SessionEventPayloads['subagent_started'], 'initialHistory'> & {
+        initialHistory: HistoryEntry[]
     }
 }
 
-function ensureGlobalSubscription(): void {
-    if (unsubscribeGlobal) {
-        return
+type Routed<T extends Record<Kind, object>> = {
+    [K in Kind]: Scope<K> & { kind: K; data: T[K] }
+}[Kind]
+
+export type SessionEvent = Routed<Payloads>
+export type PendingApproval = RunAddress & TurnAddress & Pick<Address, 'sessionId'>
+    & SessionEventPayloads['tool_approval_required']
+type TitleEvent = Extract<SessionEvent, { kind: 'session_title_changed' }>
+type Listener = (event: SessionEvent) => void
+
+// Wails 对自定义 JSON 载荷的 data 不做分支收窄；仅在这个入口关联生成的载荷表与事件身份。
+type Envelope = Omit<SessionEventEnvelope, 'kind'> & { kind: string }
+
+function isRouted(event: Envelope): event is Routed<SessionEventPayloads> {
+    if (!event.projectId || !event.sessionId || !event.data || typeof event.data !== 'object') return false
+    const body: Record<string, unknown> = event.data
+    if (event.kind === 'session_title_changed') {
+        return typeof body.title === 'string' && typeof body.updatedAt === 'string'
     }
-    unsubscribeGlobal = Events.On(SESSION_EVENT_NAME, (notification) => {
-        dispatchSessionEnvelope(notification?.data as SessionEventEnvelope | undefined)
+    if (event.kind === 'session_approval_updated') return typeof body.effectiveMode === 'string'
+    if (!event.agentId || !event.runId) return false
+    switch (event.kind) {
+        case 'history_appended': return Array.isArray(body.entries)
+        case 'subagent_started': return Array.isArray(body.initialHistory)
+        case 'run_started': return typeof body.startedAt === 'string'
+        case 'run_not_started': case 'run_exited_uncommitted': return Boolean(body.error)
+        case 'run_ended': return Boolean(body.total && body.run)
+        case 'agent_state_changed': return typeof body.state === 'string'
+        case 'subagent_released': return true
+        case 'model_request_started': case 'model_request_ended': return typeof body.requestId === 'string'
+        case 'turn_started': case 'turn_ended': return Boolean(event.turnId)
+        case 'text_delta': case 'thinking_delta': return Boolean(event.turnId) && typeof body.text === 'string'
+        case 'tool_call': case 'tool_started': case 'tool_result':
+        case 'tool_approval_required': case 'tool_approval_resolved':
+            return Boolean(event.turnId) && typeof body.callId === 'string'
+        default: return false
+    }
+}
+
+function decodeEvent(value: Envelope): SessionEvent | null {
+    if (!isRouted(value)) return null
+    switch (value.kind) {
+        case 'history_appended':
+            return { ...value, data: { entries: (value.data.entries ?? []).map(decodeEntry) } }
+        case 'subagent_started': {
+            const initialHistory = (value.data.initialHistory ?? []).map(decodeEntry)
+            return { ...value, data: { ...value.data, initialHistory } }
+        }
+        default: return value
+    }
+}
+
+const tabs = new Map<string, Set<Listener>>()
+const directory = new Set<(event: TitleEvent) => void>()
+let unsubscribeGlobal: (() => void) | undefined
+
+function connect() {
+    unsubscribeGlobal ??= Events.On(SESSION_EVENT_NAME, ({ data }) => {
+        const event = decodeEvent(data)
+        if (!event) return
+        if (event.kind === 'session_title_changed') {
+            for (const handler of [...directory]) handler(event)
+        }
+        const listeners = tabs.get(event.sessionId)
+        if (listeners) for (const handler of [...listeners]) handler(event)
     })
 }
 
-/**
- * 单点监听静态强类型事件 praxis:session_event 并按 sessionId 维护引用计数路由：
- * 首位订阅建立全局监听，末位退订幂等注销全局监听，兼容 React 19 Strict Mode 双次挂载/卸载。
- */
-export function subscribeSessionEvents(sessionId: string, listener: SessionEventListener): () => void {
-    if (!sessionId) {
-        return () => {}
-    }
+function disconnectIfUnused() {
+    if (tabs.size || directory.size) return
+    unsubscribeGlobal?.()
+    unsubscribeGlobal = undefined
+}
 
-    let listeners = listenersBySession.get(sessionId)
-    if (!listeners) {
-        listeners = new Set<SessionEventListener>()
-        listenersBySession.set(sessionId, listeners)
-    }
-    listeners.add(listener)
-    ensureGlobalSubscription()
-
-    let active = true
+/** 目录独立于页签存活，后台标题即使在关页后也可更新。 */
+export function subscribeTitles(listener: (event: TitleEvent) => void) {
+    directory.add(listener)
+    connect()
     return () => {
-        if (!active) return
-        active = false
-        const current = listenersBySession.get(sessionId)
-        if (!current) return
-        current.delete(listener)
-        if (current.size === 0) {
-            listenersBySession.delete(sessionId)
-        }
-        if (listenersBySession.size === 0 && unsubscribeGlobal) {
-            const unsub = unsubscribeGlobal
-            unsubscribeGlobal = null
-            unsub()
-        }
+        directory.delete(listener)
+        disconnectIfUnused()
+    }
+}
+
+export function subscribeSessionEvents(projectId: string, sessionId: string, listener: Listener) {
+    const listeners = tabs.get(sessionId) ?? new Set<Listener>()
+    const receive = (event: SessionEvent) => {
+        if (projectId === event.projectId) listener(event)
+    }
+    listeners.add(receive)
+    tabs.set(sessionId, listeners)
+    connect()
+    return () => {
+        if (!listeners.delete(receive)) return
+        if (!listeners.size) tabs.delete(sessionId)
+        disconnectIfUnused()
     }
 }

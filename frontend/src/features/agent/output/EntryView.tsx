@@ -23,6 +23,7 @@ import { ToolPanelGroup, type ToolPanelItem } from './tools'
 type StreamingToolSegment = Extract<StreamingSegment, { kind: 'tool' }>
 
 const stageLabels: Record<ModelErrorHistoryEntry['stage'], string> = {
+    '': '模型请求',
     iteration: '模型迭代',
     summary: '上下文摘要',
     risk_review: '自动风险审核',
@@ -101,7 +102,7 @@ export const EntryView = memo(function EntryView({
                         }
                         const toolItems: ToolPanelItem[] = segment.blocks.map((toolBlock, index) => {
                             const pairedResult = block.pairedResults?.[toolBlock.callId]
-                            const liveTool = liveToolsByCallId?.get(toolBlock.callId)
+                            const liveTool = pairedResult ? undefined : liveToolsByCallId?.get(toolBlock.callId)
                             return {
                                 key: `${toolBlock.callId}-${index}`,
                                 callId: toolBlock.callId,
@@ -206,7 +207,7 @@ function SummaryEntryCard({ entry, sessionId }: { entry: SummaryHistoryEntry; se
 }
 
 function ModelErrorEntryCard({ entry, sessionId }: { entry: ModelErrorHistoryEntry; sessionId?: string }) {
-    const statusLabel = entry.status === 'interrupted' ? '已中断' : '失败'
+    const statusLabel = entry.kind === 'interrupted' ? '已中断' : '失败'
     const partialText = (entry.partial ?? [])
         .filter((block) => block.kind === 'text')
         .map((block) => block.text)
@@ -221,16 +222,18 @@ function ModelErrorEntryCard({ entry, sessionId }: { entry: ModelErrorHistoryEnt
             <summary className="entry-model-request-summary">
                 <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
                 <span className="entry-model-request-title">
-                    {stageLabels[entry.stage]}{statusLabel} · 第 {entry.retryCount + 1} 次尝试
+                    {stageLabels[entry.stage]}{statusLabel}
                 </span>
                 <MessageTiming record={entry.timing} usage={entry.usage} />
                 <ChevronDown className="entry-model-request-chevron" size={14} aria-hidden="true" />
             </summary>
             <div className="entry-model-request-body">
-                <div className="message-error-box" role="alert">
-                    <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
-                    <span>{formatRunFailure(entry.error)}</span>
-                </div>
+                {entry.kind === 'error' && (
+                    <div className="message-error-box" role="alert">
+                        <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
+                        <span>{formatRunFailure(entry.error)}</span>
+                    </div>
+                )}
                 {partialThinking && <ThinkingDetails content={partialThinking} />}
                 {partialText && (
                     <div className="entry-model-request-partial">
@@ -291,26 +294,27 @@ function RunSummaryEntryCard({ entry }: { entry: RunSummaryHistoryEntry }) {
 type AssistantSegment =
     | { key: string; kind: 'thinking'; text: string }
     | { key: string; kind: 'text'; text: string }
-    | { key: string; kind: 'tools'; blocks: ContentBlock[] }
+    | { key: string; kind: 'tools'; blocks: Array<{ callId: string; name: string; input: string }> }
 
 function groupAssistantBlocks(blocks: ContentBlock[]): AssistantSegment[] {
     const segments: AssistantSegment[] = []
     blocks.forEach((block, index) => {
         if (block.kind === 'thinking') {
-            if (block.text.trim()) segments.push({ key: `thinking-${index}`, kind: 'thinking', text: block.text })
+            if (block.text?.trim()) segments.push({ key: `thinking-${index}`, kind: 'thinking', text: block.text })
             return
         }
         if (block.kind === 'text') {
-            if (block.text.trim()) segments.push({ key: `text-${index}`, kind: 'text', text: block.text })
+            if (block.text?.trim()) segments.push({ key: `text-${index}`, kind: 'text', text: block.text })
             return
         }
-        if (block.kind !== 'tool_call') return
+        if (block.kind !== 'tool_call' || !block.callId || !block.name) return
+        const call = { callId: block.callId, name: block.name, input: block.input ?? '' }
         const last = segments[segments.length - 1]
         if (last?.kind === 'tools') {
-            segments[segments.length - 1] = { key: last.key, kind: 'tools', blocks: last.blocks.concat(block) }
+            segments[segments.length - 1] = { key: last.key, kind: 'tools', blocks: last.blocks.concat(call) }
             return
         }
-        segments.push({ key: `tools-${index}`, kind: 'tools', blocks: [block] })
+        segments.push({ key: `tools-${index}`, kind: 'tools', blocks: [call] })
     })
     return segments
 }

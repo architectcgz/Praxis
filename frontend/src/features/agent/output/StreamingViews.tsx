@@ -12,6 +12,7 @@ import { ToolPanelGroup, type ToolPanelItem } from './tools'
 type StreamingToolSegment = Extract<StreamingSegment, { kind: 'tool' }>
 
 const stageStatusLabels: Record<ActiveModelRequest['stage'], string> = {
+    '': '等待模型响应',
     iteration: '等待模型响应',
     summary: '正在自动压缩上下文摘要',
     risk_review: '正在进行自动风险审核',
@@ -96,6 +97,12 @@ export function StreamingTurnView({
     hasContinuation?: boolean
     onOpenSubagent?: (id: string) => void
 }) {
+    if (turn.assistantSaved) {
+        const request = turn.currentRequest
+        return request?.stage === 'risk_review' && request.status === 'running'
+            ? <AgentActivityView kind="waiting" label={stageStatusLabels.risk_review} />
+            : null
+    }
     const renderedSegments: ReactNode[] = []
     let pendingTools: StreamingToolSegment[] = []
 

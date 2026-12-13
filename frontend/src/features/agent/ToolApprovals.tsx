@@ -5,7 +5,9 @@ import {
     type PendingApproval,
 } from '../../api'
 import { toAppError } from '../../shared/errors'
-import { approvalKey, type ApprovalResolutionState, type SessionStore } from '../session/sessionStore'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { approvalKey, type ApprovalResolutionState, type SessionData } from '../session/applySessionEvent'
+import { sessionKeys, type SessionAddress } from '../session/sessionQueries'
 import { formatRawJsonText } from './output/tools/definition'
 import { resolveToolCall } from './output/tools/registry'
 
@@ -18,38 +20,46 @@ type ApprovalContextValue = {
 
 const ToolApprovalsContext = createContext<ApprovalContextValue | null>(null)
 
-/** 仅用于主代理：待审批列表与单条防连点状态统一由 SessionStore 维护，此 Provider 负责裁决提交。 */
+/** 裁决回执只更新仍在等待的卡片，不能复活已由事件移除的审批。 */
 export function ToolApprovalsProvider({
-    store,
+    address,
     pendingApprovals,
     approvalStates,
     disabled = false,
     children,
 }: {
-    store: SessionStore
+    address: SessionAddress
     pendingApprovals: PendingApproval[]
     approvalStates: Record<string, ApprovalResolutionState>
     disabled?: boolean
     children: ReactNode
 }) {
+    const client = useQueryClient()
+    const { mutateAsync } = useMutation({ mutationFn: resolveApproval })
     const decide = useCallback(async (pending: PendingApproval, approved: boolean) => {
         if (disabled) return
         const key = approvalKey(pending.runId, pending.callId)
-        if (store.getData().approvalStates[key]?.resolving) return
-        store.setApprovalResolving(pending.runId, pending.callId, true)
+        const snapshot = sessionKeys.snapshot(address)
+        const update = (state: ApprovalResolutionState) => client.setQueryData<SessionData>(snapshot, (current) => {
+            if (!current?.pendingApprovals.includes(pending)) return
+            return { ...current, approvalStates: { ...current.approvalStates, [key]: state } }
+        })
+        if (client.getQueryData<SessionData>(snapshot)?.approvalStates[key]?.resolving) return
+        if (!update({ resolving: true })) return
         try {
-            await resolveApproval({
+            await mutateAsync({
+                projectId: address.projectId,
                 sessionId: pending.sessionId,
                 agentId: pending.agentId,
                 runId: pending.runId,
                 callId: pending.callId,
                 approved,
             })
-            store.setApprovalResolving(pending.runId, pending.callId, false)
+            update({ resolving: false })
         } catch (reason) {
-            store.setApprovalResolving(pending.runId, pending.callId, false, toAppError(reason))
+            update({ resolving: false, error: toAppError(reason) })
         }
-    }, [disabled, store])
+    }, [address, client, disabled, mutateAsync])
 
     const value = useMemo<ApprovalContextValue>(
         () => ({ pendingApprovals, approvalStates, disabled, decide }),

@@ -1,9 +1,11 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { useQueries } from '@tanstack/react-query'
 import { Activity, AlertCircle, ArrowLeft, Bot, LayoutGrid, Square, X } from 'lucide-react'
 import { AsyncStateView, type AsyncViewState } from '../../components/ui'
 import { formatRunFailure, type AgentTotals } from '../../api'
 import type { AgentStreamingOutput } from '../run/streaming'
-import type { AgentHistory, AgentOutputSource, SessionAgent } from '../session/sessionStore'
+import type { AgentHistory, SessionAgent } from '../session/applySessionEvent'
+import { outputOptions, type SessionAddress } from '../session/sessionQueries'
 import { RunDuration } from '../timing/DurationLabel'
 import { AgentConversation } from './AgentConversation'
 import { combineAgentTotals, formatUsageSummary } from './modelUsage'
@@ -15,12 +17,11 @@ type OverviewFilter = 'all' | 'active' | 'issue' | 'done'
 
 export type SubagentDeckProps = {
     subagents: SessionAgent[]
-    historyByAgentId: Record<string, AgentHistory>
+    address: SessionAddress
     agentDirectory?: AgentDirectory
     activeView: 'overview' | string
     inspectedSubagent: SessionAgent | null
     inspectedHistory?: AgentHistory
-    outputStore: AgentOutputSource
     stoppingAgentIds: ReadonlySet<string>
     disabled?: boolean
     onSelectOverview: () => void
@@ -97,12 +98,11 @@ function summarizeSubagentActivity(
  */
 export function SubagentDeck({
     subagents,
-    historyByAgentId,
+    address,
     agentDirectory,
     activeView,
     inspectedSubagent,
     inspectedHistory,
-    outputStore,
     stoppingAgentIds,
     disabled = false,
     onSelectOverview,
@@ -112,7 +112,10 @@ export function SubagentDeck({
     onLoadEarlier,
     onRetryHistory,
 }: SubagentDeckProps) {
-    const { streamingOutputs } = useSyncExternalStore(outputStore.subscribeOutput, outputStore.getOutput)
+    const live = subagents.filter((agent) => agent.run.activeRunId)
+    const outputs = useQueries({ queries: live.map((agent) => outputOptions(address, agent.id)) })
+    const streamingOutputs = Object.fromEntries(live.map(({ id }, i) => [id, outputs[i].data ?? undefined]))
+    const historyByAgentId = inspectedSubagent ? { [inspectedSubagent.id]: inspectedHistory } : {}
     const [ovFilter, setOvFilter] = useState<OverviewFilter>('all')
     const [rosterOpen, setRosterOpen] = useState(false)
     const railRef = useRef<HTMLDivElement>(null)

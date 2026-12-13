@@ -9,7 +9,7 @@ export function MessageTiming({
     running = false,
 }: {
     record?: Timing | null
-    usage?: Usage
+    usage?: Usage | null
     running?: boolean
 }) {
     if (!record && !usage) return null

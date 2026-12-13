@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useMutation } from '@tanstack/react-query'
 import { stopRun, type AppError } from '../../api'
 import { toAppError } from '../../shared/errors'
 
@@ -11,11 +12,15 @@ export type RunControlController = {
 }
 
 /** 按 (sessionId, agentId, runId) 精确发起主停或独立停子，维护单 Agent 维度的防连点标记。 */
-export function useRunControl(sessionId: string): RunControlController {
+export function useRunControl(projectId: string, sessionId: string): RunControlController {
     const [stoppingAgentIds, setStoppingAgentIds] = useState<ReadonlySet<string>>(() => new Set())
     const [error, setError] = useState<AppError | null>(null)
     const pendingRef = useRef(new Set<string>())
     const mountedRef = useRef(true)
+    const { mutateAsync } = useMutation({
+        mutationFn: ({ agentId, runId }: { agentId: string; runId: string }) =>
+            stopRun(projectId, sessionId, agentId, runId),
+    })
 
     useEffect(() => {
         mountedRef.current = true
@@ -24,7 +29,7 @@ export function useRunControl(sessionId: string): RunControlController {
             mountedRef.current = false
             pending.clear()
         }
-    }, [sessionId])
+    }, [projectId, sessionId])
 
     const clearError = useCallback(() => setError(null), [])
 
@@ -34,7 +39,7 @@ export function useRunControl(sessionId: string): RunControlController {
         setStoppingAgentIds(new Set(pendingRef.current))
         setError(null)
         try {
-            await stopRun(sessionId, agentId, runId)
+            await mutateAsync({ agentId, runId })
             return true
         } catch (reason) {
             if (mountedRef.current) {
@@ -47,7 +52,7 @@ export function useRunControl(sessionId: string): RunControlController {
                 setStoppingAgentIds(new Set(pendingRef.current))
             }
         }
-    }, [sessionId])
+    }, [mutateAsync])
 
     const isStopping = useCallback((agentId: string) => stoppingAgentIds.has(agentId), [stoppingAgentIds])
 

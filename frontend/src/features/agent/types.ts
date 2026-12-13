@@ -1,8 +1,8 @@
 import type { Failure, Timing } from '../../api'
-import type { AgentStreamingOutput, StreamingOutputs, StreamingSegment, StreamingTurn } from '../run/streaming'
-import type { AgentHistory, ReadyAgentHistory, SessionAgent } from '../session/sessionStore'
+import type { AgentStreamingOutput, StreamingSegment, StreamingTurn } from '../run/streaming'
+import type { AgentHistory, ReadyAgentHistory, SessionAgent } from '../session/applySessionEvent'
 
-export type { AgentHistory, AgentStreamingOutput, ReadyAgentHistory, SessionAgent, StreamingOutputs, StreamingSegment, StreamingTurn }
+export type { AgentHistory, AgentStreamingOutput, ReadyAgentHistory, SessionAgent, StreamingSegment, StreamingTurn }
 
 export type PairedToolResult = {
     text: string

@@ -31,11 +31,9 @@ export function SessionActions({
 
     useEffect(() => {
         if (!onModalOpenChange) return
-        const isOpen = dialog !== null
-        onModalOpenChange(isOpen)
-        return () => {
-            if (isOpen) onModalOpenChange(false)
-        }
+        if (!dialog) return
+        onModalOpenChange(true)
+        return () => onModalOpenChange(false)
     }, [dialog, onModalOpenChange])
 
     useLayoutEffect(() => {
@@ -200,13 +198,11 @@ export function SessionActions({
                     busy={busy}
                     onClose={() => setDialog(null)}
                     onConfirm={() => {
-                        void onDelete().then((ok) => {
-                            if (ok) setDialog(null)
-                        })
+                        void onDelete().then(() => setDialog(null))
                     }}
                 >
                     <p>
-                        确定彻底删除会话“{title || '未命名会话'}”吗？正在执行的任务会被立即停止，所有对话与子代理历史均会被永久删除且不可恢复。
+                        确定彻底删除会话“{title || '未命名会话'}”吗？系统会先停止任务，再永久删除对话和子代理历史。
                     </p>
                 </ConfirmDialog>
             )}
@@ -215,9 +211,7 @@ export function SessionActions({
                     initialTitle={title}
                     busy={busy}
                     onClose={() => setDialog(null)}
-                    onSubmit={async (nextTitle) => {
-                        if (await onRename(title, nextTitle)) setDialog(null)
-                    }}
+                    onSubmit={onRename}
                 />
             )}
         </>
@@ -233,27 +227,36 @@ function RenameSessionDialog({
     initialTitle: string
     busy: boolean
     onClose: () => void
-    onSubmit: (title: string) => Promise<void>
+    onSubmit: (expected: string, title: string) => Promise<boolean>
 }) {
+    // 标题事件可在用户编辑期间抵达，条件写必须使用打开弹窗时看见的版本。
+    const [expected] = useState(initialTitle)
     const [title, setTitle] = useState(initialTitle)
+    const [failed, setFailed] = useState(false)
     const inputID = useId()
     const normalizedTitle = title.trim()
 
-    const submit = (event: SubmitEvent<HTMLFormElement>) => {
+    const changed = expected !== initialTitle
+    const submit = async (event: SubmitEvent<HTMLFormElement>) => {
         event.preventDefault()
-        if (!busy && normalizedTitle) void onSubmit(normalizedTitle)
+        if (busy || changed || !normalizedTitle) return
+        setFailed(false)
+        if (await onSubmit(expected, normalizedTitle)) onClose()
+        else setFailed(true)
     }
 
     return (
         <ModalDialog
             category="会话操作"
             title="重命名会话"
+            error={changed ? '原标题已更新，请复制草稿并重新打开改名窗口。'
+                : failed ? '保存失败，草稿已保留。请重试或关闭窗口查看错误详情。' : undefined}
             closeLabel="关闭重命名会话对话框"
             size="compact"
             busy={busy}
             onClose={onClose}
         >
-            <form className="project-form" onSubmit={submit}>
+            <form className="project-form" onSubmit={(event) => void submit(event)}>
                 <label htmlFor={inputID}>会话名称</label>
                 <input
                     id={inputID}
@@ -266,7 +269,7 @@ function RenameSessionDialog({
                 />
                 <div className="modal-actions">
                     <button className="modal-secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
-                    <button className="modal-primary" type="submit" disabled={busy || !normalizedTitle}>
+                    <button className="modal-primary" type="submit" disabled={busy || changed || !normalizedTitle}>
                         {busy ? '保存中…' : '保存'}
                     </button>
                 </div>

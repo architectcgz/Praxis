@@ -1,151 +1,194 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-    createSession,
+    closeSession as closeSessionApi,
+    createSession as createSessionApi,
     deleteSession as deleteSessionApi,
+    renameSession as renameSessionApi,
     revealSessionMainLog,
-    updateSession,
-    type AppError,
-    type ApprovalMode,
+    AppError,
     type Session,
 } from '../../api'
 import { toAppError } from '../../shared/errors'
+import { clearSession, sessionKeys, type SessionAddress } from './sessionQueries'
+import { invalidateSessionCatalog, removeSessionFromCache } from './useSessionCatalog'
+
+type RenameSessionInput = SessionAddress & {
+    expectedTitle: string
+    title: string
+}
 
 export type SessionCommandDeps = {
-    onSessionCreated: (session: Session) => Promise<void> | void
-    onSessionDeleted: (sessionId: string) => Promise<void> | void
-    onSessionRenamed: (session: Session) => void
+    onSessionCreated: (session: Session) => void
+    onSessionDeleted: (projectId: string, sessionId: string) => void
 }
 
-export type SessionCommands = {
-    busy: boolean
-    error: AppError | null
-    clearError: () => void
-    createNewSession: (projectId: string, title?: string) => Promise<Session | null>
-    renameSession: (projectId: string, sessionId: string, expectedTitle: string, nextTitle: string) => Promise<Session | null>
-    setSessionApprovalMode: (projectId: string, sessionId: string, mode: ApprovalMode | null) => Promise<Session | null>
-    deleteSession: (projectId: string, sessionId: string) => Promise<boolean>
-    revealSessionLog: (sessionId: string) => Promise<boolean>
-}
-
-/** 封装会话新建、带 expectedTitle 条件改名、审批模式覆盖、删除与定位主日志。 */
-export function useSessionCommands({
-    onSessionCreated,
-    onSessionDeleted,
-    onSessionRenamed,
-}: SessionCommandDeps): SessionCommands {
-    const [busy, setBusy] = useState(false)
+/**
+ * 会话目录写操作集合（TanStack Query useMutation）：
+ * - 改名只提交双坐标条件写，标题实时同步交由目录与页签各自订阅事件，成功后再失效受影响页重排；
+ * - 删除按 sessionId 维护独立 deletingSessionIds，与关页互斥，成功后同步调用 clearSession 清页签缓存。
+ */
+export function useSessionCommands({ onSessionCreated, onSessionDeleted }: SessionCommandDeps) {
+    const queryClient = useQueryClient()
     const [error, setError] = useState<AppError | null>(null)
-    const pendingRef = useRef(false)
-    const mountedRef = useRef(true)
-
-    useEffect(() => {
-        mountedRef.current = true
-        return () => { mountedRef.current = false }
-    }, [])
+    const [deletingSessionIds, setDeletingSessionIds] = useState<ReadonlySet<string>>(() => new Set())
+    const deletingRef = useRef(new Set<string>())
 
     const clearError = useCallback(() => setError(null), [])
 
-    const createNewSession = useCallback(async (projectId: string, title = ''): Promise<Session | null> => {
-        if (pendingRef.current || !projectId) return null
-        pendingRef.current = true
-        setBusy(true)
+    const setSessionDeleting = useCallback((sessionId: string, deleting: boolean) => {
+        if (deleting) deletingRef.current.add(sessionId)
+        else deletingRef.current.delete(sessionId)
+        setDeletingSessionIds(new Set(deletingRef.current))
+    }, [])
+
+    const createMutation = useMutation({
+        mutationFn: (projectId: string) => createSessionApi(projectId),
+        onSuccess: (created) => {
+            invalidateSessionCatalog(queryClient, created.projectId)
+            onSessionCreated(created)
+        },
+        onError: (reason) => {
+            setError(toAppError(reason))
+        },
+    })
+
+    const renameMutation = useMutation({
+        mutationFn: ({ projectId, sessionId, expectedTitle, title }: RenameSessionInput) =>
+            renameSessionApi(projectId, sessionId, expectedTitle, title),
+        onError: (reason) => {
+            setError(toAppError(reason))
+        },
+    })
+
+    const deleteMutation = useMutation({
+        mutationFn: (address: SessionAddress) => {
+            // 后端登记完成与冷开回执送达之间，仍不能允许删除先清缓存、迟到回执再写回。
+            if (queryClient.isMutating({ mutationKey: sessionKeys.opening(address) })) {
+                throw new AppError('request.conflict', { reason: 'opening' })
+            }
+            return deleteSessionApi(address.projectId, address.sessionId)
+        },
+        onSuccess: (_, { projectId, sessionId }) => {
+            clearSession(queryClient, projectId, sessionId)
+            removeSessionFromCache(queryClient, projectId, sessionId)
+            invalidateSessionCatalog(queryClient, projectId)
+            onSessionDeleted(projectId, sessionId)
+        },
+        onError: (reason, { projectId }) => {
+            setError(toAppError(reason))
+            // 失败时刷新真实目录，不假设会话仍存在或已删除。
+            invalidateSessionCatalog(queryClient, projectId)
+        },
+    })
+
+    const closeFallbackMutation = useMutation({
+        mutationFn: ({ projectId, sessionId }: SessionAddress) =>
+            closeSessionApi(projectId, sessionId),
+        onSuccess: (_, { projectId, sessionId }) => {
+            clearSession(queryClient, projectId, sessionId)
+        },
+        onError: (reason) => {
+            setError(toAppError(reason))
+        },
+    })
+
+    const revealMutation = useMutation({
+        mutationFn: ({ projectId, sessionId }: SessionAddress) =>
+            revealSessionMainLog(projectId, sessionId),
+        onError: (reason) => {
+            setError(toAppError(reason))
+        },
+    })
+
+    const { mutateAsync: createAsync, isPending: creating } = createMutation
+    const { mutateAsync: renameAsync, isPending: renaming } = renameMutation
+    const { mutateAsync: deleteAsync } = deleteMutation
+    const { mutateAsync: closeFallbackAsync } = closeFallbackMutation
+    const { mutateAsync: revealAsync, isPending: revealing } = revealMutation
+
+    const createNewSession = useCallback(async (projectId: string): Promise<boolean> => {
+        if (!projectId) return false
         setError(null)
         try {
-            const created = await createSession(projectId, title)
-            await onSessionCreated(created)
-            return created
-        } catch (reason) {
-            if (mountedRef.current) setError(toAppError(reason))
-            return null
-        } finally {
-            pendingRef.current = false
-            if (mountedRef.current) setBusy(false)
+            await createAsync(projectId)
+            return true
+        } catch {
+            return false
         }
-    }, [onSessionCreated])
+    }, [createAsync])
 
     const renameSession = useCallback(async (
         projectId: string,
         sessionId: string,
         expectedTitle: string,
-        nextTitle: string,
-    ): Promise<Session | null> => {
-        if (pendingRef.current || !projectId || !sessionId) return null
-        pendingRef.current = true
-        setBusy(true)
+        title: string,
+    ): Promise<boolean> => {
+        if (!projectId || !sessionId || deletingRef.current.has(sessionId)) return false
         setError(null)
         try {
-            const updated = await updateSession(projectId, sessionId, {
-                expectedTitle,
-                title: nextTitle,
-            })
-            onSessionRenamed(updated)
-            return updated
-        } catch (reason) {
-            if (mountedRef.current) setError(toAppError(reason))
-            return null
-        } finally {
-            pendingRef.current = false
-            if (mountedRef.current) setBusy(false)
+            await renameAsync({ projectId, sessionId, expectedTitle, title })
+            return true
+        } catch {
+            return false
         }
-    }, [onSessionRenamed])
-
-    const setSessionApprovalMode = useCallback(async (
-        projectId: string,
-        sessionId: string,
-        mode: ApprovalMode | null,
-    ): Promise<Session | null> => {
-        if (!projectId || !sessionId) return null
-        setError(null)
-        try {
-            return await updateSession(projectId, sessionId, {
-                setApprovalMode: true,
-                approvalMode: mode,
-            })
-        } catch (reason) {
-            const appErr = toAppError(reason)
-            if (mountedRef.current) setError(appErr)
-            throw appErr
-        }
-    }, [])
+    }, [renameAsync])
 
     const deleteSession = useCallback(async (projectId: string, sessionId: string): Promise<boolean> => {
-        if (pendingRef.current || !projectId || !sessionId) return false
-        pendingRef.current = true
-        setBusy(true)
+        if (!projectId || !sessionId || deletingRef.current.has(sessionId)) return false
+        setSessionDeleting(sessionId, true)
         setError(null)
         try {
-            await deleteSessionApi(projectId, sessionId)
-            await onSessionDeleted(sessionId)
+            await deleteAsync({ projectId, sessionId })
             return true
-        } catch (reason) {
-            if (mountedRef.current) setError(toAppError(reason))
+        } catch {
             return false
         } finally {
-            pendingRef.current = false
-            if (mountedRef.current) setBusy(false)
+            setSessionDeleting(sessionId, false)
         }
-    }, [onSessionDeleted])
+    }, [deleteAsync, setSessionDeleting])
 
-    const revealSessionLog = useCallback(async (sessionId: string): Promise<boolean> => {
-        if (!sessionId) return false
+    /** 当目标页签尚未上报 SessionPageControls 或渲染崩溃时，直接走后端关页兜底并清缓存。 */
+    const closeSessionFallback = useCallback(async (
+        projectId: string,
+        sessionId: string,
+    ): Promise<boolean> => {
+        if (!projectId || !sessionId) return false
         setError(null)
         try {
-            await revealSessionMainLog(sessionId)
+            await closeFallbackAsync({ projectId, sessionId })
             return true
-        } catch (reason) {
-            if (mountedRef.current) setError(toAppError(reason))
+        } catch {
             return false
         }
-    }, [])
+    }, [closeFallbackAsync])
+
+    const revealSessionLog = useCallback(async (projectId: string, sessionId: string): Promise<boolean> => {
+        if (!projectId || !sessionId) return false
+        setError(null)
+        try {
+            await revealAsync({ projectId, sessionId })
+            return true
+        } catch {
+            return false
+        }
+    }, [revealAsync])
+
+    const isSessionDeleting = useCallback(
+        (sessionId: string) => deletingRef.current.has(sessionId),
+        [],
+    )
 
     return {
-        busy,
+        busy: creating || renaming || revealing,
+        deletingSessionIds,
+        isSessionDeleting,
         error,
         clearError,
         createNewSession,
         renameSession,
-        setSessionApprovalMode,
         deleteSession,
+        closeSessionFallback,
         revealSessionLog,
     }
 }

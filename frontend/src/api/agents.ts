@@ -1,49 +1,59 @@
-import type { CancellablePromise } from '@wailsio/runtime'
-import type {
-    AgentTotals,
-    HistoryEntry,
-    RunStats,
-    UsageTotals,
-} from '../../bindings/praxis/core'
-import {
-    RunBindings,
-    SessionBindings,
-    type ApprovalDecision,
-    type HistoryPage,
-    type StartRunResult,
-    type SubmitUserInputRequest,
-} from '../../bindings/praxis/wails/bindings'
+import type { AgentTotals, RunStats, UsageTotals } from '../../bindings/praxis/core'
+import type { ApprovalDecision, SubmitUserInputRequest } from '../../bindings/praxis/sdk'
+import { RunBindings, SessionBindings } from '../../bindings/praxis/wails/bindings'
+import type { HistoryEntry as WireEntry } from '../../bindings/praxis/wails/bindings'
 import { callBinding } from './bindings'
 
 export type {
     AgentRole,
     AgentState,
     AgentTotals,
-    ContentBlock,
-    HistoryEntry,
     ModelChoice,
+    ModelRequestStage,
     RunOutcome,
     RunStats,
     Timing,
     Usage,
     UsageTotals,
 } from '../../bindings/praxis/core'
+export type { AgentSnapshot, ContentBlock } from '../../bindings/praxis/wails/bindings'
+export type { ApprovalDecision, SubmitResult, SubmitUserInputRequest } from '../../bindings/praxis/sdk'
 
-export type {
-    AgentSnapshot,
-    ApprovalDecision,
-    HistoryPage,
-    PendingApproval,
-    StartRunResult,
-    SubmitUserInputRequest,
-} from '../../bindings/praxis/wails/bindings'
+// 同一扁平历史结构按 kind 收窄；字段值与可空性均来源于生成绑定。
+type Entry<K extends string, Fields extends keyof WireEntry> = Omit<WireEntry, 'kind' | Fields> & {
+    kind: K
+} & { [P in Fields]-?: NonNullable<WireEntry[P]> }
 
-export type ModelRequestStage = 'iteration' | 'summary' | 'risk_review'
+export type MessageHistoryEntry = Entry<'message', 'role' | 'content'>
+export type SummaryHistoryEntry = Entry<'summary', 'text'>
+export type ModelErrorHistoryEntry = Entry<'error', 'stage' | 'error'> | Entry<'interrupted', 'stage'>
+export type RunSummaryHistoryEntry = Entry<'run_summary', 'outcome' | 'run' | 'total' | 'durationMs'>
+export type HistoryEntry = MessageHistoryEntry | SummaryHistoryEntry | ModelErrorHistoryEntry
+    | RunSummaryHistoryEntry
 
-export type MessageHistoryEntry = HistoryEntry & { kind: 'message' }
-export type SummaryHistoryEntry = HistoryEntry & { kind: 'summary' }
-export type ModelErrorHistoryEntry = HistoryEntry & { kind: 'error'; stage: ModelRequestStage }
-export type RunSummaryHistoryEntry = HistoryEntry & { kind: 'run_summary' }
+export function decodeEntry(entry: WireEntry): HistoryEntry {
+    switch (entry.kind) {
+        case 'message':
+            if (entry.role) return { ...entry, kind: entry.kind, role: entry.role, content: entry.content ?? [] }
+            break
+        case 'summary':
+            return { ...entry, kind: entry.kind, text: entry.text ?? '' }
+        case 'error':
+            if (entry.stage && entry.error) {
+                return { ...entry, kind: entry.kind, stage: entry.stage, error: entry.error }
+            }
+            break
+        case 'interrupted':
+            if (entry.stage) return { ...entry, kind: entry.kind, stage: entry.stage }
+            break
+        case 'run_summary':
+            if (entry.outcome && entry.run && entry.total && entry.durationMs != null) {
+                return { ...entry, kind: entry.kind, outcome: entry.outcome, run: entry.run,
+                    total: entry.total, durationMs: entry.durationMs }
+            }
+    }
+    throw new Error('历史记录缺少必要字段')
+}
 
 export const EMPTY_USAGE_TOTALS: UsageTotals = {
     inputTokens: 0,
@@ -57,44 +67,26 @@ export const EMPTY_USAGE_TOTALS: UsageTotals = {
     cacheCreationReports: 0,
 }
 
-export const EMPTY_RUN_STATS: RunStats = {
-    turns: 0,
-    modelRequests: 0,
-    toolCalls: 0,
-    usage: EMPTY_USAGE_TOTALS,
-}
-
-export const EMPTY_AGENT_TOTALS: AgentTotals = {
-    runs: 0,
-    turns: 0,
-    modelRequests: 0,
-    toolCalls: 0,
-    usage: EMPTY_USAGE_TOTALS,
-}
-
-const DEFAULT_HISTORY_LIMIT = 50
+export const EMPTY_RUN_STATS: RunStats = { turns: 0, modelRequests: 0, toolCalls: 0, usage: EMPTY_USAGE_TOTALS }
+export const EMPTY_AGENT_TOTALS: AgentTotals = { ...EMPTY_RUN_STATS, runs: 0 }
 
 export function readHistoryPage(
-    sessionId: string,
-    agentId: string,
-    before?: number | null,
-    limit = DEFAULT_HISTORY_LIMIT,
-): CancellablePromise<HistoryPage> {
-    return callBinding(() => SessionBindings.ReadHistoryPage(sessionId, agentId, before ?? null, limit)).then((page) => ({
-        entries: page.entries ?? [],
-        hasMore: Boolean(page.hasMore),
-        nextCursor: page.nextCursor ?? null,
-    }))
+    projectId: string, sessionId: string, agentId: string, before?: number | null, limit = 50,
+) {
+    return callBinding(() => SessionBindings.ReadHistoryPage(projectId, sessionId, agentId, before ?? null, limit))
+        .then((page) => ({ ...page, entries: (page.entries ?? []).map(decodeEntry) }))
 }
 
-export function submitUserInput(req: SubmitUserInputRequest): CancellablePromise<StartRunResult> {
+export type HistoryPage = Awaited<ReturnType<typeof readHistoryPage>>
+
+export function submitUserInput(req: SubmitUserInputRequest) {
     return callBinding(() => RunBindings.SubmitUserInput(req))
 }
 
-export function stopRun(sessionId: string, agentId: string, runId: string): CancellablePromise<void> {
-    return callBinding(() => RunBindings.StopRun(sessionId, agentId, runId))
+export function stopRun(projectId: string, sessionId: string, agentId: string, runId: string) {
+    return callBinding(() => RunBindings.StopRun(projectId, sessionId, agentId, runId))
 }
 
-export function resolveApproval(decision: ApprovalDecision): CancellablePromise<void> {
+export function resolveApproval(decision: ApprovalDecision) {
     return callBinding(() => RunBindings.ResolveApproval(decision))
 }

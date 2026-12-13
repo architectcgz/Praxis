@@ -11,6 +11,7 @@ export type AgentTaskInputProps = {
     approvalState: SessionApprovalState | null
     onChangeApprovalMode: (mode: ApprovalMode | null) => Promise<void>
     active: boolean
+    readOnly: boolean
     input: string
     setInput: (value: string) => void
     catalog: ModelCatalog | null
@@ -35,6 +36,7 @@ export function AgentTaskInput({
     approvalState,
     onChangeApprovalMode,
     active,
+    readOnly,
     input,
     setInput,
     catalog,
@@ -137,13 +139,13 @@ export function AgentTaskInput({
                     onChange={(event) => slash.changeInput(event.target.value)}
                     onKeyDown={handleInputKeyDown}
                     placeholder={
-                        disabled
+                        readOnly ? '当前项目只读，可浏览历史记录' : disabled
                             ? '当前会话正在关闭或所属项目正在删除，暂不可提交'
                             : active
                                 ? '主任务执行中，可点击停止或先编写草稿（/new 新建会话）'
                                 : '向主代理发送任务（Enter 发送，Shift+Enter 换行，/new 新建会话）'
                     }
-                    disabled={disabled}
+                    disabled={interactionDisabled}
                     rows={1}
                 />
                 <div className="composer-tools">

@@ -1,68 +1,31 @@
-import type { Project, Session } from '../../api'
-import type { ProjectGroup } from './types'
+import type { Project } from '../../api'
 
-function parseTime(value: string): number {
-    const parsed = Date.parse(value)
-    return Number.isNaN(parsed) ? 0 : parsed
+export type PartitionedProjects = {
+    active: Project[]
+    archived: Project[]
 }
 
-/** 纯函数：按项目最近活跃时间倒序分组会话，支持关键字筛选与会话 ID 精确匹配。 */
-export function buildProjectGroups(
-    projects: readonly Project[],
-    sessions: readonly Session[],
-    query = '',
-): ProjectGroup[] {
-    const groups = new Map<string, ProjectGroup>()
-    const sortedProjects = Array.from(projects).sort((a, b) => parseTime(b.updatedAt) - parseTime(a.updatedAt))
-
-    for (const project of sortedProjects) {
-        groups.set(project.id, {
-            id: project.id,
-            name: project.name,
-            path: project.path,
-            state: project.state,
-            createdAt: project.createdAt,
-            updatedAt: project.updatedAt,
-            sessions: [],
-        })
-    }
-
-    const sortedSessions = Array.from(sessions).sort((a, b) => parseTime(b.updatedAt) - parseTime(a.updatedAt))
-    for (const session of sortedSessions) {
-        const group = groups.get(session.projectId)
-        if (group) {
-            group.sessions.push(session)
+/** 按项目状态拆分启用项目与归档区，严格保留后端 updated_at DESC, id ASC 排序。 */
+export function partitionProjects(projects: readonly Project[]): PartitionedProjects {
+    const active: Project[] = []
+    const archived: Project[] = []
+    for (const project of projects) {
+        if (project.state === 'archived') {
+            archived.push(project)
+        } else {
+            active.push(project)
         }
     }
+    return { active, archived }
+}
 
-    const allGroups = Array.from(groups.values())
+/** 在已加载项目页中按名称、路径或 ID 筛选匹配项，供跨项目搜索区快速进入项目概览。 */
+export function filterProjects(projects: readonly Project[], query: string): Project[] {
     const normalized = query.trim().toLowerCase()
-    if (!normalized) {
-        return allGroups
-    }
-
-    return allGroups.flatMap((group) => {
-        const projectMatches = group.name.toLowerCase().includes(normalized)
-            || group.path.toLowerCase().includes(normalized)
-            || group.id.toLowerCase().includes(normalized)
-        const matchedSessions = group.sessions.filter((session) => (
-            (session.title || '未命名会话').toLowerCase().includes(normalized)
-            || session.id.toLowerCase().includes(normalized)
-        ))
-        if (matchedSessions.length > 0) {
-            return [{
-                id: group.id,
-                name: group.name,
-                path: group.path,
-                state: group.state,
-                createdAt: group.createdAt,
-                updatedAt: group.updatedAt,
-                sessions: matchedSessions,
-            }]
-        }
-        if (projectMatches) {
-            return [group]
-        }
-        return []
-    })
+    if (!normalized) return []
+    return projects.filter((project) => (
+        project.name.toLowerCase().includes(normalized)
+        || project.path.toLowerCase().includes(normalized)
+        || project.id.toLowerCase().includes(normalized)
+    ))
 }

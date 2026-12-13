@@ -40,7 +40,7 @@ export type ActiveModelRequest = {
     retryCount: number
     model: ModelChoice
     startedAt: string
-    status: 'running' | 'completed' | 'failed' | 'interrupted'
+    status: 'running' | Extract<SessionEvent, { kind: 'model_request_ended' }>['data']['status']
     timing?: Timing
     usage?: Usage
     error?: Failure
@@ -48,6 +48,7 @@ export type ActiveModelRequest = {
 
 export type StreamingTurn = {
     turnId: string
+    assistantSaved?: boolean
     segments: StreamingSegment[]
     currentRequest?: ActiveModelRequest
     lastError?: Failure
@@ -58,8 +59,6 @@ export type AgentStreamingOutput = {
     turns: StreamingTurn[]
     activeNonTurnRequest?: ActiveModelRequest
 }
-
-export type StreamingOutputs = Record<string, AgentStreamingOutput>
 
 function upsertToolSegment(
     segments: StreamingSegment[],
@@ -79,12 +78,7 @@ function upsertToolSegment(
 }
 
 function withTurnSegments(turn: StreamingTurn, segments: StreamingSegment[]): StreamingTurn {
-    return {
-        turnId: turn.turnId,
-        segments,
-        currentRequest: turn.currentRequest,
-        lastError: turn.lastError,
-    }
+    return { ...turn, segments }
 }
 
 /** 纯不可变函数：按 turnId 归并单条实时流式事件，不修改输入对象。 */
@@ -150,7 +144,7 @@ export function reduceStreamingTurn(
         case 'model_request_started': {
             const isRetry = event.data.retryCount > 0 && event.data.stage === 'iteration'
             nextTurn = {
-                turnId: existing.turnId,
+                ...existing,
                 // 重试新一轮迭代模型请求时清除前次尝试的临时流文本与临时报错。
                 segments: isRetry ? [] : existing.segments,
                 lastError: undefined,
@@ -176,16 +170,15 @@ export function reduceStreamingTurn(
                     model: prevReq.model,
                     startedAt: prevReq.startedAt,
                     status: event.data.status,
-                    timing: event.data.timing,
-                    usage: event.data.usage,
-                    error: event.data.error,
+                    timing: event.data.timing ?? undefined,
+                    usage: event.data.usage ?? undefined,
+                    error: event.data.error ?? undefined,
                 }
                 : prevReq
             nextTurn = {
-                turnId: existing.turnId,
-                segments: existing.segments,
+                ...existing,
                 currentRequest: nextReq,
-                lastError: event.data.status !== 'completed' ? event.data.error : undefined,
+                lastError: event.data.status !== 'completed' ? event.data.error ?? undefined : undefined,
             }
             break
         }
@@ -286,8 +279,8 @@ export function reduceStreamingTurn(
                 awaitingApproval: false,
                 result: {
                     text: event.data.text,
-                    error: event.data.error,
-                    timing: event.data.timing,
+                    error: event.data.error ?? undefined,
+                    timing: event.data.timing ?? undefined,
                 },
             }))
             nextTurn = withTurnSegments(existing, segments)
@@ -306,22 +299,4 @@ export function reduceStreamingTurn(
         turns,
         activeNonTurnRequest: base.activeNonTurnRequest,
     }
-}
-
-export function mergeStreamingOutputs(
-    outputs: StreamingOutputs,
-    agentId: string,
-    event: StreamingTurnEvent,
-): StreamingOutputs {
-    const previous = outputs[agentId]
-    const next = reduceStreamingTurn(previous, event)
-    if (next === previous) return outputs
-    const updated: StreamingOutputs = Object.assign({}, outputs)
-    if (!next) {
-        if (!(agentId in outputs)) return outputs
-        delete updated[agentId]
-        return updated
-    }
-    updated[agentId] = next
-    return updated
 }

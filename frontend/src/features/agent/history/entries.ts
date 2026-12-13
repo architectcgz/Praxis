@@ -71,10 +71,10 @@ export function buildConversationBlocks(entries: readonly HistoryEntry[]): Conve
                 openCallToAssistantOffset.delete(block.callId)
                 const map = pairedByAssistantOffset.get(ownerOffset) ?? {}
                 map[block.callId] = {
-                    text: block.text,
-                    error: block.error,
-                    timing: block.timing ?? entry.timing,
-                    loadedTools: block.loadedTools,
+                    text: block.text ?? '',
+                    error: block.error ?? undefined,
+                    timing: block.timing ?? entry.timing ?? undefined,
+                    loadedTools: block.loadedTools ?? undefined,
                 }
                 pairedByAssistantOffset.set(ownerOffset, map)
             }
@@ -88,7 +88,7 @@ export function buildConversationBlocks(entries: readonly HistoryEntry[]): Conve
             rawBlocks.push({ kind: 'summary', offset: entry.offset, entry })
             continue
         }
-        if (entry.kind === 'error') {
+        if (entry.kind === 'error' || entry.kind === 'interrupted') {
             rawBlocks.push({ kind: 'error', offset: entry.offset, entry })
             continue
         }

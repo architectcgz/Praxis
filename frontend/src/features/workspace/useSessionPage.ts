@@ -1,17 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { updateSession, type ApprovalMode, type ModelCatalog } from '../../api'
+import { useCallback, useMemo, useState } from 'react'
+import { useMutation } from '@tanstack/react-query'
+import { setSessionApprovalMode, type ApprovalMode, type ModelCatalog, type ModelChoice } from '../../api'
 import { useAgentData } from '../agent/useAgentData'
 import { useAgentTaskInput } from '../agent/useAgentTaskInput'
 import { useRunControl } from '../run/useRunControl'
 import { useRunSubmission } from '../run/useRunSubmission'
-import { createSessionStore } from '../session/sessionStore'
 import { useSessionData } from '../session/useSessionData'
 import { useWorkspaceCommands } from './useWorkspaceCommands'
 
 export type SessionPageOptions = {
     sessionID: string
-    projectID?: string
-    title?: string
+    projectID: string
     catalog: ModelCatalog | null
     disabled: boolean
     createNewSession: (projectID: string) => Promise<boolean>
@@ -24,27 +23,23 @@ export type SubagentProgressSummary = {
     failed: number
 }
 
-/** 显式组合单会话页签的 SessionStore、Agent 数据、输入选择器、提交/停止控制与工作区命令，不做隐式对象解包。 */
+/** 每个页签独立持有草稿和模型选择，服务端数据只从双坐标缓存读取。 */
 export function useSessionPage({
     sessionID,
-    projectID = '',
-    title,
+    projectID,
     catalog,
     disabled,
     createNewSession,
 }: SessionPageOptions) {
-    const [store] = useState(() => createSessionStore(sessionID))
-    const sessionData = useSessionData(store)
-    const agent = useAgentData(store)
-    const taskInput = useAgentTaskInput(
-        catalog,
-        agent.draft,
-        agent.modelSelection,
-        store.setDraft,
-        store.setModelSelection,
+    const address = useMemo(() => ({ projectId: projectID, sessionId: sessionID }), [projectID, sessionID])
+    const agent = useAgentData(address)
+    const runControl = useRunControl(projectID, sessionID)
+    const runSubmission = useRunSubmission(
+        address, agent.primaryAgentId, agent.primaryAgent?.run.activeRunId, disabled, runControl.stop,
     )
-    const runSubmission = useRunSubmission(store, { disabled })
-    const runControl = useRunControl(sessionID)
+    const sessionData = useSessionData(address, agent.selectedAgentId, runSubmission.observe)
+    const [model, setModel] = useState<ModelChoice | null>(null)
+    const taskInput = useAgentTaskInput(catalog, runSubmission.draft, model, runSubmission.setDraft, setModel)
 
     const effectiveProjectID = agent.session?.projectId || projectID
     const commands = useWorkspaceCommands({
@@ -53,17 +48,11 @@ export function useSessionPage({
         setInput: taskInput.setInput,
     })
 
-    const [submissionRevision, setSubmissionRevision] = useState(0)
-
-    useEffect(() => {
-        if (title !== undefined) {
-            store.updateTitle(title)
-        }
-    }, [store, title])
+    const { submissionRevision } = runSubmission
 
     const primaryAgent = agent.primaryAgent
     const mainActiveRunId = primaryAgent?.run.activeRunId
-    const mainActive = Boolean(mainActiveRunId)
+    const mainActive = runSubmission.submitting || Boolean(mainActiveRunId)
 
     const submitInput = useCallback(async () => {
         if (disabled) return
@@ -73,45 +62,27 @@ export function useSessionPage({
             await commands.runCommand(trimmed)
             return
         }
-        const ok = await runSubmission.submit(taskInput.modelChoice)
-        if (ok) {
-            setSubmissionRevision((current) => current + 1)
-        }
+        await runSubmission.submit(taskInput.modelChoice)
     }, [commands, disabled, runSubmission, taskInput.input, taskInput.modelChoice])
-
-    const stopMain = useCallback(async () => {
-        if (!primaryAgent || !mainActiveRunId) return
-        await runControl.stop(primaryAgent.id, mainActiveRunId)
-    }, [mainActiveRunId, primaryAgent, runControl])
 
     const stopSubagent = useCallback(async (agentId: string, runId: string) => {
         await runControl.stop(agentId, runId)
     }, [runControl])
 
-    const changeApprovalMode = useCallback(async (mode: ApprovalMode | null) => {
-        if (!effectiveProjectID) return
-        await updateSession(effectiveProjectID, sessionID, {
-            setApprovalMode: true,
-            approvalMode: mode,
-        })
-        const current = store.getData().approval
-        if (current) {
-            store.updateApprovalState({
-                globalMode: current.globalMode,
-                sessionMode: mode,
-                effectiveMode: mode ?? current.globalMode,
-            })
-        }
-    }, [effectiveProjectID, sessionID, store])
+    const { mutateAsync: changeApprovalMode } = useMutation({
+        mutationFn: (mode: ApprovalMode | null) => setSessionApprovalMode(projectID, sessionID, mode),
+    })
 
     const clearSubmissionError = runSubmission.clearError
     const clearRunControlError = runControl.clearError
     const clearCommandError = commands.clearError
+    const clearCloseError = sessionData.reset
     const clearError = useCallback(() => {
+        clearCloseError()
         clearSubmissionError()
         clearRunControlError()
         clearCommandError()
-    }, [clearCommandError, clearRunControlError, clearSubmissionError])
+    }, [clearCloseError, clearCommandError, clearRunControlError, clearSubmissionError])
 
     const operationError = runSubmission.error?.message
         || runControl.error?.message
@@ -153,7 +124,7 @@ export function useSessionPage({
     }, [agent.subagents])
 
     return {
-        store,
+        address,
         agent,
         taskInput,
         effectiveProjectID,
@@ -163,16 +134,17 @@ export function useSessionPage({
         closing: sessionData.closing,
         close: sessionData.releaseSession,
         mainActive,
-        mainStopping: primaryAgent ? runControl.isStopping(primaryAgent.id) : false,
+        submitting: runSubmission.submitting && !mainActiveRunId,
+        mainStopping: runSubmission.stopping || Boolean(primaryAgent && runControl.isStopping(primaryAgent.id)),
         stoppingAgentIds: runControl.stoppingAgentIds,
-        busy: runSubmission.submitting || commands.busy || sessionData.closing,
+        busy: commands.busy || sessionData.closing,
         status,
         subagentSummary,
         bannerError,
         clearError,
         submitInput,
         submissionRevision,
-        stopMain,
+        stopMain: runSubmission.stopMain,
         stopSubagent,
         changeApprovalMode,
         runCommand: commands.runCommand,

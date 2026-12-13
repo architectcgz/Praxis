@@ -1,80 +1,61 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { closeSession, openSession, subscribeSessionEvents, type AppError, type OpenedSession } from '../../api'
+import { useCallback, useEffect, useEffectEvent, useRef } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { closeSession, openSession, subscribeSessionEvents, type SessionEvent } from '../../api'
 import { toAppError } from '../../shared/errors'
-import type { SessionStore } from './sessionStore'
+import {
+    clearSession, initializeSession, receiveSessionEvent, sessionKeys, type SessionAddress,
+} from './sessionQueries'
 
-export type SessionDataController = {
-    loading: boolean
-    error: AppError | null
-    closing: boolean
-    reload: () => Promise<void>
-    releaseSession: () => Promise<boolean>
-}
-
-/**
- * 编排单会话完整生命周期：
- * 先经去重单通道订阅 -> beginLoad 开启事件缓冲 -> openSession 冷加载 -> initialize 装载并重放缓冲 -> 卸载退订。
- */
-export function useSessionData(store: SessionStore): SessionDataController {
-    const [loading, setLoading] = useState(true)
-    const [error, setError] = useState<AppError | null>(null)
-    const [closing, setClosing] = useState(false)
-    const requestRef = useRef(0)
-    const pendingOpenRef = useRef<Promise<OpenedSession> | null>(null)
-
-    const loadSession = useCallback(async () => {
-        const requestId = ++requestRef.current
-        store.beginLoad()
-        setLoading(true)
-        setError(null)
-        try {
-            const pending = openSession(store.sessionId)
-            pendingOpenRef.current = pending
-            const opened = await pending
-            if (requestRef.current === requestId) {
-                store.initialize(opened)
-            }
-        } catch (reason) {
-            if (requestRef.current === requestId) {
-                const appErr = toAppError(reason)
-                store.failLoad(appErr)
-                setError(appErr)
-            }
-        } finally {
-            if (requestRef.current === requestId) {
-                setLoading(false)
-            }
+/** 冷开有登记副作用。先订阅再开，Strict Mode 重连复用在途操作，不把打开当成可重取的查询。 */
+export function useSessionData(addr: SessionAddress, selectedId: string, observe: (event: SessionEvent) => void) {
+    const client = useQueryClient()
+    const opening = useRef<Promise<void> | null>(null)
+    const buffer = useRef<SessionEvent[] | null>([])
+    const { projectId, sessionId } = addr
+    const receive = useEffectEvent((event: SessionEvent) => {
+        if (buffer.current) {
+            buffer.current.push(event)
+            return
         }
-    }, [store])
-
+        receiveSessionEvent(client, event, selectedId)
+        observe(event)
+    })
+    const { mutateAsync: open, error: openError, isPending, isIdle } = useMutation({
+        mutationKey: sessionKeys.opening(addr),
+        mutationFn: async () => {
+            const opened = await openSession(projectId, sessionId)
+            initializeSession(client, addr, opened)
+            const queued = buffer.current ?? []
+            buffer.current = null
+            for (const event of queued) receiveSessionEvent(client, event, opened.primaryAgentId)
+        },
+    })
+    const reload = useCallback(() => {
+        if (opening.current) return opening.current
+        buffer.current = []
+        // 错误由 Mutation 状态展示，关闭方只等待登记结束，无须重复处理打开错误。
+        opening.current = open().catch(() => {}).finally(() => { opening.current = null })
+        return opening.current
+    }, [open])
     useEffect(() => {
-        const unsubscribe = subscribeSessionEvents(store.sessionId, store.receive)
-        void loadSession()
-        return () => {
-            requestRef.current += 1
-            unsubscribe()
-        }
-    }, [store, loadSession])
+        const unsubscribe = subscribeSessionEvents(projectId, sessionId, (event) => receive(event))
+        if (client.getQueryData(sessionKeys.snapshot(addr))) buffer.current = null
+        else void reload()
+        return unsubscribe
+    }, [client, addr, projectId, sessionId, reload])
 
-    const releaseSession = useCallback(async (): Promise<boolean> => {
-        setClosing(true)
-        try {
-            await pendingOpenRef.current?.catch(() => undefined)
-            await closeSession(store.sessionId)
-            return true
-        } catch (reason) {
-            setError(toAppError(reason))
-            return false
-        } finally {
-            setClosing(false)
-        }
-    }, [store])
-
+    const { mutateAsync: close, error: closeError, isPending: closing, reset } = useMutation({
+        mutationFn: async () => {
+            // 关闭不能越过尚未登记的冷开，否则后端会按未打开成功返回并遗留实例。
+            await opening.current
+            await closeSession(projectId, sessionId)
+            clearSession(client, projectId, sessionId)
+        },
+    })
+    const releaseSession = useCallback(() => close().then(() => true, () => false), [close])
+    const error = closeError ?? openError
     return {
-        loading,
-        error,
-        closing,
-        reload: loadSession,
-        releaseSession,
+        loading: isPending || isIdle, error: error ? toAppError(error) : null,
+        reload, closing, releaseSession, reset,
     }
 }

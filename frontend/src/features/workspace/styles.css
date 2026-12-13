@@ -345,11 +345,6 @@
     line-height: 1.65;
 }
 
-.startup-failure-actions {
-    display: flex;
-    gap: 8px;
-}
-
 .empty-catalog-notice {
     margin: 12px 16px 0;
     padding: 10px 14px;

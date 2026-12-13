@@ -2,7 +2,7 @@ import type { ApprovalMode, Failure } from '../../bindings/praxis/core'
 
 export type { Failure } from '../../bindings/praxis/core'
 
-/** 组 A + 组 B：宿主 / RPC 传输与领域数据状态错误码（共 19 项）。 */
+/** 组 A + 组 B：宿主传输、提交与领域数据状态错误码。 */
 export type RpcErrorCode =
     | 'invalid_request'
     | 'binding_unavailable'
@@ -12,6 +12,7 @@ export type RpcErrorCode =
     | 'generic.invalid_value'
     | 'generic.not_found'
     | 'generic.internal_error'
+    | 'input.rejected'
     | 'request.conflict'
     | 'execution.storage_error'
     | 'execution.provider_error'
@@ -93,13 +94,21 @@ const reasonLabels: Record<string, string> = {
     unconfirmed: '执行结果未确认',
     unknown_model: '引用了未定义的模型',
     missing_credentials: '所选 Provider 缺少有效凭据',
-    duplicate_path: '该目录已注册为其他项目',
+    path_conflict: '该目录已注册为其他项目',
+    project_busy: '项目正在变更，请稍后重试',
+    sessions_open: '请先关闭该项目的全部会话页签',
+    has_sessions: '项目仍有关联会话，请刷新后重试',
+    application_closing: '应用正在退出',
+    already_exists: '目标已存在，请刷新后重试',
+    opening: '会话正在打开，请稍后重试',
+    already_open: '会话已打开，请切换到对应页签',
+    not_open: '会话未打开，请关闭页签后重新打开',
     not_directory: '目标路径不是有效目录',
     not_active: '项目处于非启用状态',
     archived: '项目已归档',
     deleting: '项目正在删除中',
     closing: '会话正在关闭中',
-    title_mismatch: '会话标题已被更新，请刷新后重试',
+    title_conflict: '会话标题已更新，请关闭改名窗口，核对新标题后再试',
     already_resolved: '该审批单已处理或已失效',
     disabled: '工具已在配置中禁用',
     not_loaded: '延迟工具尚未加载',
@@ -155,6 +164,7 @@ export const RPC_ERROR_FORMATTERS: Record<RpcErrorCode, FailureFormatter> = {
         return `未找到对应的${resource}，可能已被删除、关闭或已失效。`
     },
     'generic.internal_error': () => '内部错误导致操作未完成，请查看 praxis.log 了解详情后重试。',
+    'input.rejected': (params) => strParam(params, 'message') || '输入未通过检查，请修改后重新提交。',
     'request.conflict': (params) => {
         const resource = resourceLabels[strParam(params, 'resource')]
         const reason = formatReason(strParam(params, 'reason'))

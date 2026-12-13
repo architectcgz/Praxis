@@ -7,6 +7,7 @@ import { handleMessageLink, parseMessageLink } from './messageLinks'
 import { CopyIconButton } from './CopyIconButton'
 
 const MarkdownSessionContext = createContext<string | undefined>(undefined)
+export const ProjectIdContext = createContext('')
 
 const markdownPlugins = [remarkGfm]
 const markdownComponents: Components = {
@@ -74,13 +75,14 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
 
 function MessageLink({ href = '', children, title }: ComponentPropsWithoutRef<'a'>) {
     const sessionId = useContext(MarkdownSessionContext)
+    const projectId = useContext(ProjectIdContext)
     const [error, setError] = useState('')
     const link = parseMessageLink(href)
 
     const openLink = async (target: string, kind: 'external' | 'path') => {
         setError('')
         try {
-            await handleMessageLink(target, kind, sessionId)
+            await handleMessageLink(target, kind, projectId, sessionId)
         } catch (reason) {
             setError(`打开失败：${readableError(reason)}`)
         }
