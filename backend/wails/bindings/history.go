@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"praxis/core"
-	"praxis/sdk"
 )
 
 // ContentBlock 是面向桌面前端的展示内容块，类型层面不含 reasoning_state 续传密文。
@@ -59,7 +58,7 @@ type HistoryPage struct {
 	HasMore    bool           `json:"hasMore"`
 }
 
-func projectHistoryPage(page sdk.HistoryPage) HistoryPage {
+func projectHistoryPage(page core.HistoryPage) HistoryPage {
 	return HistoryPage{
 		Entries:    projectHistoryEntries(page.Entries),
 		NextCursor: page.NextCursor,

@@ -67,11 +67,6 @@ func (d AgentDefinitions) Get(id string) (AgentDefinition, bool) {
 	return definition, ok
 }
 
-// List 返回只读 Agent 定义切片，保持加载顺序；调用方不得原地修改返回值。
-func (d AgentDefinitions) List() []AgentDefinition {
-	return d.all
-}
-
 // Delegatable 返回可用于子代理委派的全部定义（排除 primary）。
 func (d AgentDefinitions) Delegatable() []AgentDefinition {
 	definitions := make([]AgentDefinition, 0, len(d.all))
@@ -90,4 +85,13 @@ func (d AgentDefinitions) DelegatableByID(id string) (AgentDefinition, bool) {
 		return AgentDefinition{}, false
 	}
 	return definition, true
+}
+
+// AgentSummary 描述打开会话时的只读 Agent 摘要快照。
+type AgentSummary struct {
+	ID          string        `json:"id"`
+	Header      HistoryHeader `json:"header"`
+	HasHistory  bool          `json:"hasHistory"`
+	LastOutcome RunOutcome    `json:"lastOutcome,omitempty"`
+	Totals      AgentTotals   `json:"totals"`
 }

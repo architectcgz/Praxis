@@ -26,6 +26,7 @@ const (
 )
 
 // Options 定义启动装配阶段由 SDK 注入的事件出口、受信内部 Hook 与后台任务父上下文。
+// Emitter 与 Parent 由调用方保证非空。
 type Options struct {
 	Emitter func(core.Event)
 	Hooks   []any
@@ -41,8 +42,8 @@ type Runtime struct {
 	Naming      *naming.Service
 	Coordinator *run.Coordinator
 	Session     session.Dependencies
-	Logger      *platform.Logger
 
+	logger     *platform.Logger
 	httpClient *httpclient.Client
 	prevLogger *slog.Logger
 }
@@ -111,7 +112,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	spill := tools.NewOutputSpill(root.ToolOutput)
 	registry := registerBuiltinTools()
 
-	cfg, err := LoadInitialConfig(startupCtx, root, registry)
+	cfg, err := loadInitialConfig(startupCtx, root, registry)
 	if err != nil {
 		return nil, err
 	}
@@ -133,10 +134,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		return nil
 	})
 
-	emit := opts.Emitter
-	if emit == nil {
-		emit = func(core.Event) {}
-	}
 	namingSvc, coordinator, err := assembleCoordinator(
 		opts,
 		cfg,
@@ -144,7 +141,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		spill,
 		db,
 		modelClient,
-		emit,
 	)
 	if err != nil {
 		return nil, err
@@ -156,7 +152,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		History:             historyStore,
 		PrimaryName:         cfg.Agents.Primary().Name,
 		DefaultApprovalMode: cfg.Settings.ApprovalMode,
-		Emitter:             emit,
+		Emitter:             opts.Emitter,
 	}
 
 	if err := startupCtx.Err(); err != nil {
@@ -173,7 +169,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		Naming:      namingSvc,
 		Coordinator: coordinator,
 		Session:     sessionDeps,
-		Logger:      logger,
+		logger:      logger,
 		httpClient:  httpClient,
 		prevLogger:  prevLogger,
 	}, nil
@@ -181,32 +177,20 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 
 // CloseResources 仅在 SDK 完成任务停运、会话关闭与空会话清理后调用，按序关闭连接池、数据库与日志。
 func (r *Runtime) CloseResources(ctx context.Context) error {
-	if r == nil {
-		return nil
-	}
-	if r.httpClient != nil {
-		r.httpClient.CloseIdleConnections()
-	}
+	r.httpClient.CloseIdleConnections()
 
 	var errs []error
-	if r.Database != nil {
-		if err := r.Database.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
+	if err := r.Database.Close(ctx); err != nil {
+		errs = append(errs, err)
 	}
-	if r.Logger != nil {
-		if len(errs) > 0 {
-			r.Logger.Error("application close resources encountered errors", "error", errors.Join(errs...))
-		} else {
-			r.Logger.Info("application close resources completed")
-		}
-		if r.prevLogger != nil {
-			slog.SetDefault(r.prevLogger)
-			r.prevLogger = nil
-		}
-		if err := r.Logger.Close(); err != nil {
-			errs = append(errs, err)
-		}
+	if len(errs) > 0 {
+		r.logger.Error("application close resources encountered errors", "error", errors.Join(errs...))
+	} else {
+		r.logger.Info("application close resources completed")
+	}
+	slog.SetDefault(r.prevLogger)
+	if err := r.logger.Close(); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

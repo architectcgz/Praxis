@@ -51,7 +51,7 @@ read_when: 项目和会话共库、元数据分页、历史文件延迟创建、
 | `SessionLog` | `AppendAndSync(ctx, agentID, header, entry) (int64, error)` | 单条同步提交 |
 | `SessionLog` | `AppendBatchAndSync(ctx, agentID, entries) ([]int64, error)` | 同一日志恢复补写，未常驻的句柄用完关闭 |
 | `SessionLog` | `ReadContextHistory(ctx, agentID) ([]core.HistoryEntry, error)` | 按摘要与保留偏移组装上下文历史 |
-| `SessionLog` | `ReadBackward(ctx, agentID, before, limit) (HistoryPage, error)` | 只读分页，校验物理边界并对齐工具配对 |
+| `SessionLog` | `ReadBackward(ctx, agentID, before, limit) (core.HistoryPage, error)` | 只读分页，校验物理边界并对齐工具配对 |
 | `SessionLog` | `OpenAgentLogFile(ctx, agentID) error` | 懒打开已发现的历史成员日志，读操作不创建文件 |
 | `SessionLog` | `Close(ctx) error` | 刷盘并关闭已登记句柄，幂等返回关闭结果 |
 
@@ -81,7 +81,7 @@ read_when: 项目和会话共库、元数据分页、历史文件延迟创建、
 
 ## 5. 关键流程与并发/异常边界
 
-1. 主日志存在才打开，读首屏并沿游标续扫未闭合片段；子日志单次只读探测首尾，异常尾按契约处理。`UnfinishedRun` 按时间顺序提供片段及上次累计，由 Session 计算补写并刷新结果。
+1. 主日志存在才打开，读首屏并沿游标续扫未闭合片段；子日志以单次只读句柄按序核验首行头及版本并探测末行，仅在首行或末行缺换行符时关闭只读句柄按契约备份截断并按需重读，完整文件头损坏或版本不兼容时禁止截断，末行非结算边界时在同一只读句柄上向左倒扫未闭合片段。`UnfinishedRun` 按时间顺序提供片段及上次累计，由 Session 计算补写并刷新结果。
 2. `SessionLog` 短锁仅维护索引，每个 Agent 独立串行读、写、刷盘和关闭。首次创建与已有文件打开语义分离。64 KiB 反扫块允许单行跨块；按偏移点读及 `before` 行边界规则见历史契约。
 3. 追加或同步失败回退至写前偏移，回退失败停用该句柄并保留诊断。仅成功后向上交付偏移。首写和结算由调用方提供独立提交上下文。
 4. 仅隔离可单独识别的异常项目行。整库不可用、查询失败、兼容性和权限问题必须显式返回，不能伪造空页。可重试删除不假设文件系统与数据库共享事务。

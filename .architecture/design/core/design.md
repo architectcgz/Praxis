@@ -36,7 +36,7 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 | `UsageTotals` | `Add(value Usage)` | 仅累计已报告分项 |
 | `AgentTotals` | `AddRun(stats RunStats)` | 累加单次结算 |
 | `AgentTotals` | `AddModelUsage(requests uint64, usage UsageTotals)` | 累加独立模型请求（如空闲主动压缩）的请求次数与用量，`Runs`/`Turns`/`ToolCalls` 不变 |
-| `ModelCatalog` | `Get(choice ModelChoice) (ModelConfig, error)` | 按坐标查询配置模型与推理档位；未命中返回无参 `model.not_configured`（不回显未验证入参） |
+| `ModelCatalog` | `Groups()` / `ListModels()` / `DefaultModel()` / `Get(choice ModelChoice)` | 值接收者只读查询冻结模型分组、选项、默认模型与配置；`Get` 未命中返回无参 `model.not_configured`（不回显未验证入参） |
 | `Event` | `Kind() EventKind` | 从封闭载荷推导事件种类 |
 | `core` | `CodeOf(err error) ErrorCode` | 匹配稳定业务码 |
 | `core` | `ParamsOf(err error) map[string]any` | 取得受控参数 |
@@ -47,11 +47,12 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
   - `Project`（项目 ID、名称、路径、启用或归档、创建与更新时间），`ProjectList` 分开返回正常项目页、可隔离异常条目和续页位置；`SessionList` 为会话元数据页。目录页由 `PageRequest` 指定 `limit` 与可选 `after`（上一页末项的时间与 ID），无后续页时不返回 `next`。
   - `Session`（`ID`, `ProjectID`, `Title`, `State`, `ApprovalMode *ApprovalMode`, `CreatedAt`, `UpdatedAt`）。元数据不表达是否打开。SDK 的 `ApprovalState` 是独立值快照（`SessionID`、`GlobalMode`、可空 `SessionMode`、`EffectiveMode`），不嵌入事件类型。
   - SDK 的公开提交结果 `SubmitResult` 只有 `RunID`；`OpenedSession` 包含元数据、首屏历史、主子代理摘要、审批快照与实时快照。内部执行请求和任务快照由运行模块持有，SDK 只投影公开值。
-  - 提交中是任务阶段，不是 Agent 正式运行状态。`AgentState`（`idle|executing|waiting|interrupted|failed`）、`AgentRole`（`primary|subagent`）、`AgentDefinition`、`AgentDefinitions`
-  - `ModelChoice`（`ProviderID`, `ModelID`, `ReasoningLevel`）、`Usage`（4 个 `*int64` 指针分项）、`Timing`（`StartedAt`, `FinishedAt`, `DurationMS`, `FirstResponseMS`）
+  - 提交中是任务阶段，不是 Agent 正式运行状态。`AgentState`（`idle|executing|waiting|interrupted|failed`）、`AgentRole`（`primary|subagent`）、`AgentDefinition`、`AgentDefinitions`（值语义不可变集合，提供 `Primary`/`Delegate`/`Get`/`Delegatable`/`DelegatableByID`）、`AgentSummary`（打开会话时的只读 Agent 摘要快照：`ID`、`Header`、`HasHistory`、`LastOutcome`、`Totals`）。
+  - `ModelChoice`（`ProviderID`, `ModelID`, `ReasoningLevel`）、`ModelCatalog`（值语义不可变模型分组目录，全部只读查询方法使用值接收者）、`Usage`（4 个 `*int64` 指针分项）、`Timing`（`StartedAt`, `FinishedAt`, `DurationMS`, `FirstResponseMS`）。
 - **历史模型（严格对齐 `contract-history-jsonl`）**：
   - `HistoryHeader`：历史文件第 1 行静态身份头（`Version`, `At`, `Role`, `Name`, `DefinitionID`, `ParentAgentID`），不混入历史分页列表。
   - `HistoryEntry`：单条带物理偏移的业务历史项（`Offset int64` 不落盘、`Kind HistoryKind`、`At time.Time` 及对应负载 `Message` / `Summary`（含可选 `RetainedOffsets []int64` 及仅空闲主动压缩携带的 `Total *AgentTotals`） / `ModelRequestError` / `ModelRequestInterrupted` / `RunSummary`）。
+  - `HistoryPage`：反向分页读取 Agent 历史返回的只读页面切片（`Entries []HistoryEntry`、下一页物理游标 `NextCursor *int64` 与 `HasMore bool`）。
   - `ContentBlock`：`kind` 判别 5 类内容块（`text`、`thinking`、`reasoning_state`、`tool_call`、`tool_result`）。
   - `UsageTotals`、`RunStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 同时携带本次 `Run RunStats` 与累计前缀和 `Total AgentTotals`，空闲主动压缩落盘的独立 `Summary` 亦通过可选 `Total *AgentTotals` 记录截至本次压缩的累计前缀和。
 - **事件与错误原语**：

@@ -7,7 +7,7 @@ import (
 )
 
 // Span 使用单调时钟测量单次操作的首次响应与总耗时，仅在单协程内顺序调用。
-// Snapshot 与 End 均返回只读 *core.Timing 副本，不会原地修改已发布的耗时指针。
+// 实例由 StartSpan 构造且恒非空；Snapshot 与 End 均返回只读 *core.Timing 副本，不会原地修改已发布的耗时指针。
 type Span struct {
 	startedAt       time.Time
 	startedMono     time.Time
@@ -29,7 +29,7 @@ func StartSpan() *Span {
 
 // FirstResponse 记录首个有效响应到达的单调耗时；重复调用或结束后调用为空操作。
 func (s *Span) FirstResponse() {
-	if s == nil || s.finished || s.hasFirst {
+	if s.finished || s.hasFirst {
 		return
 	}
 	s.firstResponseMS = max(int64(0), time.Since(s.startedMono).Milliseconds())
@@ -38,9 +38,6 @@ func (s *Span) FirstResponse() {
 
 // End 结束计时并返回只读耗时快照；重复调用返回已冻结的同一份数值副本。
 func (s *Span) End() *core.Timing {
-	if s == nil {
-		return nil
-	}
 	if !s.finished {
 		s.durationMS = max(int64(0), time.Since(s.startedMono).Milliseconds())
 		s.finishedAt = time.Now().UTC()
@@ -51,9 +48,6 @@ func (s *Span) End() *core.Timing {
 
 // Snapshot 返回当前计时状态的只读 *core.Timing 副本，可供运行中进度事件安全发布。
 func (s *Span) Snapshot() *core.Timing {
-	if s == nil {
-		return nil
-	}
 	return &core.Timing{
 		StartedAt:       s.startedAt,
 		FinishedAt:      s.finishedAt,

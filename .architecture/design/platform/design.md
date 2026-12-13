@@ -67,6 +67,7 @@ read_when: 开发或修改内部 ID 生成与资源名安全校验、跨平台�
 - **反字符串前缀匹配与拒符号链接不变量（`path.go`）**：所有目录包含性判定必须基于 `filepath.Rel(realRoot, realTarget)` 检查不等于 `".."` 且不以 `".."+separator` 开头，**严禁使用 `strings.HasPrefix`**（防止 `/workspace/app` 误放行 `/workspace/app2`）；Windows 下额外校验盘符/卷名一致，拒绝跨卷与 UNC 越界访问；目标路径及根目录子树内任意中间段出现符号链接一律拒绝。
 - **准备与执行分离不变量**：工具参数准备阶段通过 `NormalizePath` 将相对路径锚定至当前项目根目录并冻结为绝对路径；执行前按目标形态实检存在性与文件/目录类型。对 `.praxis` 数据根目录与跨会话私有输出目录的隔离边界仍统一走 `ResolveInRoot` 实检。
 - **日志脱敏与有界体积不变量**：`Logger` 在字段属性边界强制替换疑似密钥键值为 `[REDACTED]`；字段与单条 JSON 均受内置长度上限截断，保证始终落盘合法单行 JSON；达到单文件体积上限时按内置保留份数自动轮转。
+- **非空实例前置不变量（`Logger` / `Span`）**：`Logger` 仅在 `OpenLogger` 成功返回非空实例后使用，`Span` 仅由 `StartSpan` 构造且恒非空；二者全部导出方法（`Logger.Slog`/`Info`/`Warn`/`Error`/`Close` 与 `Span.FirstResponse`/`End`/`Snapshot`）均假定接收者非空，不在内部重复判空。
 
 ## 5. 关键流程与并发/异常边界
 

@@ -25,14 +25,8 @@ func (e *bindingError) Error() string {
 	return e.failure.Code
 }
 
-// wrapBindingError 将后端错误收敛为脱敏 *bindingError，并在绑定消费边界按需记录一次诊断日志。
+// wrapBindingError 将非空后端或本地错误收敛为脱敏 *bindingError，并在绑定消费边界按需记录一次诊断日志。
 func wrapBindingError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if existing, ok := errors.AsType[*bindingError](err); ok && existing != nil {
-		return existing
-	}
 	failure := failureFromError(err)
 	if failure.Code == string(core.ErrInternal) {
 		slog.Error("binding call failed", "code", failure.Code, "error", err)
@@ -42,13 +36,10 @@ func wrapBindingError(err error) error {
 	return &bindingError{failure: failure}
 }
 
-// wrapStartupError 将启动阶段已落盘的 startupErr 转换为安全错误，避免前端轮询期间重复刷日志。
-func wrapStartupError(err error) error {
+// newStartupError 在绑定构造期将已落盘的 startupErr 一次性收敛为不可变安全错误，避免前端轮询重复转换或刷日志。
+func newStartupError(err error) *bindingError {
 	if err == nil {
 		return nil
-	}
-	if existing, ok := errors.AsType[*bindingError](err); ok && existing != nil {
-		return existing
 	}
 	return &bindingError{failure: failureFromError(err)}
 }

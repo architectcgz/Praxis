@@ -13,31 +13,17 @@ import (
 	"praxis/internal/platform"
 )
 
-type AgentSummary struct {
-	ID          string             `json:"id"`
-	Header      core.HistoryHeader `json:"header"`
-	HasHistory  bool               `json:"hasHistory"`
-	LastOutcome core.RunOutcome    `json:"lastOutcome,omitempty"`
-	Totals      core.AgentTotals   `json:"totals"`
-}
-
 type ApprovalState struct {
 	GlobalMode    core.ApprovalMode  `json:"globalMode"`
 	SessionMode   *core.ApprovalMode `json:"sessionMode,omitempty"`
 	EffectiveMode core.ApprovalMode  `json:"effectiveMode"`
 }
 
-type HistoryPage struct {
-	Entries    []core.HistoryEntry
-	NextCursor *int64
-	HasMore    bool
-}
-
 type OpenedSession struct {
 	Session   core.Session
-	Primary   AgentSummary
-	Subagents []AgentSummary
-	History   HistoryPage
+	Primary   core.AgentSummary
+	Subagents []core.AgentSummary
+	History   core.HistoryPage
 	Approval  ApprovalState
 	Runtime   RuntimeSnapshot
 }
@@ -173,15 +159,11 @@ func (a *App) OpenSession(ctx context.Context, pid, id string) (OpenedSession, e
 	if err != nil {
 		return OpenedSession{}, err
 	}
-	subs := make([]AgentSummary, len(snap.Subagents))
-	for i, agent := range snap.Subagents {
-		subs[i] = AgentSummary(agent)
-	}
 	return OpenedSession{
 		Session:   snap.Session,
-		Primary:   AgentSummary(snap.Primary),
-		Subagents: subs,
-		History:   HistoryPage(snap.History),
+		Primary:   snap.Primary,
+		Subagents: snap.Subagents,
+		History:   snap.History,
 		Approval: ApprovalState{
 			GlobalMode:    snap.Approval.GlobalMode,
 			SessionMode:   snap.Approval.SessionMode,
@@ -246,30 +228,29 @@ func archivedProject() error {
 
 func (a *App) ReadHistoryPage(
 	ctx context.Context, pid, id, agentID string, before *int64, limit int,
-) (HistoryPage, error) {
+) (core.HistoryPage, error) {
 	if err := a.enter(ctx); err != nil {
-		return HistoryPage{}, err
+		return core.HistoryPage{}, err
 	}
 	defer a.leave()
 	if err := coordinates(pid, id); err != nil {
-		return HistoryPage{}, err
+		return core.HistoryPage{}, err
 	}
 	if !platform.ValidResourceID(agentID) {
-		return HistoryPage{}, invalid("agentId")
+		return core.HistoryPage{}, invalid("agentId")
 	}
 	if before != nil && *before < 0 {
-		return HistoryPage{}, invalid("before")
+		return core.HistoryPage{}, invalid("before")
 	}
 	if limit <= 0 || limit > maxHistoryPageSize {
-		return HistoryPage{}, invalid("limit")
+		return core.HistoryPage{}, invalid("limit")
 	}
 	s, release, err := a.acquireSession(pid, id, false)
 	if err != nil {
-		return HistoryPage{}, err
+		return core.HistoryPage{}, err
 	}
 	defer release()
-	page, err := s.ReadHistoryPage(ctx, agentID, before, limit)
-	return HistoryPage(page), err
+	return s.ReadHistoryPage(ctx, agentID, before, limit)
 }
 
 func (a *App) CloseSession(ctx context.Context, pid, id string) error {

@@ -361,3 +361,10 @@ func (e HistoryEntry) WithoutReasoningState() HistoryEntry {
 		return e
 	}
 }
+
+// HistoryPage 是反向分页读取 Agent 历史返回的只读页面切片与下一页游标。
+type HistoryPage struct {
+	Entries    []HistoryEntry
+	NextCursor *int64
+	HasMore    bool
+}

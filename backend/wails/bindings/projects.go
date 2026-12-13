@@ -175,9 +175,6 @@ func (b *ProjectBindings) PickProjectDirectory(ctx context.Context) (string, err
 	if err := ctx.Err(); err != nil {
 		return "", wrapBindingError(err)
 	}
-	if b.runtime.desktop == nil {
-		return "", wrapBindingError(core.NewError(core.ErrBindingUnavailable, nil, nil))
-	}
 
 	path, err := b.runtime.desktop.Dialog.OpenFile().
 		SetTitle("选择项目目录").

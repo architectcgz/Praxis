@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"praxis/core"
 	"praxis/internal/config"
 	modelctx "praxis/internal/context"
 	"praxis/internal/core/naming"
@@ -25,19 +24,13 @@ func assembleCoordinator(
 	spill tools.OutputSpill,
 	db *sqlite.Database,
 	modelClient modelcall.Client,
-	emit func(core.Event),
 ) (*naming.Service, *run.Coordinator, error) {
-	parent := opts.Parent
-	if parent == nil {
-		parent = context.Background()
-	}
-
 	namingSvc := naming.New(naming.Dependencies{
-		Parent:   parent,
-		Database: db,
-		Model:    cfg.TitleModel,
-		Client:   modelClient,
-		Emit:     emit,
+		Parent:      opts.Parent,
+		UpdateTitle: db.UpdateTitle,
+		Model:       cfg.TitleModel,
+		Complete:    modelClient.Complete,
+		Emit:        opts.Emitter,
 	})
 
 	allHooks := make([]any, 0, 1+len(opts.Hooks))
@@ -50,9 +43,9 @@ func assembleCoordinator(
 	}
 
 	compressor := modelctx.NewCompressor(hooks)
-	approvalGate := approval.NewGate(emit)
+	approvalGate := approval.NewGate(opts.Emitter)
 	executor := toolexecution.NewExecutor(toolexecution.Dependencies{
-		Emitter: emit,
+		Emitter: opts.Emitter,
 		Hooks:   hooks,
 		Spill:   spill,
 	})
@@ -64,7 +57,7 @@ func assembleCoordinator(
 		Executor:     executor,
 		ApprovalGate: approvalGate,
 		Hooks:        hooks,
-		Emitter:      emit,
+		Emitter:      opts.Emitter,
 	})
 	return namingSvc, coordinator, nil
 }

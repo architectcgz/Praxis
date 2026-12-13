@@ -18,7 +18,7 @@ read_when: 首条消息普通命名、首轮成功后的独立智能标题及后
 
 ### 构造与装配依赖
 
-- 由 bootstrap 注入 `sqlite.Database`、可选的独立标题模型选择、单次 `modelcall.Client`、事件出口和应用管理的后台上下文。作为同一实例注册到 Hook Dispatcher。
+- 由 bootstrap 注入最小函数依赖（标题条件更新函数 `UpdateTitle`、单次非流式模型调用函数 `Complete`）、可选的独立标题模型配置、事件出口和应用管理的后台上下文，不直接依赖 `sqlite.Database` 或完整 `modelcall.Client` 接口。作为同一实例注册到 Hook Dispatcher。
 
 ### 方法清单
 
@@ -31,7 +31,7 @@ read_when: 首条消息普通命名、首轮成功后的独立智能标题及后
 
 ## 3. 依赖契约
 
-- 依赖 `design-hook`、`design-config`、`design-modelcall`、`design-storage`。投递和错误遵循 `contract-events`、`contract-error-protocol`，模型响应按 `contract-validation` 处理。
+- 仅依赖 `core`、`run/hook`、`modelcall`（响应类型）与 `provider`（请求与停止原因类型），通过注入的最小函数消费标题条件更新与单次模型调用能力，遵循 `design-hook`、`design-config`、`design-modelcall`、`design-storage`、`contract-events`、`contract-error-protocol` 与 `contract-validation`。
 
 ## 4. 核心数据结构与状态不变量
 

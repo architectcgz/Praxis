@@ -29,6 +29,14 @@ func (l logLine) hasTrailingNewline() bool {
 	return len(l.data) > 0 && l.data[len(l.data)-1] == '\n'
 }
 
+// tailLineProbe 表示单次只读探测日志文件末尾一行的结构化结果。
+// incomplete 为 true 表示文件末尾缺少换行符，调用方应先关闭只读句柄并按契约修复尾部后再重读。
+type tailLineProbe struct {
+	line       logLine
+	found      bool
+	incomplete bool
+}
+
 // logFile 封装单个 Agent JSONL 文件的私有读写、追加回滚与关闭句柄，由所属 agentLog 串行保护。
 type logFile struct {
 	path     string
@@ -260,6 +268,13 @@ func (f *logFile) readFirstLine(ctx context.Context) (logLine, bool, error) {
 	return readFirstLineFile(ctx, f.file, f.path, f.size)
 }
 
+func (f *logFile) probeLastLine(ctx context.Context, minOffset int64) (tailLineProbe, error) {
+	if err := f.usable(); err != nil {
+		return tailLineProbe{}, err
+	}
+	return probeLastLineFile(ctx, f.file, f.path, minOffset, f.size)
+}
+
 func (f *logFile) isLineBoundary(ctx context.Context, offset int64) (bool, error) {
 	if err := contextError(ctx); err != nil {
 		return false, err
@@ -327,19 +342,8 @@ func (f *logFile) close(ctx context.Context) error {
 		primary = ctxErr
 	}
 
-	if closeErr := file.Close(); closeErr != nil {
-		if primary == nil {
-			primary = core.NewError(
-				core.ErrStorageError,
-				nil,
-				fmt.Errorf("close history file %s: %w", f.path, closeErr),
-			)
-		} else {
-			primary = fmt.Errorf("%w (close %s failed: %v)", primary, f.path, closeErr)
-		}
-	}
-	f.closeErr = primary
-	return primary
+	f.closeErr = attachCloseError(primary, file.Close(), f.path)
+	return f.closeErr
 }
 
 // closeNoSync 直接关闭底层句柄且不执行 fsync（用于只读路径失败清理、刚同步完的临时打开或待删文件）。
@@ -377,39 +381,6 @@ func recoverTailPath(ctx context.Context, path, backupDir string) error {
 	}
 	_, recErr := recoverTailFile(ctx, file, path, backupDir, size)
 	return attachCloseError(recErr, file.Close(), path)
-}
-
-func readFirstLinePath(ctx context.Context, path string) (logLine, bool, error) {
-	file, size, err := openRegularFile(ctx, path, os.O_RDONLY)
-	if err != nil {
-		return logLine{}, false, err
-	}
-	first, hasLine, readErr := readFirstLineFile(ctx, file, path, size)
-	return first, hasLine, attachCloseError(readErr, file.Close(), path)
-}
-
-func readFirstAndLastLinePath(ctx context.Context, path string) (logLine, logLine, bool, error) {
-	file, size, err := openRegularFile(ctx, path, os.O_RDONLY)
-	if err != nil {
-		return logLine{}, logLine{}, false, err
-	}
-	first, last, hasLines, readErr := readFirstAndLastLineFile(ctx, file, path, size)
-	return first, last, hasLines, attachCloseError(readErr, file.Close(), path)
-}
-
-func scanBackwardPath(
-	ctx context.Context,
-	path string,
-	minOffset int64,
-	before *int64,
-	visit func(logLine) (bool, error),
-) error {
-	file, size, err := openRegularFile(ctx, path, os.O_RDONLY)
-	if err != nil {
-		return err
-	}
-	scanErr := scanBackwardFile(ctx, file, path, size, minOffset, before, visit)
-	return attachCloseError(scanErr, file.Close(), path)
 }
 
 func openRegularFile(ctx context.Context, path string, flag int) (*os.File, int64, error) {
@@ -473,47 +444,55 @@ func readFirstLineFile(ctx context.Context, file *os.File, path string, size int
 	}, true, nil
 }
 
-func readLastLineFile(ctx context.Context, file *os.File, path string, size int64) (logLine, bool, error) {
+func hasTrailingNewlineAtEnd(file *os.File, path string, size int64) (bool, error) {
+	var last [1]byte
+	if err := readFullAt(file, last[:], size-1); err != nil {
+		return false, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("read trailing byte of %s: %w", path, err),
+		)
+	}
+	return last[0] == '\n', nil
+}
+
+// probeLastLineFile 读取 [minOffset, size) 范围内的最后一行；
+// 若文件尾字节不是 '\n' 则直接返回 incomplete=true，避免以损坏错误掩盖可恢复半行。
+func probeLastLineFile(
+	ctx context.Context,
+	file *os.File,
+	path string,
+	minOffset int64,
+	size int64,
+) (tailLineProbe, error) {
 	if err := contextError(ctx); err != nil {
-		return logLine{}, false, err
+		return tailLineProbe{}, err
 	}
-	if size == 0 {
-		return logLine{}, false, nil
+	if size <= minOffset {
+		return tailLineProbe{}, nil
 	}
+	complete, err := hasTrailingNewlineAtEnd(file, path, size)
+	if err != nil {
+		return tailLineProbe{}, err
+	}
+	if !complete {
+		return tailLineProbe{incomplete: true}, nil
+	}
+
 	var line logLine
 	var found bool
-	err := scanBackwardFile(ctx, file, path, size, 0, nil, func(item logLine) (bool, error) {
+	err = scanBackwardFile(ctx, file, path, size, minOffset, nil, func(item logLine) (bool, error) {
 		line = item
 		found = true
 		return false, nil
 	})
 	if err != nil {
-		return logLine{}, false, err
+		return tailLineProbe{}, err
 	}
-	return line, found, nil
-}
-
-func readFirstAndLastLineFile(
-	ctx context.Context,
-	file *os.File,
-	path string,
-	size int64,
-) (logLine, logLine, bool, error) {
-	if size == 0 {
-		return logLine{}, logLine{}, false, nil
-	}
-	first, hasFirst, err := readFirstLineFile(ctx, file, path, size)
-	if err != nil || !hasFirst {
-		return logLine{}, logLine{}, false, err
-	}
-	if first.length == size {
-		return first, first, true, nil
-	}
-	last, hasLast, err := readLastLineFile(ctx, file, path, size)
-	if err != nil || !hasLast {
-		return logLine{}, logLine{}, false, err
-	}
-	return first, last, true, nil
+	return tailLineProbe{
+		line:  line,
+		found: found,
+	}, nil
 }
 
 func isLineBoundaryFile(file *os.File, path string, offset int64) (bool, error) {

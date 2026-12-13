@@ -12,15 +12,6 @@ type agentLastResult struct {
 	totals  core.AgentTotals
 }
 
-// AgentSummary 是打开会话时的只读 Agent 摘要快照，不向外暴露可变的运行期 Agent 实体。
-type AgentSummary struct {
-	ID          string
-	Header      core.HistoryHeader
-	HasHistory  bool
-	LastOutcome core.RunOutcome
-	Totals      core.AgentTotals
-}
-
 // Agent 由主、子代理共用，持有不可变身份与原子发布的结算摘要；运行期实时状态归所属 Run 所有。
 type Agent struct {
 	id         string
@@ -60,9 +51,6 @@ func (a *Agent) HasHistory() bool { return a.hasHistory.Load() }
 // Totals 返回最近一次已刷盘结算的全历史累计前缀和。
 func (a *Agent) Totals() core.AgentTotals { return a.lastResult.Load().totals }
 
-// LastOutcome 返回最近一次已结算终态；尚未结算过时返回空字符串。
-func (a *Agent) LastOutcome() core.RunOutcome { return a.lastResult.Load().outcome }
-
 // RecordSettlement 仅在冷开恢复或该 Agent 的 run_summary 刷盘成功后整体发布终态与累计值。
 func (a *Agent) RecordSettlement(outcome core.RunOutcome, totals core.AgentTotals) {
 	a.hasHistory.Store(true)
@@ -77,12 +65,8 @@ func (a *Agent) RecordTotals(totals core.AgentTotals) {
 	a.hasHistory.Store(true)
 	for {
 		prev := a.lastResult.Load()
-		var outcome core.RunOutcome
-		if prev != nil {
-			outcome = prev.outcome
-		}
 		next := &agentLastResult{
-			outcome: outcome,
+			outcome: prev.outcome,
 			totals:  totals,
 		}
 		if a.lastResult.CompareAndSwap(prev, next) {
@@ -95,9 +79,9 @@ func (a *Agent) markHasHistory() {
 	a.hasHistory.Store(true)
 }
 
-func (a *Agent) summary() AgentSummary {
+func (a *Agent) summary() core.AgentSummary {
 	last := a.lastResult.Load()
-	return AgentSummary{
+	return core.AgentSummary{
 		ID:          a.id,
 		Header:      a.header,
 		HasHistory:  a.hasHistory.Load(),

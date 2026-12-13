@@ -10,8 +10,8 @@ import (
 	"praxis/internal/tools"
 )
 
-// LoadInitialConfig 在数据根就绪后以 O_EXCL 补齐缺失配置，再只读加载全进程共享配置。
-func LoadInitialConfig(
+// loadInitialConfig 在数据根就绪后以 O_EXCL 补齐缺失配置，再只读加载全进程共享配置。
+func loadInitialConfig(
 	ctx context.Context,
 	root config.DataRoot,
 	registry *tools.ToolRegistry,

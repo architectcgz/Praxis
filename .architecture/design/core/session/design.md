@@ -18,7 +18,7 @@ read_when: 涉及实体生命周期、在途保护、冷开恢复、审批发布
 
 ### 构造与装配依赖
 
-- `session` 定义最小 `Project` 接口。SDK 用所属项目、会话 ID、启动配置中的主代理名及全局审批模式、历史存储和事件出口构造会话；只把必要的元数据值传入装载流程。
+- `session` 定义最小 `Project` 接口。SDK 用所属项目、会话 ID、启动配置中的主代理名及全局审批模式、历史存储、事件出口和按实例注销回调构造会话；只把必要的元数据值传入装载流程。
 - `New` 仅构造 `opening` 实体，`NewDeleting` 仅构造删除占位。先注册再装载，未就绪时不得访问运行资源。
 
 ### 方法清单
@@ -27,37 +27,40 @@ read_when: 涉及实体生命周期、在途保护、冷开恢复、审批发布
 | --- | --- | --- |
 | `Project` | `ID() string` | 稳定项目身份 |
 | `Project` | `Path() string` | 已绑定目录 |
-| `Project` | `Active() bool` | 读取共享启用状态 |
 | `session` | `New(project Project, id string, deps Dependencies) *Session` | 分配一次冷开实例 |
-| `session` | `NewDeleting(id string) *Session` | 仅占用删除身份，无日志和 Agent |
-| `Session` | `Open(ctx, meta core.Session) (Snapshot, error)` | 装载和恢复，返回本次首屏、审批和 Agent 值快照 |
+| `session` | `NewDeleting(id string, onDeregister func(*Session)) *Session` | 仅占用删除身份，无日志和 Agent |
+| `LifecycleOp` | `IsLeader() bool` | 判断当前调用方是否为本次关闭或删除的唯一执行者 |
+| `LifecycleOp` | `Run(ctx) error` | 由唯一执行者在应用托管上下文中完成释放、清理与按实例注销并唤醒等待者 |
+| `LifecycleOp` | `Wait(ctx) error` | 在调用方上下文下等待本次操作完成，调用方取消仅结束自身等待 |
+| `Session` | `Open(ctx, meta core.Session) (Snapshot, error)` | 装载和恢复，返回含 `core.AgentSummary`、`core.HistoryPage` 与审批值快照的只读快照 |
 | `Session` | `ID() string` | 会话身份 |
-| `Session` | `ProjectID() string` | 来自所属项目 |
-| `Session` | `ProjectPath() string` | 来自所属项目，不复制项目配置 |
+| `Session` | `ProjectID() string` | 来自所属项目（仅适用于已打开会话实例） |
+| `Session` | `ProjectPath() string` | 来自所属项目，不复制项目配置（仅适用于已打开会话实例） |
+| `Session` | `ConflictReason() string` | 返回当前生命周期冲突原因码，供项目登记拒绝重复占位 |
 | `Session` | `Acquire() (release func(), err error)` | 只给 open 实例登记短操作，调用方在所有出口释放一次 |
 | `Session` | `BeginInputCommit() error` | 本次用户消息进入写入与关门的先后判定点 |
-| `Session` | `Close(ctx, stopRuns func(context.Context) error) error` | 独占关闭，调用注入的同步停运函数后释放资源 |
-| `Session` | `Delete(ctx, stopRuns func(context.Context) error, remove func(context.Context) error) error` | 独占删除，资源释放成功后才执行持久化清理；不调用公开 Close |
+| `Session` | `StartClose(stopRuns func(context.Context) error) (*LifecycleOp, error)` | 接纳关闭请求并返回执行/等待句柄 |
+| `Session` | `Close(ctx, stopRuns func(context.Context) error) error` | 同步执行或等待会话关闭完成（供应用退出等同步路径调用） |
+| `Session` | `StartDelete(stopRuns func(context.Context) error, remove func(context.Context) error) (*LifecycleOp, error)` | 接纳删除请求并返回执行/等待句柄，资源释放成功后才执行持久化清理；不调用公开 Close |
 | `Session` | `Primary() *Agent` | 主代理 |
-| `Session` | `Subagents() []*Agent` | 锁内复制指针切片，锁外遍历 |
-| `Session` | `RegisterSubagent(ctx, agentID, header) (*Agent, error)` | 登记子代理身份，首次写事实时才创建文件 |
+| `Session` | `RegisterSubagent(ctx, agentID, header, directive) (*Agent, core.HistoryEntry, error)` | 先同步落盘子代理首条委派指令，再原子登记子代理进名册 |
 | `Session` | `ApprovalMode() core.ApprovalMode` | 审批点读取有效模式，继承时返回全局值 |
 | `Session` | `SetApprovalMode(ctx, mode, save) error` | 单写者调用持久化函数后发布内存值及审批事件 |
-| `Session` | `ReadHistoryPage(ctx, agentID, before, limit) (HistoryPage, error)` | 已打开会话的展示分页，覆盖懒打开到读取结束的整个区间 |
+| `Session` | `ReadHistoryPage(ctx, agentID, before, limit) (core.HistoryPage, error)` | 已打开会话的展示分页，覆盖懒打开到读取结束的整个区间 |
 | `Session` | `ReadContextHistory(ctx, agentID) ([]core.HistoryEntry, error)` | 回扫模型上下文，保留同源续传状态 |
 | `Session` | `AppendHistory(ctx, agent, runID, entry) (core.HistoryEntry, error)` | 追加普通事实，回填真实偏移并投影事件 |
 | `Session` | `AppendHistoryAndSync(ctx, agent, runID, entry) (core.HistoryEntry, error)` | 同步提交用户输入、空闲主动压缩独立摘要或终态汇总 |
 | `Agent` | `ID() string` | 不可变身份 |
 | `Agent` | `Header() core.HistoryHeader` | 身份头值拷贝 |
+| `Agent` | `HasHistory() bool` | 报告是否已存在已落盘的业务历史记录 |
 | `Agent` | `Totals() core.AgentTotals` | 最近已刷盘的累计值 |
-| `Agent` | `LastOutcome() core.RunOutcome` | 无结算时为空 |
 | `Agent` | `RecordSettlement(outcome, totals)` | 只在冷开恢复或结算刷盘成功后整体发布 |
 | `Agent` | `RecordTotals(totals core.AgentTotals)` | 仅在空闲主动压缩摘要落盘成功后原子刷新累计值并保持原 `outcome` 不变 |
 
 ## 3. 依赖契约
 
 - 消费 `core` 与 `storage/history`，接收只在本次操作内有效的回调。遵循 `contract-history-jsonl`、`contract-events`、`contract-validation`、`contract-error-protocol`。
-- 内部快照只传值；公开返回由 SDK 组合。审批快照显式声明会话 ID、全局、覆盖和生效模式，事件另行构造，不匿名嵌入事件载荷。
+- 内部快照只传值，直接复用 `core.AgentSummary` 与 `core.HistoryPage`；公开返回由 SDK 组合。审批快照显式声明全局、覆盖和生效模式，事件另行构造，不匿名嵌入事件载荷。
 
 ## 4. 核心数据结构与状态不变量
 
@@ -98,4 +101,4 @@ read_when: 涉及实体生命周期、在途保护、冷开恢复、审批发布
 ## 7. 关键取舍（前提与边界）
 
 - 关门排空保护多步句柄使用，停运独立于短操作计数，避免关闭等待自己要取消的任务。
-- 只在名册读取时复制指针切片；结算值与审批值独立发布，不给每项业务另设互斥锁。
+- 名册成员查询在短锁内完成，不向外暴露可变子代理切片；结算值与审批值独立发布，不给每项业务另设互斥锁。

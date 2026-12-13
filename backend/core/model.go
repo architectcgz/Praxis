@@ -142,35 +142,24 @@ func NewModelCatalog(
 }
 
 // Groups 返回只读模型分组切片；目录为空时返回 nil。
-func (c *ModelCatalog) Groups() []ModelGroup {
-	if c == nil {
-		return nil
-	}
+func (c ModelCatalog) Groups() []ModelGroup {
 	return c.groups
 }
 
 // ListModels 返回只读模型选项切片；调用方不得原地修改返回值。
-func (c *ModelCatalog) ListModels() []ModelOption {
-	if c == nil {
-		return nil
-	}
+func (c ModelCatalog) ListModels() []ModelOption {
 	return c.options
 }
 
 // DefaultModel 返回全局默认模型选项；空目录返回零值。
-func (c *ModelCatalog) DefaultModel() ModelOption {
-	if c == nil {
-		return ModelOption{}
-	}
+func (c ModelCatalog) DefaultModel() ModelOption {
 	return c.defaultModel
 }
 
 // Get 按选择坐标查询冻结模型配置；不存在时返回 model.not_configured 错误。
-func (c *ModelCatalog) Get(choice ModelChoice) (ModelConfig, error) {
-	if c != nil {
-		if config, ok := c.models[choice]; ok {
-			return config, nil
-		}
+func (c ModelCatalog) Get(choice ModelChoice) (ModelConfig, error) {
+	if config, ok := c.models[choice]; ok {
+		return config, nil
 	}
 	return ModelConfig{}, NewError(
 		ErrModelNotConfigured,

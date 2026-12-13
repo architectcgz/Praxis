@@ -25,7 +25,7 @@ backend/wails -> backend/sdk -> internal/bootstrap（装配）
                        +-> internal/core/run ------> internal/core/session
                        |        +-> run/{approval,toolexecution,hook}
                        |        +-> config / context / modelcall / tools
-                       +-> internal/core/naming -> run/hook + modelcall + storage/sqlite
+                       +-> internal/core/naming -> run/hook + modelcall
                        +-> internal/storage/{sqlite,history}
 
 底层能力：provider / tools / config / internal/platform
@@ -35,7 +35,7 @@ backend/wails -> backend/sdk -> internal/bootstrap（装配）
 ## 2. 依赖与数据边界
 
 - `backend/sdk` 是所有宿主的唯一业务入口。Wails 层只依赖 SDK 和公开 `core`，负责桌面系统能力、绑定错误编码与静态事件投影。SDK、公开模型和 `internal` 不引入宿主依赖。
-- `bootstrap` 按依赖顺序装配。SDK 负责应用准入、按项目协调、元数据操作和跨模块编排。`project` 和 `run` 单向依赖 `session`。Session 只声明读取项目身份、路径和启用状态的最小接口，不依赖具体 Project 或 Coordinator。
+- `bootstrap` 按依赖顺序装配。SDK 负责应用准入、按项目协调、元数据操作和跨模块编排。`project` 和 `run` 单向依赖 `session`。Session 只声明读取项目身份与路径的最小接口，不依赖具体 Project 或 Coordinator；Naming 仅通过注入的最小函数消费标题条件更新与单次模型调用，不直接依赖 `storage/sqlite`。
 - `storage/sqlite` 和 `storage/history` 互不依赖。数据库 `~/.praxis/praxis.db` 是项目和会话元数据来源；每个 Agent 的日志是历史与已确认累计的来源。数据损坏不自动重建，已有不兼容格式不导入或清除。
 - ID 使用普通 `string`。具体会话请求显式传入项目和会话 ID，SDK 在 B1 一次校验外部格式，按两级坐标核对归属。状态所有者负责动态准入。跨层共享值不得暴露内部可变实体、密钥、系统提示或私有续传数据。
 - 子代理只获得最小只读免审批工具，不走主审批门或递归委派。工具调用按冻结参数执行。前端只按稳定错误码分支，遵循 `contract-error-protocol`、`contract-validation`、`contract-events` 和 `contract-history-jsonl`。

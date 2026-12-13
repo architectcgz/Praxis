@@ -39,15 +39,11 @@ func recoverTailFile(
 		return 0, nil
 	}
 
-	var last [1]byte
-	if err := readFullAt(file, last[:], size-1); err != nil {
-		return 0, core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("read trailing byte of %s: %w", path, err),
-		)
+	complete, err := hasTrailingNewlineAtEnd(file, path, size)
+	if err != nil {
+		return 0, err
 	}
-	if last[0] == '\n' {
+	if complete {
 		return size, nil
 	}
 

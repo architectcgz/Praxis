@@ -10,13 +10,6 @@ import (
 	"praxis/internal/storage/history"
 )
 
-// HistoryPage 保留存储层的物理分页边界，仅向展示方交付已剔除 reasoning_state 的可见条目。
-type HistoryPage struct {
-	Entries    []core.HistoryEntry
-	NextCursor *int64
-	HasMore    bool
-}
-
 // ReadHistoryPage 读取已打开会话指定名册成员的展示历史分页：
 // 仅对名册内历史子代理按需懒打开，拒绝未登记文件及大小写别名；
 // 调用方（SDK）须持有 Acquire 短操作资格以覆盖从懒打开到读取结束的整个区间。
@@ -25,10 +18,10 @@ func (s *Session) ReadHistoryPage(
 	agentID string,
 	before *int64,
 	limit int,
-) (HistoryPage, error) {
+) (core.HistoryPage, error) {
 	isPrimary, ok := s.rosterMember(agentID)
 	if !ok {
-		return HistoryPage{}, core.NewError(
+		return core.HistoryPage{}, core.NewError(
 			core.ErrNotFound,
 			map[string]any{core.ErrParamResource: "agent"},
 			fmt.Errorf("agent %s is not in session %s roster", agentID, s.id),
@@ -36,12 +29,12 @@ func (s *Session) ReadHistoryPage(
 	}
 	if !isPrimary {
 		if err := s.log.OpenAgentLogFile(ctx, agentID); err != nil {
-			return HistoryPage{}, err
+			return core.HistoryPage{}, err
 		}
 	}
 	page, err := s.log.ReadBackward(ctx, agentID, before, limit)
 	if err != nil {
-		return HistoryPage{}, err
+		return core.HistoryPage{}, err
 	}
 	return visiblePage(page), nil
 }
@@ -102,16 +95,13 @@ func (s *Session) emitHistory(agentID, runID string, entry core.HistoryEntry) {
 	})
 }
 
-func visiblePage(page history.HistoryPage) HistoryPage {
+func visiblePage(page core.HistoryPage) core.HistoryPage {
 	entries := make([]core.HistoryEntry, len(page.Entries))
 	for i, entry := range page.Entries {
 		entries[i] = entry.WithoutReasoningState()
 	}
-	return HistoryPage{
-		Entries:    entries,
-		NextCursor: page.NextCursor,
-		HasMore:    page.HasMore,
-	}
+	page.Entries = entries
+	return page
 }
 
 // recoverUnfinished 在冷开独占历史句柄期间逐 Agent 补齐未闭合片段与中断汇总；

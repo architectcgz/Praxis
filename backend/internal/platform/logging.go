@@ -22,6 +22,7 @@ const (
 )
 
 // Logger 封装面向 praxis.log 的结构化 JSON 诊断日志写入与生命周期管理。
+// 调用方仅在 OpenLogger 成功返回非空实例后调用其方法。
 type Logger struct {
 	slog *slog.Logger
 	sink *rotatingFile
@@ -62,30 +63,21 @@ func (l *Logger) Slog() *slog.Logger {
 
 // Info 写入 INFO 级别单行 JSON 诊断日志。
 func (l *Logger) Info(msg string, attrs ...any) {
-	if l != nil {
-		l.slog.Info(msg, attrs...)
-	}
+	l.slog.Info(msg, attrs...)
 }
 
 // Warn 写入 WARN 级别单行 JSON 诊断日志。
 func (l *Logger) Warn(msg string, attrs ...any) {
-	if l != nil {
-		l.slog.Warn(msg, attrs...)
-	}
+	l.slog.Warn(msg, attrs...)
 }
 
 // Error 写入 ERROR 级别单行 JSON 诊断日志。
 func (l *Logger) Error(msg string, attrs ...any) {
-	if l != nil {
-		l.slog.Error(msg, attrs...)
-	}
+	l.slog.Error(msg, attrs...)
 }
 
 // Close 刷盘并关闭底层诊断日志文件；重复关闭幂等返回 nil，关闭后写入静默丢弃。
 func (l *Logger) Close() error {
-	if l == nil {
-		return nil
-	}
 	return l.sink.close()
 }
 

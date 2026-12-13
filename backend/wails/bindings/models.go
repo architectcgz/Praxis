@@ -40,14 +40,13 @@ func (b *ModelBindings) GetRuntimeCatalog(ctx context.Context) (RuntimeCatalog, 
 	if err := ctx.Err(); err != nil {
 		return RuntimeCatalog{}, wrapBindingError(err)
 	}
-	catalog := app.ModelCatalog()
 	return RuntimeCatalog{
-		Catalog:             projectModelCatalog(&catalog),
+		Catalog:             projectModelCatalog(app.ModelCatalog()),
 		DefaultApprovalMode: app.DefaultApprovalMode(),
 	}, nil
 }
 
-func projectModelCatalog(catalog *core.ModelCatalog) ModelCatalog {
+func projectModelCatalog(catalog core.ModelCatalog) ModelCatalog {
 	rawOptions := catalog.ListModels()
 	providers := make([]ProviderCatalogGroup, 0)
 	indexByProvider := make(map[string]int)

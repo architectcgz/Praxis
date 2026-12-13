@@ -58,9 +58,6 @@ func (b *SystemBindings) OpenExternalURL(ctx context.Context, rawURL string) err
 			errors.New("external url must use http or https with non-empty host"),
 		))
 	}
-	if b.runtime.desktop == nil {
-		return wrapBindingError(core.NewError(core.ErrBindingUnavailable, nil, nil))
-	}
 	if err := b.runtime.desktop.Browser.OpenURL(parsed.String()); err != nil {
 		return wrapBindingError(core.NewError(
 			core.ErrInternal,

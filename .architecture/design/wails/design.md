@@ -13,7 +13,7 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 
 - **负责**：
   - 作为 Praxis 桌面端的极薄 Wails 3 宿主壳：管理应用窗口生命周期、开启 Wails 3 原生 `SingleInstance`（满足 `NFR-01`，二次启动自动恢复并聚焦已有主窗口）、嵌入前端静态资源、装配 `backend/sdk.App` 并在 `OnShutdown` 有序执行退出收尾。
-  - 提供启动容错状态：当 `sdk.Open` 因本地配置损坏（`configuration.invalid` / `configuration.read_failed`）或存储故障失败时，窗口照常打开并保留结构化 `startupError *core.Failure`，供前端清晰定位出错文件与原因，不静默闪退。
+  - 提供启动容错状态：当 `sdk.Open` 因本地配置损坏（`configuration.invalid` / `configuration.read_failed`）或存储故障失败时，窗口照常打开并在 `bindings.New` 构造期将启动错误一次性预收敛为不可变脱敏 `*bindingError`，供前端清晰定位出错文件与原因，不静默闪退。
   - 将 `backend/sdk` 能力按领域映射为 5 组极薄 Wails 绑定服务：所有导出方法首个参数均显式声明 `ctx context.Context`（由 Wails 3 自动注入单次请求取消上下文并向前端隐藏），直接返回标准 Go `(T, error)` / `error`；每个服务均通过 `application.NewServiceWithOptions(..., application.ServiceOptions{ MarshalError: marshalBindingError })` 将受控 `{ code, params? }` 写入 `RuntimeError.cause`（并确保返回 `error` 的 `Error()` 仅输出安全码，零内部细节泄漏）。
   - 通过常量 `SessionEventName`（`"praxis:session_event"`）调用 `application.RegisterEvent[SessionEventEnvelope](SessionEventName)` 注册唯一静态强类型业务事件，订阅 `sdk.Subscribe` 并将 `core.Event` 投影至 `"praxis:session_event"`（剔除 `reasoning_state` 续传密文并展开扁平历史条目），供 `wails3 generate bindings -ts -i -d ../frontend/bindings` 自动生成前端强类型函数、接口与事件定义。
   - 提供桌面原生系统能力：目录选择对话框、跨平台文件管理器选中定位（`reveal_file_windows.go` / `reveal_file_other.go`）与仅放行 `http://`/`https://` 的安全外部链接打开。
@@ -57,10 +57,10 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 | `SystemBindings` | `RevealSessionMainLog(ctx, projectID, sessionID string) error` | 经 `sdk.MainLogPath` 核验会话并取主日志绝对路径后，调用平台原生文件管理器高亮选中该文件 |
 | `SystemBindings` | `RevealPath(ctx, projectID, sessionID, path string) error` | 经 `sdk.ResolveRevealPath(ctx, projectID, sessionID, path)` 规范化并核验目标存在（工具转存目录保持当前会话隔离）后，调用平台原生文件管理器高亮选中该文件 |
 | `SystemBindings` | `OpenExternalURL(ctx, rawURL string) error` | 解析 URL 并严格校验 scheme 仅允许 `http` / `https` 后交由系统浏览器打开，拒绝 `file://`/`javascript:` 等危险协议 |
-| `bindings` | `wrapBindingError(err error) error` | 保留受控 Failure，对外 Error 仅给稳定码 |
+| `bindings` | `wrapBindingError(err error) error` | 接收非空后端或本地错误，收敛为脱敏 `*bindingError`，对外 Error 仅给稳定码 |
 | `bindings` | `marshalBindingError(err error) []byte` | 编码受控 Failure 至 RuntimeError.cause |
-| `EventBridge` | `Start()` | 订阅 SDK，投影为含 projectId、sessionId 的静态 SessionEventEnvelope |
-| `EventBridge` | `Stop()` | 幂等退订 |
+| `EventBridge` | `Start()` | 由宿主启动流程单所有者调用，订阅 SDK 并投影为含 projectId、sessionId 的静态 SessionEventEnvelope |
+| `EventBridge` | `Stop()` | 幂等退订并阻断后台协程继续向桌面宿主投递事件 |
 
 ## 3. 依赖契约
 
@@ -71,8 +71,8 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 
 - **原生错误序列化与脱敏不变量（`wails/bindings/errors.go`）**：
   - 全部绑定服务注册必须显式通过 `application.NewServiceWithOptions(svc, application.ServiceOptions{ MarshalError: marshalBindingError })` 绑定同一序列化器（确保每个服务独立生效，不依赖应用级默认回退）；
-  - 全部绑定方法统一以 `wrapBindingError(err)` 返回安全 `*bindingError`：直接透传源头受控 `*core.Error` 的 `Code` 与 `Params`，将 `context.DeadlineExceeded` / `context.Canceled` 归约为对应请求码，其余非 `*core.Error` 统一脱敏收口为 `generic.internal_error`；其 `Error()` 仅输出稳定 `Failure.Code`（防止 `RuntimeError.message` 泄露底层原始 `err.Error()`），其 `Failure` 由 `marshalBindingError` 编码为 JSON 写入前端 `RuntimeError.cause`；
-  - 所有绑定入口先检查 `startupError`：若启动失败导致 `sdk.App == nil`，立即返回 `wrapBindingError(startupError)`，不触发空指针 panic，同时前端可在界面上清晰看到具体启动错误。
+  - 全部绑定方法统一以 `wrapBindingError(err)` 将非空后端或本地错误收敛为安全 `*bindingError`：直接透传源头受控 `*core.Error` 的 `Code` 与 `Params`，将 `context.DeadlineExceeded` / `context.Canceled` 归约为对应请求码，其余非 `*core.Error` 统一脱敏收口为 `generic.internal_error`；其 `Error()` 仅输出稳定 `Failure.Code`（防止 `RuntimeError.message` 泄露底层原始 `err.Error()`），其 `Failure` 由 `marshalBindingError` 编码为 JSON 写入前端 `RuntimeError.cause`；
+  - 启动错误在 `bindings.New` 构造 `runtimeAccess` 时一次性预收敛为不可变 `*bindingError`；所有绑定入口先检查该预收敛错误与 `sdk.App == nil`，启动失败时直接返回已收敛的不可变安全错误（不重复转换或刷日志），不触发空指针 panic，同时前端可在界面上清晰看到具体启动错误。
 - **静态注册事件信封不变量（`events.go`）**：
   - 在 `init()` 中复用同包常量 `SessionEventName`（`"praxis:session_event"`）调用 `application.RegisterEvent[SessionEventEnvelope](SessionEventName)` 注册唯一业务事件名，使 `wails3 generate bindings -ts -i -d ../frontend/bindings` 自动生成前端强类型事件定义；
   - 事件按 `contract-events` 投影两级身份并直接复用只读不可变快照指针与切片，历史事件、子代理初始历史及打开、分页快照只使用已过滤 `reasoning_state` 的展示值；扁平投影 `HistoryEntry.Total` 同时承载 `run_summary` 与空闲主动压缩独立 `summary` 的 `AgentTotals` 累计快照。
@@ -86,11 +86,11 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 
 - **正常流程**：
   - 启动：`main.go -> wails.NewApp(assets).Run() -> Wails SingleInstance 检查（已有实例则唤起原窗口并退出） -> sdk.Open(ctx) -> 挂接 EventBridge 与 5 组 Bindings -> 显示主窗口（最小可用宽高）`。
-  - 调用：`前端 Wails 生成绑定 -> Bindings 接收请求级 ctx 并检查 startupError -> 转发 sdk.App -> 成功直接返回 T / 失败返回 wrapBindingError(err) 并由 ServiceOptions.MarshalError 写入 RuntimeError.cause`。
+  - 调用：`前端 Wails 生成绑定 -> Bindings 接收请求级 ctx 并检查预收敛的启动错误与 sdk.App -> 转发 sdk.App -> 成功直接返回 T / 失败返回 wrapBindingError(err) 并由 ServiceOptions.MarshalError 写入 RuntimeError.cause`。
   - 退出：`主窗口关闭触发 OnShutdown -> sdk.App.Close(shutdownCtx) -> EventBridge.Stop() -> 进程退出`。
 - **并发与锁边界**：
-  - Wails 3 为每次前端绑定调用并发派发独立 goroutine；`Bindings` 无可变业务状态，仅只读持有 `*sdk.App` 与不可变 `startupError`，天然并发安全；
-  - `EventBridge.Stop` 使用 `sync.Once` 保证退订幂等，退出后不再向 Wails 发送事件。
+  - Wails 3 为每次前端绑定调用并发派发独立 goroutine；`Bindings` 无可变业务状态，仅只读持有非空 `*application.App`、可选 `*sdk.App` 与构造期预收敛的不可变 `*bindingError`，天然并发安全；
+  - `EventBridge` 由包内私有构造器 `newEventBridge` 创建并由 `Bundle` 独占持有：`Start` 仅在宿主启动流程中单所有者顺序调用（先于退出钩子注册）；`Stop` 通过 `atomic.Bool.Swap` 保证幂等退订，后台回调 `handle` 通过 `atomic.Bool` 门控在停止后立即阻断向桌面宿主发送事件，全程无锁且绝不在锁内调用外部退订或 `desktop.Event.Emit`。
 - **失败与异常边界**：
   - 启动期配置或存储失败不闪退，转为 `startupError` 供前端展示具体修复指引；
   - 文件定位目标不存在或系统调起失败返回 `generic.not_found` / `generic.internal_error`；非法外部 URL 返回 `invalid_request`；

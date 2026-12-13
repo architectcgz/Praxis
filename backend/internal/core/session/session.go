@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -14,11 +13,10 @@ import (
 	"praxis/internal/storage/history"
 )
 
-// Project 是会话读取所属项目身份、工作目录与共享启用状态的最小只读接口，避免反向依赖 project 包。
+// Project 是会话读取所属项目身份与规范化工作目录的最小只读接口，避免反向依赖 project 包。
 type Project interface {
 	ID() string
 	Path() string
-	Active() bool
 }
 
 // Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）、历史存储、事件出口与按实例注销回调。
@@ -32,7 +30,6 @@ type Dependencies struct {
 
 // ApprovalSnapshot 表示会话打开时的审批状态值快照，显式声明全部字段，不匿名嵌入事件载荷。
 type ApprovalSnapshot struct {
-	SessionID     string
 	GlobalMode    core.ApprovalMode
 	SessionMode   *core.ApprovalMode
 	EffectiveMode core.ApprovalMode
@@ -41,9 +38,9 @@ type ApprovalSnapshot struct {
 // Snapshot 是冷开装载完成后的只读值快照，供 SDK 组合公开的 OpenedSession。
 type Snapshot struct {
 	Session   core.Session
-	Primary   AgentSummary
-	Subagents []AgentSummary
-	History   HistoryPage
+	Primary   core.AgentSummary
+	Subagents []core.AgentSummary
+	History   core.HistoryPage
 	Approval  ApprovalSnapshot
 }
 
@@ -84,7 +81,7 @@ func (o *LifecycleOp) IsLeader() bool { return o.leader }
 
 // Run 由唯一执行者在应用托管上下文中调用；完成资源释放与按实例注销后关闭完成信号并唤醒所有等待者。
 func (o *LifecycleOp) Run(ctx context.Context) error {
-	if !o.leader || o.run == nil {
+	if !o.leader {
 		return o.Wait(ctx)
 	}
 	o.once.Do(func() {
@@ -140,9 +137,6 @@ type Session struct {
 
 // New 构造处于 opening 态的冷开会话实例；调用方须先向所属 Project 排他登记后再调用 Open。
 func New(project Project, id string, deps Dependencies) *Session {
-	if deps.Emitter == nil {
-		deps.Emitter = func(core.Event) {}
-	}
 	return &Session{
 		id:                  id,
 		project:             project,
@@ -168,21 +162,11 @@ func NewDeleting(id string, onDeregister func(*Session)) *Session {
 // ID 返回会话标识。
 func (s *Session) ID() string { return s.id }
 
-// ProjectID 返回所属项目标识（删除占位实例无项目引用时返回空串）。
-func (s *Session) ProjectID() string {
-	if s.project == nil {
-		return ""
-	}
-	return s.project.ID()
-}
+// ProjectID 返回所属项目标识（仅适用于已打开会话实例）。
+func (s *Session) ProjectID() string { return s.project.ID() }
 
-// ProjectPath 返回所属项目的规范化不可变目录（删除占位实例返回空串）。
-func (s *Session) ProjectPath() string {
-	if s.project == nil {
-		return ""
-	}
-	return s.project.Path()
-}
+// ProjectPath 返回所属项目的规范化不可变目录（仅适用于已打开会话实例）。
+func (s *Session) ProjectPath() string { return s.project.Path() }
 
 // ConflictReason 返回当前生命周期对应的结构化冲突原因码，供 Project.Register 拒绝重复登记。
 func (s *Session) ConflictReason() string {
@@ -222,7 +206,7 @@ func (s *Session) Open(ctx context.Context, meta core.Session) (Snapshot, error)
 		close(s.openDone)
 		s.mu.Unlock()
 
-		s.deregister()
+		s.onDeregister(s)
 		close(deregRes.done)
 		return Snapshot{}, loadErr
 	}
@@ -248,7 +232,7 @@ func (s *Session) Open(ctx context.Context, meta core.Session) (Snapshot, error)
 		loaded.MainTotals,
 	)
 	subagents := make([]*Agent, len(loaded.Subagents))
-	subagentSummaries := make([]AgentSummary, len(loaded.Subagents))
+	subagentSummaries := make([]core.AgentSummary, len(loaded.Subagents))
 	for i, probe := range loaded.Subagents {
 		agent := newAgent(probe.AgentID, probe.Header, probe.HasHistory, probe.LastOutcome, probe.Totals)
 		subagents[i] = agent
@@ -281,7 +265,6 @@ func (s *Session) Open(ctx context.Context, meta core.Session) (Snapshot, error)
 		Subagents: subagentSummaries,
 		History:   visiblePage(loaded.MainFirstPage),
 		Approval: ApprovalSnapshot{
-			SessionID:     s.id,
 			GlobalMode:    s.defaultApprovalMode,
 			SessionMode:   sessionMode,
 			EffectiveMode: core.EffectiveApprovalMode(s.defaultApprovalMode, sessionMode),
@@ -434,22 +417,6 @@ func (s *Session) StartDelete(
 	}
 }
 
-// Delete 同步执行或等待会话删除完成。
-func (s *Session) Delete(
-	ctx context.Context,
-	stopRuns func(context.Context) error,
-	remove func(context.Context) error,
-) error {
-	op, err := s.StartDelete(stopRuns, remove)
-	if err != nil {
-		return err
-	}
-	if op.IsLeader() {
-		return op.Run(ctx)
-	}
-	return op.Wait(ctx)
-}
-
 func (s *Session) executeClose(
 	ctx context.Context,
 	wasOpen bool,
@@ -482,7 +449,7 @@ func (s *Session) executeClose(
 	}
 
 	// 保持 closing 态直至按实例身份注销完成，确保并发关闭共享同一结果且注销先于完成通知。
-	s.deregister()
+	s.onDeregister(s)
 
 	s.mu.Lock()
 	s.state = stateClosed
@@ -501,42 +468,31 @@ func (s *Session) executeDelete(
 ) error {
 	if wasOpen {
 		s.waitDrained()
-		if stopRuns != nil {
-			if err := stopRuns(ctx); err != nil {
-				// 停运未确认且资源仍有效：恢复为 open 并中止删除，不注销实例。
-				s.mu.Lock()
-				s.state = stateOpen
-				s.op = nil
-				s.mu.Unlock()
-				return err
-			}
+		if err := stopRuns(ctx); err != nil {
+			// 停运未确认且资源仍有效：恢复为 open 并中止删除，不注销实例。
+			s.mu.Lock()
+			s.state = stateOpen
+			s.op = nil
+			s.mu.Unlock()
+			return err
 		}
 
-		s.mu.Lock()
-		log := s.log
-		s.mu.Unlock()
-
-		if log != nil {
-			if closeErr := log.Close(ctx); closeErr != nil {
-				// 日志关闭失败：句柄不可复用，注销实例但不执行持久化数据删除。
-				s.deregister()
-				s.mu.Lock()
-				s.state = stateClosed
-				s.op = nil
-				s.deletedRes = res
-				s.mu.Unlock()
-				return closeErr
-			}
+		if closeErr := s.log.Close(ctx); closeErr != nil {
+			// 日志关闭失败：句柄不可复用，注销实例但不执行持久化数据删除。
+			s.onDeregister(s)
+			s.mu.Lock()
+			s.state = stateClosed
+			s.op = nil
+			s.deletedRes = res
+			s.mu.Unlock()
+			return closeErr
 		}
 	}
 
-	var removeErr error
-	if remove != nil {
-		removeErr = remove(ctx)
-	}
+	removeErr := remove(ctx)
 
 	// 保持 deleting 态直至注销完成，确保并发删除共享同一结果且注销先于完成通知。
-	s.deregister()
+	s.onDeregister(s)
 
 	s.mu.Lock()
 	s.state = stateClosed
@@ -561,22 +517,8 @@ func (s *Session) waitDrained() {
 	<-ch
 }
 
-func (s *Session) deregister() {
-	if s.onDeregister != nil {
-		s.onDeregister(s)
-	}
-}
-
 // Primary 返回主代理实体。
 func (s *Session) Primary() *Agent { return s.primary }
-
-// Subagents 在短锁内复制子代理名册指针切片供调用方在锁外安全遍历。
-func (s *Session) Subagents() []*Agent {
-	s.mu.Lock()
-	list := slices.Clone(s.subagents)
-	s.mu.Unlock()
-	return list
-}
 
 // RegisterSubagent 先同步落盘子代理首条委派指令（作为子运行开始分界），再将子代理原子登记进名册，
 // 避免首写失败残留幽灵子代理；首条指令不重复发射 history_appended，由调用方随 subagent_started 发布。
@@ -608,7 +550,7 @@ func (s *Session) RegisterSubagent(
 }
 
 func (s *Session) rosterMember(agentID string) (isPrimary bool, found bool) {
-	if s.primary != nil && s.primary.ID() == agentID {
+	if s.primary.ID() == agentID {
 		return true, true
 	}
 	s.mu.Lock()

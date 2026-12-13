@@ -114,12 +114,8 @@ func fileHasHistoryFacts(ctx context.Context, path string, expectedRole core.Age
 	}
 
 	first, hasLine, readErr := readFirstLineFile(ctx, file, path, size)
-	closeErr := file.Close()
-	if readErr != nil {
-		return false, attachCloseError(readErr, closeErr, path)
-	}
-	if closeErr != nil {
-		return false, attachCloseError(nil, closeErr, path)
+	if err := attachCloseError(readErr, file.Close(), path); err != nil {
+		return false, err
 	}
 	if !hasLine {
 		return false, nil
@@ -204,13 +200,6 @@ func (s *Store) inspectAgentsDir(sessionID string) (string, bool, error) {
 		}
 	}
 	return agentsDir, true, nil
-}
-
-// HistoryPage 表示单次反向分页读取结果，Entries 按从旧到新顺序排列。
-type HistoryPage struct {
-	Entries    []core.HistoryEntry
-	NextCursor *int64
-	HasMore    bool
 }
 
 // SessionLog 持有单个已打开会话的 Agent 日志索引；短锁仅维护索引，每个 agentLog 独立串行读写与关闭。
@@ -336,12 +325,8 @@ func (l *SessionLog) AppendBatchAndSync(
 	}
 
 	written, appendErr := file.appendBatch(ctx, lines, true)
-	closeErr := file.closeNoSync()
-	if appendErr != nil {
-		return nil, attachSecondaryError(appendErr, "close", closeErr)
-	}
-	if closeErr != nil {
-		return nil, closeErr
+	if err := attachSecondaryError(appendErr, "close", file.closeNoSync()); err != nil {
+		return nil, err
 	}
 	return lineOffsets(written), nil
 }
@@ -424,13 +409,13 @@ func (l *SessionLog) ReadBackward(
 	agentID string,
 	before *int64,
 	limit int,
-) (HistoryPage, error) {
+) (core.HistoryPage, error) {
 	if err := contextError(ctx); err != nil {
-		return HistoryPage{}, err
+		return core.HistoryPage{}, err
 	}
 	al, err := l.acquireExistingAgent(agentID)
 	if err != nil {
-		return HistoryPage{}, err
+		return core.HistoryPage{}, err
 	}
 	defer al.mu.Unlock()
 
@@ -441,7 +426,7 @@ func (l *SessionLog) ReadBackward(
 	if before != nil {
 		cursor := *before
 		if cursor < al.headerEnd || cursor > size {
-			return HistoryPage{}, core.NewError(
+			return core.HistoryPage{}, core.NewError(
 				core.ErrInvalidValue,
 				map[string]any{
 					core.ErrParamField:  "before",
@@ -451,14 +436,14 @@ func (l *SessionLog) ReadBackward(
 			)
 		}
 		if al.file == nil {
-			return HistoryPage{Entries: []core.HistoryEntry{}}, nil
+			return core.HistoryPage{Entries: []core.HistoryEntry{}}, nil
 		}
 		ok, err := al.file.isLineBoundary(ctx, cursor)
 		if err != nil {
-			return HistoryPage{}, err
+			return core.HistoryPage{}, err
 		}
 		if !ok {
-			return HistoryPage{}, core.NewError(
+			return core.HistoryPage{}, core.NewError(
 				core.ErrInvalidValue,
 				map[string]any{
 					core.ErrParamField:  "before",
@@ -468,10 +453,10 @@ func (l *SessionLog) ReadBackward(
 			)
 		}
 		if cursor == al.headerEnd {
-			return HistoryPage{Entries: []core.HistoryEntry{}}, nil
+			return core.HistoryPage{Entries: []core.HistoryEntry{}}, nil
 		}
 	} else if al.file == nil || al.headerEnd == 0 || size <= al.headerEnd {
-		return HistoryPage{Entries: []core.HistoryEntry{}}, nil
+		return core.HistoryPage{Entries: []core.HistoryEntry{}}, nil
 	}
 
 	entriesRev := make([]core.HistoryEntry, 0, min(limit+1, 64))
@@ -484,7 +469,7 @@ func (l *SessionLog) ReadBackward(
 		return needMoreForPage(entriesRev, limit, al.headerEnd), nil
 	})
 	if err != nil {
-		return HistoryPage{}, err
+		return core.HistoryPage{}, err
 	}
 	return buildPageFromRev(entriesRev, al.headerEnd), nil
 }
@@ -774,7 +759,7 @@ func isToolMessage(entry core.HistoryEntry) bool {
 	return entry.Kind == core.HistoryKindMessage && entry.Message.Role == core.MessageRoleTool
 }
 
-func buildPageFromRev(entriesRev []core.HistoryEntry, headerEnd int64) HistoryPage {
+func buildPageFromRev(entriesRev []core.HistoryEntry, headerEnd int64) core.HistoryPage {
 	slices.Reverse(entriesRev)
 	var nextCursor *int64
 	hasMore := false
@@ -782,7 +767,7 @@ func buildPageFromRev(entriesRev []core.HistoryEntry, headerEnd int64) HistoryPa
 		nextCursor = new(entriesRev[0].Offset)
 		hasMore = true
 	}
-	return HistoryPage{
+	return core.HistoryPage{
 		Entries:    entriesRev,
 		NextCursor: nextCursor,
 		HasMore:    hasMore,

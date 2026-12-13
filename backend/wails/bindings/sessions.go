@@ -144,7 +144,7 @@ func projectOpenedSession(opened sdk.OpenedSession) OpenedSession {
 
 func projectAgentSnapshot(
 	sessionID string,
-	summary sdk.AgentSummary,
+	summary core.AgentSummary,
 	active *sdk.ActiveRun,
 ) AgentSnapshot {
 	snap := AgentSnapshot{

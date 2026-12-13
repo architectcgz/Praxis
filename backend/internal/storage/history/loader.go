@@ -42,7 +42,7 @@ type LoadedSession struct {
 	MainHeader      *core.HistoryHeader
 	MainLastOutcome core.RunOutcome
 	MainTotals      core.AgentTotals
-	MainFirstPage   HistoryPage
+	MainFirstPage   core.HistoryPage
 	MainUnfinished  *UnfinishedRun
 	Subagents       []AgentProbe
 }
@@ -79,7 +79,7 @@ func (s *Store) OpenSession(
 		succeeded = true
 		return &LoadedSession{
 			Log:           sessionLog,
-			MainFirstPage: HistoryPage{Entries: []core.HistoryEntry{}},
+			MainFirstPage: core.HistoryPage{Entries: []core.HistoryEntry{}},
 			Subagents:     []AgentProbe{},
 		}, nil
 	}
@@ -89,7 +89,7 @@ func (s *Store) OpenSession(
 		mainLastOutcome core.RunOutcome
 		mainTotals      core.AgentTotals
 		mainUnfinished  *UnfinishedRun
-		page            = HistoryPage{Entries: []core.HistoryEntry{}}
+		page            = core.HistoryPage{Entries: []core.HistoryEntry{}}
 	)
 
 	file, headerEnd, header, err := openExistingAgentLog(ctx, mainPath, s.backupDir, core.AgentRolePrimary)
@@ -136,7 +136,13 @@ func (s *Store) OpenSession(
 			case tail < 0 && last.Kind == core.HistoryKindSummary && last.Summary.Total != nil:
 				mainTotals = *latestTotal
 				if page.HasMore {
-					outcome, _, err := scanLastSettled(ctx, mainLog, page.NextCursor, latestTotal)
+					outcome, _, err := scanLastSettled(
+						ctx,
+						mainLog.file,
+						mainLog.headerEnd,
+						page.NextCursor,
+						latestTotal,
+					)
 					if err != nil {
 						return nil, err
 					}
@@ -153,7 +159,13 @@ func (s *Store) OpenSession(
 						mainTotals = *latestTotal
 					}
 					if page.HasMore {
-						outcome, totals, err := scanLastSettled(ctx, mainLog, page.NextCursor, latestTotal)
+						outcome, totals, err := scanLastSettled(
+							ctx,
+							mainLog.file,
+							mainLog.headerEnd,
+							page.NextCursor,
+							latestTotal,
+						)
 						if err != nil {
 							return nil, err
 						}
@@ -185,7 +197,7 @@ func (s *Store) OpenSession(
 func collectMainUnfinished(
 	ctx context.Context,
 	mainLog *agentLog,
-	page HistoryPage,
+	page core.HistoryPage,
 ) (*UnfinishedRun, error) {
 	unfinishedRev := make([]core.HistoryEntry, 0, len(page.Entries))
 	var prevTotal core.AgentTotals
@@ -200,17 +212,14 @@ func collectMainUnfinished(
 		unfinishedRev = append(unfinishedRev, entry)
 	}
 	if !foundPrev && page.HasMore {
-		moreRev, prev, err := scanUntilRunSummary(
-			mainLog.path,
-			func(onLine func(logLine) (bool, error)) error {
-				return mainLog.file.scanBackward(ctx, mainLog.headerEnd, page.NextCursor, onLine)
-			},
-		)
+		moreRev, boundary, err := scanUntilRunSummary(ctx, mainLog.file, mainLog.headerEnd, page.NextCursor)
 		if err != nil {
 			return nil, err
 		}
 		unfinishedRev = append(unfinishedRev, moreRev...)
-		prevTotal = prev
+		if boundary != nil {
+			prevTotal, _ = isTotalBoundary(*boundary)
+		}
 	}
 	slices.Reverse(unfinishedRev)
 	unfinishedRev = trimLeadingSummaries(unfinishedRev)
@@ -226,7 +235,8 @@ func collectMainUnfinished(
 // scanLastSettled 从指定游标向左扫描最近的累计边界与最近一条 run_summary 终态。
 func scanLastSettled(
 	ctx context.Context,
-	mainLog *agentLog,
+	file *logFile,
+	headerEnd int64,
 	before *int64,
 	latestTotal *core.AgentTotals,
 ) (core.RunOutcome, core.AgentTotals, error) {
@@ -237,12 +247,12 @@ func scanLastSettled(
 		totals = *latestTotal
 		hasTotal = true
 	}
-	err := mainLog.file.scanBackward(
+	err := file.scanBackward(
 		ctx,
-		mainLog.headerEnd,
+		headerEnd,
 		before,
 		func(line logLine) (bool, error) {
-			entry, decodeErr := decodeEntry(mainLog.path, line.offset, line.data)
+			entry, decodeErr := decodeEntry(file.path, line.offset, line.data)
 			if decodeErr != nil {
 				return false, decodeErr
 			}
@@ -316,59 +326,83 @@ func (s *Store) probeSubagents(
 	return probes, nil
 }
 
-// probeSubagent 单次只读读取子代理文件首尾两行；有完整首行时先核验头及版本再按需修复尾部半行，
-// 整文件仅含未换行半行时按契约备份截断为空；若末行非 run_summary 则只读倒扫返回未闭合片段。
+// probeSubagent 单次只读探测子代理日志首尾行；有完整首行时先核验头及版本再按需修复尾部半行，
+// 整文件仅含未换行半行时按契约备份截断为空；若末行非结算边界则复用同一只读句柄倒扫未闭合片段。
 func probeSubagent(
 	ctx context.Context,
 	path string,
 	agentID string,
 	backupDir string,
-) (AgentProbe, bool, error) {
-	firstLine, lastLine, hasLines, err := readFirstAndLastLinePath(ctx, path)
-	var header core.HistoryHeader
-	if errors.Is(err, errIncompleteTail) {
-		firstOnly, hasFirst, firstErr := readFirstLinePath(ctx, path)
-		if firstErr != nil {
-			return AgentProbe{}, false, firstErr
-		}
-		if !hasFirst {
-			return AgentProbe{}, false, nil
-		}
-		if !firstOnly.hasTrailingNewline() {
-			if recErr := recoverTailPath(ctx, path, backupDir); recErr != nil {
-				return AgentProbe{}, false, recErr
+) (probe AgentProbe, found bool, retErr error) {
+	file, err := openLogFile(ctx, path, os.O_RDONLY)
+	if err != nil {
+		return AgentProbe{}, false, err
+	}
+	defer func() {
+		if file != nil {
+			if closeErr := file.closeNoSync(); closeErr != nil {
+				retErr = attachSecondaryError(retErr, "close", closeErr)
+				probe = AgentProbe{}
+				found = false
 			}
-			return AgentProbe{}, false, nil
 		}
-		header, err = decodeHeader(path, firstOnly.data, core.AgentRoleSubagent)
-		if err != nil {
-			return AgentProbe{}, false, err
+	}()
+
+	firstLine, hasFirst, err := file.readFirstLine(ctx)
+	if err != nil || !hasFirst {
+		return AgentProbe{}, false, err
+	}
+	if !firstLine.hasTrailingNewline() {
+		// 整文件仅含未换行首行残片：先关闭只读句柄，再按契约备份并截断为空。
+		closeErr := file.closeNoSync()
+		file = nil
+		if closeErr != nil {
+			return AgentProbe{}, false, closeErr
 		}
 		if recErr := recoverTailPath(ctx, path, backupDir); recErr != nil {
 			return AgentProbe{}, false, recErr
 		}
-		firstLine, lastLine, hasLines, err = readFirstAndLastLinePath(ctx, path)
-		if err != nil || !hasLines {
-			return AgentProbe{}, false, err
+		return AgentProbe{}, false, nil
+	}
+
+	header, err := decodeHeader(path, firstLine.data, core.AgentRoleSubagent)
+	if err != nil {
+		return AgentProbe{}, false, err
+	}
+	headerEnd := firstLine.offset + firstLine.length
+
+	tail, err := file.probeLastLine(ctx, headerEnd)
+	if err != nil {
+		return AgentProbe{}, false, err
+	}
+	if tail.incomplete {
+		closeErr := file.closeNoSync()
+		file = nil
+		if closeErr != nil {
+			return AgentProbe{}, false, closeErr
 		}
-	} else {
-		if err != nil || !hasLines {
-			return AgentProbe{}, false, err
+		if recErr := recoverTailPath(ctx, path, backupDir); recErr != nil {
+			return AgentProbe{}, false, recErr
 		}
-		if !firstLine.hasTrailingNewline() {
-			if recErr := recoverTailPath(ctx, path, backupDir); recErr != nil {
-				return AgentProbe{}, false, recErr
-			}
-			return AgentProbe{}, false, nil
-		}
-		header, err = decodeHeader(path, firstLine.data, core.AgentRoleSubagent)
+		file, err = openLogFile(ctx, path, os.O_RDONLY)
 		if err != nil {
 			return AgentProbe{}, false, err
 		}
+		if file.size < headerEnd {
+			return AgentProbe{}, false, corruptedHistoryError(
+				path,
+				errors.New("history file shrank below header after tail recovery"),
+			)
+		}
+		tail, err = file.probeLastLine(ctx, headerEnd)
+		if err != nil {
+			return AgentProbe{}, false, err
+		}
+		if tail.incomplete {
+			return AgentProbe{}, false, corruptedHistoryError(path, errIncompleteTail)
+		}
 	}
-
-	// 文件仅含首行 agent_meta，尚无业务记录。
-	if lastLine.offset == 0 {
+	if !tail.found {
 		return AgentProbe{
 			AgentID:    agentID,
 			Header:     header,
@@ -376,78 +410,131 @@ func probeSubagent(
 		}, true, nil
 	}
 
-	lastEntry, err := decodeEntry(path, lastLine.offset, lastLine.data)
+	lastEntry, err := decodeEntry(path, tail.line.offset, tail.line.data)
 	if err != nil {
 		return AgentProbe{}, false, err
 	}
-	if lastEntry.Kind == core.HistoryKindRunSummary {
+	return probeSubagentTail(ctx, file, agentID, header, headerEnd, lastEntry)
+}
+
+func probeSubagentTail(
+	ctx context.Context,
+	file *logFile,
+	agentID string,
+	header core.HistoryHeader,
+	headerEnd int64,
+	lastEntry core.HistoryEntry,
+) (AgentProbe, bool, error) {
+	if _, ok := isTotalBoundary(lastEntry); ok {
+		outcome, totals, err := resolveSettledBoundary(ctx, file, headerEnd, lastEntry)
+		if err != nil {
+			return AgentProbe{}, false, err
+		}
 		return AgentProbe{
 			AgentID:     agentID,
 			Header:      header,
 			HasHistory:  true,
-			LastOutcome: lastEntry.RunSummary.Outcome,
-			Totals:      lastEntry.RunSummary.Total,
+			LastOutcome: outcome,
+			Totals:      totals,
 		}, true, nil
 	}
 
-	unfinished, err := scanUnfinishedRunFromPath(ctx, path, firstLine.offset+firstLine.length)
-	if err != nil {
-		return AgentProbe{}, false, err
+	unfinishedRev := []core.HistoryEntry{lastEntry}
+	var boundary *core.HistoryEntry
+	if lastEntry.Offset > headerEnd {
+		moreRev, hit, err := scanUntilRunSummary(ctx, file, headerEnd, &lastEntry.Offset)
+		if err != nil {
+			return AgentProbe{}, false, err
+		}
+		unfinishedRev = append(unfinishedRev, moreRev...)
+		boundary = hit
+	}
+	slices.Reverse(unfinishedRev)
+	unfinishedRev = trimLeadingSummaries(unfinishedRev)
+	if len(unfinishedRev) == 0 {
+		var outcome core.RunOutcome
+		var totals core.AgentTotals
+		if boundary != nil {
+			var err error
+			outcome, totals, err = resolveSettledBoundary(ctx, file, headerEnd, *boundary)
+			if err != nil {
+				return AgentProbe{}, false, err
+			}
+		}
+		return AgentProbe{
+			AgentID:     agentID,
+			Header:      header,
+			HasHistory:  true,
+			LastOutcome: outcome,
+			Totals:      totals,
+		}, true, nil
+	}
+
+	var prevTotal core.AgentTotals
+	if boundary != nil {
+		prevTotal, _ = isTotalBoundary(*boundary)
 	}
 	return AgentProbe{
 		AgentID:    agentID,
 		Header:     header,
 		HasHistory: true,
-		Unfinished: unfinished,
+		Unfinished: &UnfinishedRun{
+			PrevTotal: prevTotal,
+			Entries:   unfinishedRev,
+		},
 	}, true, nil
 }
 
-func scanUnfinishedRunFromPath(
+// resolveSettledBoundary 从已命中的结算边界条目（run_summary 或带 Total 的独立 summary）
+// 推导最近执行终态与全历史累计；若边界为独立 summary，在同一句柄上继续向左回溯最近 run_summary 终态。
+func resolveSettledBoundary(
 	ctx context.Context,
-	path string,
+	file *logFile,
 	headerEnd int64,
-) (*UnfinishedRun, error) {
-	unfinishedRev, prevTotal, err := scanUntilRunSummary(
-		path,
-		func(onLine func(logLine) (bool, error)) error {
-			return scanBackwardPath(ctx, path, headerEnd, nil, onLine)
-		},
-	)
+	boundary core.HistoryEntry,
+) (core.RunOutcome, core.AgentTotals, error) {
+	if boundary.Kind == core.HistoryKindRunSummary {
+		return boundary.RunSummary.Outcome, boundary.RunSummary.Total, nil
+	}
+	totals := *boundary.Summary.Total
+	if boundary.Offset <= headerEnd {
+		return "", totals, nil
+	}
+	outcome, _, err := scanLastSettled(ctx, file, headerEnd, &boundary.Offset, boundary.Summary.Total)
 	if err != nil {
-		return nil, err
+		return "", core.AgentTotals{}, err
 	}
-	slices.Reverse(unfinishedRev)
-	unfinishedRev = trimLeadingSummaries(unfinishedRev)
-	if len(unfinishedRev) == 0 {
-		return nil, nil
-	}
-	return &UnfinishedRun{
-		PrevTotal: prevTotal,
-		Entries:   unfinishedRev,
-	}, nil
+	return outcome, totals, nil
 }
 
-// scanUntilRunSummary 反向扫描日志直至遇到上一条 run_summary 或带 Total 的独立 summary，
-// 返回倒序未闭合条目与前序累计。
+// scanUntilRunSummary 从指定游标向左扫描日志直至遇到上一条 run_summary 或带 Total 的独立 summary，
+// 返回倒序未闭合条目与命中的结算边界条目（抵达 headerEnd 时为 nil）。
 func scanUntilRunSummary(
-	path string,
-	scan func(func(logLine) (bool, error)) error,
-) ([]core.HistoryEntry, core.AgentTotals, error) {
+	ctx context.Context,
+	file *logFile,
+	headerEnd int64,
+	before *int64,
+) ([]core.HistoryEntry, *core.HistoryEntry, error) {
 	var entriesRev []core.HistoryEntry
-	var prevTotal core.AgentTotals
-	err := scan(func(line logLine) (bool, error) {
-		entry, decodeErr := decodeEntry(path, line.offset, line.data)
-		if decodeErr != nil {
-			return false, decodeErr
-		}
-		if total, ok := isTotalBoundary(entry); ok {
-			prevTotal = total
-			return false, nil
-		}
-		entriesRev = append(entriesRev, entry)
-		return true, nil
-	})
-	return entriesRev, prevTotal, err
+	var boundary *core.HistoryEntry
+	err := file.scanBackward(
+		ctx,
+		headerEnd,
+		before,
+		func(line logLine) (bool, error) {
+			entry, decodeErr := decodeEntry(file.path, line.offset, line.data)
+			if decodeErr != nil {
+				return false, decodeErr
+			}
+			if _, ok := isTotalBoundary(entry); ok {
+				boundary = new(entry)
+				return false, nil
+			}
+			entriesRev = append(entriesRev, entry)
+			return true, nil
+		},
+	)
+	return entriesRev, boundary, err
 }
 
 // isTotalBoundary 判断条目是否为累计前缀和结算边界（run_summary 或带 Total 的独立 summary）。

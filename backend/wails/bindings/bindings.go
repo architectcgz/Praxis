@@ -21,12 +21,12 @@ type Bundle struct {
 type runtimeAccess struct {
 	desktop    *application.App
 	app        *sdk.App
-	startupErr error
+	startupErr *bindingError
 }
 
 func (r runtimeAccess) readyApp() (*sdk.App, error) {
 	if r.startupErr != nil {
-		return nil, wrapStartupError(r.startupErr)
+		return nil, r.startupErr
 	}
 	if r.app == nil {
 		return nil, wrapBindingError(core.NewError(core.ErrBindingUnavailable, nil, nil))
@@ -39,7 +39,7 @@ func New(desktop *application.App, app *sdk.App, startupErr error) *Bundle {
 	access := runtimeAccess{
 		desktop:    desktop,
 		app:        app,
-		startupErr: startupErr,
+		startupErr: newStartupError(startupErr),
 	}
 	return &Bundle{
 		Projects: &ProjectBindings{runtime: access},
@@ -47,7 +47,7 @@ func New(desktop *application.App, app *sdk.App, startupErr error) *Bundle {
 		Runs:     &RunBindings{runtime: access},
 		Models:   &ModelBindings{runtime: access},
 		System:   &SystemBindings{runtime: access},
-		events:   NewEventBridge(desktop, app),
+		events:   newEventBridge(desktop, app),
 	}
 }
 
@@ -65,14 +65,10 @@ func (b *Bundle) Services() []application.Service {
 
 // StartEvents 在 SDK 已就绪时建立单一静态事件通道订阅。
 func (b *Bundle) StartEvents() {
-	if b != nil && b.events != nil {
-		b.events.Start()
-	}
+	b.events.Start()
 }
 
 // StopEvents 幂等退订 SDK 事件并阻断后续向已关闭桌面宿主的投递。
 func (b *Bundle) StopEvents() {
-	if b != nil && b.events != nil {
-		b.events.Stop()
-	}
+	b.events.Stop()
 }

@@ -2,7 +2,6 @@ package bindings
 
 import (
 	"encoding/json"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -88,58 +87,39 @@ type SessionEventEnvelope struct {
 }
 
 // EventBridge 负责订阅 SDK 事件、剥离推理续传密文并投影到单一静态 Wails 事件通道。
+// Start 仅由宿主启动流程单所有者顺序调用（先于退出钩子注册）；Stop 幂等并阻断后台协程继续向桌面投递。
 type EventBridge struct {
 	desktop *application.App
 	app     *sdk.App
 
 	stopped atomic.Bool
-	mu      sync.Mutex
 	unsub   func()
 }
 
-// NewEventBridge 构造事件桥；app 为 nil（启动失败场景）时 Start 与 Stop 均为安全空操作。
-func NewEventBridge(desktop *application.App, app *sdk.App) *EventBridge {
+// newEventBridge 构造事件桥；app 为 nil（启动失败场景）时 Start 与 Stop 均为安全空操作。
+func newEventBridge(desktop *application.App, app *sdk.App) *EventBridge {
 	return &EventBridge{
 		desktop: desktop,
 		app:     app,
 	}
 }
 
-// Start 向 SDK 登记事件订阅；重复调用或停止后调用安全幂等。
+// Start 由宿主启动流程单次登记 SDK 事件订阅；app 为 nil、已启动或已停止时为空操作。
 func (b *EventBridge) Start() {
-	if b == nil || b.desktop == nil || b.app == nil || b.stopped.Load() {
+	if b.app == nil || b.stopped.Load() || b.unsub != nil {
 		return
 	}
-	b.mu.Lock()
-	if b.stopped.Load() || b.unsub != nil {
-		b.mu.Unlock()
-		return
-	}
-	b.mu.Unlock()
-
-	unsub := b.app.Subscribe(b.handle)
-
-	b.mu.Lock()
-	if b.stopped.Load() || b.unsub != nil {
-		b.mu.Unlock()
-		unsub()
-		return
-	}
-	b.unsub = unsub
-	b.mu.Unlock()
+	b.unsub = b.app.Subscribe(b.handle)
 }
 
-// Stop 幂等退订 SDK 事件并阻断后续向桌面窗口发送事件。
+// Stop 幂等退订 SDK 事件并阻断后续向桌面窗口发送事件，绝不在锁内调用外部退订。
 func (b *EventBridge) Stop() {
-	if b == nil {
+	if b.stopped.Swap(true) {
 		return
 	}
-	b.stopped.Store(true)
-	b.mu.Lock()
-	unsub := b.unsub
-	b.unsub = nil
-	b.mu.Unlock()
-	if unsub != nil {
+	if b.unsub != nil {
+		unsub := b.unsub
+		b.unsub = nil
 		unsub()
 	}
 }
@@ -149,7 +129,7 @@ func (b *EventBridge) handle(event core.Event) {
 		return
 	}
 	envelope, ok := projectEvent(event)
-	if !ok {
+	if !ok || b.stopped.Load() {
 		return
 	}
 	b.desktop.Event.Emit(SessionEventName, envelope)

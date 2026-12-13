@@ -25,17 +25,16 @@ read_when: 开发或修改应用启动初始化、默认配置补齐接入、内
 ### 构造与装配依赖
 
 - 纯包级无状态装配函数，由 `backend/sdk.Open` 调用：
-  - `Options` 含事件发射函数、可选受信任的内部 Hook 实现和时钟。固定数据根由 `config.ResolveDataRoot()` 定位。后台上下文由应用管理，不绑定启动方法的单次请求。
+  - `Options` 含必非空的事件发射函数 `Emitter`、必非空的后台任务父上下文 `Parent` 与可选受信任的内部 Hook 实现。固定数据根由 `config.ResolveDataRoot()` 定位。后台上下文由应用管理，不绑定启动方法的单次请求。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `bootstrap` | `Assemble(ctx context.Context, opts Options) (*Runtime, error)` | 按确定性拓扑完成目录、日志、工具表、配置、元数据库初始化与存储打开、引擎与核心运行域装配，产出 `*Runtime`；任一步失败立即逆序关闭已开资源并透传 `*core.Error` |
-| `bootstrap` | `LoadInitialConfig(ctx context.Context, root config.DataRoot, registry *tools.ToolRegistry) (*config.Config, error)` | 执行目录就绪、首启不覆写默认补齐（`O_EXCL`）与 `config.Load` 全量消费字段校验，产出全进程不可变共享 `*config.Config` |
-| `Runtime` | `CloseResources(ctx context.Context) error` | 仅在 SDK 完成排空后关闭数据库和日志；平级错误汇总，清理次错不遮盖主错 |
+| `Runtime` | `CloseResources(ctx context.Context) error` | 仅在 SDK 完成排空后关闭连接池、数据库和私有 `logger`；平级错误汇总，清理次错不遮盖主错 |
 
-> **包内私有**：`registerBuiltinTools() *tools.ToolRegistry` 构造并冻结全局工具注册表（注册可配置业务工具 `read_file`、`search_files`（注入解析得到的随包 `rg` 路径）、`apply_patch`、`bash`，并通过 `tools.SubagentDescriptors("")` 保留全部系统元工具与主子协作工具名；重名即编码期 panic，无错误返回），供 `config.Load` 与运行期只读共享。
+> **包内私有**：`loadInitialConfig(ctx, root, registry)` 在目录就绪后执行首启不覆写默认补齐（`O_EXCL`）与 `config.Load` 全量消费字段校验，产出全进程不可变共享 `*config.Config`；`registerBuiltinTools() *tools.ToolRegistry` 构造并冻结全局工具注册表（注册可配置业务工具 `read_file`、`search_files`（注入解析得到的随包 `rg` 路径）、`apply_patch`、`bash`，并通过 `tools.SubagentDescriptors("")` 保留全部系统元工具与主子协作工具名；重名即编码期 panic，无错误返回），供 `config.Load` 与运行期只读共享。
 
 ## 3. 依赖契约
 
@@ -45,18 +44,18 @@ read_when: 开发或修改应用启动初始化、默认配置补齐接入、内
 ## 4. 核心数据结构与状态不变量
 
 - **`Runtime` 装配结果容器（只读字段，交付 `sdk.App` 托管生命周期）**：
-  - 持有数据根、冻结配置、SQLite 数据库、历史存储、命名组件、Coordinator、Logger 和会话构造依赖。主身份名取 `Config.Agents.Primary().Name`，已有日志用文件头。
+  - 对外暴露数据根、冻结配置、SQLite 数据库、历史存储、命名组件、Coordinator 和会话构造依赖，包内私有持有底层诊断日志句柄 `logger`、HTTP 连接池与启动前默认 `*slog.Logger`（`Assemble` 成功后均保证非空，由 `CloseResources` 统一收尾释放）。主身份名取 `Config.Agents.Primary().Name`，已有日志用文件头。
 - **强顺序拓扑不变量**：
   1. **日志先于配置与存储**：`.praxis/` 目录就绪后立即打开 `praxis.log` 并通过 `slog.SetDefault(logger.Slog())` 注册为进程默认诊断日志器，确保配置语法错、SQLite 初始化或打开失败以及各内部模块经 `slog` 输出的诊断信息均完整脱敏落盘；
   2. **工具注册表先于配置加载**：必须先冻结 `ToolRegistry` 再调用 `config.Load`，使 `tools.json` 校验能够实时核验未注册工具名与禁止配置系统内置工具；
   3. **数据就绪**：`sqlite.Initialize` 仅在 `praxis.db` 缺失时初始化，`sqlite.Open` 严格校验已有库；构造 History，无全量项目预加载、无历史预建。
-  4. **单向装配**：先装配模型客户端与 Naming，再将同一 Naming 实例作为两项观察者与其他受信 Hook 注册到 Dispatcher，交给执行组件与 Coordinator。不反向注入调度器到会话。
+  4. **单向装配**：先装配模型客户端与 Naming（向 `naming.New` 仅注入 `UpdateTitle` 与 `Complete` 最小函数依赖），再将同一 Naming 实例作为两项观察者与其他受信 Hook 注册到 Dispatcher，交给执行组件与 Coordinator。不反向注入调度器到会话。
 - **启动失败零泄漏不变量**：`Assemble` 内使用按逆序登记的清理栈；若任一步失败，立即释放已打开的数据库与 `Logger`，不遗留打开的 SQLite 文件锁。
 
 ## 5. 关键流程与并发/异常边界
 
 - **正常装配流程**：
-  `ResolveDataRoot -> EnsureDirectories -> OpenLogger -> NewOutputSpill -> registerBuiltinTools -> LoadInitialConfig -> sqlite.Initialize/Open -> history.New -> provider.Router -> modelcall.WithTiming -> naming.New -> hook.NewDispatcher -> context.Compressor / approval.Gate / toolexecution.Executor -> run.NewCoordinator -> Runtime`（向 `run.CoordinatorDependencies` 直接注入 `Compressor` 与 `Executor`）。
+  `ResolveDataRoot -> EnsureDirectories -> OpenLogger -> NewOutputSpill -> registerBuiltinTools -> loadInitialConfig -> sqlite.Initialize/Open -> history.New -> provider.Router -> modelcall.WithTiming -> naming.New -> hook.NewDispatcher -> context.Compressor / approval.Gate / toolexecution.Executor -> run.NewCoordinator -> Runtime`（向 `run.CoordinatorDependencies` 直接注入 `Compressor` 与 `Executor`）。
 - **并发与锁边界**：`Assemble` 为进程启动期单次同步执行，不启动后台常驻协程，也不持有进程级锁；装配完成后全部只读配置、工具注册表与无状态引擎供运行期多会话无锁并发复用。
 - **失败与取消边界**：
   - 配置文件缺失、格式非法、工具名未注册或必需 Agent 缺失时，直接透传 `configuration.read_failed` / `configuration.invalid`（含受控 `path`/`field`/`reason`），同时把原始错误链写入 `praxis.log`；

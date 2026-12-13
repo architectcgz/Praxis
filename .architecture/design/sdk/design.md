@@ -37,10 +37,10 @@ read_when: 开发或修改纯 Go SDK 公开应用门面、B1 外部入参校验�
 | `App` | `SearchSessions(ctx, query, page) (core.SessionList, error)` | 跨项目标题检索或按 ID 定位 |
 | `App` | `RenameSession(ctx, projectID, sessionID, expectedTitle, title) error` | 无需打开，核验归属并条件改名，成功发标题事件 |
 | `App` | `SetSessionApprovalMode(ctx, projectID, sessionID, mode *core.ApprovalMode) error` | 已打开且项目启用，nil 恢复继承 |
-| `App` | `OpenSession(ctx, projectID, sessionID) (OpenedSession, error)` | 唯一冷开入口；重复请求冲突，返回主首屏、成员、统计、审批及运行快照 |
+| `App` | `OpenSession(ctx, projectID, sessionID) (OpenedSession, error)` | 唯一冷开入口；重复请求冲突，返回主首屏（`core.HistoryPage`）、成员摘要（`core.AgentSummary`）、审批及运行快照 |
 | `App` | `CloseSession(ctx, projectID, sessionID) error` | 幂等等待关闭并注销，不删除数据 |
 | `App` | `DeleteSession(ctx, projectID, sessionID) error` | 独占删除，先释放资源再清理历史和元数据 |
-| `App` | `ReadHistoryPage(ctx, projectID, sessionID, agentID, before, limit) (HistoryPage, error)` | 只读已打开会话；before 为可空物理偏移 |
+| `App` | `ReadHistoryPage(ctx, projectID, sessionID, agentID, before, limit) (core.HistoryPage, error)` | 只读已打开会话；before 为可空物理偏移 |
 | `App` | `MainLogPath(ctx, projectID, sessionID) (string, error)` | 核验归属及日志存在性，缺失不创建 |
 | `App` | `ResolveRevealPath(ctx, projectID, sessionID, rawPath) (string, error)` | 解析相对项目路径或任意本机绝对路径并核验存在性（命中工具转存目录时仍严格隔离至当前会话私有目录） |
 | `App` | `SubmitUserInput(ctx, req SubmitUserInputRequest) (SubmitResult, error)` | 含两级 ID、Prompt、Model；接纳仅返回 RunID |
@@ -54,7 +54,7 @@ read_when: 开发或修改纯 Go SDK 公开应用门面、B1 外部入参校验�
 ## 3. 依赖契约
 
 - B1 按 `contract-validation` 一次检查必填、UTF-8、长度、资源 ID、审批枚举、分页上限与游标基础范围。名称和搜索词规范化，正文保留缩进换行。失败不执行下层业务。定位文件相对路径默认锚定当前项目根目录、允许定位任意存在的本机路径，但命中工具转存根目录时仍经 `platform.ResolveInRoot` 隔离至当前会话私有目录，禁止跨会话定位。
-- 遵循 `contract-events`、`contract-error-protocol`、`contract-history-jsonl`。`backend/core` 共享公开值类型；SDK 显式投影内部快照，历史不暴露 `reasoning_state`。
+- 遵循 `contract-events`、`contract-error-protocol`、`contract-history-jsonl`。`backend/core` 共享公开值类型（含 `core.AgentSummary` 与 `core.HistoryPage`）；`OpenedSession` 与 `ReadHistoryPage` 直接复用共享值类型，历史不暴露 `reasoning_state`。
 
 ## 4. 核心数据结构与状态不变量
 
