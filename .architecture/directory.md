@@ -212,7 +212,7 @@ backend/
         ├── registry.go                  # 全局工具注册表（BusinessTool/SystemTool）与配置校验视图
         ├── toolset.go                   # Agent 冻结授权工具集（初始/延迟目录、FilterLoaded、Resolve 与最小只读委派校验）
         ├── discovery.go                 # list_tools / load_tools 延迟发现与原子加载实现
-        ├── read_file.go                 # 本地 UTF-8 文件读取工具（支持相对项目与任意绝对路径，明确 UTF-8 字节元数据）
+        ├── read_file.go                 # 本地 UTF-8 文件读取工具（支持按 1 基行号区间或 UTF-8 字节偏移分段读取）
         ├── search_files.go              # 基于随包 ripgrep (rg) 的本地只读搜索工具（免审批、可委派、支持跨目录与非 Git .gitignore）
         ├── apply_patch.go               # 本地代码补丁写入工具（支持相对项目与绝对目标路径）
         ├── apply_patch_parse.go         # 跨平台补丁语法解析与目标路径规范化校验

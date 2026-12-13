@@ -89,7 +89,7 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
   - `ToolSet.Resolve` 对已授权但未加载的延迟工具明确返回 `reason: "not_loaded"` 并引导调用 `load_tools`；对其他不可用工具仅在存在发现元工具时提示 `list_tools`，在子代理等无发现工具上下文中仅告知当前上下文不可用。
 - **路径、转存与内置 `rg` 不变量**：
   - 全部内置文件与命令工具（`read_file`、`search_files`、`apply_patch`、`bash`）在准备阶段通过 `platform.NormalizePath(env.ProjectPath, path)` 将相对路径默认锚定至所属项目根目录，同时允许传入任意本机绝对路径或跨目录路径；
-  - `read_file` 读取任意可访问本地普通 UTF-8 文件（含项目文件、当前会话输出转存文件与项目外文件，遵循符号链接），返回明确的 UTF-8 字节 `offset`/`limit`/`size`/`nextOffset` 元数据；
+  - `read_file` 读取任意可访问本地普通 UTF-8 文件（含项目文件、当前会话输出转存文件与项目外文件，遵循符号链接），支持互斥的 1 基行号区间（`startLine`/`endLine`）与 0 基 UTF-8 字节偏移（`offset`）两种定位模式，并分别返回独立的按行结果（`startLine`/`endLine`/`size`/`content`/`nextLine`，仅单行超限时给 `nextOffset`）与字节结果（`offset`/`size`/`content`/`nextOffset`）；
   - `search_files` 仅接收结构化参数（`pattern`、`path`、`glob`、`fixedStrings`、`ignoreCase`、`maxResults`），通过 `exec.CommandContext` 直接调用随包 `rg` 二进制（不经过 shell、严禁透传任意原生 CLI 标志以阻断 `--pre` 等命令执行开关），强制附加 `--json`、`--no-follow`、`--no-require-git`、`--color=never`、`--max-filesize` 与 `--` 参数分隔；命中项目内文件返回相对路径，命中项目外文件返回规范化绝对路径；`rg` 退出码 `1` 归一为空匹配成功结果，退出码 `2` 但已收集有效匹配时保留匹配结果；
   - `rg` 各平台预编译二进制在 `backend/Taskfile.yml` 打包阶段按目标架构下载并校验 SHA256 随应用输出目录分发，不将预编译二进制提交入源码仓，也不在运行期从主程序自解压可执行文件；
   - `apply_patch` 支持相对或绝对目标目录 `path` 及补丁头中的相对/绝对文件路径，写入前核验目标文件形态与父链可创建性；`bash` 校验起始工作目录存在且为目录，不限制路径也不提供 OS 级进程沙箱。

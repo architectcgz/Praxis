@@ -13,7 +13,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 
 - **负责**：
   - 渲染主代理与子代理对话流（`features/agent/` 与 `features/agent/output/`）：仅在对话区域局部订阅 对应代理的输出查询键，实现基于物理 `offset` 游标的**锚点保活向上翻页**、工具调用与回执配对、连续助手回复分组、5 类历史条目（`message` / `summary` / `error` / `interrupted` / `run_summary`）与未确认落盘警示渲染。
-  - 提供高保真工具与协作呈现：严格依据组 D 结构化错误码渲染工具状态、`read_file` 准确标注 UTF-8 **字节单位**、`apply_patch` 兼容 Windows `\` 与 POSIX `/` 路径规范化及仪器域 Diff 渲染、`bash` 区分非零退出码与工具故障、超长输出展示完整转存路径并支持本地定位，以及将 `origin === "directive"` 与 `wait_subagent` 回执渲染为独立委派/汇报卡片（区分等待超时与已汇合结果，杜绝伪造用户消息）。
+  - 提供高保真工具与协作呈现：严格依据组 D 结构化错误码渲染工具状态、`read_file` 准确区分行号范围与 UTF-8 **字节单位**、`apply_patch` 兼容 Windows `\` 与 POSIX `/` 路径规范化及仪器域 Diff 渲染、`bash` 区分非零退出码与工具故障、超长输出展示完整转存路径并支持本地定位，以及将 `origin === "directive"` 与 `wait_subagent` 回执渲染为独立委派/汇报卡片（区分等待超时与已汇合结果，杜绝伪造用户消息）。
   - 实现**仅主代理的冻结参数审批卡片**（`ToolApprovals`）：固定贴附主输入区正上方，一次展示 1 条待决审批及队列计数，完整呈现冻结命令或完整补丁差异、显式标注纯文本 `aiRiskReason`、单条防连点裁决及失效收敛。
   - 实现**纯监控、按需懒加载的可收起子代理面板**（`SubagentDeck`）：集中展示全部活跃与历史子代理的状态与全历史统计、点选历史子代理时按需懒加载正文并支持向上翻页，以及对单个仍在运行的子代理提供独立停止控制（零审批入口、零输入框或追问指令）。
   - 实现主输入区、快捷指令与选择器（`AgentTaskInput`、`useAgentTaskInput`、`useInputPickers`、`ApprovalModeSelect`、`SlashCommandMenu`）：按会话独立选择 Provider / 模型 / 推理档位与审批覆盖模式（`ask` / `auto` / `bypass` / 继承全局），以及全量消耗统计与未知/零值区分格式化（`modelUsage.ts`）。
@@ -49,7 +49,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 | `modelUsage` | `formatUsageSummary(totals: UsageTotals, expectedRequests: number): FormattedUsage` | 严格依据 `*Reports` 区分“未知/未上报”与“已知零值”，部分未上报标下限 `+`，生成展示标签与悬停精确明细 |
 | `output/EntryHistory` | `EntryHistory(props: EntryHistoryProps): ReactNode` | 渲染顶部向上翻页控制、局部 `AsyncStateView` 错误重试及已分组的历史条目列表 |
 | `output/EntryView` | `EntryView(props: EntryViewProps): ReactNode` | 分派 `message` / `summary` / `error` / `interrupted` / `run_summary` 五类业务历史记录与委派/汇报专用视图 |
-| `output/toolPresentation` | `presentToolCall(call: ToolCallView, result?: ToolResultView): ToolPresentation` | 依据组 D 稳定错误码映射工具状态、将 `read_file` 格式化为准确 UTF-8 字节范围、规范化跨平台路径并识别超长输出转存路径 |
+| `output/toolPresentation` | `presentToolCall(call: ToolCallView, result?: ToolResultView): ToolPresentation` | 依据组 D 稳定错误码映射工具状态、将 `read_file` 准确格式化为行号区间或 UTF-8 字节范围、规范化跨平台路径并识别超长输出转存路径 |
 | `output/PatchViews` | `PatchViews(props: PatchViewsProps): ReactNode` | 解析并渲染 `apply_patch` 完整补丁差异（兼容 `/` 与 `\` 路径，使用仪器域 `--inst-add-*` / `--inst-del-*` 样式） |
 | `output/TerminalOutput` | `TerminalOutput(props: TerminalOutputProps): ReactNode` | 渲染 `bash` 命令、工作目录、终端输出与非零退出码（不把非零 `exitCode` 误标为工具系统错误） |
 | `output/HandoffViews` | `HandoffViews(props: HandoffViewsProps): ReactNode` | 渲染子代理初始 `origin === "directive"` 委派任务卡片及 `wait_subagent` 结构化汇报卡片（明确区分 `timed_out` 与 `completed`） |
@@ -76,7 +76,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 - **工具配对与准确呈现不变量（`history/entries.ts` & `output/toolPresentation.ts`）**：
   - 后端 `ReadBackward` 已保证不拆散工具调用与回执；前端按 `offset` 升序扫描，将 `role === "tool"` 中的 `tool_result` 精确配对至前方最近未闭合 `assistant` 的同 `callId` `tool_call`；
   - 同轮连续工具调用收拢入单张活动账本 `.acts`（展开体 `.act-body` 为扁平仪器域，禁止嵌套圆角卡片）；
-  - `read_file` 展示范围明确使用 `字节` 单位（`offset`、`limit`、`size`、`nextOffset`），严禁误标为行号或字符；
+  - `read_file` 按行模式明确展示 `startLine`/`endLine`/`nextLine` 行号范围并从精确 `startLine` 起算代码行号，字节模式明确使用 `字节` 单位（`offset`/`limit`/`size`/`nextOffset`），两者绝不混淆或伪造行号；
   - `apply_patch` 统一将路径中的 `\` 归一化展示并与项目相对路径对齐；
   - 工具成功/失败/超时/拒绝/中断徽章 **100% 依据 `tool_result.error?.code` 判定**（组 D 8 个稳定码），绝不对工具输出正文做字符串或正则匹配；超长输出被截断时解析并完整展示转存路径，附带一键 `revealPath` 定位按钮。
 - **主代理冻结审批安全不变量（`ToolApprovals`）**：
