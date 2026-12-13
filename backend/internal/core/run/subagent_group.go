@@ -27,7 +27,7 @@ type SubagentGroup struct {
 type subagentSlot struct {
 	info   tools.SubagentInfo
 	run    *Run
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	done   chan struct{}
 }
 
@@ -118,7 +118,7 @@ func (g *SubagentGroup) StartSubagent(
 		return tools.SubagentStartedResult{}, err
 	}
 	// 工具调用结束不会取消子任务，只有主任务或该子任务自己的停止信号能取消它。
-	child, cancel := context.WithCancel(parent.ctx)
+	child, cancel := context.WithCancelCause(parent.ctx)
 	r := &Run{
 		deps:         parent.deps,
 		ctx:          child,
@@ -170,7 +170,7 @@ func (g *SubagentGroup) execute(slot *subagentSlot) {
 	r := slot.run
 	r.emit("", core.RunStarted{StartedAt: r.startedAt})
 	outcome, failure := r.execute()
-	slot.cancel()
+	slot.cancel(errExecutionCancelled)
 	g.mu.Lock()
 	slot.info.Active = false
 	slot.info.Outcome = outcome
@@ -195,9 +195,11 @@ func (g *SubagentGroup) execute(slot *subagentSlot) {
 	r.emit("", core.SubagentReleased{})
 }
 
-func (g *SubagentGroup) CancelSubagent(_ tools.Environment, id string) error { return g.stop(id, "") }
+func (g *SubagentGroup) CancelSubagent(_ tools.Environment, id string) error {
+	return g.stop(id, "", errExecutionCancelled)
+}
 
-func (g *SubagentGroup) stop(id, runID string) error {
+func (g *SubagentGroup) stop(id, runID string, cause error) error {
 	g.mu.Lock()
 	slot := g.slots[id]
 	if slot == nil || !slot.info.Active || (runID != "" && slot.info.RunID != runID) {
@@ -205,7 +207,7 @@ func (g *SubagentGroup) stop(id, runID string) error {
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
 	}
 	g.mu.Unlock()
-	slot.cancel()
+	slot.cancel(cause)
 	return nil
 }
 
@@ -257,24 +259,24 @@ func (g *SubagentGroup) WaitSubagents(
 }
 
 func (g *SubagentGroup) takeReportsLocked(wanted map[string]bool, all bool) ([]tools.SubagentReport, bool, error) {
-	pending := make(map[string]bool, len(wanted))
+	// 以当前槽位 Active 作为是否仍在运行的唯一判据，避免非终态进展或历史终态报告误判运行中任务已结束。
+	hasActive := false
 	for id := range wanted {
 		slot := g.slots[id]
 		if slot == nil {
 			return nil, false, core.NewError(core.ErrInvalidToolCall, nil, nil)
 		}
 		if slot.info.Active {
-			pending[id] = true
+			hasActive = true
 		}
 	}
 	var result []tools.SubagentReport
 	for _, report := range g.reports {
 		if wanted[report.AgentID] {
 			result = append(result, report)
-			delete(pending, report.AgentID)
 		}
 	}
-	if len(pending) > 0 && (all || len(result) == 0) {
+	if hasActive && (all || len(result) == 0) {
 		return nil, false, nil
 	}
 	g.reports = slices.DeleteFunc(g.reports, func(r tools.SubagentReport) bool { return wanted[r.AgentID] })
@@ -291,7 +293,7 @@ func (g *SubagentGroup) CloseAndWait() {
 	}
 	g.mu.Unlock()
 	for _, slot := range slots {
-		slot.cancel()
+		slot.cancel(errExecutionCancelled)
 	}
 	for _, slot := range slots {
 		<-slot.done

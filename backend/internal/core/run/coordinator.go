@@ -44,7 +44,7 @@ type Coordinator struct {
 // 主槽从接纳一直占用至 AfterRun 返回。所有可变字段归 Coordinator.mu，不跨外部调用。
 type mainSlot struct {
 	ctx        context.Context
-	cancel     context.CancelFunc
+	cancel     context.CancelCauseFunc
 	done       chan struct{}
 	sess       *session.Session
 	input      hook.UserInput
@@ -97,7 +97,7 @@ func (c *Coordinator) StartMainRun(
 		c.mu.Unlock()
 		return SubmitResult{}, core.NewError(core.ErrAgentExecuting, nil, nil)
 	}
-	task, cancel := context.WithCancel(context.Background())
+	task, cancel := context.WithCancelCause(context.Background())
 	slot := &mainSlot{
 		ctx:    task,
 		cancel: cancel,
@@ -124,7 +124,7 @@ func (c *Coordinator) submit(slot *mainSlot) {
 				AgentID:   input.AgentID,
 				RunID:     input.RunID,
 			},
-			Payload: core.RunNotStarted{Error: failure(err, core.ErrInternal)},
+			Payload: core.RunNotStarted{Error: submitFailure(err)},
 		})
 		return
 	}
@@ -198,7 +198,7 @@ func inputError(err error, prompt string) error {
 }
 
 func (c *Coordinator) release(slot *mainSlot) {
-	slot.cancel()
+	slot.cancel(errExecutionCancelled)
 	c.mu.Lock()
 	delete(c.slots, slot.input.SessionID)
 	close(slot.done)

@@ -62,7 +62,7 @@ func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID
 	if slot.input.AgentID == agentID && slot.input.RunID == runID {
 		slot.stopping = true
 		c.mu.Unlock()
-		slot.cancel()
+		slot.cancel(errMainUserStopped)
 		return nil
 	}
 	r := slot.run
@@ -70,7 +70,7 @@ func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID
 	if r == nil {
 		return core.NewError(core.ErrConflict, nil, nil)
 	}
-	return r.children.stop(agentID, runID)
+	return r.children.stop(agentID, runID, errSubagentUserStopped)
 }
 
 // StopSession 只在会话关门并排空短操作后调用。输入检查未返回时只登记停止，不打断检查。
@@ -85,7 +85,7 @@ func (c *Coordinator) StopSession(ctx context.Context, projectID, sessionID stri
 	cancel := slot.committing
 	c.mu.Unlock()
 	if cancel {
-		slot.cancel()
+		slot.cancel(errExecutionCancelled)
 	}
 	return slot.wait(ctx)
 }
@@ -110,7 +110,7 @@ func (c *Coordinator) Shutdown(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 	for _, slot := range slots {
-		slot.cancel()
+		slot.cancel(errExecutionCancelled)
 	}
 	for _, slot := range slots {
 		if err := slot.wait(ctx); err != nil {

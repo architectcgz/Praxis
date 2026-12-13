@@ -233,7 +233,15 @@ func (r *Run) request(
 		}
 		return resp, r.finishAttempt(attempt, call, resp, err)
 	}
-	return modelcall.Retry(ctx, r.deps.RetryPolicy, attemptOnce)
+	resp, err := modelcall.Retry(ctx, r.deps.RetryPolicy, attemptOnce)
+	if err != nil && !errors.Is(r.ctx.Err(), context.Canceled) && isTimeoutError(err) {
+		err = core.NewError(
+			core.ErrExecutionTimeout,
+			map[string]any{core.ErrParamStage: string(stage)},
+			err,
+		)
+	}
+	return resp, err
 }
 
 func (r *Run) finishAttempt(ctx context.Context, call hook.ModelCall, resp modelcall.Response, err error) error {
@@ -251,7 +259,7 @@ func (r *Run) finishAttempt(ctx context.Context, call hook.ModelCall, resp model
 		if writeErr := r.recordAttemptFailure(ctx, &end, resp.Blocks, err); writeErr != nil {
 			err = fmt.Errorf("%w (model attempt failed: %v)", storageError(writeErr), err)
 			end.Status = core.ModelRequestStatusFailed
-			end.Error = new(failure(err, core.ErrExecutionStorageError))
+			end.Error = &core.Failure{Code: string(core.ErrExecutionStorageError)}
 		}
 	}
 	r.emit(call.TurnID, end)
@@ -276,7 +284,9 @@ func (r *Run) recordAttemptFailure(
 ) error {
 	var entry core.HistoryEntry
 	now := time.Now().UTC()
-	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+	if errors.Is(ctx.Err(), context.Canceled) ||
+		errors.Is(r.ctx.Err(), context.Canceled) ||
+		errors.Is(err, context.Canceled) {
 		end.Status = core.ModelRequestStatusInterrupted
 		entry = core.NewModelRequestInterruptedEntry(now, core.ModelRequestInterrupted{
 			Stage:   end.Stage,
@@ -285,7 +295,7 @@ func (r *Run) recordAttemptFailure(
 		})
 	} else {
 		end.Status = core.ModelRequestStatusFailed
-		end.Error = new(failure(err, core.ErrExecutionProviderError))
+		end.Error = new(runFailure(err, end.Stage, core.ErrExecutionProviderError))
 		entry = core.NewModelRequestErrorEntry(now, core.ModelRequestError{
 			Stage:   end.Stage,
 			Error:   *end.Error,
