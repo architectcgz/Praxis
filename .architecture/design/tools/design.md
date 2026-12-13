@@ -12,10 +12,10 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 ## 1. 职责与非职责
 
 - **负责**：
-  - 定义 Provider 中立的工具接口 `Tool`、`ToolDefinition`、`PreparedCall` 与结构化 `ToolResult`，严格拆分“参数解码与冻结准备（B5）”与“真实执行（B6）”两阶段。
+  - 定义 Provider 中立的工具接口 `Tool`、`ToolDefinition`、`PreparedCall`、结构化 `ToolResult` 与准备/解析阶段轻量业务错误 `*CallError`，严格拆分“参数解码与冻结准备（B5）”与“真实执行（B6）”两阶段。
   - 维护启动期冻结的全局 `ToolRegistry`（区分 `BusinessTool` 可配置业务工具与 `SystemTool` 不可配置系统内置工具），向 `config` 提供只读注册视图。
-  - 实现授权工具集 `ToolSet` 与按需延迟加载元工具（`list_tools` / `load_tools`），在当前 Agent 授权且未禁用的子集内提供初始/延迟目录视图、已加载工具过滤、按名解析、原子加载与最小权限委派校验。
-  - 实现核心内置工具（`read_file`、`search_files`、`apply_patch`、`bash`）、动词开头的主子协作工具（`list_subagents`、`start_subagent`、`wait_subagent`、`list_subagent_definitions`、`cancel_subagent`、`report_to_main`）以及超长输出流式截断转存（`spill.go`）。
+  - 实现授权工具集 `ToolSet` 与按需延迟加载元工具（`list_tools` / `load_tools`），在当前 Agent 授权且未禁用的子集内提供初始/延迟目录视图、已加载工具过滤、带精准不可用原因的按名解析、原子加载与最小权限委派校验。
+  - 实现核心内置工具（`read_file`、`search_files`、`apply_patch`、`bash`）、动词开头的主子协作工具（`list_subagents`、`start_subagent`、`wait_subagent`、`list_subagent_definitions`、`cancel_subagent`、`report_to_main`）以及超长输出流式截断转存（`OutputSpill`）。
 - **不负责**：
   - 不承担审批策略裁决、人工挂起或 `auto` 风险审核（归属 `run/approval`，仅由主代理绑定）。
   - 不负责单轮工具批次并发调度或 Hook 触发（归属 `run/toolexecution`），也不负责业务事件推送（归属 `run`）。
@@ -26,26 +26,50 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 ### 构造与装配依赖
 
 - `NewRegistry() *ToolRegistry`：启动期注册全部业务工具与系统保留名，装配完成后只读共享。
-- 内置工具工厂：`NewReadFile(limits)`、`NewSearchFiles(rgPath, limits)`、`NewApplyPatch(limits)`、`NewBash(shell, limits)`、`NewSubagentTools(runtime SubagentRuntime)`、`NewListTools(list)`、`NewLoadTools(load)`、`NewOutputSpill(baseDir)`。
+- `NewToolSet(authorized []Tool) *ToolSet`：按冻结授权工具列表构造只读 `ToolSet`，存在延迟工具时自动挂载 `list_tools` / `load_tools`。
+- `NewOutputSpill(baseDir string) OutputSpill`：构造基于临时根目录的会话私有输出转存管理器。
+- 内置工具工厂：`NewReadFile(limits)`、`NewSearchFiles(rgPath, limits)`、`NewApplyPatch(maxPatchBytes)`、`NewBash(shell, limits)`、`NewSubagentTools(host SubagentRuntime)`、`NewListTools(list)`、`NewLoadTools(load)`。
 - `ResolveRipgrepBinary() string`：解析随桌面应用打包的 `rg`（Windows 下 `rg.exe`）路径——优先定位当前可执行文件同级目录随包分发的 `rg` 二进制，开发期可回退至 `PATH` 中的 `rg`。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `Tool`（接口） | `Definition() ToolDefinition` / `NewArguments() any` / `Prepare(args any, env Environment) (PreparedCall, error)` | 两阶段工具协议：先严格解码并校验产出冻结的 `PreparedCall{ Input, Execute }`，审批后零二次解析直接执行 |
-| 声明式能力接口 | `ReadOnlyTool` / `InitialExposure` / `ApprovalPolicy` / `DelegationPolicy` / `RolePolicy` | 声明工具只读性、初始直出/延迟、是否需审批、是否可委派给子代理与角色限制 |
-| `ToolRegistry` | `Register` / `RegisterSystem` / `ReserveSystem` / `Get` / `Kind` / `ConfigurableTools` / `SystemTools(role)` | 区分可配置业务工具与不可禁用系统工具，向 `config` 与 `run` 提供只读视图 |
-| `ToolSet` | `Tools() []Tool` / `Immediate() []ToolDefinition` / `Deferred() []ToolDefinition` / `FilterLoaded(names []string) []string` / `Resolve(name string, loaded []string) Tool` / `ValidateDelegation(names []string) ([]Tool, error)` | 维护单个 Agent 冻结的授权工具集：静态暴露初始直出与延迟工具定义（存在延迟工具时自动纳入 `list_tools`/`load_tools`）、按当前授权延迟集过滤本轮 `loaded` 列表、按名解析当前已可用工具（含 `list_tools`/`load_tools`）并校验子代理最小只读免审批委派子集 |
-| `OutputSpill` | `SessionDir(sessionID string) string` / `BoundResult(sessionID string, result ToolResult, inlineBytes int) (ToolResult, error)` | 限制工具回执内联体积，超长正文流式落盘至当前会话私有临时目录并返回查阅路径 |
+| `Tool`（接口） | `Definition() ToolDefinition` | 返回只读共享的工具元数据定义（名称、描述、JSON Schema） |
+| `Tool`（接口） | `NewArguments() any` | 返回带业务默认值的独立非 nil 参数结构体指针，供编排层严格解码 |
+| `Tool`（接口） | `Prepare(args any, env Environment) (PreparedCall, *CallError)` | 校验已解码参数、规范化路径并冻结 `PreparedCall{Input, Execute}`，不得产生副作用；失败直接返回结构化 `*CallError` |
+| `ToolRegistry` | `Register(candidate Tool) error` | 启动期注册可在 `tools.json` 启停的可配置业务工具 |
+| `ToolRegistry` | `RegisterSystem(candidate Tool) error` | 启动期注册不可禁用的系统内置工具 |
+| `ToolRegistry` | `ReserveSystem(definition ToolDefinition) error` | 保留系统元工具名称与只读定义（如 `list_tools`/`load_tools`），运行期按 `ToolSet` 绑定 |
+| `ToolRegistry` | `Get(name string) (Tool, bool)` | 按名称查找已绑定实现的工具；仅保留名称的元工具返回 `false` |
+| `ToolRegistry` | `Kind(name string) (ToolKind, bool)` | 查询已注册工具的分类（`BusinessTool` 或 `SystemTool`） |
+| `ToolRegistry` | `IsSystemTool(name string) bool` | 判断指定名称是否已注册为不可配置的系统内置工具 |
+| `ToolRegistry` | `ConfigurableTools() []ToolDefinition` | 按名称升序返回全部可配置业务工具定义 |
+| `ToolRegistry` | `ConfigurableToolNames() []string` | 按名称升序返回全部可配置业务工具名称，供配置加载边界校验 |
+| `ToolRegistry` | `SystemTools(role core.AgentRole) []Tool` | 按名称升序返回适用于指定角色且已绑定实现的系统内置工具 |
+| `ToolSet` | `Tools() []Tool` | 返回授权集内全部已绑定工具的冻结只读视图（不含自动挂载的发现元工具） |
+| `ToolSet` | `Immediate() []ToolDefinition` | 返回首轮直出工具定义（存在延迟工具时自动包含 `list_tools` 与 `load_tools`） |
+| `ToolSet` | `Deferred() []ToolDefinition` | 返回本授权集内需经 `load_tools` 按需加载的延迟工具定义列表 |
+| `ToolSet` | `FilterLoaded(names []string) []string` | 按当前授权延迟集过滤历史已加载工具名，返回去重升序列表 |
+| `ToolSet` | `Resolve(name string, loaded []string) (Tool, *CallError)` | 按名与本轮已加载列表解析可用工具；不可用时按当前上下文精准返回 `tool_not_available`（区分 `reason: "not_loaded"` 与无发现工具上下文） |
+| `ToolSet` | `ValidateDelegation(names []string) ([]Tool, error)` | 校验子代理最小只读免审批委派子集，去重升序返回共享工具实例 |
+| `OutputSpill` | `SessionDir(sessionID string) string` | 返回指定会话私有的工具输出转存目录路径 |
+| `OutputSpill` | `BoundResult(sessionID string, result ToolResult, inlineBytes int) ToolResult` | 限制工具回执内联体积，超长正文落盘并返回查阅路径；转存失败直接产出带勿重跑提示的 `tool_output_save_failed` 回执 |
+| `tools` | `NewLoadTools(load func([]string) ([]Tool, *CallError)) Tool` | 构造原子加载延迟工具的 `load_tools` 系统元工具，加载失败直接消费 `*CallError` |
+| `tools` | `EnabledBusinessTools(registry *ToolRegistry, enabled map[string]bool, role core.AgentRole) []Tool` | 按启用配置与 Agent 角色从注册表筛选授权业务工具列表 |
+
+> 声明式能力接口：`ReadOnlyTool`、`InitialExposure`、`ApprovalPolicy`、`DelegationPolicy`、`RolePolicy` 及对应包级查询辅助 `IsReadOnly`、`ExposeInitially`、`RequiresApproval`、`IsDelegatable`、`AppliesToRole` 供泛型适配器 `Function[Arguments]` 与调用方查询。
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`（`AgentRole`、`Failure`、`Error`）、`backend/internal/platform`（`path.go` 跨平台路径规范化与符号链接防逃逸）。
+- 消费的下层端口：`backend/core`（`AgentRole`、`Failure`、`Error`、`ToolInterruptReason`）、`backend/internal/platform`（跨平台路径规范化与符号链接防逃逸）。
 - 遵守的共享契约：`contract-error-protocol`、`contract-validation`（B5 模型参数校验 + B6 真实 OS 副作用前路径实检）。
 
 ## 4. 核心数据结构与状态不变量
 
+- **单通道工具执行回执不变量**：
+  - `PreparedCall.Execute func(context.Context) ToolResult` 始终返回完整 `ToolResult`（含 `Text`、`Error *core.Failure`、`Cause error`、`LoadedTools []string`），所有工具级可恢复失败、超时、转存失败与外层取消均由工具自身收口，不额外返回 `error`；
+  - `ToolResult.Text` 与 `CallError.Message` 仅包含面向模型的安全可操作文案；`Cause` 仅用于内部 Hook 与诊断观察，绝不透给模型、历史或前端。
 - **工具清单与初始暴露矩阵（统一动词开头，保留经典短名 `bash`）**：
   - **可配置业务工具（`tools.json` 控制启停，未配置默认启用）**：
     - `read_file`：主/子可用、初始直出、只读、免审批、**可委派**；
@@ -56,24 +80,26 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
   - **系统内置元工具（不可在 `tools.json` 禁用、免审批、不可委派）**：
     - `list_tools`（只读）、`load_tools`（串行）：仅当本次 Run 存在至少 1 个延迟工具时自动暴露；子代理无延迟工具，因此自动隐藏。
   - **系统内置主子协作工具（不可在 `tools.json` 禁用、免审批、不可委派）**：
-    - 主代理初始直出：`list_subagents`（只读，查当前主 Run 下运行与已结束的子代理实例状态）、`start_subagent`（默认 `delegate` 模板，显式校验最小只读授权，明确受主 Run 生命周期约束）、`wait_subagent`（`any|all`，单次最多 30s，直接返回阶段性与终态汇报）；
-    - 主代理延迟加载：`list_subagent_definitions`（只读，查 `agents/*/AGENT.md` 可委派定义模板）、`cancel_subagent`（取消不再需要的活跃子代理）；
+    - 主代理初始直出：`list_subagents`（只读）、`start_subagent`（默认 `delegate` 模板，显式校验最小只读授权，受主 Run 生命周期约束）、`wait_subagent`（`any|all`，单次最多 30s，直接返回阶段性与终态汇报）；
+    - 主代理延迟加载：`list_subagent_definitions`（只读）、`cancel_subagent`（取消不再需要的活跃子代理）；
     - 子代理初始直出：`report_to_main`（向主代理提交阶段性纯文本进展，终态由子代理 `Run` 在结算时自动回流）。
 - **两步冻结不变量**：模型 JSON 参数先通过严格解码与 `Prepare` 校验，冻结产出 `PreparedCall.Input` 与强类型执行闭包；审批界面展示的原文与批准后真实执行的参数为同一份冻结输入。
-- **延迟加载原子不变量**：`load_tools` 整批原子校验传入名称，只要存在任一未注册、被禁用或超出当前 Agent 授权的工具名即整体报错拒绝，不部分加载；重复加载已直出或已加载工具幂等成功且只记录延迟工具名。
+- **延迟加载原子与上下文感知解析不变量**：
+  - `load_tools` 整批原子校验传入名称，只要存在任一未注册、被禁用或超出当前 Agent 授权的工具名即整体返回 `*CallError` 拒绝，不部分加载；重复加载已直出或已加载工具幂等成功且只记录延迟工具名；
+  - `ToolSet.Resolve` 对已授权但未加载的延迟工具明确返回 `reason: "not_loaded"` 并引导调用 `load_tools`；对其他不可用工具仅在存在发现元工具时提示 `list_tools`，在子代理等无发现工具上下文中仅告知当前上下文不可用。
 - **路径、转存与内置 `rg` 安全不变量**：
   - `read_file` 仅允许读取所属 `active` 项目目录或**当前会话私有**输出转存目录内的普通文件（返回明确的 UTF-8 字节 `offset`/`limit`/`size`/`nextOffset` 元数据）；
   - `search_files` 仅接收结构化参数（`pattern`、`path`、`glob`、`fixedStrings`、`ignoreCase`、`maxResults`），通过 `exec.CommandContext` 直接调用随包 `rg` 二进制（不经过 shell、严禁透传任意原生 CLI 标志以阻断 `--pre` 等命令执行开关），强制附加 `--no-follow`、`--color=never` 与 `--` 参数分隔，并经 `platform.ResolveInRoot` 锁死搜索路径位于所属 `active` 项目目录内；`rg` 退出码 `1` 归一为空匹配成功结果；
   - `rg` 各平台预编译二进制在 `backend/Taskfile.yml` 打包阶段按目标架构下载并校验 SHA256 随应用输出目录分发，不将预编译二进制提交入源码仓，也不在运行期从主程序自解压可执行文件；
-  - `apply_patch` 统一处理 `/` 与 `\` 跨平台路径并防逃逸（新建或移动目标在目标尚不存在时，于本工具内沿父链定位最近已存在目录并经 `platform.ResolveInRoot` 实检）；`bash` 仅校验起始工作目录位于项目内，不提供 OS 级进程沙箱。
+  - `apply_patch` 统一处理 `/` 与 `\` 跨平台路径并防逃逸（新建或移动目标在目标尚不存在时，沿父链定位最近已存在目录并经 `platform.ResolveInRoot` 实检）；`bash` 仅校验起始工作目录位于项目内，不提供 OS 级进程沙箱。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`B5 严格解码 -> Tool.Prepare 归一化路径、校验参数并冻结强类型输入 -> （主代理高风险工具经 approval 放行） -> PreparedCall.Execute 在 B6 实检真实路径/符号链接后执行 -> OutputSpill 截断超长输出并落盘返回查阅路径`。
+- **正常流程**：`B5 严格解码 -> Tool.Prepare 归一化路径、校验参数并冻结强类型输入 -> （主代理高风险工具经 approval 放行） -> PreparedCall.Execute 在 B6 实检真实路径/符号链接后执行并返回 ToolResult -> OutputSpill.BoundResult 截断超长输出并落盘返回查阅路径`。
 - **并发与锁边界**：`ToolRegistry` 与 `ToolSet` 在装配/配置加载后完全只读无锁并发共享；每个 `Tool` 实例无可变调用状态，单次执行数据全部封装在 `PreparedCall` 闭包与 `Environment` 值拷贝中。
 - **失败与取消边界**：
-  - 参数非法返回 `invalid_tool_call`；工具未加载或越权返回 `tool_not_available`；执行失败（含随包 `rg` 缺失或异常退出）返回 `tool_execution_failed`；工具单次执行超时返回 `tool_timeout`（`bash` 超时同时交付已捕获的部分输出或转存路径，并标注 `SideEffect = true` 避免模型误重跑）；外部取消返回 `tool_interrupted`；
-  - `search_files` 与 `bash` 均响应 `ctx` 取消与单次执行超时并在 `WaitDelay` 内回收子进程；`wait_subagent` 单次 30s 超时仅返回 `timed_out` 让主代理恢复决策，绝不自动取消子代理。
+  - 参数非法返回 `invalid_tool_call`；工具未加载或越权返回 `tool_not_available`；执行失败（含随包 `rg` 缺失、异常退出或子代理注册故障）返回 `tool_execution_failed`；工具单次执行超时返回 `tool_timeout`（`bash` 超时同时在结构化 JSON 中交付已捕获的部分输出或转存路径及 `timedOut: true`）；超长输出转存失败返回带勿重跑提示的 `tool_output_save_failed`；
+  - 外部 `ctx` 取消优先收口为 `tool_interrupted{reason:"canceled"}`（含 `start_subagent`、`report_to_main`、`wait_subagent`、`apply_patch` 准备阶段与命令子进程）；`search_files` 与 `bash` 均在 `WaitDelay` 内回收子进程；`wait_subagent` 单次 30s 超时仅返回 `timed_out` 让主代理恢复决策，绝不自动取消子代理。
 
 ## 6. 代码落点
 
@@ -81,6 +107,6 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（随桌面构建打包分发原生 `ripgrep` 提供只读 `search_files`，以结构化参数严格封装）**：相比依赖 `bash` 搜代码，单独的 `search_files` 具备只读、免审批、可并发与可委派给子代理四大能力；相比手写目录扫描引擎，直接随包分发 `rg`（置于安装包同级目录、构建期 SHA256 校验、不入 Git、不运行期自解压）零维护算法即可获得 `.gitignore` 与极速搜索体验，同时通过结构化白名单参数彻底隔离 `--pre` 等危险开关。
-- **取舍 2（`list_subagents`、`start_subagent`、`wait_subagent` 初始直出，`list_subagent_definitions` 与 `cancel_subagent` 延迟加载，不设运行中指令插话工具）**：主代理启动子代理后通常紧接查状态或等待结果，三者直出避免额外加载往返；子代理保持一次性明确目标专注执行，需要改方向时直接取消重派，消除运行中插话与指令队列复杂度。
-- **取舍 3（`Prepare -> PreparedCall` 两阶段冻结设计）**：强制在审批之前完成参数解码、默认值填充与结构校验，保证审批预览与实际执行严格一致且无二次解析，代价是新工具需按两阶段实现接口。
+- **取舍 1（随桌面构建打包分发原生 `ripgrep` 提供只读 `search_files`，以结构化参数严格封装）**：相比依赖 `bash` 搜代码，单独的 `search_files` 具备只读、免审批、可并发与可委派给子代理四大能力；通过结构化白名单参数彻底隔离 `--pre` 等危险开关。
+- **取舍 2（`list_subagents`、`start_subagent`、`wait_subagent` 初始直出，`list_subagent_definitions` 与 `cancel_subagent` 延迟加载，不设运行中指令插话工具）**：主代理启动子代理后通常紧接查状态或等待结果，三者直出避免额外加载往返；子代理保持一次性明确目标专注执行，需要改方向时直接取消重派。
+- **取舍 3（`Prepare -> *CallError` 与 `Execute -> ToolResult` 窄契约收口）**：强制在审批之前完成参数解码、默认值填充与结构校验并冻结输入；同时将工具级全部失败收敛为明确结构化值，避免上层编排层承担类型断言与错误归约职责。

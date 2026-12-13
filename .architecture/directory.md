@@ -24,8 +24,8 @@ read_when: 从目标代码路径反查所属设计与需求，或从需求/设�
 | `backend/internal/core/session/` | `design-session` | `REQ-WS-02..03`, `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 打开、关闭与删除排空、Agent 名册与审批、冷恢复及历史读写 |
 | `backend/internal/core/naming/` | `design-naming` | `REQ-WS-02`, `REQ-MODEL-01` | `contract-events`, `contract-error-protocol`, `contract-validation` | 内置输入及运行后观察，普通标题和智能优化，后台任务回收 |
 | `backend/internal/core/run/` | `design-run`, `design-run-loop` | `REQ-WS-03`, `REQ-EXEC-01..04`, `REQ-COLLAB-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | Coordinator 独占提交与运行，Run 组织执行和结算，Loop 驱动推理，SubagentGroup 等待子任务退出 |
-| `backend/internal/core/run/approval/` | `design-approval` | `REQ-TOOL-03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 仅主代理的冻结参数人工审批挂起队列（构造期零 `Emitter`，经 `OnWaitingChanged` 切状态并由 `Run` 绑定 `Emit` 投递审批载荷）与 `auto` 模式非流式风险审核（异常保守降级转人工、明细入 `praxis.log`、用量入 Run 统计） |
-| `backend/internal/core/run/toolexecution/` | `design-toolexecution` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 工具禁用/授权校验、两步准备、只读并发/写串行执行调度、结构化错误码回执（构造期零 `Emitter`，经调用方预绑定 `Emit` 投递工具进度载荷） |
+| `backend/internal/core/run/approval/` | `design-approval` | `REQ-TOOL-03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 仅主代理的冻结参数人工审批挂起队列（构造期注入 `Emitter` 按 `Request.Source` 投递审批事件、经 `OnWaitingChanged` 切状态、返回互斥 `Outcome` 枚举）与 `auto` 模式非流式风险审核（异常保守降级转人工、明细入 `praxis.log`、用量入 Run 统计） |
+| `backend/internal/core/run/toolexecution/` | `design-toolexecution` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 不可用项即时回执、两步参数准备、只读并发/写串行调度、结构化错误码回执（构造期注入 `Emitter`，批次载体 `toolBatch` 按 `Source` 投递工具进度事件） |
 | `backend/internal/core/run/hook/` | `design-hook` | `REQ-WS-02`, `REQ-EXEC-01..02`, `REQ-TOOL-01` | `contract-error-protocol`, `contract-validation` | 只读输入检查、专用拒绝值、输入提交后与运行结束观察、模型及工具扩展分发 |
 | `backend/internal/context/` | `design-context` | `REQ-EXEC-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 活跃窗口模型上下文构建、实测锚点与协议对齐预算估算及 90%->10%-20% 基于 `offset` 的摘要压缩 |
 | `backend/internal/modelcall/` | `design-modelcall` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 纯净抽象模型请求接口 `Client`（非流式 `Complete` / 流式 `Stream`、保序组装）、非侵入计时装饰器 `WithTiming` 与通用阶梯退避重试函数 `Retry`（零 `Emitter`/Hook/存储依赖，供 `run` 及任意未来模块共用） |
@@ -158,14 +158,14 @@ backend/
     │       ├── subagent_group.go            # 绑定当次主 Run 的 subagents map、配额、汇报队列（供 report_to_main 与 wait_subagent）与同生共死收尾
     │       ├── control.go                   # 按 Run 停止、按 Session 停运与主代理审批裁决路由
     │       ├── run.go                       # 主子 Run、冻结工具与审批、运行期事件、模型尝试与结算
-    │       ├── loop.go                      # [design-run-loop] 构造期零 Emitter 单 Agent ReAct 多轮循环 Execute（预算检查、按需压缩与直连工具批）、局部 workingCtx 演进与 LoopCallback.OnTurnEnded
+    │       ├── loop.go                      # [design-run-loop] 单 Agent ReAct 多轮循环 Execute（注入共享 Emitter、按轮补齐 EventSource.TurnID、驱动预算/压缩/工具批）与 LoopCallback.OnTurnEnded
     │       ├── turn.go                      # [design-run-loop] 单轮预算压缩检查（非流式）、模型推理（流式）、工具批直调落盘与 turn_started/ended 闭合
     │       ├── settle.go                    # 主 Run 结算前级联停子、run_summary 刷盘与 run_exited_uncommitted 收口
     │       ├── approval/                    # [design-approval | REQ-TOOL-03]
-    │       │   ├── gate.go                  # 仅主代理的冻结参数人工审批挂起、单次裁决、取消失效、OnWaitingChanged 回调与 Run 绑定 Emit（构造期零 Emitter）
+    │       │   ├── gate.go                  # 仅主代理的冻结参数人工审批挂起、单次裁决、取消失效、互斥 Outcome 枚举、OnWaitingChanged 回调与共享 Emitter 投递
     │       │   └── review.go                # auto 模式非流式风险审核（异常保守降级转人工、详情入 praxis.log，用量汇入 Run 统计）
     │       ├── toolexecution/               # [design-toolexecution | REQ-TOOL-01..03]
-    │       │   └── executor.go              # 禁用/授权校验、两步参数准备、只读并发/写串行调度、结构化错误码回执与预绑定 Emit 投递（构造期零 Emitter）
+    │       │   └── executor.go              # 不可用即时回执、两步参数准备、只读并发/写串行调度、toolBatch 批次载体与共享 Emitter 进度投递
     │       └── hook/                        # [design-hook | REQ-WS-02, REQ-EXEC-01..02, REQ-TOOL-01]
     │           ├── dispatcher.go            # 不可变顺序 Hook 分发器（nil 安全、无锁并发读）
     │           └── hooks.go                 # 只读输入与专用拒绝值、运行结果、模型、工具和压缩观察接口
