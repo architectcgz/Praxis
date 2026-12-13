@@ -64,7 +64,7 @@ func (a *App) CreateSession(ctx context.Context, pid, title string) (core.Sessio
 		return core.Session{}, err
 	}
 	if meta.State != core.ProjectActive {
-		return core.Session{}, conflict("archived")
+		return core.Session{}, archivedProject()
 	}
 	s := core.NewSession(platform.NewSessionID(), pid, title, time.Now())
 	if err := a.rt.Database.CreateSession(ctx, s); err != nil {
@@ -235,9 +235,13 @@ func (a *App) acquireSession(pid, id string, write bool) (*session.Session, func
 	}
 	if write && !p.Active() {
 		release()
-		return nil, nil, conflict("archived")
+		return nil, nil, archivedProject()
 	}
 	return s, release, nil
+}
+
+func archivedProject() error {
+	return core.NewError(core.ErrProjectInvalid, map[string]any{core.ErrParamReason: "archived"}, nil)
 }
 
 func (a *App) ReadHistoryPage(
@@ -296,17 +300,14 @@ func (a *App) registered(pid, id string) *session.Session {
 	gate := a.access[pid]
 	var pending *session.Session
 	if gate != nil {
-		pending = gate.deleting
+		pending = gate.deleting[id]
 	}
 	a.mu.Unlock()
-	if p != nil {
-		s, _ := p.Session(id)
-		return s
-	}
-	if pending != nil && pending.ID() == id {
+	if pending != nil || p == nil {
 		return pending
 	}
-	return nil
+	s, _ := p.Session(id)
+	return s
 }
 
 func (a *App) stopSession(pid, id string) func(context.Context) error {
@@ -353,45 +354,44 @@ func (a *App) DeleteSession(ctx context.Context, pid, id string) error {
 }
 
 func (a *App) reserveDeletion(pid, id string, remove func(context.Context) error) (*session.LifecycleOp, error) {
-	release, err := a.reserve(pid, id, false)
+	release, err := a.reserve(pid, "", false)
 	if err != nil {
-		if s := a.registered(pid, id); s != nil {
-			return s.StartDelete(a.stopSession(pid, id), remove)
-		}
-		return nil, err
-	}
-	if p := a.project(pid); p != nil {
-		defer release()
-		if s, ok := p.Session(id); ok {
-			return s.StartDelete(a.stopSession(pid, id), remove)
-		}
-		placeholder := session.NewDeleting(id, p.Remove)
-		op, err := placeholder.StartDelete(nil, remove)
-		if err != nil {
-			return nil, err
-		}
-		if err := p.Register(placeholder); err != nil {
-			return nil, err
-		}
-		return op, nil
-	}
-	// 尚无项目实体时仅暂占项目资格，禁止首次装载与保留的删除占位分属两个所有者。
-	placeholder := session.NewDeleting(id, func(*session.Session) { release() })
-	op, err := placeholder.StartDelete(nil, remove)
-	if err != nil {
-		release()
 		return nil, err
 	}
 	a.mu.Lock()
 	gate := a.access[pid]
-	if gate.users != 1 || a.projects[pid] != nil {
+	if pending := gate.deleting[id]; pending != nil {
 		a.mu.Unlock()
 		release()
-		return nil, conflict("project_busy")
+		return pending.StartDelete(nil, remove)
 	}
-	gate.deleting = placeholder
+	if gate.opening[id] {
+		a.mu.Unlock()
+		release()
+		return nil, conflict("opening")
+	}
+	p := a.projects[pid]
+	if p == nil {
+		// 即使另一个会话随后首次加载项目，当前身份仍由这个占位独占到注销。
+		placeholder := session.NewDeleting(id, func(*session.Session) {
+			a.mu.Lock()
+			delete(gate.deleting, id)
+			a.mu.Unlock()
+			release()
+		})
+		gate.deleting[id] = placeholder
+		a.mu.Unlock()
+		return placeholder.StartDelete(nil, remove)
+	}
+	// 发布到项目的短暂窗口只阻止同一身份冷开。并发删除由项目原子选出同一个实例。
+	gate.claiming[id]++
 	a.mu.Unlock()
-	return op, nil
+	s := p.ClaimDeletion(session.NewDeleting(id, p.Remove))
+	a.mu.Lock()
+	gate.claiming[id]--
+	a.mu.Unlock()
+	release()
+	return s.StartDelete(a.stopSession(pid, id), remove)
 }
 
 func (a *App) removeSession(ctx context.Context, pid, id string) error {
@@ -451,18 +451,33 @@ func (a *App) ResolveRevealPath(ctx context.Context, pid, id, raw string) (strin
 	if err != nil {
 		return "", err
 	}
-	// 项目根可能本身覆盖临时目录；转存目录下的路径必须优先按会话隔离。
-	candidate, err := platform.NormalizePathInRoot(meta.Path, raw)
-	if err != nil {
-		candidate = raw
+	// 相对路径只锚定项目；绝对转存路径允许系统临时目录的原始和真实两种写法。
+	candidate := filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+	if !filepath.IsAbs(candidate) {
+		candidate, err = platform.NormalizePathInRoot(meta.Path, candidate)
+		if err != nil {
+			return "", revealError(err)
+		}
 	}
 	root := meta.Path
 	output := a.rt.Root.ToolOutput
-	if _, err := platform.NormalizePathInRoot(output, candidate); err == nil && filepath.IsAbs(candidate) {
-		root = filepath.Join(output, id)
+	realOutput, err := filepath.EvalSymlinks(output)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", revealError(err)
+	}
+	// 项目本身可能包含临时目录。命中任一别名后必须使用当前会话根，禁止回落到项目根。
+	for _, dir := range []string{output, realOutput} {
+		if dir == "" {
+			continue
+		}
+		if _, err := platform.NormalizePathInRoot(dir, candidate); err != nil {
+			continue
+		}
+		root = filepath.Join(dir, id)
 		if _, err := platform.LstatDir(root); err != nil {
 			return "", revealError(err)
 		}
+		break
 	}
 	path, err := platform.ResolveInRoot(root, candidate)
 	if err != nil {

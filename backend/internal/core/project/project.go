@@ -76,6 +76,18 @@ func (p *Project) Register(sess *session.Session) error {
 	return nil
 }
 
+// ClaimDeletion 在同一临界区内取现有实例或发布删除占位，同一会话的删除者共享该实例。
+func (p *Project) ClaimDeletion(placeholder *session.Session) *session.Session {
+	id := placeholder.ID()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if existing := p.sessions[id]; existing != nil {
+		return existing
+	}
+	p.sessions[id] = placeholder
+	return placeholder
+}
+
 // Session 仅在本项目注册表中按 ID 查找会话实例，不存在时不隐式打开。
 func (p *Project) Session(id string) (*session.Session, bool) {
 	p.mu.Lock()

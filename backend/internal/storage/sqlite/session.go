@@ -122,6 +122,15 @@ func (d *Database) ListSessions(
 	return d.querySessionPage(ctx, page.Limit, query, args...)
 }
 
+// SessionsForRemoval 以不会随标题写入变化的主键推进；复用元数据解码，校验通过才允许访问历史目录。
+func (d *Database) SessionsForRemoval(
+	ctx context.Context, projectID, afterID string, limit int,
+) (core.SessionList, error) {
+	const query = `SELECT id, project_id, title, state, approval_mode, created_at, updated_at
+		FROM sessions WHERE project_id = ? AND id > ? ORDER BY id LIMIT ?`
+	return d.querySessionPage(ctx, limit, query, projectID, afterID, limit+1)
+}
+
 // SearchSessions 跨项目按标题或会话 ID 检索并分页返回含项目坐标的会话元数据。
 func (d *Database) SearchSessions(
 	ctx context.Context,

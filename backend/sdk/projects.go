@@ -28,7 +28,8 @@ type projectAccess struct {
 	exclusive bool
 	users     int
 	opening   map[string]bool
-	deleting  *session.Session
+	deleting  map[string]*session.Session
+	claiming  map[string]int
 }
 
 func (a *App) reserve(pid, opening string, exclusive bool) (func(), error) {
@@ -36,12 +37,19 @@ func (a *App) reserve(pid, opening string, exclusive bool) (func(), error) {
 	defer a.mu.Unlock()
 	gate := a.access[pid]
 	if gate == nil {
-		gate = &projectAccess{opening: make(map[string]bool)}
+		gate = &projectAccess{
+			opening:  make(map[string]bool),
+			deleting: make(map[string]*session.Session),
+			claiming: make(map[string]int),
+		}
 		a.access[pid] = gate
-	} else if exclusive || gate.exclusive || gate.deleting != nil {
+	} else if exclusive || gate.exclusive {
 		return nil, conflict("project_busy")
 	}
 	if opening != "" {
+		if gate.deleting[opening] != nil || gate.claiming[opening] > 0 {
+			return nil, conflict("deleting")
+		}
 		if gate.opening[opening] {
 			return nil, conflict("opening")
 		}
@@ -207,11 +215,11 @@ func (a *App) deleteProject(ctx context.Context, pid string) error {
 	if err != nil {
 		return err
 	}
-	// 游标取自删除前的页面，成功行消失、失败行保留均不影响下一页位置。
-	page := core.PageRequest{Limit: a.rt.Policy.Pages.ListLimit}
+	// 后台命名仍可能推进更新时间，清理只按不可变的会话 ID 续页。
+	var afterID string
 	var errs []error
 	for {
-		batch, err := a.rt.Database.ListSessions(ctx, pid, page)
+		batch, err := a.rt.Database.SessionsForRemoval(ctx, pid, afterID, a.rt.Policy.Pages.ListLimit)
 		if err != nil {
 			errs = append(errs, err)
 			break
@@ -224,7 +232,7 @@ func (a *App) deleteProject(ctx context.Context, pid string) error {
 		if batch.Next == nil {
 			break
 		}
-		page.After = batch.Next
+		afterID = batch.Next.ID
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

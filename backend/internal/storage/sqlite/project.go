@@ -325,10 +325,10 @@ func parseProjectRow(raw rawProjectRow) (core.Project, error) {
 	return value, nil
 }
 
-// projectRowCursor 提取异常项目行用于隔离与续页的稳定游标；仅在可定位有效 UTF-8 ID 与 int64 时间时成功。
+// 异常行也必须能生成下一次目录调用可接受的游标，否则不能承诺可以续页。
 func projectRowCursor(raw rawProjectRow) (core.PageCursor, bool) {
 	id, ok := raw.id.(string)
-	if !ok || id == "" || !utf8.ValidString(id) {
+	if !ok || !platform.ValidResourceID(id) {
 		return core.PageCursor{}, false
 	}
 	updatedAt, ok := raw.updatedAt.(int64)
