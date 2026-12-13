@@ -84,30 +84,45 @@ func PathKey(path string) string {
 	return cleaned
 }
 
-// NormalizePathInRoot 统一跨平台路径分隔符，将相对路径锚定至 root 并做词法防穿越校验（不访问文件系统）。
-func NormalizePathInRoot(root, rawPath string) (string, error) {
+// normalizePath 统一跨平台路径分隔符并将相对路径锚定至 baseDir（纯词法处理，不访问文件系统）。
+// 流程：
+//  1. 去首尾空白，拒绝空串与 \x00/\r/\n 控制字符；
+//  2. 将 / 与 \ 统一转换为当前平台分隔符；
+//  3. 绝对路径直接 Clean 返回；
+//  4. 相对路径拒绝 Windows 盘符相对路径（C:foo）与无盘符根路径（\Windows 或误传的 POSIX 路径 /e/learn），
+//     其中无盘符根路径按调用语义返回 rootlessErr，其余合法相对路径拼接至 baseDir 并 Clean。
+func normalizePath(baseDir, rawPath string, rootlessErr error) (string, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
 		return "", ErrInvalidPath
 	}
-	cleanRoot := filepath.Clean(root)
 	unified := filepath.FromSlash(strings.ReplaceAll(trimmed, "\\", "/"))
-
-	var candidate string
 	if filepath.IsAbs(unified) {
-		candidate = filepath.Clean(unified)
-	} else {
-		// 拒绝 Windows 盘符相对路径（如 C:foo），避免依赖当前盘符工作目录或被误拼进 root。
-		if filepath.VolumeName(unified) != "" {
-			return "", ErrInvalidPath
-		}
-		// 拒绝 Windows 无盘符根路径（如 \Windows 或 /etc/passwd），避免被 filepath.Join 静默拼入 root。
-		if runtime.GOOS == "windows" && unified[0] == filepath.Separator {
-			return "", ErrPathOutsideRoot
-		}
-		candidate = filepath.Join(cleanRoot, unified)
+		return filepath.Clean(unified), nil
 	}
-	if !isWithinRoot(cleanRoot, candidate) {
+	if filepath.VolumeName(unified) != "" {
+		return "", ErrInvalidPath
+	}
+	if runtime.GOOS == "windows" && unified[0] == filepath.Separator {
+		return "", rootlessErr
+	}
+	return filepath.Join(filepath.Clean(baseDir), unified), nil
+}
+
+// NormalizePath 将原始路径规范化为清理后的绝对路径（无目录范围限制，供工具与文件定位使用）。
+// 流程：委托 normalizePath 完成清洗、分隔符统一与相对路径锚定，Windows 无盘符根路径归类为 ErrInvalidPath。
+func NormalizePath(baseDir, rawPath string) (string, error) {
+	return normalizePath(baseDir, rawPath, ErrInvalidPath)
+}
+
+// NormalizePathInRoot 在词法归一化基础上追加根目录子树约束（供内部数据目录与跨会话隔离边界使用）。
+// 流程：委托 normalizePath 锚定至 root（Windows 无盘符根路径判越界）-> 经 IsWithinRoot 校验未跳出 root。
+func NormalizePathInRoot(root, rawPath string) (string, error) {
+	candidate, err := normalizePath(root, rawPath, ErrPathOutsideRoot)
+	if err != nil {
+		return "", err
+	}
+	if !IsWithinRoot(filepath.Clean(root), candidate) {
 		return "", ErrPathOutsideRoot
 	}
 	return candidate, nil
@@ -150,7 +165,7 @@ func ResolveInRoot(root, targetPath string) (string, error) {
 		return "", fmt.Errorf("resolve target symlinks: %w", err)
 	}
 	realTarget = filepath.Clean(realTarget)
-	if !isWithinRoot(realRoot, realTarget) {
+	if !IsWithinRoot(realRoot, realTarget) {
 		return "", ErrPathOutsideRoot
 	}
 	if PathKey(candidate) != PathKey(realTarget) {
@@ -159,9 +174,9 @@ func ResolveInRoot(root, targetPath string) (string, error) {
 	return realTarget, nil
 }
 
-// isWithinRoot 判断 candidate 是否位于 root 目录内（含 root 本身）。
+// IsWithinRoot 判断 candidate 是否位于 root 目录内（含 root 本身）。
 // 通过 filepath.Rel 按路径段判断，避免 strings.HasPrefix 把 /workspace/app2 误判在 /workspace/app 内。
-func isWithinRoot(root, candidate string) bool {
+func IsWithinRoot(root, candidate string) bool {
 	// Windows 先比对卷名（忽略大小写，如 E: 与 e: 视为同一卷），拦截跨盘符（E: vs C:）或 UNC（\\server\share）。
 	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.VolumeName(root), filepath.VolumeName(candidate)) {
 		return false

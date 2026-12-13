@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	maxReadOnlyConcurrency    = 8
 	toolRiskDeniedMessage     = "Risk review denied this tool call as dangerous."
 	toolApprovalDeniedMessage = "The user denied this tool call."
 	toolBlockedByHookMessage  = "Tool execution was blocked by a pre-execution hook."
@@ -32,13 +33,10 @@ type Authorizer interface {
 }
 
 // Dependencies 定义工具批执行器构造期注入的只读依赖。
-// MaxReadOnlyConcurrency 须由调用方按策略提供正数。
 type Dependencies struct {
-	Emitter                func(core.Event)
-	Hooks                  *hook.Dispatcher
-	Spill                  tools.OutputSpill
-	InlineResultBytes      int
-	MaxReadOnlyConcurrency int
+	Emitter func(core.Event)
+	Hooks   *hook.Dispatcher
+	Spill   tools.OutputSpill
 }
 
 // BatchRequest 描述单轮模型产出的工具调用批次及其运行期只读上下文。
@@ -69,22 +67,17 @@ type BatchResult struct {
 // Executor 编排单轮工具批次的 6 步安全门控、只读并发/写串行调度与超长输出转存。
 // 构造完成后内部状态完全只读，零锁且支持全进程并发安全复用。
 type Executor struct {
-	emitter                func(core.Event)
-	hooks                  *hook.Dispatcher
-	spill                  tools.OutputSpill
-	inlineResultBytes      int
-	maxReadOnlyConcurrency int
+	emitter func(core.Event)
+	hooks   *hook.Dispatcher
+	spill   tools.OutputSpill
 }
 
 // NewExecutor 构造无可变请求态的跨会话工具批执行器。
-// MaxReadOnlyConcurrency 须由调用方按运行策略保证为正数，内部直接信任使用。
 func NewExecutor(deps Dependencies) *Executor {
 	return &Executor{
-		emitter:                deps.Emitter,
-		hooks:                  deps.Hooks,
-		spill:                  deps.Spill,
-		inlineResultBytes:      deps.InlineResultBytes,
-		maxReadOnlyConcurrency: deps.MaxReadOnlyConcurrency,
+		emitter: deps.Emitter,
+		hooks:   deps.Hooks,
+		spill:   deps.Spill,
 	}
 }
 
@@ -99,7 +92,7 @@ func (e *Executor) ExecuteBatch(ctx context.Context, req BatchRequest) (BatchRes
 		outputDir:   e.spill.SessionDir(req.Source.SessionID),
 		authorizer:  req.Authorizer,
 	}
-	sem := make(chan struct{}, min(len(req.Calls), e.maxReadOnlyConcurrency))
+	sem := make(chan struct{}, min(len(req.Calls), maxReadOnlyConcurrency))
 
 	var (
 		wg             sync.WaitGroup
@@ -380,7 +373,7 @@ func (b *toolBatch) runPreparedCall(
 	result := prepared.Execute(ctx)
 	timing := span.End()
 
-	result = b.executor.spill.BoundResult(b.source.SessionID, result, b.executor.inlineResultBytes)
+	result = b.executor.spill.BoundResult(b.source.SessionID, result, tools.InlineResultBytes)
 	var errorCode core.ErrorCode
 	if result.Error != nil {
 		errorCode = core.ErrorCode(result.Error.Code)

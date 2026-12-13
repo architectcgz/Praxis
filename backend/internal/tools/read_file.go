@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"unicode/utf8"
 
 	"praxis/core"
@@ -24,7 +23,7 @@ const readFileInputSchema = `{
   "properties": {
     "path": {
       "type": "string",
-      "description": "项目文件或当前会话工具输出文件的路径，可以是绝对路径或相对于项目根目录的路径"
+      "description": "要读取的文件路径，可以是任意本地绝对路径或相对于当前项目根目录的路径"
     },
     "offset": {
       "type": "integer",
@@ -42,46 +41,40 @@ const readFileInputSchema = `{
   "additionalProperties": false
 }`
 
-// ReadFileLimits 定义 read_file 的默认读取、单次最大读取与内联编码字节上限。
-type ReadFileLimits struct {
-	DefaultReadBytes  int
-	MaxReadBytes      int
-	InlineResultBytes int
-}
+const (
+	readFileDefaultBytes = 32 * 1024
+	readFileMaxBytes     = 50 * 1024
+)
 
 type readFileArguments struct {
 	Path   string `json:"path"`
 	Offset int64  `json:"offset,omitzero"`
 	Limit  *int   `json:"limit"`
-	root   string
 }
 
-// NewReadFile 构造项目目录与当前会话私有输出目录内的只读 UTF-8 文件读取工具。
-func NewReadFile(limits ReadFileLimits) Tool {
+// NewReadFile 构造本地只读 UTF-8 文件读取工具，相对路径默认以当前项目根目录解析，支持绝对与跨目录路径。
+func NewReadFile() Tool {
 	return Function[readFileArguments]{
 		Name: ToolNameReadFile,
-		Description: "读取项目目录或当前会话工具输出目录内已知 UTF-8 普通文件；不要用它列目录。" +
-			"输入 path，可选 offset 和 limit（单位均为 UTF-8 字节）；相对路径按项目根目录解析。" +
+		Description: "读取本地已知 UTF-8 普通文件；不要用它列目录。" +
+			"输入 path，可选 offset 和 limit（单位均为 UTF-8 字节）；相对路径按项目根目录解析，也支持任意本机绝对路径。" +
 			"返回包含 path、offset、limit、size 和 content 的 JSON 对象；内容未读完时提供 nextOffset。" +
 			fmt.Sprintf(
 				"单次最多读取 %d 字节原文，编码后的结果最多内联 %d 字节。",
-				limits.MaxReadBytes,
-				limits.InlineResultBytes,
+				readFileMaxBytes,
+				InlineResultBytes,
 			),
 		InputSchema: json.RawMessage(
-			fmt.Sprintf(readFileInputSchema, utf8.UTFMax, limits.MaxReadBytes, limits.DefaultReadBytes),
+			fmt.Sprintf(readFileInputSchema, utf8.UTFMax, readFileMaxBytes, readFileDefaultBytes),
 		),
 		IsReadOnly:       true,
 		SkipApproval:     true,
 		InitiallyExposed: true,
 		AllowDelegation:  true,
 		DefaultArguments: func() readFileArguments {
-			return readFileArguments{Limit: new(limits.DefaultReadBytes)}
+			return readFileArguments{Limit: new(readFileDefaultBytes)}
 		},
 		PrepareArguments: func(args readFileArguments, env Environment) (readFileArguments, *CallError) {
-			if strings.TrimSpace(args.Path) == "" {
-				return args, invalidToolCallError("path", "required", "read_file requires path.", nil)
-			}
 			if args.Offset < 0 {
 				return args, invalidToolCallError(
 					"offset",
@@ -90,28 +83,28 @@ func NewReadFile(limits ReadFileLimits) Tool {
 					nil,
 				)
 			}
-			if args.Limit == nil || *args.Limit < utf8.UTFMax || *args.Limit > limits.MaxReadBytes {
+			if args.Limit == nil || *args.Limit < utf8.UTFMax || *args.Limit > readFileMaxBytes {
 				return args, invalidToolCallError(
 					"limit",
 					"invalid",
 					fmt.Sprintf(
 						"read_file limit must be between %d and %d bytes.",
 						utf8.UTFMax,
-						limits.MaxReadBytes,
+						readFileMaxBytes,
 					),
 					nil,
 				)
 			}
-			normalizedPath, root, err := normalizeReadablePath(args.Path, env)
-			if err != nil {
-				return args, classifyPathError("path", err)
+			// 必填路径：不接受空值，纯词法规范化为绝对路径并冻结。
+			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, false)
+			if pathErr != nil {
+				return args, pathErr
 			}
 			args.Path = normalizedPath
-			args.root = root
 			return args, nil
 		},
-		Execute: func(ctx context.Context, args readFileArguments, env Environment) ToolResult {
-			return readFile(ctx, args, env, limits)
+		Execute: func(ctx context.Context, args readFileArguments, _ Environment) ToolResult {
+			return readFile(ctx, args)
 		},
 	}
 }
@@ -125,21 +118,16 @@ type readFileOutput struct {
 	NextOffset *int64 `json:"nextOffset,omitempty"`
 }
 
-// readFile 分段读取项目目录或当前会话私有输出目录内的普通 UTF-8 文件。
-func readFile(
-	ctx context.Context,
-	args readFileArguments,
-	env Environment,
-	limits ReadFileLimits,
-) ToolResult {
+// readFile 分段读取本地普通 UTF-8 文件。
+func readFile(ctx context.Context, args readFileArguments) ToolResult {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
-	realPath, pathErr := resolveReadableFile(args.root, args.Path, env.OutputDirectory)
-	if pathErr != nil {
+	// 执行前实检为存在的普通文件，避免 Unix 下 os.Open 阻塞在 FIFO 等特殊文件上。
+	if _, pathErr := statTarget(args.Path, pathKindFile); pathErr != nil {
 		return pathErr.Result()
 	}
-	file, err := os.Open(realPath)
+	file, err := os.Open(args.Path)
 	if err != nil {
 		cause := fmt.Errorf("open file: %w", err)
 		switch {
@@ -158,7 +146,12 @@ func readFile(
 		return toolExecutionFailedResult("Failed to inspect the requested file.", fmt.Errorf("stat file: %w", err))
 	}
 	if !fileInfo.Mode().IsRegular() {
-		return invalidToolCallError("path", "invalid", "Path must refer to a regular file.", platform.ErrNotRegularFile).Result()
+		return invalidToolCallError(
+			"path",
+			"invalid",
+			"Path must refer to a regular file.",
+			platform.ErrNotRegularFile,
+		).Result()
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
@@ -189,7 +182,7 @@ func readFile(
 		offset,
 		fileSize,
 		raw[:contentEnd],
-		limits.InlineResultBytes,
+		InlineResultBytes,
 	)
 	if err != nil {
 		if errors.Is(err, errReadMetadataTooLarge) {
@@ -198,38 +191,6 @@ func readFile(
 		return toolExecutionFailedResult("Failed to encode read_file output.", err)
 	}
 	return NewToolSuccess(string(encoded))
-}
-
-// normalizeReadablePath 在 Prepare 阶段按项目根目录与当前会话私有输出目录做纯词法防逃逸，并锁定命中的根目录。
-func normalizeReadablePath(path string, env Environment) (string, string, error) {
-	normalized, projectErr := normalizePathInRoot(env.ProjectPath, path)
-	if projectErr == nil {
-		return normalized, env.ProjectPath, nil
-	}
-	if errors.Is(projectErr, platform.ErrPathOutsideRoot) {
-		if spillPath, spillErr := normalizePathInRoot(env.OutputDirectory, path); spillErr == nil {
-			return spillPath, env.OutputDirectory, nil
-		}
-	}
-	return "", "", projectErr
-}
-
-// resolveReadableFile 在执行前对 Prepare 锁定的目标根目录做真实符号链接与普通文件实检。
-func resolveReadableFile(root, targetPath, outputDir string) (string, *CallError) {
-	if root == outputDir {
-		if _, err := platform.LstatDir(root); err != nil {
-			return "", classifyPathError("path", err)
-		}
-	}
-	realPath, err := platform.ResolveInRoot(root, targetPath)
-	if err != nil {
-		return "", classifyPathError("path", err)
-	}
-	// 打开前以 Lstat 核验为普通文件且非符号链接，避免 Unix 下 os.Open 阻塞在 FIFO 等特殊文件上。
-	if _, err := platform.LstatFile(realPath); err != nil {
-		return "", classifyPathError("path", err)
-	}
-	return realPath, nil
 }
 
 // contentEndAtLimit 返回不超过 limit 字节的完整 UTF-8 字符边界。

@@ -20,11 +20,13 @@ const (
 
 // operation 记录补丁声明的单文件变更，不包含文件系统状态。
 type operation struct {
-	kind    operationKind
-	path    string
-	moveTo  string
-	content []string
-	hunks   []hunk
+	kind       operationKind
+	path       string
+	target     string
+	moveTo     string
+	moveTarget string
+	content    []string
+	hunks      []hunk
 }
 
 type hunk struct {
@@ -37,8 +39,8 @@ func patchSyntaxError(message string, cause error) *CallError {
 	return invalidToolCallError("patch", "invalid", message, cause)
 }
 
-// parsePatch 校验补丁语法与跨平台相对路径，不访问或修改文件系统。
-func parsePatch(patch string) ([]operation, *CallError) {
+// parsePatch 校验补丁语法与跨平台路径，按 baseDir 规范化目标文件路径并去重，不访问文件系统。
+func parsePatch(baseDir, patch string) ([]operation, *CallError) {
 	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
 	if len(lines) < 2 || lines[0] != "*** Begin Patch" {
 		return nil, patchSyntaxError("Patch must start with *** Begin Patch.", nil)
@@ -65,38 +67,39 @@ func parsePatch(patch string) ([]operation, *CallError) {
 		line := lines[index]
 		switch {
 		case strings.HasPrefix(line, "*** Update File: "):
-			path, err := parsePatchPath(line, "*** Update File: ")
+			displayPath, targetPath, err := parsePatchPath(baseDir, line, "*** Update File: ")
 			if err != nil {
 				return nil, err
 			}
-			if !rememberPatchTarget(seenTargets, path) {
+			if !rememberPatchTarget(seenTargets, targetPath) {
 				return nil, patchSyntaxError(
 					"Patch contains duplicate target file paths.",
-					fmt.Errorf("patch target %q is duplicated", path),
+					fmt.Errorf("patch target %q is duplicated", targetPath),
 				)
 			}
-			value, next, err := parseUpdate(lines, index+1, end)
+			value, next, err := parseUpdate(baseDir, lines, index+1, end)
 			if err != nil {
 				return nil, err
 			}
-			if value.moveTo != "" && !rememberPatchTarget(seenTargets, value.moveTo) {
+			if value.moveTarget != "" && !rememberPatchTarget(seenTargets, value.moveTarget) {
 				return nil, patchSyntaxError(
 					"Patch contains duplicate target file paths.",
-					fmt.Errorf("move target %q is duplicated", value.moveTo),
+					fmt.Errorf("move target %q is duplicated", value.moveTarget),
 				)
 			}
-			value.path = path
+			value.path = displayPath
+			value.target = targetPath
 			operations = append(operations, value)
 			index = next
 		case strings.HasPrefix(line, "*** Add File: "):
-			path, err := parsePatchPath(line, "*** Add File: ")
+			displayPath, targetPath, err := parsePatchPath(baseDir, line, "*** Add File: ")
 			if err != nil {
 				return nil, err
 			}
-			if !rememberPatchTarget(seenTargets, path) {
+			if !rememberPatchTarget(seenTargets, targetPath) {
 				return nil, patchSyntaxError(
 					"Patch contains duplicate target file paths.",
-					fmt.Errorf("patch target %q is duplicated", path),
+					fmt.Errorf("patch target %q is duplicated", targetPath),
 				)
 			}
 			content, next, err := parseAdd(lines, index+1, end)
@@ -105,22 +108,27 @@ func parsePatch(patch string) ([]operation, *CallError) {
 			}
 			operations = append(operations, operation{
 				kind:    addFile,
-				path:    path,
+				path:    displayPath,
+				target:  targetPath,
 				content: content,
 			})
 			index = next
 		case strings.HasPrefix(line, "*** Delete File: "):
-			path, err := parsePatchPath(line, "*** Delete File: ")
+			displayPath, targetPath, err := parsePatchPath(baseDir, line, "*** Delete File: ")
 			if err != nil {
 				return nil, err
 			}
-			if !rememberPatchTarget(seenTargets, path) {
+			if !rememberPatchTarget(seenTargets, targetPath) {
 				return nil, patchSyntaxError(
 					"Patch contains duplicate target file paths.",
-					fmt.Errorf("patch target %q is duplicated", path),
+					fmt.Errorf("patch target %q is duplicated", targetPath),
 				)
 			}
-			operations = append(operations, operation{kind: deleteFile, path: path})
+			operations = append(operations, operation{
+				kind:   deleteFile,
+				path:   displayPath,
+				target: targetPath,
+			})
 			index++
 		default:
 			return nil, patchSyntaxError(
@@ -135,8 +143,8 @@ func parsePatch(patch string) ([]operation, *CallError) {
 	return operations, nil
 }
 
-func rememberPatchTarget(seen map[string]struct{}, normalizedRelPath string) bool {
-	key := platform.PathKey(filepath.FromSlash(normalizedRelPath))
+func rememberPatchTarget(seen map[string]struct{}, resolvedPath string) bool {
+	key := platform.PathKey(resolvedPath)
 	if _, exists := seen[key]; exists {
 		return false
 	}
@@ -144,38 +152,27 @@ func rememberPatchTarget(seen map[string]struct{}, normalizedRelPath string) boo
 	return true
 }
 
-// parsePatchPath 统一处理 / 与 \ 跨平台分隔符，拒绝绝对路径、驱动器前缀与越界父段。
-func parsePatchPath(line, prefix string) (string, *CallError) {
+// parsePatchPath 校验并解析补丁头中的单文件路径。
+// 流程：
+// 1. 提取原始路径并经 platform.NormalizePath 基于 baseDir 解析出规范化绝对路径（供去重与执行写盘）；
+// 2. 生成统一正斜杠展示路径（与补丁头文本对齐，供回执与前端差异卡片配对），并拒绝指向 "." / ".." 的目录路径。
+func parsePatchPath(baseDir, line, prefix string) (string, string, *CallError) {
 	raw := strings.TrimSpace(strings.TrimPrefix(line, prefix))
 	if raw == "" {
-		return "", patchSyntaxError("Patch file path is required.", nil)
+		return "", "", patchSyntaxError("Patch file path is required.", nil)
 	}
-	if strings.ContainsAny(raw, "\x00\r\n") {
-		return "", patchSyntaxError("Patch file path contains invalid characters.", nil)
+	resolved, err := platform.NormalizePath(baseDir, raw)
+	if err != nil {
+		return "", "", patchSyntaxError("Patch file path is invalid.", err)
 	}
-	unified := strings.ReplaceAll(raw, "\\", "/")
-	if strings.HasPrefix(unified, "/") {
-		return "", patchSyntaxError(
-			"Patch file path must be relative.",
-			fmt.Errorf("file path %q must be relative", raw),
+	cleanedDisplay := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.ReplaceAll(raw, "\\", "/"))))
+	if cleanedDisplay == "." || cleanedDisplay == ".." {
+		return "", "", patchSyntaxError(
+			"Patch file path must point to a file.",
+			fmt.Errorf("file path %q must point to a file", raw),
 		)
 	}
-	if len(unified) >= 2 && unified[1] == ':' &&
-		((unified[0] >= 'a' && unified[0] <= 'z') || (unified[0] >= 'A' && unified[0] <= 'Z')) {
-		return "", patchSyntaxError(
-			"Patch file path must be relative.",
-			fmt.Errorf("file path %q must be relative", raw),
-		)
-	}
-	cleaned := filepath.Clean(filepath.FromSlash(unified))
-	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || filepath.VolumeName(cleaned) != "" ||
-		strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", patchSyntaxError(
-			"Patch file path must stay inside the patch root.",
-			fmt.Errorf("file path %q must stay inside the patch root", raw),
-		)
-	}
-	return filepath.ToSlash(cleaned), nil
+	return cleanedDisplay, resolved, nil
 }
 
 func parseAdd(lines []string, index, end int) ([]string, int, *CallError) {
@@ -191,7 +188,7 @@ func parseAdd(lines []string, index, end int) ([]string, int, *CallError) {
 	return content, index, nil
 }
 
-func parseUpdate(lines []string, index, end int) (operation, int, *CallError) {
+func parseUpdate(baseDir string, lines []string, index, end int) (operation, int, *CallError) {
 	value := operation{kind: updateFile}
 	for index < end && !isOperationHeader(lines[index]) {
 		line := lines[index]
@@ -200,11 +197,12 @@ func parseUpdate(lines []string, index, end int) (operation, int, *CallError) {
 			if value.moveTo != "" {
 				return operation{}, index, patchSyntaxError("Move target must not be specified more than once.", nil)
 			}
-			path, err := parsePatchPath(line, "*** Move to: ")
+			displayPath, targetPath, err := parsePatchPath(baseDir, line, "*** Move to: ")
 			if err != nil {
 				return operation{}, index, err
 			}
-			value.moveTo = path
+			value.moveTo = displayPath
+			value.moveTarget = targetPath
 			index++
 		case line == "*** End of File":
 			index++

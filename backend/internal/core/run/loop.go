@@ -2,7 +2,6 @@ package run
 
 import (
 	"context"
-	"time"
 
 	"praxis/core"
 	modelctx "praxis/internal/context"
@@ -16,13 +15,9 @@ import (
 
 // Loop 的组件可跨会话共享；预算锚点与当前消息序列只属于一次 Execute。
 type Loop struct {
-	Emitter        func(core.Event)
-	BudgetPolicy   modelctx.BudgetPolicy
-	Compressor     *modelctx.Compressor
-	Executor       *toolexecution.Executor
-	MaxTurns       int
-	CommitTimeout  time.Duration
-	SummaryTimeout time.Duration
+	Emitter    func(core.Event)
+	Compressor *modelctx.Compressor
+	Executor   *toolexecution.Executor
 }
 
 type LoopParams struct {
@@ -50,8 +45,8 @@ type LoopCallback interface {
 }
 
 func (l *Loop) Execute(ctx context.Context, value modelctx.ModelContext, p LoopParams, cb LoopCallback) error {
-	budget := modelctx.NewBudget(l.BudgetPolicy)
-	for range l.MaxTurns {
+	budget := modelctx.NewBudget()
+	for range maxTurns {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

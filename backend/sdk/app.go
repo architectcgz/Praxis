@@ -6,11 +6,14 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"time"
 
 	"praxis/core"
 	"praxis/internal/bootstrap"
 	"praxis/internal/core/project"
 )
+
+const shutdownTimeout = 30 * time.Second
 
 type Options struct{ Hooks []any }
 
@@ -94,7 +97,7 @@ func (a *App) Close(ctx context.Context) error {
 			close(a.drained)
 		}
 		a.mu.Unlock()
-		budget, cancel := context.WithTimeout(ctx, a.rt.Policy.Lifecycle.Shutdown)
+		budget, cancel := context.WithTimeout(ctx, shutdownTimeout)
 		defer cancel()
 		a.closeErr = a.shutdown(budget)
 		close(a.closed)

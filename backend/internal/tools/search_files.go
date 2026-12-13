@@ -21,10 +21,15 @@ import (
 )
 
 const (
-	searchFilesMaxLineBytes     = 512
-	searchFilesMaxStderrBytes   = 4096
-	searchFilesMaxJSONLineBytes = 256 * 1024
-	searchFilesReadBufferBytes  = 32 * 1024
+	searchFilesDefaultMaxResults = 100
+	searchFilesMaxResults        = 500
+	searchFilesTimeout           = 30 * time.Second
+	searchFilesExitWait          = time.Second
+	searchFilesMaxLineBytes      = 512
+	searchFilesMaxStderrBytes    = 4096
+	searchFilesMaxJSONLineBytes  = 256 * 1024
+	searchFilesReadBufferBytes   = 32 * 1024
+	searchFilesMaxFileSize       = "10M"
 )
 
 var (
@@ -42,7 +47,7 @@ const searchFilesInputSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "搜索根目录或目标文件，可以是绝对路径或相对于项目根目录的路径；省略时搜索整个项目根目录"
+      "description": "搜索根目录或目标文件，可以是任意本地绝对路径或相对于当前项目根目录的路径；省略时搜索当前项目根目录"
     },
     "glob": {
       "type": "string",
@@ -66,14 +71,6 @@ const searchFilesInputSchema = `{
   "required": ["pattern"],
   "additionalProperties": false
 }`
-
-// SearchFilesLimits 定义 search_files 工具的默认与最大结果数、超时与进程退出等待上限。
-type SearchFilesLimits struct {
-	DefaultMaxResults int
-	MaxResults        int
-	Timeout           time.Duration
-	ExitWait          time.Duration
-}
 
 type searchFilesArguments struct {
 	Pattern      string `json:"pattern"`
@@ -104,14 +101,20 @@ func ResolveRipgrepBinary() string {
 	return ""
 }
 
-// NewSearchFiles 构造基于随包 ripgrep 的项目目录只读搜索工具，支持免审批并发与委派给子代理。
-func NewSearchFiles(rgPath string, limits SearchFilesLimits) Tool {
+// NewSearchFiles 构造基于随包 ripgrep 的本地只读搜索工具，支持跨目录搜索、免审批并发与委派给子代理。
+func NewSearchFiles(rgPath string) Tool {
 	return Function[searchFilesArguments]{
 		Name: ToolNameSearchFiles,
-		Description: "在当前项目目录内按正则表达式或纯文本只读搜索文件内容，自动遵循 .gitignore 且不跟随符号链接。" +
-			"支持 path、glob、fixedStrings、ignoreCase 和 maxResults 参数，返回包含相对路径、行号与匹配行的 JSON 对象。",
+		Description: "按正则表达式或纯文本只读搜索本地文件内容，自动遵循 .gitignore（含非 Git 目录）且不跟随符号链接。" +
+			"相对 path 按当前项目根目录解析，也支持任意本机绝对路径；支持 glob、fixedStrings、ignoreCase 和 maxResults 参数，" +
+			"返回包含路径（项目内为相对路径，项目外为绝对路径）、行号与匹配行的 JSON 对象。",
 		InputSchema: json.RawMessage(
-			fmt.Sprintf(searchFilesInputSchema, limits.MaxResults, limits.DefaultMaxResults, limits.MaxResults),
+			fmt.Sprintf(
+				searchFilesInputSchema,
+				searchFilesMaxResults,
+				searchFilesDefaultMaxResults,
+				searchFilesMaxResults,
+			),
 		),
 		IsReadOnly:       true,
 		SkipApproval:     true,
@@ -120,7 +123,7 @@ func NewSearchFiles(rgPath string, limits SearchFilesLimits) Tool {
 		DefaultArguments: func() searchFilesArguments {
 			return searchFilesArguments{
 				Path:       ".",
-				MaxResults: new(limits.DefaultMaxResults),
+				MaxResults: new(searchFilesDefaultMaxResults),
 			}
 		},
 		PrepareArguments: func(args searchFilesArguments, env Environment) (searchFilesArguments, *CallError) {
@@ -140,26 +143,24 @@ func NewSearchFiles(rgPath string, limits SearchFilesLimits) Tool {
 					nil,
 				)
 			}
-			if args.MaxResults == nil || *args.MaxResults < 1 || *args.MaxResults > limits.MaxResults {
+			if args.MaxResults == nil || *args.MaxResults < 1 || *args.MaxResults > searchFilesMaxResults {
 				return args, invalidToolCallError(
 					"maxResults",
 					"invalid",
-					fmt.Sprintf("search_files maxResults must be between 1 and %d.", limits.MaxResults),
+					fmt.Sprintf("search_files maxResults must be between 1 and %d.", searchFilesMaxResults),
 					nil,
 				)
 			}
-			if strings.TrimSpace(args.Path) == "" {
-				args.Path = "."
-			}
-			normalizedPath, err := normalizePathInRoot(env.ProjectPath, args.Path)
-			if err != nil {
-				return args, classifyPathError("path", err)
+			// 可选路径：省略时默认当前项目根目录，纯词法规范化为绝对路径并冻结。
+			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, true)
+			if pathErr != nil {
+				return args, pathErr
 			}
 			args.Path = normalizedPath
 			return args, nil
 		},
 		Execute: func(ctx context.Context, args searchFilesArguments, env Environment) ToolResult {
-			return runSearchFiles(ctx, args, env, rgPath, limits)
+			return runSearchFiles(ctx, args, env, rgPath)
 		},
 	}
 }
@@ -195,7 +196,6 @@ func runSearchFiles(
 	args searchFilesArguments,
 	env Environment,
 	rgPath string,
-	limits SearchFilesLimits,
 ) ToolResult {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
@@ -213,56 +213,32 @@ func runSearchFiles(
 		}
 		return toolExecutionFailedResult("ripgrep executable is not available.", cause)
 	}
-	realRoot, err := filepath.EvalSymlinks(env.ProjectPath)
-	if err != nil {
-		return toolExecutionFailedResult(
-			"Failed to access the project root directory.",
-			fmt.Errorf("resolve project root: %w", err),
-		)
+	// 执行前实检目标存在且为目录或普通文件：目录直接作 command.Dir 搜 "."，单文件切到父目录搜文件名。
+	targetInfo, pathErr := statTarget(args.Path, pathKindFileOrDir)
+	if pathErr != nil {
+		return pathErr.Result()
 	}
-	realRoot = filepath.Clean(realRoot)
 
-	realTarget, err := platform.ResolveInRoot(env.ProjectPath, args.Path)
-	if err != nil {
-		return classifyPathError("path", err).Result()
+	searchDir := args.Path
+	rgTarget := "."
+	if !targetInfo.IsDir() {
+		searchDir = filepath.Dir(args.Path)
+		rgTarget = filepath.Base(args.Path)
 	}
-	targetInfo, err := os.Lstat(realTarget)
-	if err != nil {
-		cause := fmt.Errorf("inspect search path: %w", err)
-		if errors.Is(err, os.ErrNotExist) {
-			return toolExecutionFailedResult("The requested search path does not exist.", cause)
-		}
-		return toolExecutionFailedResult("Failed to inspect the requested search path.", cause)
-	}
-	if platform.IsLinkMode(targetInfo.Mode()) {
-		return classifyPathError("path", platform.ErrSymlinkNotAllowed).Result()
-	}
-	if !targetInfo.IsDir() && !targetInfo.Mode().IsRegular() {
-		return invalidToolCallError(
-			"path",
-			"invalid",
-			"search_files path must be a regular file or directory.",
-			errors.New("search_files path must be a regular file or directory"),
-		).Result()
-	}
-	relTarget, err := filepath.Rel(realRoot, realTarget)
-	if err != nil {
-		return toolExecutionFailedResult(
-			"Failed to resolve the search path.",
-			fmt.Errorf("resolve relative search path: %w", err),
-		)
-	}
+	projectRoot := filepath.Clean(env.ProjectPath)
 
 	runCtx, cancelCause := context.WithCancelCause(ctx)
 	defer cancelCause(nil)
-	runCtx, cancelTimeout := context.WithTimeoutCause(runCtx, limits.Timeout, errSearchTimedOut)
+	runCtx, cancelTimeout := context.WithTimeoutCause(runCtx, searchFilesTimeout, errSearchTimedOut)
 	defer cancelTimeout()
 
 	// 严格使用结构化白名单参数并通过 -- 隔断模式与路径，杜绝透传 --pre 等危险原生标志。
 	rgArgs := []string{
 		"--json",
 		"--no-follow",
+		"--no-require-git",
 		"--color=never",
+		"--max-filesize=" + searchFilesMaxFileSize,
 	}
 	if args.FixedStrings {
 		rgArgs = append(rgArgs, "--fixed-strings")
@@ -273,11 +249,11 @@ func runSearchFiles(
 	if args.Glob != "" {
 		rgArgs = append(rgArgs, "--glob="+args.Glob)
 	}
-	rgArgs = append(rgArgs, "--", args.Pattern, relTarget)
+	rgArgs = append(rgArgs, "--", args.Pattern, rgTarget)
 
 	command := exec.CommandContext(runCtx, rgPath, rgArgs...)
-	command.Dir = realRoot
-	command.WaitDelay = limits.ExitWait
+	command.Dir = searchDir
+	command.WaitDelay = searchFilesExitWait
 
 	stdout, err := command.StdoutPipe()
 	if err != nil {
@@ -291,7 +267,7 @@ func runSearchFiles(
 		return toolExecutionFailedResult("Failed to start ripgrep.", fmt.Errorf("start ripgrep: %w", err))
 	}
 
-	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, realRoot)
+	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, searchDir, projectRoot)
 	if truncated {
 		cancelCause(errSearchLimitReached)
 	}
@@ -320,10 +296,21 @@ func runSearchFiles(
 		)
 	}
 	if waitErr != nil {
-		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok && exitErr.ExitCode() == 1 {
-			return jsonResult(searchFilesOutput{
-				Matches: []searchFilesMatch{},
-			})
+		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+			switch exitErr.ExitCode() {
+			case 1:
+				return jsonResult(searchFilesOutput{
+					Matches: []searchFilesMatch{},
+				})
+			case 2:
+				// 扫描目录时遇到个别无权限或特殊保留名文件会使 rg 返回退出码 2；已收集有效匹配时予以保留。
+				if len(matches) > 0 {
+					return jsonResult(searchFilesOutput{
+						Matches:   matches,
+						Truncated: false,
+					})
+				}
+			}
 		}
 		cause := waitErr
 		if detail := strings.TrimSpace(stderr.String()); detail != "" {
@@ -344,6 +331,7 @@ func runSearchFiles(
 func readRipgrepMatches(
 	reader io.Reader,
 	maxResults int,
+	searchDir string,
 	projectRoot string,
 ) ([]searchFilesMatch, bool, error) {
 	buffered := bufio.NewReaderSize(reader, searchFilesReadBufferBytes)
@@ -351,7 +339,7 @@ func readRipgrepMatches(
 	for {
 		line, oversized, err := readBoundedLine(buffered, searchFilesMaxJSONLineBytes)
 		if !oversized && len(line) > 0 {
-			match, ok := decodeRipgrepMatchLine(line, projectRoot)
+			match, ok := decodeRipgrepMatchLine(line, searchDir, projectRoot)
 			if ok {
 				if len(matches) >= maxResults {
 					return matches, true, nil
@@ -395,7 +383,7 @@ func readBoundedLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	}
 }
 
-func decodeRipgrepMatchLine(line []byte, projectRoot string) (searchFilesMatch, bool) {
+func decodeRipgrepMatchLine(line []byte, searchDir, projectRoot string) (searchFilesMatch, bool) {
 	var event rgJSONEvent
 	if err := json.Unmarshal(line, &event); err != nil || event.Type != "match" {
 		return searchFilesMatch{}, false
@@ -404,7 +392,7 @@ func decodeRipgrepMatchLine(line []byte, projectRoot string) (searchFilesMatch, 
 	if err := json.Unmarshal(event.Data, &data); err != nil || data.Path.Text == "" {
 		return searchFilesMatch{}, false
 	}
-	displayPath := formatSearchDisplayPath(data.Path.Text, projectRoot)
+	displayPath := formatSearchDisplayPath(data.Path.Text, searchDir, projectRoot)
 	text := strings.TrimRight(data.Lines.Text, "\r\n")
 	text = truncateUTF8(text, searchFilesMaxLineBytes)
 	return searchFilesMatch{
@@ -414,14 +402,19 @@ func decodeRipgrepMatchLine(line []byte, projectRoot string) (searchFilesMatch, 
 	}, true
 }
 
-func formatSearchDisplayPath(rawPath, projectRoot string) string {
+func formatSearchDisplayPath(rawPath, searchDir, projectRoot string) string {
 	cleaned := filepath.Clean(rawPath)
-	if filepath.IsAbs(cleaned) {
-		if rel, err := filepath.Rel(projectRoot, cleaned); err == nil {
-			cleaned = rel
+	absPath := cleaned
+	if !filepath.IsAbs(absPath) {
+		absPath = filepath.Join(searchDir, cleaned)
+	}
+	absPath = filepath.Clean(absPath)
+	if projectRoot != "" && platform.IsWithinRoot(projectRoot, absPath) {
+		if rel, err := filepath.Rel(projectRoot, absPath); err == nil {
+			return filepath.ToSlash(rel)
 		}
 	}
-	return filepath.ToSlash(cleaned)
+	return filepath.ToSlash(absPath)
 }
 
 func truncateUTF8(text string, maxBytes int) string {

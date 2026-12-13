@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"praxis/core"
 	"praxis/internal/config"
@@ -19,6 +20,11 @@ import (
 	"praxis/internal/tools"
 )
 
+const (
+	startupWaitTimeout = 30 * time.Second
+	cleanupTimeout     = 30 * time.Second
+)
+
 // Options 定义启动装配阶段由 SDK 注入的事件出口、受信内部 Hook 与后台任务父上下文。
 type Options struct {
 	Emitter func(core.Event)
@@ -29,7 +35,6 @@ type Options struct {
 // Runtime 保存启动装配完成的只读共享运行时组件与底层资源，由 sdk.App 托管生命周期与退出排空。
 type Runtime struct {
 	Root        config.DataRoot
-	Policy      config.Policy
 	Config      *config.Config
 	Database    *sqlite.Database
 	History     *history.Store
@@ -45,8 +50,7 @@ type Runtime struct {
 // Assemble 按确定性依赖拓扑完成数据目录就绪、日志打开、工具注册、配置加载、元数据库初始化与打开、
 // 历史存储、模型客户端以及 Naming/Hook/Coordinator 装配；任一步失败按逆序释放已开资源并返回结构化错误。
 func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
-	policy := config.DefaultPolicy()
-	startupCtx, cancel := context.WithTimeout(ctx, policy.Lifecycle.StartupWait)
+	startupCtx, cancel := context.WithTimeout(ctx, startupWaitTimeout)
 	defer cancel()
 
 	var (
@@ -62,7 +66,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		if logger != nil {
 			logger.Error("application assemble failed", "code", core.CodeOf(retErr), "error", retErr)
 		}
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), policy.Lifecycle.Shutdown)
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer closeCancel()
 		// 逆序释放已打开资源，避免启动失败残留 SQLite 文件锁或日志句柄；清理次错不覆盖主错误。
 		for i := len(cleanups) - 1; i >= 0; i-- {
@@ -92,11 +96,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		return nil, err
 	}
 
-	logger, err = platform.OpenLogger(root.ApplicationLog, platform.LogOptions{
-		MaxFileBytes:  policy.Logging.MaxFileBytes,
-		MaxBackups:    policy.Logging.MaxBackups,
-		MaxEntryBytes: policy.Logging.MaxEntryBytes,
-	})
+	logger, err = platform.OpenLogger(root.ApplicationLog)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +109,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	logger.Info("application assemble started", "root", root.Root)
 
 	spill := tools.NewOutputSpill(root.ToolOutput)
-	registry, err := RegisterBuiltinTools(policy)
+	registry, err := RegisterBuiltinTools()
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +130,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 
 	historyStore := history.New(root.Root)
 
-	httpClient, modelClient := newModelClient(cfg, policy)
+	httpClient, modelClient := newModelClient(cfg)
 	cleanups = append(cleanups, func(context.Context) error {
 		httpClient.CloseIdleConnections()
 		return nil
@@ -143,7 +143,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	namingSvc, coordinator, err := assembleCoordinator(
 		opts,
 		cfg,
-		policy,
 		registry,
 		spill,
 		db,
@@ -171,7 +170,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	ready = true
 	return &Runtime{
 		Root:        root,
-		Policy:      policy,
 		Config:      cfg,
 		Database:    db,
 		History:     historyStore,

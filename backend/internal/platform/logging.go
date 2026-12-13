@@ -14,16 +14,12 @@ import (
 )
 
 const (
-	redactedValue   = "[REDACTED]"
-	truncatedSuffix = "...[truncated]"
+	redactedValue    = "[REDACTED]"
+	truncatedSuffix  = "...[truncated]"
+	logMaxFileBytes  = 10 << 20
+	logMaxBackups    = 3
+	logMaxEntryBytes = 64 << 10
 )
-
-// LogOptions 配置诊断日志文件的体积上限、轮转保留份数与单条最大字节数。
-type LogOptions struct {
-	MaxFileBytes  int64
-	MaxBackups    int
-	MaxEntryBytes int
-}
 
 // Logger 封装面向 praxis.log 的结构化 JSON 诊断日志写入与生命周期管理。
 type Logger struct {
@@ -32,7 +28,7 @@ type Logger struct {
 }
 
 // OpenLogger 打开或创建 praxis.log，启用敏感字段脱敏、单条长度限制与按体积轮转。
-func OpenLogger(path string, opts LogOptions) (*Logger, error) {
+func OpenLogger(path string) (*Logger, error) {
 	file, size, err := openLogFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY)
 	if err != nil {
 		return nil, core.NewError(core.ErrStorageError, nil, err)
@@ -40,13 +36,13 @@ func OpenLogger(path string, opts LogOptions) (*Logger, error) {
 
 	sink := &rotatingFile{
 		path:          path,
-		maxFileBytes:  opts.MaxFileBytes,
-		maxBackups:    opts.MaxBackups,
-		maxEntryBytes: opts.MaxEntryBytes,
+		maxFileBytes:  logMaxFileBytes,
+		maxBackups:    logMaxBackups,
+		maxEntryBytes: logMaxEntryBytes,
 		file:          file,
 		size:          size,
 	}
-	maxFieldBytes := opts.MaxEntryBytes / 2
+	maxFieldBytes := logMaxEntryBytes / 2
 	handler := slog.NewJSONHandler(sink, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {

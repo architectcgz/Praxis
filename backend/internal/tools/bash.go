@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"praxis/core"
-	"praxis/internal/platform"
 )
 
 var errBashTimedOut = errors.New("bash command timed out")
@@ -27,7 +26,7 @@ const bashInputSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "脚本起始工作目录，可以是绝对路径或相对于项目根目录的路径"
+      "description": "脚本起始工作目录，可以是任意本地绝对路径或相对于当前项目根目录的路径；省略时使用项目根目录"
     },
     "timeout": {
       "type": "number",
@@ -40,14 +39,12 @@ const bashInputSchema = `{
   "additionalProperties": false
 }`
 
-// BashLimits 定义 bash 工具的超时、命令长度、子进程退出等待与内联输出上限。
-type BashLimits struct {
-	DefaultTimeoutSeconds int
-	MaxTimeoutSeconds     int
-	MaxCommandBytes       int
-	ExitWait              time.Duration
-	InlineResultBytes     int
-}
+const (
+	bashDefaultTimeoutSeconds = 120
+	bashMaxTimeoutSeconds     = 600
+	bashMaxCommandBytes       = 128 * 1024
+	bashExitWait              = time.Second
+)
 
 type bashArguments struct {
 	Command string   `json:"command"`
@@ -55,30 +52,30 @@ type bashArguments struct {
 	Timeout *float64 `json:"timeout"`
 }
 
-// NewBash 构造仅主代理可用的项目目录本地命令执行工具（不提供操作系统级进程沙箱）。
-func NewBash(shell string, limits BashLimits) Tool {
+// NewBash 构造仅主代理可用的本地命令执行工具（不限制路径且不提供操作系统级进程沙箱）。
+func NewBash(shell string) Tool {
 	return Function[bashArguments]{
 		Name:             ToolNameBash,
 		Role:             core.AgentRolePrimary,
 		InitiallyExposed: true,
-		Description: "在已授权的项目目录内执行 Bash 命令或多行脚本，返回合并后的 stdout 和 stderr。" +
-			"输入 command，可选 path 和 timeout（秒）；相对 path 按项目根目录解析。" +
-			"仅校验起始工作目录位于项目内，不提供操作系统级进程沙箱，只在用户显式授权或审批通过时执行。" +
+		Description: "执行本地 Bash 命令或多行脚本，返回合并后的 stdout 和 stderr。" +
+			"输入 command，可选 path 和 timeout（秒）；相对 path 按项目根目录解析，也支持任意本机绝对路径。" +
+			"不限制路径且不提供操作系统级进程沙箱，只在用户显式授权或审批通过时执行。" +
 			fmt.Sprintf(
 				"输出或编码结果超过 %d 字节时，将完整正文写入当前会话临时文件并返回 outputFile 与 size，可用 read_file 分段读取。",
-				limits.InlineResultBytes,
+				InlineResultBytes,
 			) +
 			"脚本受当前执行的取消和超时控制；不适合启动长期后台进程。",
 		InputSchema: json.RawMessage(fmt.Sprintf(
 			bashInputSchema,
-			limits.MaxCommandBytes,
-			limits.MaxTimeoutSeconds,
-			limits.DefaultTimeoutSeconds,
+			bashMaxCommandBytes,
+			bashMaxTimeoutSeconds,
+			bashDefaultTimeoutSeconds,
 		)),
 		DefaultArguments: func() bashArguments {
 			return bashArguments{
 				Path:    ".",
-				Timeout: new(float64(limits.DefaultTimeoutSeconds)),
+				Timeout: new(float64(bashDefaultTimeoutSeconds)),
 			}
 		},
 		PrepareArguments: func(args bashArguments, env Environment) (bashArguments, *CallError) {
@@ -93,34 +90,32 @@ func NewBash(shell string, limits BashLimits) Tool {
 					nil,
 				)
 			}
-			if len(args.Command) > limits.MaxCommandBytes {
+			if len(args.Command) > bashMaxCommandBytes {
 				return args, invalidToolCallError(
 					"command",
 					"invalid",
-					fmt.Sprintf("bash command must not exceed %d UTF-8 bytes.", limits.MaxCommandBytes),
+					fmt.Sprintf("bash command must not exceed %d UTF-8 bytes.", bashMaxCommandBytes),
 					nil,
 				)
 			}
-			if args.Timeout == nil || *args.Timeout <= 0 || *args.Timeout > float64(limits.MaxTimeoutSeconds) {
+			if args.Timeout == nil || *args.Timeout <= 0 || *args.Timeout > float64(bashMaxTimeoutSeconds) {
 				return args, invalidToolCallError(
 					"timeout",
 					"invalid",
-					fmt.Sprintf("bash timeout must be > 0 and <= %d seconds.", limits.MaxTimeoutSeconds),
+					fmt.Sprintf("bash timeout must be > 0 and <= %d seconds.", bashMaxTimeoutSeconds),
 					nil,
 				)
 			}
-			if strings.TrimSpace(args.Path) == "" {
-				args.Path = "."
-			}
-			normalizedPath, err := normalizePathInRoot(env.ProjectPath, args.Path)
-			if err != nil {
-				return args, classifyPathError("path", err)
+			// 可选起始工作目录：省略时默认当前项目根目录，纯词法规范化为绝对路径并冻结供审批展示与执行。
+			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, true)
+			if pathErr != nil {
+				return args, pathErr
 			}
 			args.Path = normalizedPath
 			return args, nil
 		},
 		Execute: func(ctx context.Context, args bashArguments, env Environment) ToolResult {
-			return runBash(ctx, args, env, shell, limits)
+			return runBash(ctx, args, env, shell)
 		},
 	}
 }
@@ -134,13 +129,12 @@ type bashOutput struct {
 	TimedOut   bool   `json:"timedOut,omitzero"`
 }
 
-// runBash 在项目目录内执行 Bash，超过内联上限的合并输出流式转存至当前会话私有临时文件。
+// runBash 在指定工作目录执行 Bash，超过内联上限的合并输出流式转存至当前会话私有临时文件。
 func runBash(
 	ctx context.Context,
 	args bashArguments,
 	env Environment,
 	shell string,
-	limits BashLimits,
 ) ToolResult {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
@@ -158,12 +152,9 @@ func runBash(
 		}
 		return toolExecutionFailedResult("Bash executable is not available.", cause)
 	}
-	realWorkdir, err := platform.ResolveInRoot(env.ProjectPath, args.Path)
-	if err != nil {
-		return classifyPathError("path", err).Result()
-	}
-	if _, err := platform.LstatDir(realWorkdir); err != nil {
-		return classifyPathError("path", err).Result()
+	// 执行前实检起始工作目录存在且为目录。
+	if _, pathErr := statTarget(args.Path, pathKindDir); pathErr != nil {
+		return pathErr.Result()
 	}
 
 	runCtx, cancel := context.WithTimeoutCause(
@@ -174,10 +165,10 @@ func runBash(
 	defer cancel()
 
 	command := exec.CommandContext(runCtx, shell, "--noprofile", "--norc", "-c", args.Command)
-	command.Dir = realWorkdir
-	command.WaitDelay = limits.ExitWait
+	command.Dir = args.Path
+	command.WaitDelay = bashExitWait
 
-	writer := newSpillWriter(env.OutputDirectory, limits.InlineResultBytes)
+	writer := newSpillWriter(env.OutputDirectory, InlineResultBytes)
 	command.Stdout = writer
 	command.Stderr = writer
 
@@ -222,7 +213,7 @@ func runBash(
 		}
 	}
 
-	encoded, err := encodeBashOutput(output, env.OutputDirectory, limits.InlineResultBytes)
+	encoded, err := encodeBashOutput(output, env.OutputDirectory, InlineResultBytes)
 	if err != nil {
 		if file.Path != "" {
 			_ = os.Remove(file.Path)

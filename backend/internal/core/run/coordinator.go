@@ -21,17 +21,33 @@ import (
 	"praxis/internal/tools"
 )
 
+const (
+	commitTimeout      = 30 * time.Second
+	summaryTimeout     = 2 * time.Minute
+	maxTurns           = 100
+	maxActiveSubagents = 10
+)
+
+var defaultRetryPolicy = modelcall.RetryPolicy{
+	MaxAttempts:    8,
+	RequestTimeout: 10 * time.Minute,
+	Backoffs: []time.Duration{
+		1 * time.Second,
+		3 * time.Second,
+		5 * time.Second,
+		10 * time.Second,
+		30 * time.Second,
+	},
+}
+
 type CoordinatorDependencies struct {
-	Config          *config.Config
-	Registry        *tools.ToolRegistry
-	ModelClient     modelcall.Client
-	RetryPolicy     modelcall.RetryPolicy
-	Loop            *Loop
-	ApprovalGate    *approval.Gate
-	Hooks           *hook.Dispatcher
-	Emitter         func(core.Event)
-	CommitTimeout   time.Duration
-	ActiveSubagents int
+	Config       *config.Config
+	Registry     *tools.ToolRegistry
+	ModelClient  modelcall.Client
+	Loop         *Loop
+	ApprovalGate *approval.Gate
+	Hooks        *hook.Dispatcher
+	Emitter      func(core.Event)
 }
 
 type Coordinator struct {
@@ -134,7 +150,7 @@ func (c *Coordinator) submit(slot *mainSlot) {
 	c.mu.Unlock()
 	r.emit("", core.RunStarted{StartedAt: r.startedAt})
 	// 写入中收到停止也必须观察本次成功提交，普通命名不受该停止信号撤销。
-	ctx, cancel := context.WithTimeout(context.Background(), c.deps.CommitTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	err := c.deps.Hooks.AfterUserInput(ctx, input)
 	cancel()
 	if err != nil {
@@ -165,7 +181,7 @@ func (c *Coordinator) commitInput(slot *mainSlot, input hook.UserInput) error {
 	}
 	slot.committing = true
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), c.deps.CommitTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
 	entry := core.NewMessageEntry(time.Now().UTC(), core.Message{
 		Role:    core.MessageRoleUser,

@@ -23,6 +23,7 @@ type PatchFile = {
 }
 
 type ApplyPatchToolModel = ToolPanelModel & {
+    basePath: string
     patchText: string
     rawInput: string
     files: PatchFile[]
@@ -98,6 +99,8 @@ function mergePatchFiles(patchText: string, result: JsonObject): { files: PatchF
 function parseApplyPatchTool(base: ToolBaseState): ApplyPatchToolModel {
     const label = '补丁'
     const result = base.resultObj ?? {}
+    const rawBasePath = readString(base.inputObj, 'path')
+    const basePath = rawBasePath && rawBasePath !== '.' ? normalizeDisplayPath(rawBasePath) : ''
     const patchText = readString(base.inputObj, 'patch')
     const { files, applied } = mergePatchFiles(patchText, result)
     let totalAdded = 0
@@ -125,6 +128,7 @@ function parseApplyPatchTool(base: ToolBaseState): ApplyPatchToolModel {
         notice: base.notice,
         error: base.error,
         hasResult: base.hasResult,
+        basePath,
         patchText,
         rawInput: base.rawInput,
         files,
@@ -269,7 +273,7 @@ export const applyPatchTool = defineLedgerTool<ApplyPatchToolModel>({
     renderBody: (model, ctx) => <ApplyPatchToolBody model={model} sessionId={ctx.sessionId} />,
     renderFooter: (model) => {
         const awaitingApproval = model.status === 'awaiting_approval'
-        if (model.files.length === 0 && !model.notice) return null
+        if (model.files.length === 0 && !model.basePath && !model.notice) return null
         return (
             <>
                 {model.files.length > 0 && (
@@ -286,11 +290,17 @@ export const applyPatchTool = defineLedgerTool<ApplyPatchToolModel>({
                 {(model.totalAdded > 0 || model.totalRemoved > 0) && (
                     <span>+{model.totalAdded} / -{model.totalRemoved}</span>
                 )}
+                {model.basePath && <span>基准目录 {model.basePath}</span>}
                 {model.notice && <span>{model.notice}</span>}
             </>
         )
     },
     approval: {
+        getDetails: (model) => (
+            model.basePath
+                ? [{ label: '目标目录', value: <code>{model.basePath}</code> }]
+                : []
+        ),
         renderPreview: (model, rawInput) => (
             model.files.length > 0 ? (
                 <div className="instrument approval-gate-patch-preview" aria-label="待执行完整冻结补丁差异">

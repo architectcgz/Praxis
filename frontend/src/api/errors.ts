@@ -269,7 +269,7 @@ export const TOOL_ERROR_FORMATTERS: Record<ToolErrorCode, FailureFormatter> = {
         if (field && reason) return `工具调用参数无效（${field}：${reason}）。`
         if (reason) return `工具调用无效：${reason}。`
         if (field) return `工具参数 ${field} 缺失或非法。`
-        return '工具调用参数非法或路径超出项目根目录。'
+        return '工具调用参数缺失、非法或路径无效。'
     },
     tool_not_available: (params) => {
         const reason = formatReason(strParam(params, 'reason'))

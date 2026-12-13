@@ -17,30 +17,19 @@ type Config struct {
 	APIKey  string
 }
 
-// Dependencies 保存共享 HTTP 客户端与限长策略。
-type Dependencies struct {
-	HTTPClient       *httpclient.Client
-	StreamLimits     streaming.Limits
-	MaxResponseBytes int
-}
-
 // Provider 实现 Anthropic Messages 的非流式 Complete 与流式 Stream 协议适配。
 type Provider struct {
-	baseURL          string
-	apiKey           string
-	client           *httpclient.Client
-	limits           streaming.Limits
-	maxResponseBytes int
+	baseURL string
+	apiKey  string
+	client  *httpclient.Client
 }
 
-// New 使用已校验端点与凭据创建 Anthropic Messages 协议适配器。
-func New(cfg Config, deps Dependencies) *Provider {
+// New 使用已校验端点、凭据与共享 HTTP 客户端创建 Anthropic Messages 协议适配器。
+func New(cfg Config, client *httpclient.Client) *Provider {
 	return &Provider{
-		baseURL:          cfg.BaseURL,
-		apiKey:           cfg.APIKey,
-		client:           deps.HTTPClient,
-		limits:           deps.StreamLimits,
-		maxResponseBytes: deps.MaxResponseBytes,
+		baseURL: cfg.BaseURL,
+		apiKey:  cfg.APIKey,
+		client:  client,
 	}
 }
 
@@ -59,7 +48,7 @@ func (p *Provider) Complete(
 	if err != nil {
 		return provider.Response{}, httpclient.ContractError(err)
 	}
-	body, err := p.client.DoJSON(httpRequest, p.maxResponseBytes, p.limits.MaxErrorBodyBytes)
+	body, err := p.client.DoJSON(httpRequest)
 	if err != nil {
 		return provider.Response{}, err
 	}
@@ -79,7 +68,7 @@ func (p *Provider) Stream(
 	if err != nil {
 		return nil, httpclient.ContractError(err)
 	}
-	response, err := p.limits.Open(p.client, httpRequest)
+	response, err := streaming.Open(p.client, httpRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +76,7 @@ func (p *Provider) Stream(
 		target:     request.Model,
 		allowTools: allowTools,
 	}
-	return p.limits.Start(ctx, response, dec), nil
+	return streaming.Start(ctx, response, dec), nil
 }
 
 func (p *Provider) newHTTPRequest(

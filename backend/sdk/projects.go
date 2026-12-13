@@ -219,7 +219,7 @@ func (a *App) deleteProject(ctx context.Context, pid string) error {
 	var afterID string
 	var errs []error
 	for {
-		batch, err := a.rt.Database.SessionsForRemoval(ctx, pid, afterID, a.rt.Policy.Pages.ListLimit)
+		batch, err := a.rt.Database.SessionsForRemoval(ctx, pid, afterID, listPageLimit)
 		if err != nil {
 			errs = append(errs, err)
 			break

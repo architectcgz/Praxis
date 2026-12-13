@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"os"
 	"strings"
 
 	"praxis/core"
 	"praxis/internal/platform"
 )
+
+// InlineResultBytes 是所有内置工具与工具批执行器共享的回执编码后内联字节上限（超限自动溢盘转存）。
+const InlineResultBytes = 50 * 1024
 
 // 内置工具稳定名称常量。
 const (
@@ -347,45 +350,76 @@ func toolTimeoutResult(message string, cause error) ToolResult {
 	return result
 }
 
-// normalizePathInRoot 在 Prepare 阶段执行纯词法根目录防逃逸，避免明显越界路径进入审批或执行流程。
-// 若 root 自身经系统符号链接（如 macOS /var -> /private/var）导致绝对路径词法不匹配，再按真实 root 复核一次。
-func normalizePathInRoot(root, rawPath string) (string, error) {
-	normalized, err := platform.NormalizePathInRoot(root, rawPath)
-	if err == nil || !errors.Is(err, platform.ErrPathOutsideRoot) {
-		return normalized, err
+type pathKind uint8
+
+const (
+	pathKindFile pathKind = iota + 1
+	pathKindDir
+	pathKindFileOrDir
+)
+
+// preparePath 是所有内置工具在 Prepare 阶段共用的路径规范化入口（纯词法处理，不访问磁盘）。
+// 流程：
+// 1. 空白检查：defaultToBase 为 true 时将空路径回退为 "."（即 baseDir），否则返回必填参数错误；
+// 2. 词法归一化：调用 platform.NormalizePath 统一 / 与 \，并将相对路径锚定至 baseDir，绝对路径直接 Clean；
+// 3. 统一映射错误为组 D invalid_tool_call，成功返回的绝对路径由外层 Function.Prepare 冻结供审批与执行复用。
+func preparePath(baseDir, rawPath string, defaultToBase bool) (string, *CallError) {
+	if strings.TrimSpace(rawPath) == "" {
+		if !defaultToBase {
+			return "", invalidToolCallError("path", "required", "Path is required.", nil)
+		}
+		rawPath = "."
 	}
-	unified := filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"))
-	if !filepath.IsAbs(unified) {
-		return "", err
+	normalized, err := platform.NormalizePath(baseDir, rawPath)
+	if err != nil {
+		return "", classifyPathError("path", err)
 	}
-	realRoot, evalErr := filepath.EvalSymlinks(root)
-	if evalErr != nil {
-		return "", err
+	return normalized, nil
+}
+
+// statTarget 是所有内置工具在 Execute 阶段共用的磁盘实检入口（跟随符号链接，紧贴实际 I/O 前执行）。
+// 流程：
+// 1. 调用 os.Stat 读取真实元信息，将不存在、权限不足与其他 OS 错误映射为 tool_execution_failed；
+// 2. 按 want 核验目标形态（普通文件 / 目录 / 普通文件或目录），拦截目录误读或 FIFO 等特殊文件并返回 invalid_tool_call；
+// 3. 直接返回 os.FileInfo 供调用方复用（如权限位、是否为目录），避免重复系统调用。
+func statTarget(targetPath string, want pathKind) (os.FileInfo, *CallError) {
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		cause := fmt.Errorf("inspect path: %w", err)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil, toolExecutionFailedError("The requested path does not exist.", cause)
+		case errors.Is(err, os.ErrPermission):
+			return nil, toolExecutionFailedError("Permission denied while accessing the requested path.", cause)
+		default:
+			return nil, toolExecutionFailedError("Failed to inspect the requested path.", cause)
+		}
 	}
-	realRoot = filepath.Clean(realRoot)
-	if platform.PathKey(realRoot) == platform.PathKey(root) {
-		return "", err
+	switch want {
+	case pathKindFile:
+		if !info.Mode().IsRegular() {
+			return nil, classifyPathError("path", platform.ErrNotRegularFile)
+		}
+	case pathKindDir:
+		if !info.IsDir() {
+			return nil, classifyPathError("path", platform.ErrNotDirectory)
+		}
+	case pathKindFileOrDir:
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil, invalidToolCallError(
+				"path",
+				"invalid",
+				"Path must be a regular file or directory.",
+				errors.New("path must be a regular file or directory"),
+			)
+		}
 	}
-	return platform.NormalizePathInRoot(realRoot, rawPath)
+	return info, nil
 }
 
 // classifyPathError 将平台路径边界哨兵错误映射为组 D 结构化工具错误，原始 cause 不对外透出。
 func classifyPathError(field string, err error) *CallError {
 	switch {
-	case errors.Is(err, platform.ErrPathOutsideRoot):
-		return invalidToolCallError(
-			field,
-			"path_outside_root",
-			"Path must stay within the allowed directory.",
-			err,
-		)
-	case errors.Is(err, platform.ErrSymlinkNotAllowed):
-		return invalidToolCallError(
-			field,
-			"symlink_escape",
-			"Symbolic links are not allowed for this path.",
-			err,
-		)
 	case errors.Is(err, platform.ErrNotDirectory):
 		return invalidToolCallError(
 			field,
@@ -407,8 +441,6 @@ func classifyPathError(field string, err error) *CallError {
 			"Path is invalid.",
 			err,
 		)
-	case errors.Is(err, platform.ErrPathNotFound):
-		return toolExecutionFailedError("The requested path does not exist.", err)
 	default:
 		return toolExecutionFailedError("Failed to access the requested path.", err)
 	}

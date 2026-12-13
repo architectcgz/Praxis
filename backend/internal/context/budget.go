@@ -11,33 +11,32 @@ import (
 	"praxis/internal/provider"
 )
 
-// BudgetPolicy 定义模型上下文窗口的安全余量、请求结构预留与高水位软触发阈值，由装配层从 config.DefaultPolicy().Context 注入。
-type BudgetPolicy struct {
-	MinMarginTokens      int
-	MarginPercent        int
-	RequestReserveTokens int
-	NearLimitPercent     int
-}
+const (
+	minMarginTokens      = 256
+	marginPercent        = 2
+	requestReserveTokens = 128
+	nearLimitPercent     = 90
+)
 
-// margin 计算面向指定模型上下文窗口的估算安全余量。
-func (p BudgetPolicy) margin(contextWindow int) int {
-	return max(p.MinMarginTokens, percent(contextWindow, p.MarginPercent))
+// budgetMargin 计算面向指定模型上下文窗口的估算安全余量。
+func budgetMargin(contextWindow int) int {
+	return max(minMarginTokens, percent(contextWindow, marginPercent))
 }
 
 // availableInputBudget 计算扣除输出预留、安全余量与请求结构开销后，可供输入占用的最大 Token 数。
-func (p BudgetPolicy) availableInputBudget(contextWindow, maxOutputTokens int) int {
-	return contextWindow - maxOutputTokens - p.margin(contextWindow) - p.RequestReserveTokens
+func availableInputBudget(contextWindow, maxOutputTokens int) int {
+	return contextWindow - maxOutputTokens - budgetMargin(contextWindow) - requestReserveTokens
 }
 
 // nearLimitTokens 返回高水位软触发阈值（至少 1 token）。
-func (p BudgetPolicy) nearLimitTokens(availableBudget int) int {
-	return max(1, percent(availableBudget, p.NearLimitPercent))
+func nearLimitTokens(availableBudget int) int {
+	return max(1, percent(availableBudget, nearLimitPercent))
 }
 
 // resolveInputBudget 计算扣除输出预留、安全余量与请求结构开销后的可用输入预算。
 // 配置边界已保证 ContextWindow > 0 且 0 < MaxOutputTokens < ContextWindow，此处仅检查动态扣减后是否仍有余量。
-func resolveInputBudget(policy BudgetPolicy, model core.ModelConfig) (int, error) {
-	availableBudget := policy.availableInputBudget(model.ContextWindow, model.MaxOutputTokens)
+func resolveInputBudget(model core.ModelConfig) (int, error) {
+	availableBudget := availableInputBudget(model.ContextWindow, model.MaxOutputTokens)
 	if availableBudget <= 0 {
 		return 0, resourceLimitError(
 			model.ContextWindow,
@@ -56,10 +55,9 @@ type BudgetCheck struct {
 	NeedsCompression bool
 }
 
-// Budget 在单次 ReAct 循环栈帧内维护预算策略与最近成功请求的实测 input_tokens 前缀锚点。
+// Budget 在单次 ReAct 循环栈帧内维护最近成功请求的实测 input_tokens 前缀锚点。
 // 仅归单次执行协程独占使用，无需内部锁，也不跨 Run 持久化。
 type Budget struct {
-	policy BudgetPolicy
 	shape  [sha256.Size]byte
 	prefix [][sha256.Size]byte
 	input  int
@@ -67,10 +65,8 @@ type Budget struct {
 }
 
 // NewBudget 构造单次 Run 局部使用的上下文预算检查器。
-func NewBudget(policy BudgetPolicy) *Budget {
-	return &Budget{
-		policy: policy,
-	}
+func NewBudget() *Budget {
+	return &Budget{}
 }
 
 // Check 按目标协议口径评估当前上下文的输入 Token 占用并判定是否达到高水位或超出可用预算。
@@ -80,13 +76,13 @@ func (b *Budget) Check(
 	req provider.Request,
 	shapeKey string,
 ) (BudgetCheck, error) {
-	availableBudget, err := resolveInputBudget(b.policy, req.Model)
+	availableBudget, err := resolveInputBudget(req.Model)
 	if err != nil {
 		return BudgetCheck{}, err
 	}
 
 	estimated := b.estimate(value, req, shapeKey)
-	nearLimit := b.policy.nearLimitTokens(availableBudget)
+	nearLimit := nearLimitTokens(availableBudget)
 	exceeds := estimated > availableBudget
 
 	if len(value.Entries) == 0 {

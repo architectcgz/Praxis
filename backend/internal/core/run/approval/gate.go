@@ -16,13 +16,6 @@ import (
 
 const approvalResource = "approval"
 
-// Dependencies 定义审批门控的只读依赖。
-type Dependencies struct {
-	Emitter func(core.Event)
-	// ReviewPolicy 由装配层从 config.DefaultPolicy().Review 注入。
-	ReviewPolicy ReviewPolicy
-}
-
 // RunContext 绑定单次主代理 Run 的冻结模型配置、会话实时审批模式与业务回调。
 type RunContext struct {
 	ProjectPath      string
@@ -82,7 +75,6 @@ type pendingEntry struct {
 // mu 仅保护 pending 映射的插入、查找与摘除，严禁持锁调用模型、写日志或触发外部回调。
 type Gate struct {
 	emitter func(core.Event)
-	policy  ReviewPolicy
 	format  reviewFormat
 
 	mu      sync.Mutex
@@ -90,11 +82,10 @@ type Gate struct {
 }
 
 // NewGate 构造无可变共享配置的跨会话主代理审批门控。
-func NewGate(deps Dependencies) *Gate {
+func NewGate(emitter func(core.Event)) *Gate {
 	return &Gate{
-		emitter: deps.Emitter,
-		policy:  deps.ReviewPolicy,
-		format:  newReviewFormat(deps.ReviewPolicy.TargetReasonChars),
+		emitter: emitter,
+		format:  newReviewFormat(reviewTargetReasonChars),
 		pending: make(map[pendingKey]pendingEntry),
 	}
 }

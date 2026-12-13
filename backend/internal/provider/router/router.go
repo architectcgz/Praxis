@@ -11,7 +11,6 @@ import (
 	"praxis/internal/provider/httpclient"
 	openaichat "praxis/internal/provider/openai_chat"
 	openairesponses "praxis/internal/provider/openai_responses"
-	"praxis/internal/provider/streaming"
 )
 
 // Credentials 提供启动期只读凭据读取能力，隔离配置加载与协议路由。
@@ -19,29 +18,17 @@ type Credentials interface {
 	ProviderKey(providerID string) string
 }
 
-// Dependencies 保存路由器的共享只读依赖；全部字段在构造后不可变。
-type Dependencies struct {
-	Credentials      Credentials
-	HTTPClient       *httpclient.Client
-	StreamLimits     streaming.Limits
-	MaxResponseBytes int
-}
-
 // Router 无状态并发安全地按协议分派 Complete 与 Stream 请求，并仅在请求边界注入 API Key。
 type Router struct {
-	credentials      Credentials
-	client           *httpclient.Client
-	limits           streaming.Limits
-	maxResponseBytes int
+	credentials Credentials
+	client      *httpclient.Client
 }
 
 // New 构造无状态模型协议路由器。
-func New(deps Dependencies) *Router {
+func New(credentials Credentials, client *httpclient.Client) *Router {
 	return &Router{
-		credentials:      deps.Credentials,
-		client:           deps.HTTPClient,
-		limits:           deps.StreamLimits,
-		maxResponseBytes: deps.MaxResponseBytes,
+		credentials: credentials,
+		client:      client,
 	}
 }
 
@@ -90,11 +77,7 @@ func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, er
 				BaseURL: target.BaseURL,
 				APIKey:  apiKey,
 			},
-			anthropicmessages.Dependencies{
-				HTTPClient:       r.client,
-				StreamLimits:     r.limits,
-				MaxResponseBytes: r.maxResponseBytes,
-			},
+			r.client,
 		), nil
 	case core.ProviderProtocolOpenAIChatCompletions:
 		return openaichat.New(
@@ -102,11 +85,7 @@ func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, er
 				BaseURL: target.BaseURL,
 				APIKey:  apiKey,
 			},
-			openaichat.Dependencies{
-				HTTPClient:       r.client,
-				StreamLimits:     r.limits,
-				MaxResponseBytes: r.maxResponseBytes,
-			},
+			r.client,
 		), nil
 	case core.ProviderProtocolOpenAIResponses:
 		return openairesponses.New(
@@ -114,11 +93,7 @@ func (r *Router) resolveProtocol(target core.ModelConfig) (provider.Provider, er
 				BaseURL: target.BaseURL,
 				APIKey:  apiKey,
 			},
-			openairesponses.Dependencies{
-				HTTPClient:       r.client,
-				StreamLimits:     r.limits,
-				MaxResponseBytes: r.maxResponseBytes,
-			},
+			r.client,
 		), nil
 	default:
 		return nil, httpclient.ContractError(

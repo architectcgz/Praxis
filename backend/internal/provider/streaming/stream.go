@@ -14,15 +14,13 @@ import (
 	"praxis/internal/provider/httpclient"
 )
 
+const (
+	maxFrameBytes       = 2 << 20
+	eventBufferCapacity = 16
+)
+
 // EmitFunc 向有界事件通道投递单条协议中立流事件。
 type EmitFunc func(provider.StreamEvent) error
-
-// Limits 约束单条模型流使用的单帧上限、通道缓冲与错误响应正文读取上限。
-type Limits struct {
-	MaxFrameBytes       int
-	EventBufferCapacity int
-	MaxErrorBodyBytes   int
-}
 
 // Decoder 将协议原始 SSE 流解码为统一 StreamEvent 并返回结束原因。
 type Decoder interface {
@@ -30,14 +28,14 @@ type Decoder interface {
 }
 
 // Open 使用流式客户端发起请求并校验 2xx 与 text/event-stream 内容类型。
-func (l Limits) Open(client *httpclient.Client, request *http.Request) (*http.Response, error) {
+func Open(client *httpclient.Client, request *http.Request) (*http.Response, error) {
 	ctx := request.Context()
 	response, err := client.DoStream(request)
 	if err != nil {
 		return nil, httpclient.ClassifyTransportError(ctx, err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, httpclient.DecodeErrorResponse(response, l.MaxErrorBodyBytes)
+		return nil, httpclient.DecodeErrorResponse(response)
 	}
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || mediaType != "text/event-stream" {
@@ -50,12 +48,12 @@ func (l Limits) Open(client *httpclient.Client, request *http.Request) (*http.Re
 }
 
 // Start 启单协程将 SSE 响应解码为统一流事件；结束或取消时立即回收响应体并关闭通道。
-func (l Limits) Start(
+func Start(
 	ctx context.Context,
 	response *http.Response,
 	decoder Decoder,
 ) <-chan provider.StreamEvent {
-	events := make(chan provider.StreamEvent, l.EventBufferCapacity)
+	events := make(chan provider.StreamEvent, eventBufferCapacity)
 	go func() {
 		defer close(events)
 		defer response.Body.Close()
@@ -78,7 +76,7 @@ func (l Limits) Start(
 				return nil
 			}
 		}
-		stopReason, err := decoder.Decode(ctx, newSSEReader(response.Body, l.MaxFrameBytes), emit)
+		stopReason, err := decoder.Decode(ctx, newSSEReader(response.Body, maxFrameBytes), emit)
 		_ = response.Body.Close()
 		if err == nil && !hasContent {
 			err = errors.New("provider stream completed without content")

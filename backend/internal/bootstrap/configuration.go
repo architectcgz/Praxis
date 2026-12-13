@@ -7,7 +7,6 @@ import (
 	"praxis/internal/modelcall"
 	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/router"
-	"praxis/internal/provider/streaming"
 	"praxis/internal/tools"
 )
 
@@ -23,28 +22,10 @@ func LoadInitialConfig(
 	return config.Load(ctx, root, registry)
 }
 
-// newModelClient 按启动期代理与超时策略组装底层 HTTP 客户端、协议路由器与非侵入计时模型调用器。
-func newModelClient(cfg *config.Config, policy config.Policy) (*httpclient.Client, modelcall.Client) {
-	httpClient := httpclient.NewClient(
-		mapProxy(cfg.Settings.Proxy),
-		httpclient.Timeouts{
-			Connect:        policy.Model.ConnectTimeout,
-			KeepAlive:      policy.Model.ConnectionKeepAlive,
-			IdleConnection: policy.Model.IdleConnectionTimeout,
-			ResponseHeader: policy.Model.ResponseHeaderTimeout,
-			StreamIdle:     policy.Model.StreamIdleTimeout,
-		},
-	)
-	modelRouter := router.New(router.Dependencies{
-		Credentials: cfg.Credentials,
-		HTTPClient:  httpClient,
-		StreamLimits: streaming.Limits{
-			MaxFrameBytes:       policy.Model.Stream.MaxFrameBytes,
-			EventBufferCapacity: policy.Model.Stream.EventBufferCapacity,
-			MaxErrorBodyBytes:   policy.Model.Stream.MaxErrorBodyBytes,
-		},
-		MaxResponseBytes: policy.Model.MaxResponseBytes,
-	})
+// newModelClient 按启动期代理策略组装底层 HTTP 客户端、协议路由器与非侵入计时模型调用器。
+func newModelClient(cfg *config.Config) (*httpclient.Client, modelcall.Client) {
+	httpClient := httpclient.NewClient(mapProxy(cfg.Settings.Proxy))
+	modelRouter := router.New(cfg.Credentials, httpClient)
 	return httpClient, modelcall.WithTiming(modelcall.NewClient(modelRouter))
 }
 

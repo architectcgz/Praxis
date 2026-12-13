@@ -103,7 +103,7 @@ func (l *Loop) prepareRequest(
 		EstimatedTokens: check.EstimatedTokens,
 	}
 	summarize := func(ctx context.Context, req provider.Request) (modelctx.SummaryResponse, error) {
-		ctx, cancel := context.WithTimeout(ctx, l.SummaryTimeout)
+		ctx, cancel := context.WithTimeout(ctx, summaryTimeout)
 		defer cancel()
 		resp, err := p.CompleteSummary(ctx, p.Source.TurnID, req)
 		t.recordUsage(resp)
@@ -118,7 +118,7 @@ func (l *Loop) prepareRequest(
 		return req, shape, err
 	}
 	if result.Changed {
-		commit, cancel := context.WithTimeout(context.Background(), l.CommitTimeout)
+		commit, cancel := context.WithTimeout(context.Background(), commitTimeout)
 		entry, err := p.Session.AppendHistory(commit, p.Agent, p.Source.RunID, result.Summary)
 		cancel()
 		if err != nil {
@@ -174,7 +174,7 @@ func (l *Loop) executeTools(
 
 func (l *Loop) appendMessage(t *turn, value *modelctx.ModelContext, message core.Message) error {
 	p := t.params
-	ctx, cancel := context.WithTimeout(context.Background(), l.CommitTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
 	entry, err := p.Session.AppendHistory(ctx, p.Agent, p.Source.RunID, core.NewMessageEntry(time.Now().UTC(), message))
 	if err != nil {

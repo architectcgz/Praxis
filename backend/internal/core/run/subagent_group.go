@@ -91,7 +91,7 @@ func (g *SubagentGroup) StartSubagent(
 		return tools.SubagentStartedResult{}, err
 	}
 	g.mu.Lock()
-	if g.closed || g.active >= parent.deps.ActiveSubagents {
+	if g.closed || g.active >= maxActiveSubagents {
 		g.mu.Unlock()
 		return tools.SubagentStartedResult{}, core.NewError(core.ErrToolNotAvailable, nil, nil)
 	}

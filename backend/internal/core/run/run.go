@@ -229,7 +229,7 @@ func (r *Run) request(
 		}
 		return resp, r.finishAttempt(attempt, call, resp, err)
 	}
-	resp, err := modelcall.Retry(ctx, r.deps.RetryPolicy, attemptOnce)
+	resp, err := modelcall.Retry(ctx, defaultRetryPolicy, attemptOnce)
 	if err != nil && !errors.Is(r.ctx.Err(), context.Canceled) && isTimeoutError(err) {
 		err = core.NewError(
 			core.ErrExecutionTimeout,
@@ -299,7 +299,7 @@ func (r *Run) recordAttemptFailure(
 			Timing:  end.Timing,
 		})
 	}
-	commit, cancel := context.WithTimeout(context.Background(), r.deps.CommitTimeout)
+	commit, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
 	_, writeErr := r.sess.AppendHistory(commit, r.agent, r.id, entry)
 	return writeErr

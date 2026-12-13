@@ -38,14 +38,15 @@ type Proxy struct {
 	URL  *url.URL
 }
 
-// Timeouts 定义模型 HTTP 连接池、响应头与流式读空闲超时参数。
-type Timeouts struct {
-	Connect        time.Duration
-	KeepAlive      time.Duration
-	IdleConnection time.Duration
-	ResponseHeader time.Duration
-	StreamIdle     time.Duration
-}
+const (
+	connectTimeout        = 10 * time.Second
+	connectionKeepAlive   = 30 * time.Second
+	idleConnectionTimeout = 90 * time.Second
+	responseHeaderTimeout = time.Minute
+	streamIdleTimeout     = time.Minute
+	maxJSONResponseBytes  = 4 << 20
+	maxErrorBodyBytes     = 16 << 10
+)
 
 // Client 持有共享底层连接池的普通与流式 HTTP 客户端，无请求态可变字段，可并发复用。
 // 普通请求（Do）受调用方 ctx 超时控制；流式请求（DoStream）额外启用 StreamTransport 读空闲超时。
@@ -55,18 +56,18 @@ type Client struct {
 	stream    *http.Client
 }
 
-// NewClient 按全局代理策略与超时参数构造模型 HTTP 客户端。
-func NewClient(proxy Proxy, timeouts Timeouts) *Client {
+// NewClient 按全局代理策略构造模型 HTTP 客户端。
+func NewClient(proxy Proxy) *Client {
 	dialer := net.Dialer{
-		Timeout:   timeouts.Connect,
-		KeepAlive: timeouts.KeepAlive,
+		Timeout:   connectTimeout,
+		KeepAlive: connectionKeepAlive,
 	}
 	transport := &http.Transport{
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
-		IdleConnTimeout:       timeouts.IdleConnection,
-		TLSHandshakeTimeout:   timeouts.Connect,
-		ResponseHeaderTimeout: timeouts.ResponseHeader,
+		IdleConnTimeout:       idleConnectionTimeout,
+		TLSHandshakeTimeout:   connectTimeout,
+		ResponseHeaderTimeout: responseHeaderTimeout,
 	}
 	switch proxy.Mode {
 	case ProxyModeDirect:
@@ -82,7 +83,7 @@ func NewClient(proxy Proxy, timeouts Timeouts) *Client {
 		stream: &http.Client{
 			Transport: StreamTransport{
 				Transport:   transport,
-				IdleTimeout: timeouts.StreamIdle,
+				IdleTimeout: streamIdleTimeout,
 			},
 		},
 	}
@@ -107,11 +108,7 @@ func (c *Client) CloseIdleConnections() {
 }
 
 // DoJSON 执行单次非流式 JSON HTTP 请求并完成 B4 边界校验：2xx、application/json 与响应体上限。
-func (c *Client) DoJSON(
-	req *http.Request,
-	maxResponseBytes int,
-	maxErrorBodyBytes int,
-) ([]byte, error) {
+func (c *Client) DoJSON(req *http.Request) ([]byte, error) {
 	ctx := req.Context()
 	resp, err := c.Do(req)
 	if err != nil {
@@ -120,7 +117,7 @@ func (c *Client) DoJSON(
 	defer resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, DecodeErrorResponse(resp, maxErrorBodyBytes)
+		return nil, DecodeErrorResponse(resp)
 	}
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
@@ -130,13 +127,13 @@ func (c *Client) DoJSON(
 		))
 	}
 
-	limit := int64(maxResponseBytes)
+	limit := int64(maxJSONResponseBytes)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, ClassifyTransportError(ctx, err)
 	}
 	if int64(len(body)) > limit {
-		return nil, ContractError(fmt.Errorf("provider JSON response exceeds %d bytes", maxResponseBytes))
+		return nil, ContractError(fmt.Errorf("provider JSON response exceeds %d bytes", maxJSONResponseBytes))
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, ContractError(errors.New("provider returned empty JSON response body"))
@@ -278,9 +275,9 @@ func ClassifyTransportError(ctx context.Context, err error) error {
 }
 
 // DecodeErrorResponse 限长读取非 2xx 错误响应正文仅写入内部 Cause 供诊断日志，对外只暴露 httpStatus。
-func DecodeErrorResponse(response *http.Response, maxBodyBytes int) error {
+func DecodeErrorResponse(response *http.Response) error {
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, int64(maxBodyBytes)+1))
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(maxErrorBodyBytes)+1))
 
 	var detailErr error
 	if err != nil {
@@ -292,8 +289,8 @@ func DecodeErrorResponse(response *http.Response, maxBodyBytes int) error {
 		)
 	} else {
 		detail := strings.Join(strings.Fields(string(body)), " ")
-		if len(detail) > maxBodyBytes {
-			detail = truncateUTF8(detail, maxBodyBytes)
+		if len(detail) > maxErrorBodyBytes {
+			detail = truncateUTF8(detail, maxErrorBodyBytes)
 		}
 		if detail != "" {
 			detailErr = fmt.Errorf(

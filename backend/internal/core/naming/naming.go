@@ -18,7 +18,10 @@ import (
 	"praxis/internal/storage/sqlite"
 )
 
-const maxTitleRunes = 40
+const (
+	maxTitleRunes = 40
+	titleTimeout  = time.Minute
+)
 
 type Dependencies struct {
 	Parent   context.Context
@@ -26,7 +29,6 @@ type Dependencies struct {
 	Model    *core.ModelConfig
 	Client   modelcall.Client
 	Emit     func(core.Event)
-	Timeout  time.Duration
 }
 
 // Service 只在两次观察之间保存成功写入的原标题，不持有会话或历史正文。
@@ -116,7 +118,7 @@ func (s *Service) AfterRun(_ context.Context, result hook.RunResult) error {
 
 func (s *Service) optimize(projectID, sessionID, expected, input, output string) {
 	defer s.finish()
-	ctx, cancel := context.WithTimeout(s.ctx, s.deps.Timeout)
+	ctx, cancel := context.WithTimeout(s.ctx, titleTimeout)
 	defer cancel()
 
 	// 仅传递首问和最终回复，将二者明确标为待概括的数据，不复用执行上下文或工具。

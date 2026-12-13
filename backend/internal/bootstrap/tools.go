@@ -7,41 +7,19 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"praxis/internal/config"
 	"praxis/internal/tools"
 )
 
 // RegisterBuiltinTools 构造并冻结全局工具注册表：注册可配置业务工具并保留全部系统元工具与主子协作工具名，
 // 供 config.Load 校验 tools.json 以及运行期只读共享。
-func RegisterBuiltinTools(policy config.Policy) (*tools.ToolRegistry, error) {
+func RegisterBuiltinTools() (*tools.ToolRegistry, error) {
 	registry := tools.NewRegistry()
 
 	builtins := []tools.Tool{
-		tools.NewReadFile(tools.ReadFileLimits{
-			DefaultReadBytes:  policy.Tools.ReadFile.DefaultReadBytes,
-			MaxReadBytes:      policy.Tools.ReadFile.MaxReadBytes,
-			InlineResultBytes: policy.Tools.InlineResultBytes,
-		}),
-		tools.NewSearchFiles(
-			tools.ResolveRipgrepBinary(),
-			tools.SearchFilesLimits{
-				DefaultMaxResults: policy.Tools.SearchFiles.DefaultMaxResults,
-				MaxResults:        policy.Tools.SearchFiles.MaxResults,
-				Timeout:           policy.Tools.SearchFiles.Timeout,
-				ExitWait:          policy.Tools.SearchFiles.ExitWait,
-			},
-		),
-		tools.NewApplyPatch(policy.Tools.MaxPatchBytes),
-		tools.NewBash(
-			findBash(),
-			tools.BashLimits{
-				DefaultTimeoutSeconds: policy.Tools.Bash.DefaultTimeoutSeconds,
-				MaxTimeoutSeconds:     policy.Tools.Bash.MaxTimeoutSeconds,
-				MaxCommandBytes:       policy.Tools.Bash.MaxCommandBytes,
-				ExitWait:              policy.Tools.Bash.ExitWait,
-				InlineResultBytes:     policy.Tools.InlineResultBytes,
-			},
-		),
+		tools.NewReadFile(),
+		tools.NewSearchFiles(tools.ResolveRipgrepBinary()),
+		tools.NewApplyPatch(),
+		tools.NewBash(findBash()),
 	}
 	for _, candidate := range builtins {
 		if err := registry.Register(candidate); err != nil {

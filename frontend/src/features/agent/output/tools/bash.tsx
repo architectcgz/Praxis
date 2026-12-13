@@ -218,7 +218,7 @@ export const bashTool = defineLedgerTool<BashToolModel>({
                     {model.command || rawInput}
                 </pre>
                 <p className="approval-gate-sandbox-note">
-                    安全提示：本地命令仅校验起始工作目录位于当前项目内，不提供操作系统级进程沙箱。
+                    安全提示：本地命令直接在宿主机环境执行，不限制路径且不提供操作系统级进程沙箱。
                 </p>
             </>
         ),

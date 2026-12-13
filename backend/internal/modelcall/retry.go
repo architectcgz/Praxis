@@ -12,7 +12,7 @@ import (
 
 var errRequestTimeout = errors.New("model request exceeded total timeout")
 
-// RetryPolicy 定义通用模型重试的最大尝试次数、可选总超时与逐次退避阶梯（由装配层从 config.Policy 注入）。
+// RetryPolicy 定义通用模型重试的最大尝试次数、可选总超时与逐次退避阶梯。
 // RequestTimeout <= 0 表示沿用调用方 ctx 截止时间；重试序号超出阶梯长度时沿用 Backoffs 最后一项。
 type RetryPolicy struct {
 	MaxAttempts    int

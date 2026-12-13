@@ -39,13 +39,12 @@ Provide a brief rationale, no more than %d characters. Do not include your chain
 }`
 )
 
-// ReviewPolicy 定义 auto 模式非流式风险审核的超时与长度上限，由装配层从 config.DefaultPolicy().Review 注入。
-type ReviewPolicy struct {
-	Timeout           time.Duration
-	MaxTextBytes      int
-	TargetReasonChars int
-	MaxReasonBytes    int
-}
+const (
+	reviewTimeout           = time.Minute
+	reviewMaxTextBytes      = 4096
+	reviewTargetReasonChars = 200  // 提示词与 Schema 说明中的理由长度目标。
+	reviewMaxReasonBytes    = 1000 // 接纳理由时按 UTF-8 字节数执行的硬上限。
+)
 
 type reviewFormat struct {
 	prompt string
@@ -81,7 +80,7 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 		return reviewResult{}, nil
 	}
 
-	reviewCtx, cancel := context.WithTimeout(ctx, r.gate.policy.Timeout)
+	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 
 	resp, err := r.run.CompleteReview(reviewCtx, req.Source.TurnID, reviewReq)
@@ -113,17 +112,17 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 		)
 		return result, nil
 	}
-	if len(resp.Text) > r.gate.policy.MaxTextBytes {
+	if len(resp.Text) > reviewMaxTextBytes {
 		r.logReviewFallback(
 			req,
 			result.attempts,
 			"response text exceeded limit",
-			fmt.Errorf("response text size %d exceeds limit %d", len(resp.Text), r.gate.policy.MaxTextBytes),
+			fmt.Errorf("response text size %d exceeds limit %d", len(resp.Text), reviewMaxTextBytes),
 		)
 		return result, nil
 	}
 
-	assessment, parseErr := parseRiskAssessment(resp.Text, r.gate.policy.MaxReasonBytes)
+	assessment, parseErr := parseRiskAssessment(resp.Text, reviewMaxReasonBytes)
 	if parseErr != nil {
 		r.logReviewFallback(req, result.attempts, "invalid structured assessment", parseErr)
 		return result, nil

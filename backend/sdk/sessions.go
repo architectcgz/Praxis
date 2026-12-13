@@ -260,7 +260,7 @@ func (a *App) ReadHistoryPage(
 	if before != nil && *before < 0 {
 		return HistoryPage{}, invalid("before")
 	}
-	if limit <= 0 || limit > a.rt.Policy.Pages.MaxHistorySize {
+	if limit <= 0 || limit > maxHistoryPageSize {
 		return HistoryPage{}, invalid("limit")
 	}
 	s, release, err := a.acquireSession(pid, id, false)
@@ -451,21 +451,40 @@ func (a *App) ResolveRevealPath(ctx context.Context, pid, id, raw string) (strin
 	if err != nil {
 		return "", err
 	}
-	// 相对路径只锚定项目；绝对转存路径允许系统临时目录的原始和真实两种写法。
-	candidate := filepath.FromSlash(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
-	if !filepath.IsAbs(candidate) {
-		candidate, err = platform.NormalizePathInRoot(meta.Path, candidate)
-		if err != nil {
-			return "", revealError(err)
-		}
+	candidate, err := platform.NormalizePath(meta.Path, raw)
+	if err != nil {
+		return "", revealError(err)
 	}
-	root := meta.Path
 	output := a.rt.Root.ToolOutput
 	realOutput, err := filepath.EvalSymlinks(output)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", revealError(err)
 	}
-	// 项目本身可能包含临时目录。命中任一别名后必须使用当前会话根，禁止回落到项目根。
+	// 命中工具转存目录（或其真实别名）时，仍严格隔离至当前会话私有子目录，禁止跨会话定位。
+	if resolved, handled, err := resolveSessionToolOutput(candidate, id, output, realOutput); handled {
+		if err != nil {
+			return "", revealError(err)
+		}
+		return resolved, nil
+	}
+	if _, err := os.Stat(candidate); err != nil {
+		return "", revealError(err)
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", revealError(err)
+	}
+	resolved = filepath.Clean(resolved)
+	if sessionPath, handled, err := resolveSessionToolOutput(resolved, id, output, realOutput); handled {
+		if err != nil {
+			return "", revealError(err)
+		}
+		return sessionPath, nil
+	}
+	return candidate, nil
+}
+
+func resolveSessionToolOutput(candidate, sessionID, output, realOutput string) (string, bool, error) {
 	for _, dir := range []string{output, realOutput} {
 		if dir == "" {
 			continue
@@ -473,17 +492,14 @@ func (a *App) ResolveRevealPath(ctx context.Context, pid, id, raw string) (strin
 		if _, err := platform.NormalizePathInRoot(dir, candidate); err != nil {
 			continue
 		}
-		root = filepath.Join(dir, id)
-		if _, err := platform.LstatDir(root); err != nil {
-			return "", revealError(err)
+		sessionDir := filepath.Join(dir, sessionID)
+		if _, err := platform.LstatDir(sessionDir); err != nil {
+			return "", true, err
 		}
-		break
+		resolved, err := platform.ResolveInRoot(sessionDir, candidate)
+		return resolved, true, err
 	}
-	path, err := platform.ResolveInRoot(root, candidate)
-	if err != nil {
-		return "", revealError(err)
-	}
-	return path, nil
+	return "", false, nil
 }
 
 func revealError(err error) error {

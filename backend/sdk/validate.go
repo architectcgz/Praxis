@@ -11,7 +11,11 @@ import (
 	"praxis/internal/platform"
 )
 
-const maxInputBytes = 32 * 1024
+const (
+	maxInputBytes      = 32 * 1024
+	listPageLimit      = 100
+	maxHistoryPageSize = 200
+)
 
 func invalid(field string) error {
 	return core.NewError(core.ErrInvalidRequest, map[string]any{core.ErrParamField: field}, nil)
@@ -61,7 +65,7 @@ func projectPath(path string) (string, error) {
 }
 
 func (a *App) validatePage(page core.PageRequest) error {
-	if page.Limit <= 0 || page.Limit > a.rt.Policy.Pages.ListLimit {
+	if page.Limit <= 0 || page.Limit > listPageLimit {
 		return invalid("limit")
 	}
 	if after := page.After; after != nil {

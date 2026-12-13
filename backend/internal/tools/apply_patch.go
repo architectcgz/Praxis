@@ -8,12 +8,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"unicode/utf8"
 
 	"praxis/core"
 	"praxis/internal/platform"
 )
+
+const applyPatchMaxBytes = 512 * 1024
 
 var errPatchNonUTF8 = errors.New("apply_patch supports UTF-8 text files only")
 
@@ -28,7 +29,7 @@ const patchInputSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "补丁目标根目录，可以是绝对路径或相对于项目根目录的路径；省略时使用项目根目录"
+      "description": "补丁相对路径的基准目录，可以是任意本地绝对路径或相对于当前项目根目录的路径；省略时使用项目根目录"
     }
   },
   "required": ["patch"],
@@ -41,17 +42,17 @@ type patchArguments struct {
 	operations []operation
 }
 
-// NewApplyPatch 构造仅主代理可用的项目目录内受审批补丁写入工具。
-func NewApplyPatch(maxPatchBytes int) Tool {
+// NewApplyPatch 构造仅主代理可用的本地受审批补丁写入工具。
+func NewApplyPatch() Tool {
 	return Function[patchArguments]{
 		Name:             ToolNameApplyPatch,
 		Role:             core.AgentRolePrimary,
 		InitiallyExposed: true,
-		Description: "在已授权的项目目录内应用一个或多个文件补丁。" +
+		Description: "对本地文件应用一个或多个补丁。" +
 			"patch 必须使用 *** Begin Patch、*** Update File、*** Add File、*** Delete File 和 *** End Patch 格式；" +
-			"path 可选，省略时按项目根目录解析。所有目标文件会先完成格式、内容和写入范围校验，" +
-			"任一目标无效时不会写入文件。",
-		InputSchema: json.RawMessage(fmt.Sprintf(patchInputSchema, maxPatchBytes)),
+			"path 可选，省略时按项目根目录解析，也支持任意本机绝对路径或补丁头绝对路径。" +
+			"所有目标文件会先完成格式与内容校验，任一目标无效时不会写入文件。",
+		InputSchema: json.RawMessage(fmt.Sprintf(patchInputSchema, applyPatchMaxBytes)),
 		DefaultArguments: func() patchArguments {
 			return patchArguments{Path: "."}
 		},
@@ -59,22 +60,20 @@ func NewApplyPatch(maxPatchBytes int) Tool {
 			if args.Patch == "" {
 				return args, invalidToolCallError("patch", "required", "apply_patch requires patch.", nil)
 			}
-			if len(args.Patch) > maxPatchBytes {
+			if len(args.Patch) > applyPatchMaxBytes {
 				return args, invalidToolCallError(
 					"patch",
 					"invalid",
-					fmt.Sprintf("apply_patch patch must not exceed %d UTF-8 bytes.", maxPatchBytes),
+					fmt.Sprintf("apply_patch patch must not exceed %d UTF-8 bytes.", applyPatchMaxBytes),
 					nil,
 				)
 			}
-			if strings.TrimSpace(args.Path) == "" {
-				args.Path = "."
+			// 基准目录可选（省略时默认当前项目根目录）；规范化后再基于该目录解析补丁内各目标文件路径并判重。
+			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, true)
+			if pathErr != nil {
+				return args, pathErr
 			}
-			normalizedPath, err := normalizePathInRoot(env.ProjectPath, args.Path)
-			if err != nil {
-				return args, classifyPathError("path", err)
-			}
-			operations, parseErr := parsePatch(args.Patch)
+			operations, parseErr := parsePatch(normalizedPath, args.Patch)
 			if parseErr != nil {
 				return args, parseErr
 			}
@@ -82,7 +81,9 @@ func NewApplyPatch(maxPatchBytes int) Tool {
 			args.operations = operations
 			return args, nil
 		},
-		Execute: applyPatch,
+		Execute: func(ctx context.Context, args patchArguments, _ Environment) ToolResult {
+			return applyPatch(ctx, args)
+		},
 	}
 }
 
@@ -107,25 +108,12 @@ type patchOutput struct {
 	Files []fileResult `json:"files"`
 }
 
-// applyPatch 在项目目录内原子校验并应用 Prepare 阶段已解析的补丁操作。
-func applyPatch(ctx context.Context, args patchArguments, env Environment) ToolResult {
+// applyPatch 原子校验并应用 Prepare 阶段已解析的补丁操作。
+func applyPatch(ctx context.Context, args patchArguments) ToolResult {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
-	realPatchRoot, pathErr := resolvePatchDirectory(args.Path, env.ProjectPath)
-	if pathErr != nil {
-		return pathErr.Result()
-	}
-	realProjectRoot, err := filepath.EvalSymlinks(env.ProjectPath)
-	if err != nil {
-		return toolExecutionFailedResult(
-			"Failed to access the project root directory.",
-			fmt.Errorf("resolve project root: %w", err),
-		)
-	}
-	realProjectRoot = filepath.Clean(realProjectRoot)
-
-	changes, results, err := prepareChanges(ctx, realPatchRoot, realProjectRoot, args.operations)
+	changes, results, err := prepareChanges(ctx, args.operations)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
@@ -153,8 +141,6 @@ func applyPatch(ctx context.Context, args patchArguments, env Environment) ToolR
 
 func prepareChanges(
 	ctx context.Context,
-	patchRoot string,
-	projectRoot string,
 	operations []operation,
 ) ([]fileChange, []fileResult, error) {
 	changes := make([]fileChange, 0, len(operations)+1)
@@ -164,10 +150,9 @@ func prepareChanges(
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		rawSource := filepath.Join(patchRoot, filepath.FromSlash(op.path))
 		switch op.kind {
 		case addFile:
-			target, err := resolveMissingWritePath(rawSource, projectRoot)
+			target, err := resolveMissingWritePath(op.target)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -183,7 +168,7 @@ func prepareChanges(
 			results = append(results, fileResult{Path: op.path, Action: "added"})
 
 		case deleteFile:
-			target, mode, err := resolveExistingWritePath(rawSource, projectRoot)
+			target, mode, err := resolveExistingWritePath(op.target)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -196,7 +181,7 @@ func prepareChanges(
 			results = append(results, fileResult{Path: op.path, Action: "deleted"})
 
 		case updateFile:
-			target, mode, err := resolveExistingWritePath(rawSource, projectRoot)
+			target, mode, err := resolveExistingWritePath(op.target)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -226,8 +211,7 @@ func prepareChanges(
 				continue
 			}
 
-			rawDest := filepath.Join(patchRoot, filepath.FromSlash(op.moveTo))
-			destination, err := resolveMissingWritePath(rawDest, projectRoot)
+			destination, err := resolveMissingWritePath(op.moveTarget)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -262,82 +246,50 @@ func prepareChanges(
 	return changes, results, nil
 }
 
-func resolvePatchDirectory(targetPath, projectRoot string) (string, *CallError) {
-	realPath, err := platform.ResolveInRoot(projectRoot, targetPath)
-	if err != nil {
-		return "", classifyPathError("path", err)
+// resolveExistingWritePath 实检修改/删除目标为存在的普通文件，并复用返回的权限位供替换写盘保留。
+func resolveExistingWritePath(target string) (string, fs.FileMode, error) {
+	info, pathErr := statTarget(target, pathKindFile)
+	if pathErr != nil {
+		return "", 0, pathErr
 	}
-	if _, err := platform.LstatDir(realPath); err != nil {
-		return "", classifyPathError("path", err)
-	}
-	return realPath, nil
+	return target, info.Mode().Perm(), nil
 }
 
-func resolveExistingWritePath(candidate, projectRoot string) (string, fs.FileMode, error) {
-	realPath, err := platform.ResolveInRoot(projectRoot, candidate)
-	if err != nil {
-		return "", 0, classifyPathError("path", err)
-	}
-	info, err := platform.LstatFile(realPath)
-	if err != nil {
-		return "", 0, classifyPathError("path", err)
-	}
-	return realPath, info.Mode().Perm(), nil
-}
-
-// resolveMissingWritePath 自顶向下逐段校验真实父链无符号链接，再核验目标尚不存在，杜绝经由符号链接探测根目录外文件。
-func resolveMissingWritePath(candidate, projectRoot string) (string, error) {
-	normalized, err := platform.NormalizePathInRoot(projectRoot, candidate)
-	if err != nil {
-		return "", classifyPathError("path", err)
-	}
-	if platform.PathKey(normalized) == platform.PathKey(projectRoot) {
+// resolveMissingWritePath 校验新增/移动目标尚不存在且最近已存在祖先路径为目录，确保后续建目录和写盘安全。
+// 流程：
+// 1. os.Lstat(target) 确认目标自身不存在（即使悬空符号链接也拒绝覆写）；
+// 2. 从父目录逐级向上 os.Stat，找到第一个已存在祖先并确认其为目录（不是同名普通文件）。
+func resolveMissingWritePath(target string) (string, error) {
+	if _, err := os.Lstat(target); err == nil {
 		return "", toolExecutionFailedError("Target path already exists.", errors.New("target path already exists"))
-	}
-	if _, err := platform.LstatDir(projectRoot); err != nil {
-		if errors.Is(err, platform.ErrPathNotFound) {
-			return "", toolExecutionFailedError(
-				"Project root directory does not exist.",
-				errors.New("project root directory does not exist"),
-			)
-		}
-		return "", classifyPathError("path", err)
-	}
-
-	parentDir := filepath.Dir(normalized)
-	relParent, err := filepath.Rel(projectRoot, parentDir)
-	if err != nil {
-		return "", invalidToolCallError(
-			"path",
-			"path_outside_root",
-			"Path must stay within the allowed directory.",
-			platform.ErrPathOutsideRoot,
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", toolExecutionFailedError(
+			"Failed to inspect the target path.",
+			fmt.Errorf("inspect target path: %w", err),
 		)
 	}
-	if relParent != "." {
-		current := projectRoot
-		for segment := range strings.SplitSeq(filepath.ToSlash(relParent), "/") {
-			current = filepath.Join(current, segment)
-			if _, dirErr := platform.LstatDir(current); dirErr != nil {
-				if errors.Is(dirErr, platform.ErrPathNotFound) {
-					return normalized, nil
-				}
-				return "", classifyPathError("path", dirErr)
-			}
-		}
-	}
 
-	info, err := os.Lstat(normalized)
-	if err == nil {
-		if platform.IsLinkMode(info.Mode()) {
-			return "", classifyPathError("path", platform.ErrSymlinkNotAllowed)
+	current := filepath.Dir(target)
+	for {
+		info, err := os.Stat(current)
+		if err == nil {
+			if !info.IsDir() {
+				return "", classifyPathError("path", platform.ErrNotDirectory)
+			}
+			return target, nil
 		}
-		return "", toolExecutionFailedError("Target path already exists.", errors.New("target path already exists"))
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", toolExecutionFailedError(
+				"Failed to inspect target parent directory.",
+				fmt.Errorf("inspect parent directory: %w", err),
+			)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", toolExecutionFailedError("Target parent volume or root does not exist.", err)
+		}
+		current = parent
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", toolExecutionFailedError("Failed to inspect the target path.", fmt.Errorf("inspect target path: %w", err))
-	}
-	return normalized, nil
 }
 
 func readPatchSourceFile(path string) ([]byte, error) {
@@ -494,9 +446,14 @@ func ensureParentDirs(dir string) ([]string, error) {
 	var missing []string
 	current := filepath.Clean(dir)
 	for {
-		if _, err := platform.LstatDir(current); err == nil {
+		info, err := os.Stat(current)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, platform.ErrNotDirectory
+			}
 			break
-		} else if !errors.Is(err, platform.ErrPathNotFound) {
+		}
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 		missing = append(missing, current)
@@ -511,8 +468,10 @@ func ensureParentDirs(dir string) ([]string, error) {
 		target := missing[index]
 		if err := os.Mkdir(target, 0o755); err != nil {
 			if errors.Is(err, os.ErrExist) {
-				if _, dirErr := platform.LstatDir(target); dirErr != nil {
-					return created, dirErr
+				if info, statErr := os.Stat(target); statErr != nil {
+					return created, statErr
+				} else if !info.IsDir() {
+					return created, platform.ErrNotDirectory
 				}
 				continue
 			}

@@ -40,7 +40,7 @@ func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
 		summary.Error = new(runFailure(err, "", core.ErrExecutionFailed))
 		slog.Warn("run failed", "run", r.id, "code", summary.Error.Code)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), r.deps.CommitTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	_, writeErr := r.sess.AppendHistoryAndSync(ctx, r.agent, r.id, core.NewRunSummaryEntry(timing.FinishedAt, summary))
 	cancel()
 	if writeErr == nil {
@@ -78,7 +78,7 @@ func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
 	if summary.Error != nil {
 		result.FailureCode = core.ErrorCode(summary.Error.Code)
 	}
-	observe, stop := context.WithTimeout(context.Background(), r.deps.CommitTimeout)
+	observe, stop := context.WithTimeout(context.Background(), commitTimeout)
 	defer stop()
 	if hookErr := r.deps.Hooks.AfterRun(observe, result); hookErr != nil {
 		slog.Warn("run observer failed", "run", r.id, "code", core.CodeOf(hookErr))
