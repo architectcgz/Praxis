@@ -63,9 +63,6 @@ func (b *SessionBindings) SearchSessions(
 	if err != nil {
 		return core.SessionList{}, wrapBindingError(err)
 	}
-	if list.Sessions == nil {
-		list.Sessions = []core.Session{}
-	}
 	return list, nil
 }
 

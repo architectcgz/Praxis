@@ -260,30 +260,6 @@ type Message struct {
 	Usage      *Usage         `json:"usage,omitempty"`
 }
 
-// Validate 检查对话消息载荷的最小格式完整性。
-func (m Message) Validate() error {
-	if !m.Role.Valid() {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "message.role", ErrParamReason: "invalid"},
-			errors.New("message role is invalid"),
-		)
-	}
-	if len(m.Content) == 0 {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "message.content", ErrParamReason: "empty"},
-			errors.New("message content must contain at least one block"),
-		)
-	}
-	for _, block := range m.Content {
-		if err := block.Validate(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // Summary 记录上下文压缩检查点，同时保留原样续接的历史偏移与已加载延迟工具清单。
 type Summary struct {
 	Text            string       `json:"text"`
@@ -445,80 +421,6 @@ func NewRunSummaryEntry(at time.Time, runSummary RunSummary) HistoryEntry {
 		Kind:       HistoryKindRunSummary,
 		At:         at.UTC(),
 		RunSummary: &runSummary,
-	}
-}
-
-// Validate 检查历史条目的时间戳、Kind 与五选一载荷指针严格一一对应。
-func (e HistoryEntry) Validate() error {
-	if e.At.IsZero() {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "entry.at", ErrParamReason: "invalid"},
-			errors.New("history entry timestamp is required"),
-		)
-	}
-	switch e.Kind {
-	case HistoryKindMessage:
-		if e.Message == nil || e.Summary != nil ||
-			e.ModelRequestError != nil || e.ModelRequestInterrupted != nil || e.RunSummary != nil {
-			return NewError(
-				ErrInvalidValue,
-				map[string]any{ErrParamField: "entry.message", ErrParamReason: "payload_mismatch"},
-				errors.New("message entry must carry only message payload"),
-			)
-		}
-		return e.Message.Validate()
-
-	case HistoryKindSummary:
-		if e.Summary == nil || e.Message != nil ||
-			e.ModelRequestError != nil || e.ModelRequestInterrupted != nil || e.RunSummary != nil {
-			return NewError(
-				ErrInvalidValue,
-				map[string]any{ErrParamField: "entry.summary", ErrParamReason: "payload_mismatch"},
-				errors.New("summary entry must carry only summary payload"),
-			)
-		}
-		return e.Summary.Validate()
-
-	case HistoryKindError:
-		if e.ModelRequestError == nil || e.Message != nil ||
-			e.Summary != nil || e.ModelRequestInterrupted != nil || e.RunSummary != nil {
-			return NewError(
-				ErrInvalidValue,
-				map[string]any{ErrParamField: "entry.error", ErrParamReason: "payload_mismatch"},
-				errors.New("error entry must carry only model request error payload"),
-			)
-		}
-		return e.ModelRequestError.Validate()
-
-	case HistoryKindInterrupted:
-		if e.ModelRequestInterrupted == nil || e.Message != nil ||
-			e.Summary != nil || e.ModelRequestError != nil || e.RunSummary != nil {
-			return NewError(
-				ErrInvalidValue,
-				map[string]any{ErrParamField: "entry.interrupted", ErrParamReason: "payload_mismatch"},
-				errors.New("interrupted entry must carry only model request interrupted payload"),
-			)
-		}
-		return e.ModelRequestInterrupted.Validate()
-
-	case HistoryKindRunSummary:
-		if e.RunSummary == nil || e.Message != nil ||
-			e.Summary != nil || e.ModelRequestError != nil || e.ModelRequestInterrupted != nil {
-			return NewError(
-				ErrInvalidValue,
-				map[string]any{ErrParamField: "entry.runSummary", ErrParamReason: "payload_mismatch"},
-				errors.New("run_summary entry must carry only run summary payload"),
-			)
-		}
-		return e.RunSummary.Validate()
-
-	default:
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "entry.kind", ErrParamReason: "invalid"},
-			errors.New("history entry kind is invalid"),
-		)
 	}
 }
 

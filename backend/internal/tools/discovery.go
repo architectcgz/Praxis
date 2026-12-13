@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"strings"
 )
 
@@ -49,7 +48,7 @@ func NewListTools(list func() []ListedTool) Tool {
 		IsReadOnly:       true,
 		SkipApproval:     true,
 		InitiallyExposed: true,
-		Execute: func(_ context.Context, _ struct{}, _ Environment) (ToolResult, error) {
+		Execute: func(_ context.Context, _ struct{}, _ Environment) ToolResult {
 			items := list()
 			if items == nil {
 				items = []ListedTool{}
@@ -60,7 +59,7 @@ func NewListTools(list func() []ListedTool) Tool {
 }
 
 // NewLoadTools 构造原子加载延迟工具的 load_tools 系统元工具；load 须返回去重升序的工具列表。
-func NewLoadTools(load func([]string) ([]Tool, error)) Tool {
+func NewLoadTools(load func([]string) ([]Tool, *CallError)) Tool {
 	definition := LoadToolsDefinition()
 	return Function[loadToolsArguments]{
 		Name:             definition.Name,
@@ -69,10 +68,10 @@ func NewLoadTools(load func([]string) ([]Tool, error)) Tool {
 		SkipApproval:     true,
 		InitiallyExposed: true,
 		PrepareArguments: prepareLoadToolsArguments,
-		Execute: func(_ context.Context, args loadToolsArguments, _ Environment) (ToolResult, error) {
-			loadedTools, err := load(args.Names)
-			if err != nil {
-				return ToolResult{}, err
+		Execute: func(_ context.Context, args loadToolsArguments, _ Environment) ToolResult {
+			loadedTools, callErr := load(args.Names)
+			if callErr != nil {
+				return callErr.Result()
 			}
 			listed := make([]ListedTool, 0, len(loadedTools))
 			loadedNames := make([]string, 0, len(loadedTools))
@@ -88,12 +87,11 @@ func NewLoadTools(load func([]string) ([]Tool, error)) Tool {
 					loadedNames = append(loadedNames, itemDef.Name)
 				}
 			}
-			result, err := jsonResult(listToolsResult{Tools: listed})
-			if err != nil {
-				return ToolResult{}, err
+			result := jsonResult(listToolsResult{Tools: listed})
+			if result.Error == nil {
+				result.LoadedTools = loadedNames
 			}
-			result.LoadedTools = loadedNames
-			return result, nil
+			return result
 		},
 	}
 }
@@ -106,13 +104,13 @@ type loadToolsArguments struct {
 	Names []string `json:"names"`
 }
 
-func prepareLoadToolsArguments(args loadToolsArguments, _ Environment) (loadToolsArguments, error) {
+func prepareLoadToolsArguments(args loadToolsArguments, _ Environment) (loadToolsArguments, *CallError) {
 	if len(args.Names) == 0 {
-		return args, invalidToolCallError("names", "empty", errors.New("names must be a non-empty array"))
+		return args, invalidToolCallError("names", "empty", "names must be a non-empty array.", nil)
 	}
 	for _, name := range args.Names {
 		if strings.TrimSpace(name) == "" {
-			return args, invalidToolCallError("names", "invalid", errors.New("tool name must not be empty"))
+			return args, invalidToolCallError("names", "invalid", "Each tool name in names must be non-empty.", nil)
 		}
 	}
 	return args, nil

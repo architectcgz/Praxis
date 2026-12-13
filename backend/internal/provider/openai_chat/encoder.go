@@ -2,7 +2,6 @@ package openaichat
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"praxis/core"
@@ -11,10 +10,7 @@ import (
 
 // buildPayload 共享非流式与流式请求编码，仅切换 stream 标志与 stream_options。
 func buildPayload(request provider.Request, stream bool) ([]byte, bool, error) {
-	messages, err := encodeMessages(request.SystemPrompt, request.Messages)
-	if err != nil {
-		return nil, false, err
-	}
+	messages := encodeMessages(request.SystemPrompt, request.Messages)
 	payload := chatRequest{
 		Model:               request.Model.ModelID,
 		Messages:            messages,
@@ -62,7 +58,7 @@ func buildPayload(request provider.Request, stream bool) ([]byte, bool, error) {
 }
 
 // encodeMessages 编码系统提示词与历史消息，跳过 thinking 与不回传的 reasoning_state。
-func encodeMessages(systemPrompt string, entries []core.HistoryEntry) ([]chatMessage, error) {
+func encodeMessages(systemPrompt string, entries []core.HistoryEntry) []chatMessage {
 	messages := make([]chatMessage, 0, len(entries)+1)
 	if systemPrompt != "" {
 		messages = append(messages, chatMessage{
@@ -71,25 +67,15 @@ func encodeMessages(systemPrompt string, entries []core.HistoryEntry) ([]chatMes
 		})
 	}
 	ids := provider.NormalizeToolCallIDs(entries)
-	for index, entry := range entries {
-		encoded, err := encodeEntryMessages(entry, ids)
-		if err != nil {
-			return nil, fmt.Errorf("openai chat context entry %d: %w", index, err)
-		}
-		messages = append(messages, encoded...)
+	for _, entry := range entries {
+		messages = append(messages, encodeEntryMessages(entry, ids)...)
 	}
-	return messages, nil
+	return messages
 }
 
-func encodeEntryMessages(entry core.HistoryEntry, ids map[string]string) ([]chatMessage, error) {
+func encodeEntryMessages(entry core.HistoryEntry, ids map[string]string) []chatMessage {
 	entryRole, blocks := provider.DialogueOf(entry)
-	if entryRole == "" || len(blocks) == 0 {
-		return nil, nil
-	}
-	wireRole, err := mapWireRole(entryRole)
-	if err != nil {
-		return nil, err
-	}
+	wireRole := mapWireRole(entryRole)
 
 	var messages []chatMessage
 	current := chatMessage{Role: wireRole}
@@ -100,10 +86,7 @@ func encodeEntryMessages(entry core.HistoryEntry, ids map[string]string) ([]chat
 		}
 	}
 
-	for blockIndex, block := range blocks {
-		if entryRole == core.MessageRoleTool && block.Kind != core.ContentBlockToolResult {
-			return nil, errors.New("tool role requires tool results")
-		}
+	for _, block := range blocks {
 		switch block.Kind {
 		case core.ContentBlockThinking, core.ContentBlockReasoningState:
 			continue
@@ -114,9 +97,6 @@ func encodeEntryMessages(entry core.HistoryEntry, ids map[string]string) ([]chat
 				*current.Content += block.Text
 			}
 		case core.ContentBlockToolCall:
-			if entryRole != core.MessageRoleAssistant {
-				return nil, errors.New("tool call requires assistant role")
-			}
 			current.ToolCalls = append(current.ToolCalls, chatToolCall{
 				ID:   ids[block.CallID],
 				Type: toolTypeFunction,
@@ -132,23 +112,21 @@ func encodeEntryMessages(entry core.HistoryEntry, ids map[string]string) ([]chat
 				ToolCallID: ids[block.CallID],
 				Content:    new(block.Text),
 			})
-		default:
-			return nil, fmt.Errorf("context block %d has unsupported kind %q", blockIndex, block.Kind)
 		}
 	}
 	flush()
-	return messages, nil
+	return messages
 }
 
-func mapWireRole(role core.MessageRole) (string, error) {
+func mapWireRole(role core.MessageRole) string {
 	switch role {
 	case core.MessageRoleUser:
-		return roleUser, nil
+		return roleUser
 	case core.MessageRoleAssistant:
-		return roleAssistant, nil
+		return roleAssistant
 	case core.MessageRoleTool:
-		return roleTool, nil
+		return roleTool
 	default:
-		return "", fmt.Errorf("openai chat unsupported message role %q", role)
+		return ""
 	}
 }

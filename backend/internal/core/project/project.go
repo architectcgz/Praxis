@@ -98,9 +98,6 @@ func (p *Project) Session(id string) (*session.Session, bool) {
 
 // Remove 按指针身份移除指定会话实例，防止旧注销回调误删随后重开的同 ID 新实例。
 func (p *Project) Remove(sess *session.Session) {
-	if sess == nil {
-		return
-	}
 	id := sess.ID()
 	p.mu.Lock()
 	if p.sessions[id] == sess {

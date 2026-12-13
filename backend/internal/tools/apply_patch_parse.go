@@ -33,11 +33,15 @@ type hunk struct {
 	newLines []string
 }
 
+func patchSyntaxError(message string, cause error) *CallError {
+	return invalidToolCallError("patch", "invalid", message, cause)
+}
+
 // parsePatch 校验补丁语法与跨平台相对路径，不访问或修改文件系统。
-func parsePatch(patch string) ([]operation, error) {
+func parsePatch(patch string) ([]operation, *CallError) {
 	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
 	if len(lines) < 2 || lines[0] != "*** Begin Patch" {
-		return nil, errors.New("patch must start with *** Begin Patch")
+		return nil, patchSyntaxError("Patch must start with *** Begin Patch.", nil)
 	}
 	end := -1
 	for index := 1; index < len(lines); index++ {
@@ -47,11 +51,11 @@ func parsePatch(patch string) ([]operation, error) {
 		}
 	}
 	if end < 0 {
-		return nil, errors.New("patch must end with *** End Patch")
+		return nil, patchSyntaxError("Patch must end with *** End Patch.", nil)
 	}
 	for _, line := range lines[end+1:] {
 		if strings.TrimSpace(line) != "" {
-			return nil, errors.New("patch contains content after *** End Patch")
+			return nil, patchSyntaxError("Patch must not contain content after *** End Patch.", nil)
 		}
 	}
 
@@ -66,14 +70,20 @@ func parsePatch(patch string) ([]operation, error) {
 				return nil, err
 			}
 			if !rememberPatchTarget(seenTargets, path) {
-				return nil, fmt.Errorf("patch target %q is duplicated", path)
+				return nil, patchSyntaxError(
+					"Patch contains duplicate target file paths.",
+					fmt.Errorf("patch target %q is duplicated", path),
+				)
 			}
 			value, next, err := parseUpdate(lines, index+1, end)
 			if err != nil {
-				return nil, fmt.Errorf("update file %q: %w", path, err)
+				return nil, err
 			}
 			if value.moveTo != "" && !rememberPatchTarget(seenTargets, value.moveTo) {
-				return nil, fmt.Errorf("move target %q is duplicated", value.moveTo)
+				return nil, patchSyntaxError(
+					"Patch contains duplicate target file paths.",
+					fmt.Errorf("move target %q is duplicated", value.moveTo),
+				)
 			}
 			value.path = path
 			operations = append(operations, value)
@@ -84,11 +94,14 @@ func parsePatch(patch string) ([]operation, error) {
 				return nil, err
 			}
 			if !rememberPatchTarget(seenTargets, path) {
-				return nil, fmt.Errorf("patch target %q is duplicated", path)
+				return nil, patchSyntaxError(
+					"Patch contains duplicate target file paths.",
+					fmt.Errorf("patch target %q is duplicated", path),
+				)
 			}
 			content, next, err := parseAdd(lines, index+1, end)
 			if err != nil {
-				return nil, fmt.Errorf("add file %q: %w", path, err)
+				return nil, err
 			}
 			operations = append(operations, operation{
 				kind:    addFile,
@@ -102,16 +115,22 @@ func parsePatch(patch string) ([]operation, error) {
 				return nil, err
 			}
 			if !rememberPatchTarget(seenTargets, path) {
-				return nil, fmt.Errorf("patch target %q is duplicated", path)
+				return nil, patchSyntaxError(
+					"Patch contains duplicate target file paths.",
+					fmt.Errorf("patch target %q is duplicated", path),
+				)
 			}
 			operations = append(operations, operation{kind: deleteFile, path: path})
 			index++
 		default:
-			return nil, fmt.Errorf("unexpected patch line %q", line)
+			return nil, patchSyntaxError(
+				"Patch contains an unexpected line.",
+				fmt.Errorf("unexpected patch line %q", line),
+			)
 		}
 	}
 	if len(operations) == 0 {
-		return nil, errors.New("patch does not contain a file operation")
+		return nil, patchSyntaxError("Patch must contain at least one file operation.", nil)
 	}
 	return operations, nil
 }
@@ -126,36 +145,45 @@ func rememberPatchTarget(seen map[string]struct{}, normalizedRelPath string) boo
 }
 
 // parsePatchPath 统一处理 / 与 \ 跨平台分隔符，拒绝绝对路径、驱动器前缀与越界父段。
-func parsePatchPath(line, prefix string) (string, error) {
+func parsePatchPath(line, prefix string) (string, *CallError) {
 	raw := strings.TrimSpace(strings.TrimPrefix(line, prefix))
 	if raw == "" {
-		return "", errors.New("file path is required")
+		return "", patchSyntaxError("Patch file path is required.", nil)
 	}
 	if strings.ContainsAny(raw, "\x00\r\n") {
-		return "", errors.New("file path is invalid")
+		return "", patchSyntaxError("Patch file path contains invalid characters.", nil)
 	}
 	unified := strings.ReplaceAll(raw, "\\", "/")
 	if strings.HasPrefix(unified, "/") {
-		return "", fmt.Errorf("file path %q must be relative", raw)
+		return "", patchSyntaxError(
+			"Patch file path must be relative.",
+			fmt.Errorf("file path %q must be relative", raw),
+		)
 	}
 	if len(unified) >= 2 && unified[1] == ':' &&
 		((unified[0] >= 'a' && unified[0] <= 'z') || (unified[0] >= 'A' && unified[0] <= 'Z')) {
-		return "", fmt.Errorf("file path %q must be relative", raw)
+		return "", patchSyntaxError(
+			"Patch file path must be relative.",
+			fmt.Errorf("file path %q must be relative", raw),
+		)
 	}
 	cleaned := filepath.Clean(filepath.FromSlash(unified))
 	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || filepath.VolumeName(cleaned) != "" ||
 		strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("file path %q must stay inside the patch root", raw)
+		return "", patchSyntaxError(
+			"Patch file path must stay inside the patch root.",
+			fmt.Errorf("file path %q must stay inside the patch root", raw),
+		)
 	}
 	return filepath.ToSlash(cleaned), nil
 }
 
-func parseAdd(lines []string, index, end int) ([]string, int, error) {
+func parseAdd(lines []string, index, end int) ([]string, int, *CallError) {
 	content := make([]string, 0)
 	for index < end && !isOperationHeader(lines[index]) {
 		line := lines[index]
 		if line == "" || line[0] != '+' {
-			return nil, index, errors.New("added file content must prefix every line with +")
+			return nil, index, patchSyntaxError("Added file content must prefix every line with '+'.", nil)
 		}
 		content = append(content, line[1:])
 		index++
@@ -163,14 +191,14 @@ func parseAdd(lines []string, index, end int) ([]string, int, error) {
 	return content, index, nil
 }
 
-func parseUpdate(lines []string, index, end int) (operation, int, error) {
+func parseUpdate(lines []string, index, end int) (operation, int, *CallError) {
 	value := operation{kind: updateFile}
 	for index < end && !isOperationHeader(lines[index]) {
 		line := lines[index]
 		switch {
 		case strings.HasPrefix(line, "*** Move to: "):
 			if value.moveTo != "" {
-				return operation{}, index, errors.New("move target is specified more than once")
+				return operation{}, index, patchSyntaxError("Move target must not be specified more than once.", nil)
 			}
 			path, err := parsePatchPath(line, "*** Move to: ")
 			if err != nil {
@@ -188,16 +216,19 @@ func parseUpdate(lines []string, index, end int) (operation, int, error) {
 			value.hunks = append(value.hunks, valueHunk)
 			index = next
 		default:
-			return operation{}, index, fmt.Errorf("unexpected update line %q", line)
+			return operation{}, index, patchSyntaxError(
+				"Updated file section contains an unexpected line.",
+				fmt.Errorf("unexpected update line %q", line),
+			)
 		}
 	}
 	if len(value.hunks) == 0 {
-		return operation{}, index, errors.New("updated file requires at least one hunk")
+		return operation{}, index, patchSyntaxError("Updated file requires at least one hunk.", nil)
 	}
 	return value, index, nil
 }
 
-func parseHunk(lines []string, index, end int) (hunk, int, error) {
+func parseHunk(lines []string, index, end int) (hunk, int, *CallError) {
 	oldStart, err := parseHunkStart(lines[index])
 	if err != nil {
 		return hunk{}, index, err
@@ -208,7 +239,7 @@ func parseHunk(lines []string, index, end int) (hunk, int, error) {
 		!strings.HasPrefix(lines[index], "*** Move to: ") && lines[index] != "*** End of File" {
 		line := lines[index]
 		if line == "" {
-			return hunk{}, index, errors.New("hunk lines require a prefix")
+			return hunk{}, index, patchSyntaxError("Hunk lines must start with ' ', '+', or '-'.", nil)
 		}
 		switch line[0] {
 		case ' ':
@@ -220,20 +251,26 @@ func parseHunk(lines []string, index, end int) (hunk, int, error) {
 			value.newLines = append(value.newLines, line[1:])
 		case '\\':
 			if line != `\ No newline at end of file` {
-				return hunk{}, index, fmt.Errorf("unsupported hunk marker %q", line)
+				return hunk{}, index, patchSyntaxError(
+					"Hunk contains an unsupported marker.",
+					fmt.Errorf("unsupported hunk marker %q", line),
+				)
 			}
 		default:
-			return hunk{}, index, fmt.Errorf("invalid hunk line %q", line)
+			return hunk{}, index, patchSyntaxError(
+				"Hunk lines must start with ' ', '+', or '-'.",
+				fmt.Errorf("invalid hunk line %q", line),
+			)
 		}
 		index++
 	}
 	if len(value.oldLines) == 0 && len(value.newLines) == 0 {
-		return hunk{}, index, errors.New("hunk is empty")
+		return hunk{}, index, patchSyntaxError("Hunk must not be empty.", nil)
 	}
 	return value, index, nil
 }
 
-func parseHunkStart(line string) (int, error) {
+func parseHunkStart(line string) (int, *CallError) {
 	if line == "@@" {
 		return 0, nil
 	}
@@ -244,13 +281,13 @@ func parseHunkStart(line string) (int, error) {
 		return 0, nil
 	}
 	if !strings.HasPrefix(fields[0], "-") {
-		return 0, errors.New("hunk header is missing the old file range")
+		return 0, patchSyntaxError("Hunk header is missing the old file range.", nil)
 	}
 	oldRange := strings.TrimPrefix(fields[0], "-")
 	oldRange, _, _ = strings.Cut(oldRange, ",")
 	start, err := strconv.Atoi(oldRange)
 	if err != nil || start < 0 {
-		return 0, errors.New("hunk header has an invalid old file range")
+		return 0, patchSyntaxError("Hunk header has an invalid old file range.", err)
 	}
 	return start, nil
 }

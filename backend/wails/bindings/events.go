@@ -156,9 +156,6 @@ func (b *EventBridge) handle(event core.Event) {
 }
 
 func projectEvent(event core.Event) (SessionEventEnvelope, bool) {
-	if event.Payload == nil {
-		return SessionEventEnvelope{}, false
-	}
 	var data any
 	switch payload := event.Payload.(type) {
 	case core.SessionTitleChanged:

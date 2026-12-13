@@ -41,12 +41,6 @@ func (b *ProjectBindings) ListProjects(
 	if err != nil {
 		return core.ProjectList{}, wrapBindingError(err)
 	}
-	if list.Projects == nil {
-		list.Projects = []core.Project{}
-	}
-	if list.Invalid == nil {
-		list.Invalid = []core.InvalidProject{}
-	}
 	return list, nil
 }
 
@@ -122,9 +116,6 @@ func (b *ProjectBindings) ListSessions(
 	list, err := app.ListSessions(ctx, projectID, page)
 	if err != nil {
 		return core.SessionList{}, wrapBindingError(err)
-	}
-	if list.Sessions == nil {
-		list.Sessions = []core.Session{}
 	}
 	return list, nil
 }

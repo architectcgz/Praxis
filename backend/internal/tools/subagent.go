@@ -98,12 +98,15 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			SkipApproval:     true,
 			Description:      "查看当前主任务下所有活跃及已结束子代理的状态摘要（agentId、runId、name、definitionId、state、outcome 与 active）。",
 			InputSchema:      []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-			Execute: func(_ context.Context, _ struct{}, env Environment) (ToolResult, error) {
+			Execute: func(_ context.Context, _ struct{}, env Environment) ToolResult {
 				items, err := host.ListSubagents(env)
+				if err != nil {
+					return toolExecutionFailedResult("Failed to list subagents.", err)
+				}
 				if items == nil {
 					items = []SubagentInfo{}
 				}
-				return encodeSubagentResult(map[string][]SubagentInfo{"subagents": items}, err)
+				return jsonResult(map[string][]SubagentInfo{"subagents": items})
 			},
 		},
 		Function[SubagentAssignment]{
@@ -124,8 +127,8 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 					`},"required":["task","allowedTools"],"additionalProperties":false}`,
 			),
 			PrepareArguments: prepareStartSubagentArguments,
-			Execute: func(ctx context.Context, args SubagentAssignment, env Environment) (ToolResult, error) {
-				return encodeSubagentResult(host.StartSubagent(ctx, env, args))
+			Execute: func(ctx context.Context, args SubagentAssignment, env Environment) ToolResult {
+				return startSubagent(ctx, host, env, args)
 			},
 		},
 		Function[waitSubagentArguments]{
@@ -146,7 +149,7 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 					`},"required":["agentIds","mode"],"additionalProperties":false}`,
 			),
 			PrepareArguments: prepareWaitSubagentArguments,
-			Execute: func(ctx context.Context, args waitSubagentArguments, env Environment) (ToolResult, error) {
+			Execute: func(ctx context.Context, args waitSubagentArguments, env Environment) ToolResult {
 				return waitForSubagents(ctx, host, env, args)
 			},
 		},
@@ -157,12 +160,15 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			SkipApproval: true,
 			Description:  "列出可委派的子代理角色定义模板摘要（id、name 与可选 description，不含完整指令），供 start_subagent 的 definitionId 选用。",
 			InputSchema:  []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-			Execute: func(_ context.Context, _ struct{}, env Environment) (ToolResult, error) {
+			Execute: func(_ context.Context, _ struct{}, env Environment) ToolResult {
 				definitions, err := host.ListSubagentDefinitions(env)
+				if err != nil {
+					return toolExecutionFailedResult("Failed to list subagent definitions.", err)
+				}
 				if definitions == nil {
 					definitions = []SubagentDefinition{}
 				}
-				return encodeSubagentResult(map[string][]SubagentDefinition{"definitions": definitions}, err)
+				return jsonResult(map[string][]SubagentDefinition{"definitions": definitions})
 			},
 		},
 		Function[cancelSubagentArguments]{
@@ -175,22 +181,31 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 					`"agentId":{"type":"string","description":"目标子代理 agentId"}` +
 					`},"required":["agentId"],"additionalProperties":false}`,
 			),
-			PrepareArguments: func(args cancelSubagentArguments, _ Environment) (cancelSubagentArguments, error) {
+			PrepareArguments: func(args cancelSubagentArguments, _ Environment) (cancelSubagentArguments, *CallError) {
 				if strings.TrimSpace(args.AgentID) == "" {
 					return args, invalidToolCallError(
 						"agentId",
 						"required",
-						errors.New("cancel_subagent requires agentId"),
+						"cancel_subagent requires agentId.",
+						nil,
 					)
 				}
 				return args, nil
 			},
-			Execute: func(_ context.Context, args cancelSubagentArguments, env Environment) (ToolResult, error) {
-				err := host.CancelSubagent(env, args.AgentID)
-				return encodeSubagentResult(map[string]string{
+			Execute: func(_ context.Context, args cancelSubagentArguments, env Environment) ToolResult {
+				if err := host.CancelSubagent(env, args.AgentID); err != nil {
+					if errors.Is(err, core.ErrNotFound) {
+						return toolExecutionFailedResult(
+							"The target subagent is not active or was not found. Use list_subagents to inspect subagent states.",
+							err,
+						)
+					}
+					return toolExecutionFailedResult("Failed to cancel the subagent.", err)
+				}
+				return jsonResult(map[string]string{
 					"status":  "cancel_requested",
 					"agentId": args.AgentID,
-				}, err)
+				})
 			},
 		},
 		Function[reportToMainArguments]{
@@ -204,29 +219,42 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 					`"text":{"type":"string","description":"阶段性进展纯文本正文"}` +
 					`},"required":["text"],"additionalProperties":false}`,
 			),
-			PrepareArguments: func(args reportToMainArguments, _ Environment) (reportToMainArguments, error) {
+			PrepareArguments: func(args reportToMainArguments, _ Environment) (reportToMainArguments, *CallError) {
 				if strings.TrimSpace(args.Text) == "" {
-					return args, invalidToolCallError("text", "required", errors.New("report_to_main requires text"))
+					return args, invalidToolCallError("text", "required", "report_to_main requires text.", nil)
 				}
 				return args, nil
 			},
-			Execute: func(ctx context.Context, args reportToMainArguments, env Environment) (ToolResult, error) {
-				err := host.ReportToMain(ctx, env, args.Text)
-				return encodeSubagentResult(map[string]string{"status": "accepted"}, err)
+			Execute: func(ctx context.Context, args reportToMainArguments, env Environment) ToolResult {
+				if err := host.ReportToMain(ctx, env, args.Text); err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
+					}
+					if errors.Is(err, core.ErrToolNotAvailable) {
+						return toolNotAvailableError(
+							"",
+							"Reporting to the main agent is no longer available.",
+							err,
+						).Result()
+					}
+					return toolExecutionFailedResult("Failed to deliver the progress report to the main agent.", err)
+				}
+				return jsonResult(map[string]string{"status": "accepted"})
 			},
 		},
 	}
 }
 
-func prepareStartSubagentArguments(args SubagentAssignment, _ Environment) (SubagentAssignment, error) {
+func prepareStartSubagentArguments(args SubagentAssignment, _ Environment) (SubagentAssignment, *CallError) {
 	if strings.TrimSpace(args.Task) == "" {
-		return args, invalidToolCallError("task", "required", errors.New("start_subagent requires task"))
+		return args, invalidToolCallError("task", "required", "start_subagent requires task.", nil)
 	}
 	if args.AllowedTools == nil {
 		return args, invalidToolCallError(
 			"allowedTools",
 			"required",
-			errors.New("start_subagent requires allowedTools array"),
+			"start_subagent requires an allowedTools array.",
+			nil,
 		)
 	}
 	for _, name := range args.AllowedTools {
@@ -234,30 +262,68 @@ func prepareStartSubagentArguments(args SubagentAssignment, _ Environment) (Suba
 			return args, invalidToolCallError(
 				"allowedTools",
 				"invalid",
-				errors.New("allowedTools contains empty tool name"),
+				"allowedTools must not contain empty tool names.",
+				nil,
 			)
 		}
 	}
 	return args, nil
 }
 
-func prepareWaitSubagentArguments(args waitSubagentArguments, _ Environment) (waitSubagentArguments, error) {
+func prepareWaitSubagentArguments(args waitSubagentArguments, _ Environment) (waitSubagentArguments, *CallError) {
 	if len(args.AgentIDs) == 0 {
 		return args, invalidToolCallError(
 			"agentIds",
 			"empty",
-			errors.New("wait_subagent requires at least one agentId"),
+			"wait_subagent requires at least one agentId.",
+			nil,
 		)
 	}
 	for _, agentID := range args.AgentIDs {
 		if strings.TrimSpace(agentID) == "" {
-			return args, invalidToolCallError("agentIds", "invalid", errors.New("agentIds contains empty value"))
+			return args, invalidToolCallError("agentIds", "invalid", "agentIds must not contain empty values.", nil)
 		}
 	}
 	if args.Mode != "any" && args.Mode != "all" {
-		return args, invalidToolCallError("mode", "invalid", errors.New("wait_subagent mode must be any or all"))
+		return args, invalidToolCallError("mode", "invalid", "wait_subagent mode must be 'any' or 'all'.", nil)
 	}
 	return args, nil
+}
+
+// startSubagent 启动隔离的只读子代理；外层取消按取消返回，注册历史等运行期故障归为可恢复的 tool_execution_failed。
+func startSubagent(
+	ctx context.Context,
+	host SubagentRuntime,
+	env Environment,
+	args SubagentAssignment,
+) ToolResult {
+	started, err := host.StartSubagent(ctx, env, args)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
+		}
+		if callErr, ok := errors.AsType[*CallError](err); ok {
+			return callErr.Result()
+		}
+		if errors.Is(err, core.ErrInvalidToolCall) {
+			return invalidToolCallError(
+				"definitionId",
+				"invalid",
+				"The requested subagent definition is invalid or not delegatable. Use list_subagent_definitions to inspect available definitions.",
+				err,
+			).Result()
+		}
+		if errors.Is(err, core.ErrToolNotAvailable) {
+			return toolNotAvailableError(
+				"",
+				"Cannot start another subagent right now. Wait for or cancel an active subagent before starting a new one.",
+				err,
+			).Result()
+		}
+		// 注册子代理历史失败等底层错误归为可恢复工具失败，保留诊断 cause，不影响同批其他调用。
+		return toolExecutionFailedResult("Failed to start the subagent.", err)
+	}
+	return jsonResult(started)
 }
 
 func waitForSubagents(
@@ -265,54 +331,41 @@ func waitForSubagents(
 	host SubagentRuntime,
 	env Environment,
 	args waitSubagentArguments,
-) (ToolResult, error) {
+) ToolResult {
 	waitCtx, cancel := context.WithTimeoutCause(ctx, waitSubagentTimeout, errSubagentWaitTimeout)
 	defer cancel()
 
 	reports, err := host.WaitSubagents(waitCtx, env, args.AgentIDs, args.Mode == "all")
-	if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(waitCtx), errSubagentWaitTimeout) {
-		if ctx.Err() != nil {
-			return ToolResult{}, ctx.Err()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 		}
-		// 单次 30s 等待超时属于正常业务状态，不取消子代理，也不返回错误码。
-		return jsonResult(waitSubagentResult{
-			Status:   "timed_out",
-			Mode:     args.Mode,
-			AgentIDs: args.AgentIDs,
-			Reports:  []SubagentReport{},
-		})
+		if errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(waitCtx), errSubagentWaitTimeout) {
+			// 单次 30s 等待超时属于正常业务状态，不取消子代理，也不返回错误码。
+			return jsonResult(waitSubagentResult{
+				Status:   "timed_out",
+				Mode:     args.Mode,
+				AgentIDs: args.AgentIDs,
+				Reports:  []SubagentReport{},
+			})
+		}
+		if errors.Is(err, core.ErrInvalidToolCall) {
+			return invalidToolCallError(
+				"agentIds",
+				"invalid",
+				"One or more requested subagent IDs were not found in this run. Use list_subagents to inspect active and finished subagents.",
+				err,
+			).Result()
+		}
+		return toolExecutionFailedResult("Failed to wait for subagents.", err)
 	}
 	if reports == nil {
 		reports = []SubagentReport{}
 	}
-	return encodeSubagentResult(waitSubagentResult{
+	return jsonResult(waitSubagentResult{
 		Status:   "ready",
 		Mode:     args.Mode,
 		AgentIDs: args.AgentIDs,
 		Reports:  reports,
-	}, err)
-}
-
-func encodeSubagentResult(value any, err error) (ToolResult, error) {
-	if err == nil {
-		return jsonResult(value)
-	}
-	if errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, core.ErrStorageError) ||
-		errors.Is(err, core.ErrExecutionStorageError) {
-		return ToolResult{}, err
-	}
-	if coreErr, ok := errors.AsType[*core.Error](err); ok && coreErr != nil {
-		switch coreErr.Code {
-		case core.ErrInvalidToolCall,
-			core.ErrToolNotAvailable,
-			core.ErrToolExecutionFailed,
-			core.ErrToolTimeout,
-			core.ErrToolInterrupted,
-			core.ErrToolOutputSaveFailed:
-			return ToolResult{}, err
-		}
-	}
-	return ToolResult{}, toolExecutionFailedError(err)
+	})
 }

@@ -17,14 +17,15 @@ type turn struct {
 	result TurnResult
 }
 
-func (t *turn) emit(payload core.EventPayload) { t.params.Emit(t.result.TurnID, payload) }
-
 func (l *Loop) executeTurn(ctx context.Context, t *turn, value *modelctx.ModelContext, budget *modelctx.Budget) error {
 	req, shape, err := l.prepareRequest(ctx, t, value, budget)
 	if err != nil {
 		return err
 	}
-	resp, err := t.params.StreamIteration(ctx, t.result.TurnID, req, t.delta)
+	source := t.params.Source
+	resp, err := t.params.StreamIteration(ctx, source.TurnID, req, func(d modelcall.Delta) {
+		l.emitDelta(source, d)
+	})
 	t.recordUsage(resp)
 	if err != nil {
 		return err
@@ -56,19 +57,23 @@ func (t *turn) recordUsage(resp modelcall.Response) {
 	t.result.Stats.Usage.AddTotals(resp.TotalUsage)
 }
 
-func (t *turn) delta(d modelcall.Delta) {
+func (l *Loop) emitDelta(source core.EventSource, d modelcall.Delta) {
+	var payload core.EventPayload
 	switch d.Kind {
 	case modelcall.DeltaText:
-		t.emit(core.TextDelta{Text: d.Text})
+		payload = core.TextDelta{Text: d.Text}
 	case modelcall.DeltaThinking:
-		t.emit(core.ThinkingDelta{Text: d.Text})
+		payload = core.ThinkingDelta{Text: d.Text}
 	case modelcall.DeltaToolCall:
-		t.emit(core.ToolCall{
+		payload = core.ToolCall{
 			CallID: d.ToolCall.ID,
 			Name:   d.ToolCall.Name,
 			Input:  d.ToolCall.Arguments,
-		})
+		}
+	default:
+		return
 	}
+	l.Emitter(core.Event{Source: source, Payload: payload})
 }
 
 func (l *Loop) prepareRequest(
@@ -76,7 +81,7 @@ func (l *Loop) prepareRequest(
 ) (provider.Request, string, error) {
 	p := t.params
 	req := provider.Request{
-		PromptCacheKey: p.Agent.ID(),
+		PromptCacheKey: p.Source.AgentID,
 		Model:          p.Model,
 		SystemPrompt:   value.SystemPrompt,
 		Messages:       value.Entries,
@@ -90,9 +95,9 @@ func (l *Loop) prepareRequest(
 		return req, shape, err
 	}
 	opts := modelctx.CompressOptions{
-		SessionID:       p.Session.ID(),
-		AgentID:         p.Agent.ID(),
-		RunID:           p.RunID,
+		SessionID:       p.Source.SessionID,
+		AgentID:         p.Source.AgentID,
+		RunID:           p.Source.RunID,
 		AgentRole:       p.Agent.Header().Role,
 		Request:         req,
 		EstimatedTokens: check.EstimatedTokens,
@@ -100,7 +105,7 @@ func (l *Loop) prepareRequest(
 	summarize := func(ctx context.Context, req provider.Request) (modelctx.SummaryResponse, error) {
 		ctx, cancel := context.WithTimeout(ctx, l.SummaryTimeout)
 		defer cancel()
-		resp, err := p.CompleteSummary(ctx, t.result.TurnID, req)
+		resp, err := p.CompleteSummary(ctx, p.Source.TurnID, req)
 		t.recordUsage(resp)
 		return modelctx.SummaryResponse{
 			Text:       resp.Text,
@@ -114,7 +119,7 @@ func (l *Loop) prepareRequest(
 	}
 	if result.Changed {
 		commit, cancel := context.WithTimeout(context.Background(), l.CommitTimeout)
-		entry, err := p.Session.AppendHistory(commit, p.Agent, p.RunID, result.Summary)
+		entry, err := p.Session.AppendHistory(commit, p.Agent, p.Source.RunID, result.Summary)
 		cancel()
 		if err != nil {
 			return req, shape, storageError(err)
@@ -140,15 +145,11 @@ func (l *Loop) executeTools(
 ) error {
 	p := t.params
 	batch, execErr := l.Executor.ExecuteBatch(ctx, toolexecution.BatchRequest{
-		SessionID:   p.Session.ID(),
-		AgentID:     p.Agent.ID(),
-		RunID:       p.RunID,
-		TurnID:      t.result.TurnID,
+		Source:      p.Source,
 		ProjectPath: p.Session.ProjectPath(),
 		Calls:       calls,
-		ResolveTool: func(name string) tools.Tool { return p.Tools.Resolve(name, loaded) },
+		ResolveTool: func(name string) (tools.Tool, *tools.CallError) { return p.Tools.Resolve(name, loaded) },
 		Authorizer:  p.Authorizer,
-		Emit:        t.emit,
 	})
 	t.result.Stats.Usage.AddTotals(batch.ReviewUsage)
 	t.result.Stats.ModelRequests += uint64(batch.ReviewAttempts)
@@ -175,7 +176,7 @@ func (l *Loop) appendMessage(t *turn, value *modelctx.ModelContext, message core
 	p := t.params
 	ctx, cancel := context.WithTimeout(context.Background(), l.CommitTimeout)
 	defer cancel()
-	entry, err := p.Session.AppendHistory(ctx, p.Agent, p.RunID, core.NewMessageEntry(time.Now().UTC(), message))
+	entry, err := p.Session.AppendHistory(ctx, p.Agent, p.Source.RunID, core.NewMessageEntry(time.Now().UTC(), message))
 	if err != nil {
 		return storageError(err)
 	}

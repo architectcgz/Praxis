@@ -2,7 +2,6 @@
 package session
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -22,7 +21,7 @@ type Project interface {
 	Active() bool
 }
 
-// Dependencies 提供构造冷开 Session 所需的只读配置、历史存储、事件出口与按实例注销回调。
+// Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）、历史存储、事件出口与按实例注销回调。
 type Dependencies struct {
 	History             *history.Store
 	PrimaryName         string
@@ -148,7 +147,7 @@ func New(project Project, id string, deps Dependencies) *Session {
 		id:                  id,
 		project:             project,
 		history:             deps.History,
-		primaryName:         cmp.Or(deps.PrimaryName, "Primary"),
+		primaryName:         deps.PrimaryName,
 		defaultApprovalMode: deps.DefaultApprovalMode,
 		emit:                deps.Emitter,
 		onDeregister:        deps.OnDeregister,

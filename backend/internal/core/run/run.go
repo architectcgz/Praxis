@@ -57,16 +57,12 @@ func (c *Coordinator) newMainRun(slot *mainSlot) *Run {
 	authorized := tools.EnabledBusinessTools(c.deps.Registry, c.deps.Config.EnabledTools, core.AgentRolePrimary)
 	r.bindTools(authorized, r.children)
 	r.authorizer = c.deps.ApprovalGate.ForRun(approval.RunContext{
-		SessionID:        r.sess.ID(),
-		AgentID:          r.agent.ID(),
-		RunID:            r.id,
 		ProjectPath:      r.sess.ProjectPath(),
 		UserInput:        r.input,
 		Model:            r.model,
 		ApprovalMode:     r.sess.ApprovalMode,
 		CompleteReview:   r.complete(core.ModelStageRiskReview),
 		OnWaitingChanged: r.changeWaiting,
-		Emit:             r.emit,
 	})
 	return r
 }
@@ -107,17 +103,18 @@ func (r *Run) changeWaiting(waiting bool) {
 	r.emit("", core.AgentStateChanged{State: r.snapshot().State})
 }
 
+func (r *Run) eventSource(turnID string) core.EventSource {
+	return core.EventSource{
+		ProjectID: r.sess.ProjectID(),
+		SessionID: r.sess.ID(),
+		AgentID:   r.agent.ID(),
+		RunID:     r.id,
+		TurnID:    turnID,
+	}
+}
+
 func (r *Run) emit(turnID string, payload core.EventPayload) {
-	r.deps.Emitter(core.Event{
-		Source: core.EventSource{
-			ProjectID: r.sess.ProjectID(),
-			SessionID: r.sess.ID(),
-			AgentID:   r.agent.ID(),
-			RunID:     r.id,
-			TurnID:    turnID,
-		},
-		Payload: payload,
-	})
+	r.deps.Emitter(core.Event{Source: r.eventSource(turnID), Payload: payload})
 }
 
 func (r *Run) execute() (core.RunOutcome, *core.Failure) {
@@ -151,13 +148,12 @@ func (r *Run) iterate() error {
 		return storageError(err)
 	}
 	params := LoopParams{
-		RunID:           r.id,
+		Source:          r.eventSource(""),
 		Session:         r.sess,
 		Agent:           r.agent,
 		Model:           r.model,
 		Tools:           r.tools,
 		Authorizer:      r.authorizer,
-		Emit:            r.emit,
 		StreamIteration: r.stream,
 		CompleteSummary: r.complete(core.ModelStageSummary),
 	}

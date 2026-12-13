@@ -70,6 +70,7 @@ func assembleCoordinator(
 		hooks,
 	)
 	approvalGate := approval.NewGate(approval.Dependencies{
+		Emitter: emit,
 		ReviewPolicy: approval.ReviewPolicy{
 			Timeout:           policy.Review.Timeout,
 			MaxTextBytes:      policy.Review.MaxTextBytes,
@@ -78,12 +79,14 @@ func assembleCoordinator(
 		},
 	})
 	executor := toolexecution.NewExecutor(toolexecution.Dependencies{
+		Emitter:                emit,
 		Hooks:                  hooks,
 		Spill:                  spill,
 		InlineResultBytes:      policy.Tools.InlineResultBytes,
 		MaxReadOnlyConcurrency: policy.Execution.ReadOnlyParallelism,
 	})
 	loop := &run.Loop{
+		Emitter:        emit,
 		BudgetPolicy:   budgetPolicy,
 		Compressor:     compressor,
 		Executor:       executor,

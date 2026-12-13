@@ -15,6 +15,8 @@ import (
 	"praxis/internal/platform"
 )
 
+var errPatchNonUTF8 = errors.New("apply_patch supports UTF-8 text files only")
+
 const patchInputSchema = `{
   "type": "object",
   "properties": {
@@ -53,15 +55,16 @@ func NewApplyPatch(maxPatchBytes int) Tool {
 		DefaultArguments: func() patchArguments {
 			return patchArguments{Path: "."}
 		},
-		PrepareArguments: func(args patchArguments, env Environment) (patchArguments, error) {
+		PrepareArguments: func(args patchArguments, env Environment) (patchArguments, *CallError) {
 			if args.Patch == "" {
-				return args, invalidToolCallError("patch", "required", errors.New("apply_patch requires patch"))
+				return args, invalidToolCallError("patch", "required", "apply_patch requires patch.", nil)
 			}
 			if len(args.Patch) > maxPatchBytes {
 				return args, invalidToolCallError(
 					"patch",
 					"invalid",
-					fmt.Errorf("apply_patch patch must not exceed %d UTF-8 bytes", maxPatchBytes),
+					fmt.Sprintf("apply_patch patch must not exceed %d UTF-8 bytes.", maxPatchBytes),
+					nil,
 				)
 			}
 			if strings.TrimSpace(args.Path) == "" {
@@ -71,9 +74,9 @@ func NewApplyPatch(maxPatchBytes int) Tool {
 			if err != nil {
 				return args, classifyPathError("path", err)
 			}
-			operations, err := parsePatch(args.Patch)
-			if err != nil {
-				return args, invalidToolCallError("patch", "invalid", fmt.Errorf("parse patch: %w", err))
+			operations, parseErr := parsePatch(args.Patch)
+			if parseErr != nil {
+				return args, parseErr
 			}
 			args.Path = normalizedPath
 			args.operations = operations
@@ -105,37 +108,47 @@ type patchOutput struct {
 }
 
 // applyPatch 在项目目录内原子校验并应用 Prepare 阶段已解析的补丁操作。
-func applyPatch(ctx context.Context, args patchArguments, env Environment) (ToolResult, error) {
-	if err := ctx.Err(); err != nil {
-		return ToolResult{}, err
+func applyPatch(ctx context.Context, args patchArguments, env Environment) ToolResult {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
-	realPatchRoot, err := resolvePatchDirectory(args.Path, env.ProjectPath)
-	if err != nil {
-		return ToolResult{}, err
+	realPatchRoot, pathErr := resolvePatchDirectory(args.Path, env.ProjectPath)
+	if pathErr != nil {
+		return pathErr.Result()
 	}
 	realProjectRoot, err := filepath.EvalSymlinks(env.ProjectPath)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("resolve project root: %w", err))
+		return toolExecutionFailedResult(
+			"Failed to access the project root directory.",
+			fmt.Errorf("resolve project root: %w", err),
+		)
 	}
 	realProjectRoot = filepath.Clean(realProjectRoot)
 
 	changes, results, err := prepareChanges(ctx, realPatchRoot, realProjectRoot, args.operations)
 	if err != nil {
-		return ToolResult{}, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
+		}
+		if callErr, ok := errors.AsType[*CallError](err); ok {
+			return callErr.Result()
+		}
+		return toolExecutionFailedResult("Failed to prepare patch changes.", err)
 	}
 	encoded, err := json.Marshal(patchOutput{Files: results})
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("encode apply_patch result: %w", err))
+		return toolExecutionFailedResult(
+			"Failed to encode apply_patch output.",
+			fmt.Errorf("encode apply_patch result: %w", err),
+		)
 	}
-	if err := ctx.Err(); err != nil {
-		return ToolResult{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 	if err := commitChanges(changes); err != nil {
-		return ToolResult{}, toolExecutionFailedError(err)
+		return toolExecutionFailedResult("Failed to write patched files to disk.", err)
 	}
-	result := NewToolSuccess(string(encoded))
-	result.SideEffect = true
-	return result, nil
+	return NewToolSuccess(string(encoded))
 }
 
 func prepareChanges(
@@ -160,7 +173,7 @@ func prepareChanges(
 			}
 			content, err := op.apply(nil)
 			if err != nil {
-				return nil, nil, toolExecutionFailedError(err)
+				return nil, nil, toolExecutionFailedError("Failed to construct added file content.", err)
 			}
 			changes = append(changes, fileChange{
 				path:    target,
@@ -189,11 +202,18 @@ func prepareChanges(
 			}
 			content, err := readPatchSourceFile(target)
 			if err != nil {
-				return nil, nil, toolExecutionFailedError(fmt.Errorf("update target %q: %w", op.path, err))
+				cause := fmt.Errorf("update target %q: %w", op.path, err)
+				if errors.Is(err, errPatchNonUTF8) {
+					return nil, nil, toolExecutionFailedError("apply_patch supports UTF-8 text files only.", cause)
+				}
+				return nil, nil, toolExecutionFailedError("Failed to read the target file for patching.", cause)
 			}
 			updated, err := op.apply(content)
 			if err != nil {
-				return nil, nil, toolExecutionFailedError(fmt.Errorf("update target %q: %w", op.path, err))
+				return nil, nil, toolExecutionFailedError(
+					"Patch hunk context did not match the current file content. Re-read the file and regenerate the patch.",
+					fmt.Errorf("update target %q: %w", op.path, err),
+				)
 			}
 			if op.moveTo == "" {
 				changes = append(changes, fileChange{
@@ -234,6 +254,7 @@ func prepareChanges(
 			return nil, nil, invalidToolCallError(
 				"patch",
 				"invalid",
+				"Patch contains an unknown file operation.",
 				errors.New("patch contains an unknown file operation"),
 			)
 		}
@@ -241,7 +262,7 @@ func prepareChanges(
 	return changes, results, nil
 }
 
-func resolvePatchDirectory(targetPath, projectRoot string) (string, error) {
+func resolvePatchDirectory(targetPath, projectRoot string) (string, *CallError) {
 	realPath, err := platform.ResolveInRoot(projectRoot, targetPath)
 	if err != nil {
 		return "", classifyPathError("path", err)
@@ -271,11 +292,14 @@ func resolveMissingWritePath(candidate, projectRoot string) (string, error) {
 		return "", classifyPathError("path", err)
 	}
 	if platform.PathKey(normalized) == platform.PathKey(projectRoot) {
-		return "", toolExecutionFailedError(errors.New("target path already exists"))
+		return "", toolExecutionFailedError("Target path already exists.", errors.New("target path already exists"))
 	}
 	if _, err := platform.LstatDir(projectRoot); err != nil {
 		if errors.Is(err, platform.ErrPathNotFound) {
-			return "", toolExecutionFailedError(errors.New("project root directory does not exist"))
+			return "", toolExecutionFailedError(
+				"Project root directory does not exist.",
+				errors.New("project root directory does not exist"),
+			)
 		}
 		return "", classifyPathError("path", err)
 	}
@@ -283,7 +307,12 @@ func resolveMissingWritePath(candidate, projectRoot string) (string, error) {
 	parentDir := filepath.Dir(normalized)
 	relParent, err := filepath.Rel(projectRoot, parentDir)
 	if err != nil {
-		return "", invalidToolCallError("path", "path_outside_root", platform.ErrPathOutsideRoot)
+		return "", invalidToolCallError(
+			"path",
+			"path_outside_root",
+			"Path must stay within the allowed directory.",
+			platform.ErrPathOutsideRoot,
+		)
 	}
 	if relParent != "." {
 		current := projectRoot
@@ -303,10 +332,10 @@ func resolveMissingWritePath(candidate, projectRoot string) (string, error) {
 		if platform.IsLinkMode(info.Mode()) {
 			return "", classifyPathError("path", platform.ErrSymlinkNotAllowed)
 		}
-		return "", toolExecutionFailedError(errors.New("target path already exists"))
+		return "", toolExecutionFailedError("Target path already exists.", errors.New("target path already exists"))
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return "", toolExecutionFailedError(fmt.Errorf("inspect target path: %w", err))
+		return "", toolExecutionFailedError("Failed to inspect the target path.", fmt.Errorf("inspect target path: %w", err))
 	}
 	return normalized, nil
 }
@@ -317,7 +346,7 @@ func readPatchSourceFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("read source file: %w", err)
 	}
 	if !utf8.Valid(content) {
-		return nil, errors.New("apply_patch supports UTF-8 text files only")
+		return nil, errPatchNonUTF8
 	}
 	return content, nil
 }

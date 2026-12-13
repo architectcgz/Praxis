@@ -84,7 +84,7 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 	reviewCtx, cancel := context.WithTimeout(ctx, r.gate.policy.Timeout)
 	defer cancel()
 
-	resp, err := r.run.CompleteReview(reviewCtx, req.TurnID, reviewReq)
+	resp, err := r.run.CompleteReview(reviewCtx, req.Source.TurnID, reviewReq)
 	result := reviewResult{
 		usage:    resp.TotalUsage,
 		attempts: resp.Attempts,
@@ -95,9 +95,6 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 			return result, err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			if errors.Is(err, ctxErr) {
-				return result, err
-			}
 			return result, ctxErr
 		}
 		r.logReviewFallback(req, result.attempts, "model review request failed", err)
@@ -153,7 +150,7 @@ func (r *RunGate) buildReviewRequest(req Request) (provider.Request, error) {
 	}
 
 	return provider.Request{
-		PromptCacheKey: r.run.SessionID,
+		PromptCacheKey: req.Source.SessionID,
 		Model:          r.run.Model,
 		SystemPrompt:   r.gate.format.prompt,
 		Messages: []core.HistoryEntry{
@@ -269,10 +266,10 @@ func isStorageError(err error) bool {
 func (r *RunGate) logReviewFallback(req Request, attempts int, reason string, err error) {
 	slog.Warn(
 		"risk review escalated to manual approval",
-		"sessionId", r.run.SessionID,
-		"agentId", r.run.AgentID,
-		"runId", r.run.RunID,
-		"turnId", req.TurnID,
+		"sessionId", req.Source.SessionID,
+		"agentId", req.Source.AgentID,
+		"runId", req.Source.RunID,
+		"turnId", req.Source.TurnID,
 		"callId", req.CallID,
 		"tool", req.ToolName,
 		"attempts", attempts,

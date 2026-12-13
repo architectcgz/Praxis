@@ -10,7 +10,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"praxis/core"
 	"praxis/internal/platform"
+)
+
+var (
+	errReadNonUTF8          = errors.New("read_file supports UTF-8 text files only")
+	errReadMetadataTooLarge = errors.New("read_file result metadata exceeds the size limit")
 )
 
 const readFileInputSchema = `{
@@ -72,26 +78,28 @@ func NewReadFile(limits ReadFileLimits) Tool {
 		DefaultArguments: func() readFileArguments {
 			return readFileArguments{Limit: new(limits.DefaultReadBytes)}
 		},
-		PrepareArguments: func(args readFileArguments, env Environment) (readFileArguments, error) {
+		PrepareArguments: func(args readFileArguments, env Environment) (readFileArguments, *CallError) {
 			if strings.TrimSpace(args.Path) == "" {
-				return args, invalidToolCallError("path", "required", errors.New("read_file requires path"))
+				return args, invalidToolCallError("path", "required", "read_file requires path.", nil)
 			}
 			if args.Offset < 0 {
 				return args, invalidToolCallError(
 					"offset",
 					"invalid",
-					errors.New("read_file offset cannot be negative"),
+					"read_file offset cannot be negative.",
+					nil,
 				)
 			}
 			if args.Limit == nil || *args.Limit < utf8.UTFMax || *args.Limit > limits.MaxReadBytes {
 				return args, invalidToolCallError(
 					"limit",
 					"invalid",
-					fmt.Errorf(
-						"read_file limit must be between %d and %d bytes",
+					fmt.Sprintf(
+						"read_file limit must be between %d and %d bytes.",
 						utf8.UTFMax,
 						limits.MaxReadBytes,
 					),
+					nil,
 				)
 			}
 			normalizedPath, root, err := normalizeReadablePath(args.Path, env)
@@ -102,7 +110,7 @@ func NewReadFile(limits ReadFileLimits) Tool {
 			args.root = root
 			return args, nil
 		},
-		Execute: func(ctx context.Context, args readFileArguments, env Environment) (ToolResult, error) {
+		Execute: func(ctx context.Context, args readFileArguments, env Environment) ToolResult {
 			return readFile(ctx, args, env, limits)
 		},
 	}
@@ -123,50 +131,58 @@ func readFile(
 	args readFileArguments,
 	env Environment,
 	limits ReadFileLimits,
-) (ToolResult, error) {
-	if err := ctx.Err(); err != nil {
-		return ToolResult{}, err
+) ToolResult {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
-	realPath, err := resolveReadableFile(args.root, args.Path, env.OutputDirectory)
-	if err != nil {
-		return ToolResult{}, err
+	realPath, pathErr := resolveReadableFile(args.root, args.Path, env.OutputDirectory)
+	if pathErr != nil {
+		return pathErr.Result()
 	}
 	file, err := os.Open(realPath)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("open file: %w", err))
+		cause := fmt.Errorf("open file: %w", err)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return toolExecutionFailedResult("The requested file does not exist.", cause)
+		case errors.Is(err, os.ErrPermission):
+			return toolExecutionFailedResult("Permission denied while opening the requested file.", cause)
+		default:
+			return toolExecutionFailedResult("Failed to open the requested file.", cause)
+		}
 	}
 	defer file.Close()
 
 	fileInfo, err := file.Stat()
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("stat file: %w", err))
+		return toolExecutionFailedResult("Failed to inspect the requested file.", fmt.Errorf("stat file: %w", err))
 	}
 	if !fileInfo.Mode().IsRegular() {
-		return ToolResult{}, invalidToolCallError("path", "invalid", platform.ErrNotRegularFile)
+		return invalidToolCallError("path", "invalid", "Path must refer to a regular file.", platform.ErrNotRegularFile).Result()
 	}
-	if err := ctx.Err(); err != nil {
-		return ToolResult{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 
 	fileSize := fileInfo.Size()
 	offset := min(args.Offset, fileSize)
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("seek file: %w", err))
+		return toolExecutionFailedResult("Failed to seek within the requested file.", fmt.Errorf("seek file: %w", err))
 	}
 	available := fileSize - offset
 	// 多读最多 UTFMax-1 字节，用于识别落在读取上限边界上的多字节 UTF-8 字符。
 	readLimit := min(available, int64(*args.Limit+utf8.UTFMax-1))
 	raw, err := io.ReadAll(io.LimitReader(file, readLimit))
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("read file: %w", err))
+		return toolExecutionFailedResult("Failed to read the requested file.", fmt.Errorf("read file: %w", err))
 	}
-	if err := ctx.Err(); err != nil {
-		return ToolResult{}, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 
 	contentEnd, err := contentEndAtLimit(raw, *args.Limit)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(err)
+		return toolExecutionFailedResult("read_file supports UTF-8 text files only.", err)
 	}
 	encoded, err := encodeBoundedReadOutput(
 		args,
@@ -176,9 +192,12 @@ func readFile(
 		limits.InlineResultBytes,
 	)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(err)
+		if errors.Is(err, errReadMetadataTooLarge) {
+			return toolExecutionFailedResult("read_file result metadata exceeds the inline size limit.", err)
+		}
+		return toolExecutionFailedResult("Failed to encode read_file output.", err)
 	}
-	return NewToolSuccess(string(encoded)), nil
+	return NewToolSuccess(string(encoded))
 }
 
 // normalizeReadablePath 在 Prepare 阶段按项目根目录与当前会话私有输出目录做纯词法防逃逸，并锁定命中的根目录。
@@ -196,7 +215,7 @@ func normalizeReadablePath(path string, env Environment) (string, string, error)
 }
 
 // resolveReadableFile 在执行前对 Prepare 锁定的目标根目录做真实符号链接与普通文件实检。
-func resolveReadableFile(root, targetPath, outputDir string) (string, error) {
+func resolveReadableFile(root, targetPath, outputDir string) (string, *CallError) {
 	if root == outputDir {
 		if _, err := platform.LstatDir(root); err != nil {
 			return "", classifyPathError("path", err)
@@ -219,7 +238,7 @@ func contentEndAtLimit(content []byte, limit int) (int, error) {
 	for index := 0; index < len(content) && index < limit; {
 		runeValue, size := utf8.DecodeRune(content[index:])
 		if runeValue == utf8.RuneError && size == 1 {
-			return 0, errors.New("read_file supports UTF-8 text files only")
+			return 0, errReadNonUTF8
 		}
 		if index+size > limit {
 			break
@@ -246,7 +265,7 @@ func encodeBoundedReadOutput(
 		contentEnd := ends[middle]
 		candidate, err := encodeReadFileOutput(args, offset, fileSize, string(content[:contentEnd]))
 		if err != nil {
-			return nil, errors.New("read_file could not encode its result")
+			return nil, fmt.Errorf("encode read_file output: %w", err)
 		}
 		if len(candidate) <= inlineBytes {
 			best, encoded, low = middle, candidate, middle+1
@@ -255,7 +274,7 @@ func encodeBoundedReadOutput(
 		high = middle - 1
 	}
 	if best < 0 {
-		return nil, errors.New("read_file result metadata exceeds the size limit")
+		return nil, errReadMetadataTooLarge
 	}
 	return encoded, nil
 }

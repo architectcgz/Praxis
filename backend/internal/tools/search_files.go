@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"praxis/core"
 	"praxis/internal/platform"
 )
 
@@ -122,26 +123,29 @@ func NewSearchFiles(rgPath string, limits SearchFilesLimits) Tool {
 				MaxResults: new(limits.DefaultMaxResults),
 			}
 		},
-		PrepareArguments: func(args searchFilesArguments, env Environment) (searchFilesArguments, error) {
+		PrepareArguments: func(args searchFilesArguments, env Environment) (searchFilesArguments, *CallError) {
 			if args.Pattern == "" || strings.ContainsRune(args.Pattern, '\x00') {
 				return args, invalidToolCallError(
 					"pattern",
 					"invalid",
-					errors.New("search_files requires a non-empty valid pattern"),
+					"search_files requires a non-empty pattern without NUL bytes.",
+					nil,
 				)
 			}
 			if strings.ContainsAny(args.Glob, "\x00\r\n") {
 				return args, invalidToolCallError(
 					"glob",
 					"invalid",
-					errors.New("search_files glob contains invalid characters"),
+					"search_files glob contains invalid characters.",
+					nil,
 				)
 			}
 			if args.MaxResults == nil || *args.MaxResults < 1 || *args.MaxResults > limits.MaxResults {
 				return args, invalidToolCallError(
 					"maxResults",
 					"invalid",
-					fmt.Errorf("search_files maxResults must be between 1 and %d", limits.MaxResults),
+					fmt.Sprintf("search_files maxResults must be between 1 and %d.", limits.MaxResults),
+					nil,
 				)
 			}
 			if strings.TrimSpace(args.Path) == "" {
@@ -154,7 +158,7 @@ func NewSearchFiles(rgPath string, limits SearchFilesLimits) Tool {
 			args.Path = normalizedPath
 			return args, nil
 		},
-		Execute: func(ctx context.Context, args searchFilesArguments, env Environment) (ToolResult, error) {
+		Execute: func(ctx context.Context, args searchFilesArguments, env Environment) ToolResult {
 			return runSearchFiles(ctx, args, env, rgPath, limits)
 		},
 	}
@@ -192,43 +196,61 @@ func runSearchFiles(
 	env Environment,
 	rgPath string,
 	limits SearchFilesLimits,
-) (ToolResult, error) {
-	if err := ctx.Err(); err != nil {
-		return ToolResult{}, err
+) ToolResult {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 	if rgPath == "" {
-		return ToolResult{}, toolExecutionFailedError(errors.New("ripgrep executable is not available"))
+		return toolExecutionFailedResult(
+			"ripgrep executable is not available.",
+			errors.New("ripgrep executable is not available"),
+		)
 	}
 	if info, err := os.Stat(rgPath); err != nil || !info.Mode().IsRegular() {
-		return ToolResult{}, toolExecutionFailedError(errors.New("ripgrep executable is not available"))
+		cause := err
+		if cause == nil {
+			cause = errors.New("ripgrep executable is not a regular file")
+		}
+		return toolExecutionFailedResult("ripgrep executable is not available.", cause)
 	}
 	realRoot, err := filepath.EvalSymlinks(env.ProjectPath)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("resolve project root: %w", err))
+		return toolExecutionFailedResult(
+			"Failed to access the project root directory.",
+			fmt.Errorf("resolve project root: %w", err),
+		)
 	}
 	realRoot = filepath.Clean(realRoot)
 
 	realTarget, err := platform.ResolveInRoot(env.ProjectPath, args.Path)
 	if err != nil {
-		return ToolResult{}, classifyPathError("path", err)
+		return classifyPathError("path", err).Result()
 	}
 	targetInfo, err := os.Lstat(realTarget)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("inspect search path: %w", err))
+		cause := fmt.Errorf("inspect search path: %w", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return toolExecutionFailedResult("The requested search path does not exist.", cause)
+		}
+		return toolExecutionFailedResult("Failed to inspect the requested search path.", cause)
 	}
 	if platform.IsLinkMode(targetInfo.Mode()) {
-		return ToolResult{}, classifyPathError("path", platform.ErrSymlinkNotAllowed)
+		return classifyPathError("path", platform.ErrSymlinkNotAllowed).Result()
 	}
 	if !targetInfo.IsDir() && !targetInfo.Mode().IsRegular() {
-		return ToolResult{}, invalidToolCallError(
+		return invalidToolCallError(
 			"path",
 			"invalid",
+			"search_files path must be a regular file or directory.",
 			errors.New("search_files path must be a regular file or directory"),
-		)
+		).Result()
 	}
 	relTarget, err := filepath.Rel(realRoot, realTarget)
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("resolve relative search path: %w", err))
+		return toolExecutionFailedResult(
+			"Failed to resolve the search path.",
+			fmt.Errorf("resolve relative search path: %w", err),
+		)
 	}
 
 	runCtx, cancelCause := context.WithCancelCause(ctx)
@@ -259,14 +281,14 @@ func runSearchFiles(
 
 	stdout, err := command.StdoutPipe()
 	if err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("open ripgrep stdout: %w", err))
+		return toolExecutionFailedResult("Failed to start ripgrep.", fmt.Errorf("open ripgrep stdout: %w", err))
 	}
 	var stderr boundedBuffer
 	stderr.limit = searchFilesMaxStderrBytes
 	command.Stderr = &stderr
 
 	if err := command.Start(); err != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("start ripgrep: %w", err))
+		return toolExecutionFailedResult("Failed to start ripgrep.", fmt.Errorf("start ripgrep: %w", err))
 	}
 
 	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, realRoot)
@@ -276,8 +298,8 @@ func runSearchFiles(
 	_ = stdout.Close()
 	waitErr := command.Wait()
 
-	if ctx.Err() != nil {
-		return ToolResult{}, ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 	if truncated {
 		return jsonResult(searchFilesOutput{
@@ -286,10 +308,16 @@ func runSearchFiles(
 		})
 	}
 	if errors.Is(context.Cause(runCtx), errSearchTimedOut) {
-		return ToolResult{}, toolTimeoutError(errSearchTimedOut)
+		return toolTimeoutResult(
+			"The search timed out. Narrow the path, glob, or pattern and try again.",
+			errSearchTimedOut,
+		)
 	}
 	if readErr != nil {
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("read ripgrep output: %w", readErr))
+		return toolExecutionFailedResult(
+			"Failed to read search output.",
+			fmt.Errorf("read ripgrep output: %w", readErr),
+		)
 	}
 	if waitErr != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok && exitErr.ExitCode() == 1 {
@@ -297,11 +325,15 @@ func runSearchFiles(
 				Matches: []searchFilesMatch{},
 			})
 		}
-		message := strings.TrimSpace(stderr.String())
-		if message == "" {
-			message = waitErr.Error()
+		cause := waitErr
+		if detail := strings.TrimSpace(stderr.String()); detail != "" {
+			cause = fmt.Errorf("ripgrep failed: %s", detail)
 		}
-		return ToolResult{}, toolExecutionFailedError(fmt.Errorf("ripgrep failed: %s", message))
+		message := "Search failed. Verify that pattern is a valid regular expression (or set fixedStrings to true) and that path and glob are valid."
+		if args.FixedStrings {
+			message = "Search failed. Verify that path and glob are valid."
+		}
+		return toolExecutionFailedResult(message, cause)
 	}
 	return jsonResult(searchFilesOutput{
 		Matches:   matches,

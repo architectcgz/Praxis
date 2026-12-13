@@ -13,7 +13,11 @@ import (
 	"praxis/internal/platform"
 )
 
-const spillOutputNotice = "完整工具输出已保存到临时文件，请使用 read_file 按 offset 和 limit 分段读取；临时文件可能被系统清理。"
+const (
+	spillOutputNotice           = "完整工具输出已保存到临时文件，请使用 read_file 按 offset 和 limit 分段读取；临时文件可能被系统清理。"
+	toolOutputSaveFailedMessage = "The tool has already run, but saving its output failed. " +
+		"Do not rerun the operation solely to recover its output."
+)
 
 // OutputSpill 管理超长工具输出的当前会话私有临时目录与内联截断转存。
 type OutputSpill struct {
@@ -31,13 +35,17 @@ func (s OutputSpill) SessionDir(sessionID string) string {
 }
 
 // BoundResult 限制工具回执的内联字节体积，超出时将完整正文转存至当前会话私有临时文件并返回查阅路径。
-func (s OutputSpill) BoundResult(sessionID string, result ToolResult, inlineBytes int) (ToolResult, error) {
+// 已是 tool_output_save_failed 的回执直接原样返回避免二次转存；转存失败时统一产出带勿重跑提示的回执。
+func (s OutputSpill) BoundResult(sessionID string, result ToolResult, inlineBytes int) ToolResult {
+	if result.Error != nil && result.Error.Code == string(core.ErrToolOutputSaveFailed) {
+		return result
+	}
 	if len(result.Text) <= inlineBytes {
-		return result, nil
+		return result
 	}
 	file, err := saveSpillFile(s.SessionDir(sessionID), result.Text)
 	if err != nil {
-		return result, core.NewError(core.ErrToolOutputSaveFailed, nil, err)
+		return newOutputSaveFailedResult(errors.Join(result.Cause, err))
 	}
 	encoded, err := json.Marshal(struct {
 		OutputFile string `json:"outputFile"`
@@ -50,10 +58,20 @@ func (s OutputSpill) BoundResult(sessionID string, result ToolResult, inlineByte
 	})
 	if err != nil {
 		_ = os.Remove(file.Path)
-		return result, core.NewError(core.ErrToolOutputSaveFailed, nil, err)
+		return newOutputSaveFailedResult(errors.Join(result.Cause, err))
 	}
 	result.Text = string(encoded)
-	return result, nil
+	return result
+}
+
+// newOutputSaveFailedResult 统一构造临时输出转存失败回执，保留勿重跑提示与内部诊断根因。
+func newOutputSaveFailedResult(cause error) ToolResult {
+	result := NewToolFailure(
+		core.Failure{Code: string(core.ErrToolOutputSaveFailed)},
+		toolOutputSaveFailedMessage,
+	)
+	result.Cause = cause
+	return result
 }
 
 type spillFile struct {

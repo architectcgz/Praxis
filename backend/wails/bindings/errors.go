@@ -59,7 +59,7 @@ func wrapStartupError(err error) error {
 func marshalBindingError(err error) []byte {
 	var failure core.Failure
 	if existing, ok := errors.AsType[*bindingError](err); ok && existing != nil {
-		failure = sanitizeFailure(existing.failure)
+		failure = existing.failure
 	} else {
 		failure = sanitizeFailure(failureFromError(err))
 	}

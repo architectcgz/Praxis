@@ -103,35 +103,42 @@ func (s *ToolSet) FilterLoaded(names []string) []string {
 	return filtered
 }
 
-// Resolve 按工具名与当前轮次已加载延迟列表解析可用工具实例；未授权、已禁用或未加载返回 nil。
-func (s *ToolSet) Resolve(name string, loaded []string) Tool {
+// Resolve 按工具名与当前轮次已加载延迟列表解析可用工具实例。
+// 不可用时按当前授权集上下文返回精准的 tool_not_available 结构化错误，不向无发现工具的代理误导推荐 list_tools/load_tools。
+func (s *ToolSet) Resolve(name string, loaded []string) (Tool, *CallError) {
 	if len(s.deferred) > 0 {
 		switch name {
 		case ToolNameListTools:
 			return NewListTools(func() []ListedTool {
 				return s.listCatalog(loaded)
-			})
+			}), nil
 		case ToolNameLoadTools:
-			return s.loadTool
+			return s.loadTool, nil
 		}
 	}
 	item, ok := s.byName[name]
 	if !ok {
-		return nil
+		if len(s.deferred) > 0 {
+			return nil, toolNotAvailableError(
+				"",
+				"The requested tool is unavailable in this request. Use list_tools to inspect authorized tools.",
+				nil,
+			)
+		}
+		return nil, toolNotAvailableError(
+			"",
+			"The requested tool is unavailable in this context.",
+			nil,
+		)
 	}
-	if ExposeInitially(item) {
-		return item
+	if ExposeInitially(item) || slices.Contains(loaded, name) {
+		return item, nil
 	}
-	if slices.Contains(loaded, name) {
-		return item
-	}
-	return nil
-}
-
-// IsAuthorizedDeferred 判断名称是否属于当前授权集内尚未加载的延迟工具，供调用方区分拒绝原因。
-func (s *ToolSet) IsAuthorizedDeferred(name string) bool {
-	_, ok := s.deferredByName[name]
-	return ok
+	return nil, toolNotAvailableError(
+		"not_loaded",
+		"The requested deferred tool is not loaded in this request. Use load_tools to load it for the next request.",
+		nil,
+	)
 }
 
 // ValidateDelegation 校验子代理最小只读免审批委派子集，去重并按名称升序返回共享工具实例。
@@ -142,12 +149,14 @@ func (s *ToolSet) ValidateDelegation(names []string) ([]Tool, error) {
 		if !ok {
 			return nil, toolNotAvailableError(
 				"unauthorized",
+				"One or more requested tools are outside the current authorization. Use list_tools to inspect available tools.",
 				fmt.Errorf("tool %q is outside parent authorization", name),
 			)
 		}
 		if !IsDelegatable(item) {
 			return nil, toolNotAvailableError(
 				"unauthorized",
+				"One or more requested tools cannot be delegated to a subagent. Only read-only, approval-free delegatable tools are allowed.",
 				fmt.Errorf("tool %q cannot be delegated to subagent", name),
 			)
 		}
@@ -183,13 +192,14 @@ func (s *ToolSet) listCatalog(loaded []string) []ListedTool {
 }
 
 // loadDeferred 整批原子校验请求加载的工具名称；存在任一越权或未授权工具时整体拒绝。
-func (s *ToolSet) loadDeferred(names []string) ([]Tool, error) {
+func (s *ToolSet) loadDeferred(names []string) ([]Tool, *CallError) {
 	selected := make(map[string]Tool, len(names))
 	for _, name := range names {
 		item, ok := s.byName[name]
 		if !ok {
 			return nil, toolNotAvailableError(
 				"unauthorized",
+				"One or more requested tools are not available in this authorization. Use list_tools to inspect authorized tools.",
 				fmt.Errorf("tool %q is not available in current authorization", name),
 			)
 		}

@@ -2,7 +2,6 @@ package anthropicmessages
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"praxis/core"
@@ -126,9 +125,6 @@ func encodeMessages(
 
 	for entryIndex, entry := range entries {
 		entryRole, blocks := provider.DialogueOf(entry)
-		if entryRole == "" || len(blocks) == 0 {
-			continue
-		}
 		for blockIndex, block := range blocks {
 			encoded, keep, err := encodeBlock(entryRole, block, target, ids, deferred, result.Referenced)
 			if err != nil {
@@ -164,19 +160,9 @@ func encodeBlock(
 	ids map[string]string,
 	deferred, referenced map[string]bool,
 ) (encodedBlock, bool, error) {
-	var messageRole string
-	switch entryRole {
-	case core.MessageRoleUser:
-		messageRole = roleUser
-	case core.MessageRoleAssistant:
+	messageRole := roleUser
+	if entryRole == core.MessageRoleAssistant {
 		messageRole = roleAssistant
-	case core.MessageRoleTool:
-		if block.Kind != core.ContentBlockToolResult {
-			return encodedBlock{}, false, errors.New("anthropic tool role requires tool results")
-		}
-		messageRole = roleUser
-	default:
-		return encodedBlock{}, false, errors.New("anthropic unsupported message role")
 	}
 
 	var (
@@ -193,9 +179,6 @@ func encodeBlock(
 			Text: block.Text,
 		}
 	case core.ContentBlockToolCall:
-		if entryRole != core.MessageRoleAssistant {
-			return encodedBlock{}, false, errors.New("anthropic tool_use requires assistant role")
-		}
 		input := json.RawMessage(block.Input)
 		var object map[string]json.RawMessage
 		if json.Unmarshal(input, &object) != nil || object == nil {
@@ -239,7 +222,7 @@ func encodeBlock(
 		}
 		raw = block.State.Payload
 	default:
-		return encodedBlock{}, false, fmt.Errorf("unsupported block kind %q", block.Kind)
+		return encodedBlock{}, false, nil
 	}
 
 	if raw == nil {

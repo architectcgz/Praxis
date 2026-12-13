@@ -1,5 +1,5 @@
 // Package approval 实现主代理高风险工具调用的分级审批门控与 auto 模式非流式风险审核。
-// 本包构造期零全局 Emitter 依赖，仅服务主代理且跨会话并发安全复用。
+// 审批门控仅服务主代理，跨会话共享事件出口和待决表。
 package approval
 
 import (
@@ -16,24 +16,21 @@ import (
 
 const approvalResource = "approval"
 
-// Dependencies 定义审批门控构造期注入的只读审核策略，构造期零全局 Emitter 依赖。
+// Dependencies 定义审批门控的只读依赖。
 type Dependencies struct {
+	Emitter func(core.Event)
 	// ReviewPolicy 由装配层从 config.DefaultPolicy().Review 注入。
 	ReviewPolicy ReviewPolicy
 }
 
-// RunContext 绑定单次主代理 Run 的只读身份、冻结模型配置、会话实时审批模式与业务回调。
+// RunContext 绑定单次主代理 Run 的冻结模型配置、会话实时审批模式与业务回调。
 type RunContext struct {
-	SessionID        string
-	AgentID          string
-	RunID            string
 	ProjectPath      string
 	UserInput        string
 	Model            core.ModelConfig
 	ApprovalMode     func() core.ApprovalMode
 	CompleteReview   func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error)
 	OnWaitingChanged func(waiting bool)
-	Emit             func(turnID string, payload core.EventPayload)
 }
 
 // Decision 表示用户针对主代理待决审批单提交的单次人工裁决。
@@ -45,19 +42,27 @@ type Decision struct {
 	Approved  bool
 }
 
-// Request 描述需要审批门控裁决的单次工具调用冻结信息。
+// Request 中的来源同时用于登记待决项和投递审批事件，确保裁决与工具调用归属一致。
 type Request struct {
-	TurnID      string
+	Source      core.EventSource
 	CallID      string
 	ToolName    string
 	FrozenInput json.RawMessage
 }
 
+// Outcome 表示单次审批门控的互斥裁决结果；零值不等于放行，避免漏赋值误放行。
+type Outcome string
+
+const (
+	OutcomeApproved       Outcome = "approved"
+	OutcomeRiskDenied     Outcome = "risk_denied"
+	OutcomeApprovalDenied Outcome = "approval_denied"
+)
+
 // Result 描述单次审批门控的裁决结果以及 auto 模式风险审核累计消耗。
 // 无论放行、拒绝还是降级转人工，ReviewUsage 与 ReviewAttempts 均完整回传不漏账。
 type Result struct {
-	Approved       bool
-	Denial         *core.Failure
+	Outcome        Outcome
 	ReviewUsage    core.UsageTotals
 	ReviewAttempts int
 }
@@ -76,8 +81,9 @@ type pendingEntry struct {
 // Gate 管理全进程跨会话复用的主代理人工审批待决表。
 // mu 仅保护 pending 映射的插入、查找与摘除，严禁持锁调用模型、写日志或触发外部回调。
 type Gate struct {
-	policy ReviewPolicy
-	format reviewFormat
+	emitter func(core.Event)
+	policy  ReviewPolicy
+	format  reviewFormat
 
 	mu      sync.Mutex
 	pending map[pendingKey]pendingEntry
@@ -86,6 +92,7 @@ type Gate struct {
 // NewGate 构造无可变共享配置的跨会话主代理审批门控。
 func NewGate(deps Dependencies) *Gate {
 	return &Gate{
+		emitter: deps.Emitter,
 		policy:  deps.ReviewPolicy,
 		format:  newReviewFormat(deps.ReviewPolicy.TargetReasonChars),
 		pending: make(map[pendingKey]pendingEntry),
@@ -99,7 +106,7 @@ type RunGate struct {
 	run  RunContext
 }
 
-// ForRun 为单次主代理 Run 绑定只读身份、模型配置与业务回调，返回专属 RunGate。
+// ForRun 为单次主代理 Run 绑定模型配置与业务回调，返回专属 RunGate。
 func (g *Gate) ForRun(run RunContext) *RunGate {
 	return &RunGate{
 		gate: g,
@@ -148,7 +155,7 @@ func (r *RunGate) Authorize(ctx context.Context, req Request) (Result, error) {
 	}
 	mode := r.run.ApprovalMode()
 	if mode == core.ApprovalBypass {
-		return Result{Approved: true}, nil
+		return Result{Outcome: OutcomeApproved}, nil
 	}
 	if mode == core.ApprovalAuto {
 		return r.authorizeAuto(ctx, req)
@@ -171,10 +178,10 @@ func (r *RunGate) authorizeAuto(ctx context.Context, req Request) (Result, error
 
 	slog.Info(
 		"risk review completed",
-		"sessionId", r.run.SessionID,
-		"agentId", r.run.AgentID,
-		"runId", r.run.RunID,
-		"turnId", req.TurnID,
+		"sessionId", req.Source.SessionID,
+		"agentId", req.Source.AgentID,
+		"runId", req.Source.RunID,
+		"turnId", req.Source.TurnID,
 		"callId", req.CallID,
 		"tool", req.ToolName,
 		"verdict", review.assessment.verdict,
@@ -184,10 +191,10 @@ func (r *RunGate) authorizeAuto(ctx context.Context, req Request) (Result, error
 
 	switch review.assessment.verdict {
 	case core.RiskVerdictSafe:
-		result.Approved = true
+		result.Outcome = OutcomeApproved
 		return result, nil
 	case core.RiskVerdictDangerous:
-		result.Denial = &core.Failure{Code: string(core.ErrToolRiskDenied)}
+		result.Outcome = OutcomeRiskDenied
 		return result, nil
 	default:
 		return r.waitForUserApproval(ctx, req, core.ApprovalAuto, &review.assessment, result)
@@ -206,21 +213,22 @@ func (r *RunGate) waitForUserApproval(
 	}
 
 	key := pendingKey{
-		runID:  r.run.RunID,
+		runID:  req.Source.RunID,
 		callID: req.CallID,
 	}
 	ch := make(chan bool, 1)
 	r.gate.registerPending(key, pendingEntry{
-		sessionID: r.run.SessionID,
-		agentID:   r.run.AgentID,
+		sessionID: req.Source.SessionID,
+		agentID:   req.Source.AgentID,
 		decision:  ch,
 	})
 
 	r.run.OnWaitingChanged(true)
 	defer func() {
 		r.gate.removePending(key, ch)
-		r.run.Emit(req.TurnID, core.ToolApprovalResolved{
-			CallID: req.CallID,
+		r.gate.emitter(core.Event{
+			Source:  req.Source,
+			Payload: core.ToolApprovalResolved{CallID: req.CallID},
 		})
 		r.run.OnWaitingChanged(false)
 	}()
@@ -235,7 +243,7 @@ func (r *RunGate) waitForUserApproval(
 		payload.RiskVerdict = assessment.verdict
 		payload.AIRiskReason = assessment.reason
 	}
-	r.run.Emit(req.TurnID, payload)
+	r.gate.emitter(core.Event{Source: req.Source, Payload: payload})
 
 	select {
 	case approved := <-ch:
@@ -244,10 +252,10 @@ func (r *RunGate) waitForUserApproval(
 			return result, ctx.Err()
 		}
 		if !approved {
-			result.Denial = &core.Failure{Code: string(core.ErrToolApprovalDenied)}
+			result.Outcome = OutcomeApprovalDenied
 			return result, nil
 		}
-		result.Approved = true
+		result.Outcome = OutcomeApproved
 		return result, nil
 	case <-ctx.Done():
 		return result, ctx.Err()

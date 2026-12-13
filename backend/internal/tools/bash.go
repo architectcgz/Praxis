@@ -81,29 +81,32 @@ func NewBash(shell string, limits BashLimits) Tool {
 				Timeout: new(float64(limits.DefaultTimeoutSeconds)),
 			}
 		},
-		PrepareArguments: func(args bashArguments, env Environment) (bashArguments, error) {
+		PrepareArguments: func(args bashArguments, env Environment) (bashArguments, *CallError) {
 			if strings.TrimSpace(args.Command) == "" {
-				return args, invalidToolCallError("command", "required", errors.New("bash requires command"))
+				return args, invalidToolCallError("command", "required", "bash requires command.", nil)
 			}
 			if strings.ContainsRune(args.Command, '\x00') {
 				return args, invalidToolCallError(
 					"command",
 					"invalid",
-					errors.New("bash command must not contain NUL bytes"),
+					"bash command must not contain NUL bytes.",
+					nil,
 				)
 			}
 			if len(args.Command) > limits.MaxCommandBytes {
 				return args, invalidToolCallError(
 					"command",
 					"invalid",
-					fmt.Errorf("bash command must not exceed %d UTF-8 bytes", limits.MaxCommandBytes),
+					fmt.Sprintf("bash command must not exceed %d UTF-8 bytes.", limits.MaxCommandBytes),
+					nil,
 				)
 			}
 			if args.Timeout == nil || *args.Timeout <= 0 || *args.Timeout > float64(limits.MaxTimeoutSeconds) {
 				return args, invalidToolCallError(
 					"timeout",
 					"invalid",
-					fmt.Errorf("bash timeout must be > 0 and <= %d seconds", limits.MaxTimeoutSeconds),
+					fmt.Sprintf("bash timeout must be > 0 and <= %d seconds.", limits.MaxTimeoutSeconds),
+					nil,
 				)
 			}
 			if strings.TrimSpace(args.Path) == "" {
@@ -116,7 +119,7 @@ func NewBash(shell string, limits BashLimits) Tool {
 			args.Path = normalizedPath
 			return args, nil
 		},
-		Execute: func(ctx context.Context, args bashArguments, env Environment) (ToolResult, error) {
+		Execute: func(ctx context.Context, args bashArguments, env Environment) ToolResult {
 			return runBash(ctx, args, env, shell, limits)
 		},
 	}
@@ -138,22 +141,29 @@ func runBash(
 	env Environment,
 	shell string,
 	limits BashLimits,
-) (ToolResult, error) {
-	if err := ctx.Err(); err != nil {
-		return ToolResult{}, err
+) ToolResult {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 	if shell == "" {
-		return ToolResult{}, toolExecutionFailedError(errors.New("bash executable is not available"))
+		return toolExecutionFailedResult(
+			"Bash executable is not available.",
+			errors.New("bash executable is not available"),
+		)
 	}
 	if info, err := os.Stat(shell); err != nil || !info.Mode().IsRegular() {
-		return ToolResult{}, toolExecutionFailedError(errors.New("bash executable is not available"))
+		cause := err
+		if cause == nil {
+			cause = errors.New("bash executable is not a regular file")
+		}
+		return toolExecutionFailedResult("Bash executable is not available.", cause)
 	}
 	realWorkdir, err := platform.ResolveInRoot(env.ProjectPath, args.Path)
 	if err != nil {
-		return ToolResult{}, classifyPathError("path", err)
+		return classifyPathError("path", err).Result()
 	}
 	if _, err := platform.LstatDir(realWorkdir); err != nil {
-		return ToolResult{}, classifyPathError("path", err)
+		return classifyPathError("path", err).Result()
 	}
 
 	runCtx, cancel := context.WithTimeoutCause(
@@ -174,19 +184,13 @@ func runBash(
 	runErr := command.Run()
 	content, file, saveErr := writer.Finish()
 	if saveErr != nil {
-		result := NewToolFailure(
-			core.Failure{Code: string(core.ErrToolOutputSaveFailed)},
-			"The command has already run, but saving its output failed. "+
-				"Do not rerun the command solely to recover its output.",
-		)
-		result.SideEffect = true
-		return result, core.NewError(core.ErrToolOutputSaveFailed, nil, saveErr)
+		return newOutputSaveFailedResult(saveErr)
 	}
-	if ctx.Err() != nil {
+	if ctxErr := ctx.Err(); ctxErr != nil {
 		if file.Path != "" {
 			_ = os.Remove(file.Path)
 		}
-		return ToolResult{}, ctx.Err()
+		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
 
 	timedOut := runErr != nil && errors.Is(context.Cause(runCtx), errBashTimedOut)
@@ -206,7 +210,10 @@ func runBash(
 				if file.Path != "" {
 					_ = os.Remove(file.Path)
 				}
-				return ToolResult{}, toolExecutionFailedError(fmt.Errorf("start bash: %w", runErr))
+				return toolExecutionFailedResult(
+					"Failed to start the bash process.",
+					fmt.Errorf("start bash: %w", runErr),
+				)
 			}
 			// 非零退出码属于正常交付结果，不作为工具系统错误码。
 			output.ExitCode = new(exitErr.ExitCode())
@@ -220,24 +227,16 @@ func runBash(
 		if file.Path != "" {
 			_ = os.Remove(file.Path)
 		}
-		result := NewToolFailure(
-			core.Failure{Code: string(core.ErrToolOutputSaveFailed)},
-			"The command has already run, but saving its result failed. "+
-				"Do not rerun the command solely to recover its output.",
-		)
-		result.SideEffect = true
-		return result, core.NewError(core.ErrToolOutputSaveFailed, nil, err)
+		return newOutputSaveFailedResult(err)
 	}
 	if timedOut {
 		return ToolResult{
-			Text:       string(encoded),
-			Error:      &core.Failure{Code: string(core.ErrToolTimeout)},
-			SideEffect: true,
-		}, nil
+			Text:  string(encoded),
+			Error: &core.Failure{Code: string(core.ErrToolTimeout)},
+			Cause: errBashTimedOut,
+		}
 	}
-	result := NewToolSuccess(string(encoded))
-	result.SideEffect = true
-	return result, nil
+	return NewToolSuccess(string(encoded))
 }
 
 func encodeBashOutput(output bashOutput, directory string, inlineBytes int) ([]byte, error) {

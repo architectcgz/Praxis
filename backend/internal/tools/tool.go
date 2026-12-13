@@ -37,13 +37,16 @@ type ToolDefinition struct {
 }
 
 // ToolResult 是工具执行产出的结构化回执。
-// Error 非空时由结构化错误码驱动状态与展示，Text 供模型理解并自我修正。
+// Error 非空时由结构化错误码驱动状态与展示，Text 供模型理解并自我修正；
+// Cause 仅用于内部 Hook 与诊断日志，绝不透给模型、历史或前端。
 type ToolResult struct {
 	Text        string
 	Error       *core.Failure
-	SideEffect  bool
+	Cause       error
 	LoadedTools []string
 }
+
+const toolCanceledMessage = "Tool execution was canceled."
 
 // NewToolSuccess 构造成功的工具执行回执。
 func NewToolSuccess(text string) ToolResult {
@@ -53,7 +56,7 @@ func NewToolSuccess(text string) ToolResult {
 }
 
 // NewToolFailure 构造带结构化失败码的可恢复工具错误回执。
-// message 为空时仅保留结构化错误码，避免泄露内部敏感诊断细节。
+// message 仅允许可操作的安全提示；为空时仅保留结构化错误码，绝不传入原始 cause。
 func NewToolFailure(failure core.Failure, message string) ToolResult {
 	encoded, _ := json.Marshal(struct {
 		Error   string `json:"error"`
@@ -68,13 +71,52 @@ func NewToolFailure(failure core.Failure, message string) ToolResult {
 	}
 }
 
+// NewToolInterrupted 构造 tool_interrupted 结构化回执，cause 仅用于内部诊断与 Hook 观测。
+func NewToolInterrupted(reason core.ToolInterruptReason, message string, cause error) ToolResult {
+	result := NewToolFailure(
+		core.Failure{
+			Code:   string(core.ErrToolInterrupted),
+			Params: map[string]any{core.ErrParamReason: string(reason)},
+		},
+		message,
+	)
+	result.Cause = cause
+	return result
+}
+
+// CallError 是工具准备或校验阶段的轻量结构化业务错误。
+// Failure 与 Message 仅含受控参数与可操作的安全提示；Cause 仅用于内部诊断，绝不透给模型、历史或前端。
+type CallError struct {
+	Failure core.Failure
+	Message string
+	Cause   error
+}
+
+// Error 返回仅供内部诊断使用的错误描述。
+func (e *CallError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %v", e.Failure.Code, e.Cause)
+	}
+	return e.Failure.Code
+}
+
+// Unwrap 暴露内部诊断根因。
+func (e *CallError) Unwrap() error { return e.Cause }
+
+// Result 将结构化业务错误转为最终 ToolResult。
+func (e *CallError) Result() ToolResult {
+	result := NewToolFailure(e.Failure, e.Message)
+	result.Cause = e.Cause
+	return result
+}
+
 // jsonResult 将成功的结构化值编码为 JSON 工具回执。
-func jsonResult(value any) (ToolResult, error) {
+func jsonResult(value any) ToolResult {
 	payload, err := json.Marshal(value)
 	if err != nil {
-		return ToolResult{}, err
+		return toolExecutionFailedResult("Failed to encode tool output.", err)
 	}
-	return NewToolSuccess(string(payload)), nil
+	return NewToolSuccess(string(payload))
 }
 
 // Environment 是单次工具执行的只读身份与目录边界；OutputDirectory 仅归当前会话私有。
@@ -89,9 +131,10 @@ type Environment struct {
 
 // PreparedCall 封装准备阶段冻结的 JSON 输入与强类型执行闭包。
 // Input 为规范化并冻结后的 JSON 原文，与 Execute 捕获的参数严格一致，审批与执行不再二次解析。
+// Execute 始终产出最终业务回执（含成功、可恢复失败与外层取消中断），不再额外返回 error。
 type PreparedCall struct {
 	Input   json.RawMessage
-	Execute func(context.Context) (ToolResult, error)
+	Execute func(context.Context) ToolResult
 }
 
 // Tool 定义两阶段工具协议：先解码校验并冻结参数（B5），审批放行后再于副作用边界实检执行（B6）。
@@ -101,7 +144,7 @@ type Tool interface {
 	// NewArguments 返回带业务默认值的独立非 nil 参数结构体指针，供编排层严格解码模型输入。
 	NewArguments() any
 	// Prepare 接收已解码参数，完成业务校验、路径规范化并冻结 PreparedCall，不得产生副作用。
-	Prepare(args any, env Environment) (PreparedCall, error)
+	Prepare(args any, env Environment) (PreparedCall, *CallError)
 }
 
 // ToolKind 在注册与配置边界区分可配置业务工具与不可配置系统内置工具。
@@ -182,8 +225,8 @@ type Function[Arguments any] struct {
 	AllowDelegation  bool
 
 	DefaultArguments func() Arguments
-	PrepareArguments func(Arguments, Environment) (Arguments, error)
-	Execute          func(context.Context, Arguments, Environment) (ToolResult, error)
+	PrepareArguments func(Arguments, Environment) (Arguments, *CallError)
+	Execute          func(context.Context, Arguments, Environment) ToolResult
 }
 
 func (t Function[Arguments]) Definition() ToolDefinition {
@@ -213,21 +256,22 @@ func (t Function[Arguments]) NewArguments() any {
 	return new(Arguments)
 }
 
-func (t Function[Arguments]) Prepare(arguments any, env Environment) (PreparedCall, error) {
+func (t Function[Arguments]) Prepare(arguments any, env Environment) (PreparedCall, *CallError) {
 	typed, ok := arguments.(*Arguments)
 	if !ok || typed == nil {
 		return PreparedCall{}, invalidToolCallError(
 			"",
 			"invalid",
+			"The tool call arguments are invalid.",
 			errors.New("tool arguments type mismatch"),
 		)
 	}
 	args := *typed
 	if t.PrepareArguments != nil {
-		var err error
-		args, err = t.PrepareArguments(args, env)
-		if err != nil {
-			return PreparedCall{}, err
+		var prepErr *CallError
+		args, prepErr = t.PrepareArguments(args, env)
+		if prepErr != nil {
+			return PreparedCall{}, prepErr
 		}
 	}
 	frozen, err := json.Marshal(args)
@@ -235,45 +279,72 @@ func (t Function[Arguments]) Prepare(arguments any, env Environment) (PreparedCa
 		return PreparedCall{}, invalidToolCallError(
 			"",
 			"invalid",
+			"The tool call arguments could not be normalized.",
 			fmt.Errorf("marshal frozen tool arguments: %w", err),
 		)
 	}
 	return PreparedCall{
 		Input: frozen,
-		Execute: func(ctx context.Context) (ToolResult, error) {
+		Execute: func(ctx context.Context) ToolResult {
 			return t.Execute(ctx, args, env)
 		},
 	}, nil
 }
 
-func invalidToolCallError(field, reason string, cause error) error {
-	params := map[string]any{}
-	if field != "" {
-		params[core.ErrParamField] = field
+func invalidToolCallError(field, reason, message string, cause error) *CallError {
+	var params map[string]any
+	if field != "" || reason != "" {
+		params = make(map[string]any, 2)
+		if field != "" {
+			params[core.ErrParamField] = field
+		}
+		if reason != "" {
+			params[core.ErrParamReason] = reason
+		}
 	}
+	return &CallError{
+		Failure: core.Failure{
+			Code:   string(core.ErrInvalidToolCall),
+			Params: params,
+		},
+		Message: message,
+		Cause:   cause,
+	}
+}
+
+func toolNotAvailableError(reason, message string, cause error) *CallError {
+	var params map[string]any
 	if reason != "" {
-		params[core.ErrParamReason] = reason
+		params = map[string]any{core.ErrParamReason: reason}
 	}
-	if len(params) == 0 {
-		params = nil
+	return &CallError{
+		Failure: core.Failure{
+			Code:   string(core.ErrToolNotAvailable),
+			Params: params,
+		},
+		Message: message,
+		Cause:   cause,
 	}
-	return core.NewError(core.ErrInvalidToolCall, params, cause)
 }
 
-func toolNotAvailableError(reason string, cause error) error {
-	return core.NewError(
-		core.ErrToolNotAvailable,
-		map[string]any{core.ErrParamReason: reason},
-		cause,
-	)
+func toolExecutionFailedError(message string, cause error) *CallError {
+	return &CallError{
+		Failure: core.Failure{Code: string(core.ErrToolExecutionFailed)},
+		Message: message,
+		Cause:   cause,
+	}
 }
 
-func toolExecutionFailedError(cause error) error {
-	return core.NewError(core.ErrToolExecutionFailed, nil, cause)
+func toolExecutionFailedResult(message string, cause error) ToolResult {
+	result := NewToolFailure(core.Failure{Code: string(core.ErrToolExecutionFailed)}, message)
+	result.Cause = cause
+	return result
 }
 
-func toolTimeoutError(cause error) error {
-	return core.NewError(core.ErrToolTimeout, nil, cause)
+func toolTimeoutResult(message string, cause error) ToolResult {
+	result := NewToolFailure(core.Failure{Code: string(core.ErrToolTimeout)}, message)
+	result.Cause = cause
+	return result
 }
 
 // normalizePathInRoot 在 Prepare 阶段执行纯词法根目录防逃逸，避免明显越界路径进入审批或执行流程。
@@ -298,18 +369,47 @@ func normalizePathInRoot(root, rawPath string) (string, error) {
 	return platform.NormalizePathInRoot(realRoot, rawPath)
 }
 
-// classifyPathError 将平台路径边界哨兵错误映射为组 D 结构化工具错误。
-func classifyPathError(field string, err error) error {
+// classifyPathError 将平台路径边界哨兵错误映射为组 D 结构化工具错误，原始 cause 不对外透出。
+func classifyPathError(field string, err error) *CallError {
 	switch {
 	case errors.Is(err, platform.ErrPathOutsideRoot):
-		return invalidToolCallError(field, "path_outside_root", err)
+		return invalidToolCallError(
+			field,
+			"path_outside_root",
+			"Path must stay within the allowed directory.",
+			err,
+		)
 	case errors.Is(err, platform.ErrSymlinkNotAllowed):
-		return invalidToolCallError(field, "symlink_escape", err)
+		return invalidToolCallError(
+			field,
+			"symlink_escape",
+			"Symbolic links are not allowed for this path.",
+			err,
+		)
 	case errors.Is(err, platform.ErrNotDirectory):
-		return invalidToolCallError(field, "not_directory", err)
-	case errors.Is(err, platform.ErrNotRegularFile), errors.Is(err, platform.ErrInvalidPath):
-		return invalidToolCallError(field, "invalid", err)
+		return invalidToolCallError(
+			field,
+			"not_directory",
+			"Path must refer to a directory.",
+			err,
+		)
+	case errors.Is(err, platform.ErrNotRegularFile):
+		return invalidToolCallError(
+			field,
+			"invalid",
+			"Path must refer to a regular file.",
+			err,
+		)
+	case errors.Is(err, platform.ErrInvalidPath):
+		return invalidToolCallError(
+			field,
+			"invalid",
+			"Path is invalid.",
+			err,
+		)
+	case errors.Is(err, platform.ErrPathNotFound):
+		return toolExecutionFailedError("The requested path does not exist.", err)
 	default:
-		return toolExecutionFailedError(err)
+		return toolExecutionFailedError("Failed to access the requested path.", err)
 	}
 }

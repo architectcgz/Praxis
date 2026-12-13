@@ -2,7 +2,6 @@ package openairesponses
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -26,9 +25,6 @@ func buildPayload(request provider.Request, stream bool) (encodedRequest, error)
 	input, delivered, err := encodeMessages(request.SystemPrompt, request.Messages, request.Model, deferredByName)
 	if err != nil {
 		return encodedRequest{}, err
-	}
-	if len(input) == 0 {
-		return encodedRequest{}, errors.New("openai responses input is required")
 	}
 
 	payload := requestPayload{
@@ -149,13 +145,7 @@ func encodeEntryItems(
 	delivered map[string]bool,
 ) ([]json.RawMessage, error) {
 	entryRole, blocks := provider.DialogueOf(entry)
-	if entryRole == "" || len(blocks) == 0 {
-		return nil, nil
-	}
-	wireRole, err := mapInputRole(entryRole)
-	if err != nil {
-		return nil, err
-	}
+	wireRole := mapInputRole(entryRole)
 
 	var items []json.RawMessage
 	var text strings.Builder
@@ -180,9 +170,6 @@ func encodeEntryItems(
 	}
 
 	for blockIndex, block := range blocks {
-		if entryRole == core.MessageRoleTool && block.Kind != core.ContentBlockToolResult {
-			return nil, errors.New("responses tool role requires tool results")
-		}
 		if block.Kind == core.ContentBlockThinking {
 			continue
 		}
@@ -193,7 +180,7 @@ func encodeEntryItems(
 		if err := flushText(); err != nil {
 			return nil, err
 		}
-		raw, keep, err := encodeNonTextBlock(entryRole, block, target, ids, deferredByName, delivered)
+		raw, keep, err := encodeNonTextBlock(block, target, ids, deferredByName, delivered)
 		if err != nil {
 			return nil, fmt.Errorf("block %d: %w", blockIndex, err)
 		}
@@ -208,7 +195,6 @@ func encodeEntryItems(
 }
 
 func encodeNonTextBlock(
-	entryRole core.MessageRole,
 	block core.ContentBlock,
 	target core.ModelConfig,
 	ids map[string]string,
@@ -217,9 +203,6 @@ func encodeNonTextBlock(
 ) (json.RawMessage, bool, error) {
 	switch block.Kind {
 	case core.ContentBlockToolCall:
-		if entryRole != core.MessageRoleAssistant {
-			return nil, false, errors.New("responses function call requires assistant role")
-		}
 		if len(deferredByName) > 0 && block.Name == tools.ToolNameLoadTools {
 			args, err := compactJSONObject(json.RawMessage(block.Input))
 			if err != nil {
@@ -281,19 +264,17 @@ func encodeNonTextBlock(
 		return block.State.Payload, true, nil
 
 	default:
-		return nil, false, fmt.Errorf("unsupported block kind %q", block.Kind)
+		return nil, false, nil
 	}
 }
 
-func mapInputRole(role core.MessageRole) (string, error) {
+func mapInputRole(role core.MessageRole) string {
 	switch role {
 	case core.MessageRoleUser:
-		return roleUser, nil
+		return roleUser
 	case core.MessageRoleAssistant:
-		return roleAssistant, nil
-	case core.MessageRoleTool:
-		return "", nil
+		return roleAssistant
 	default:
-		return "", fmt.Errorf("responses unsupported message role %q", role)
+		return ""
 	}
 }
