@@ -1,4 +1,4 @@
-// Package streaming 提供 SSE 事件流限长解析、有界流式分发、取消回收与 Token 用量归并。
+// Package streaming 提供 SSE 事件流限长解析、有界流式分发与取消回收。
 package streaming
 
 import (

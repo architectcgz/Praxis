@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"strings"
 
+	"praxis/internal/provider"
 	"praxis/internal/provider/httpclient"
 )
 
 // OpenAI Chat Completions 线缆协议常量。
 const (
+	protocolName     = "openai chat"
 	chatEndpointPath = "/v1/chat/completions"
 
 	roleSystem    = "system"
@@ -122,7 +124,7 @@ type chatCompletionResponseCall struct {
 }
 
 func (m *chatCompletionResponseMessage) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
@@ -134,7 +136,7 @@ func (m *chatCompletionResponseMessage) UnmarshalJSON(data []byte) error {
 	if err := rejectNullFields(fields, "tool_calls"); err != nil {
 		return err
 	}
-	if err := validateRequiredFields(fields, "role"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "role"); err != nil {
 		return err
 	}
 	type wire chatCompletionResponseMessage
@@ -143,7 +145,7 @@ func (m *chatCompletionResponseMessage) UnmarshalJSON(data []byte) error {
 
 func (c *chatCompletionResponseCall) UnmarshalJSON(data []byte) error {
 	type wire chatCompletionResponseCall
-	if err := decodeObject(data, (*wire)(c), "id", "type", "function"); err != nil {
+	if err := provider.DecodeObject(protocolName, data, (*wire)(c), "id", "type", "function"); err != nil {
 		return err
 	}
 	if c.ID == "" || c.Type != toolTypeFunction || c.Function.Name == "" {
@@ -152,16 +154,16 @@ func (c *chatCompletionResponseCall) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func decodeChatErrorEnvelope(fields map[string]json.RawMessage) (bool, error) {
+func decodeChatErrorEnvelope(fields map[string]json.RawMessage) (*chatError, error) {
 	raw := fields["error"]
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return false, nil
+		return nil, nil
 	}
 	var detail chatError
-	if err := decodeObject(raw, &detail, "type", "message"); err != nil {
-		return true, httpclient.ContractError(err)
+	if err := provider.DecodeObject(protocolName, raw, &detail, "type", "message"); err != nil {
+		return nil, err
 	}
-	return true, classifyChatError(detail)
+	return &detail, nil
 }
 
 func classifyChatError(detail chatError) error {
@@ -196,36 +198,4 @@ func rejectNullFields(fields map[string]json.RawMessage, names ...string) error 
 		}
 	}
 	return nil
-}
-
-func parseJSONObject(data []byte) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return nil, err
-	}
-	if fields == nil {
-		return nil, errors.New("openai chat schema requires an object")
-	}
-	return fields, nil
-}
-
-func validateRequiredFields(fields map[string]json.RawMessage, required ...string) error {
-	for _, name := range required {
-		if raw := fields[name]; len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return fmt.Errorf("openai chat missing or null field %q", name)
-		}
-	}
-	return nil
-}
-
-// decodeObject 校验必填且不可空字段，附加字段不影响已支持的协议语义。
-func decodeObject(data []byte, target any, required ...string) error {
-	fields, err := parseJSONObject(data)
-	if err != nil {
-		return err
-	}
-	if err := validateRequiredFields(fields, required...); err != nil {
-		return err
-	}
-	return json.Unmarshal(data, target)
 }

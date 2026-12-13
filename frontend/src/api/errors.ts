@@ -15,8 +15,6 @@ export type RpcErrorCode =
     | 'input.rejected'
     | 'request.conflict'
     | 'execution.storage_error'
-    | 'execution.provider_error'
-    | 'execution.contract_error'
     | 'configuration.read_failed'
     | 'configuration.invalid'
     | 'project.invalid'
@@ -133,7 +131,7 @@ function formatPathField(params: FailureParams): string {
     return parts.join('，')
 }
 
-/** 组 A + 组 B 编译期穷尽渲染表（19 项）。 */
+/** 组 A + 组 B 编译期穷尽渲染表（18 项）。 */
 export const RPC_ERROR_FORMATTERS: Record<RpcErrorCode, FailureFormatter> = {
     invalid_request: (params) => {
         const field = strParam(params, 'field')
@@ -173,15 +171,6 @@ export const RPC_ERROR_FORMATTERS: Record<RpcErrorCode, FailureFormatter> = {
         return '存在并发冲突或重复操作，请刷新后重试。'
     },
     'execution.storage_error': () => '本地磁盘、数据库或日志读写失败，请检查磁盘空间与文件权限。',
-    'execution.provider_error': (params) => {
-        const status = numParam(params, 'httpStatus')
-        const reason = formatReason(strParam(params, 'reason'))
-        const details = [status !== undefined ? `HTTP ${status}` : '', reason].filter(Boolean).join('，')
-        return details
-            ? `模型服务商请求失败（${details}），请检查网络、代理或服务商状态。`
-            : '模型服务商请求失败，请检查网络、代理或服务商配置。'
-    },
-    'execution.contract_error': () => '模型请求或响应不符合协议契约，请检查模型配置或查看 praxis.log。',
     'configuration.read_failed': (params) => {
         const path = strParam(params, 'path')
         return path

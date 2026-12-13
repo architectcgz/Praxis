@@ -3,6 +3,8 @@ package openairesponses
 import (
 	"encoding/json"
 	"errors"
+
+	"praxis/internal/provider"
 )
 
 type responseEvent interface{ eventHeader() responseEventHeader }
@@ -186,11 +188,11 @@ type responseErrorEvent struct {
 
 // decodeResponseEvent 先分派顶层事件类型，再验证该类型的必填字段与索引范围。
 func decodeResponseEvent(data []byte) (responseEvent, error) {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRequiredFields(fields, "type", "sequence_number"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "type", "sequence_number"); err != nil {
 		return nil, err
 	}
 	var header responseEventHeader
@@ -341,7 +343,7 @@ func decodeResponseEvent(data []byte) (responseEvent, error) {
 	default:
 		return &header, nil
 	}
-	if err := validateRequiredFields(fields, required...); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, required...); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(data, event); err != nil {

@@ -1,17 +1,18 @@
 package openairesponses
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"praxis/internal/provider"
 	"praxis/internal/provider/httpclient"
 )
 
 // OpenAI Responses 线缆协议常量。
 const (
+	protocolName          = "responses"
 	responsesEndpointPath = "/v1/responses"
 
 	roleSystem    = "system"
@@ -195,7 +196,17 @@ type responseInputTokensDetails struct {
 // UnmarshalJSON 校验快照身份与状态合法性；可选用量由 Decoder 独立处理。
 func (r *responseSnapshot) UnmarshalJSON(data []byte) error {
 	type wire responseSnapshot
-	if err := decodeObject(data, (*wire)(r), "id", "object", "created_at", "model", "status", "output"); err != nil {
+	if err := provider.DecodeObject(
+		protocolName,
+		data,
+		(*wire)(r),
+		"id",
+		"object",
+		"created_at",
+		"model",
+		"status",
+		"output",
+	); err != nil {
 		return err
 	}
 	if r.ID == "" || r.Model == "" || r.Object != objectResponse {
@@ -210,6 +221,13 @@ func (r *responseSnapshot) UnmarshalJSON(data []byte) error {
 		return errors.New("responses invalid error details")
 	}
 	return nil
+}
+
+func classifyFailedResponse(detail *responseError) error {
+	if detail != nil {
+		return classifyResponsesError(detail.Code, detail.Message)
+	}
+	return httpclient.ProviderError(nil, false, errors.New("responses failed"))
 }
 
 func classifyResponsesError(code, message string) error {
@@ -232,36 +250,4 @@ func isRetryableResponsesError(code string) bool {
 	default:
 		return false
 	}
-}
-
-func parseJSONObject(data []byte) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return nil, err
-	}
-	if fields == nil {
-		return nil, errors.New("responses schema requires an object")
-	}
-	return fields, nil
-}
-
-func validateRequiredFields(fields map[string]json.RawMessage, required ...string) error {
-	for _, name := range required {
-		if raw := fields[name]; len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return fmt.Errorf("responses missing or null field %q", name)
-		}
-	}
-	return nil
-}
-
-// decodeObject 只验证明确的必填字段，允许官方增加附加字段；null 不代替必填零值。
-func decodeObject(data []byte, target any, required ...string) error {
-	fields, err := parseJSONObject(data)
-	if err != nil {
-		return err
-	}
-	if err := validateRequiredFields(fields, required...); err != nil {
-		return err
-	}
-	return json.Unmarshal(data, target)
 }

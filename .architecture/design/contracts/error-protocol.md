@@ -70,8 +70,6 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
 | `input.rejected` | 仅输入检查通过专用 `InputRejection` 主动拒绝 | `message?`：专供用户阅读的安全纯文本 |
 | `request.conflict` | 重复打开、会话未打开、操作互斥、项目仍有注册会话、重复创建、标题过期或审批冲突 | `resource?`, `reason?`（如 `opening`、`already_open`、`not_open`、`closing`、`deleting`、`sessions_open`、`title_conflict`） |
 | `execution.storage_error` | 磁盘、SQLite 或日志读写/刷盘 I/O 失败 | 无 |
-| `execution.provider_error` | 模型服务商网络、鉴权、限流或上游协议失败 | `httpStatus?`, `reason?` |
-| `execution.contract_error` | 本地请求构造、响应契约违背或不可重试序列化失败 | 无 |
 
 #### 组 B：领域与数据状态码
 
@@ -127,7 +125,7 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
 
 - **生产与映射边界**：
   - `storage`、`config`、`provider`、`tools`、`session`、`run` 直接构造 `core.Error` 或 `core.Failure`；`internal/**` 不反向依赖 `wails`；
-  - `provider/httpclient` 与各协议解码器在 HTTP/SSE 边界即刻将上游报错收敛为 `execution.provider_error` / `execution_provider_error` + 受控 `httpStatus`/`reason`，阻断上游响应正文流出；
+  - `provider/httpclient` 与各协议解码器在 HTTP/SSE 边界即刻将上游报错收敛为 `execution_provider_error` + 受控 `httpStatus`/`reason`，阻断上游响应正文流出；
   - `sdk` 直接返回 `*core.Error`；`wails/bindings` 将其编码为脱敏安全错误并经 `ServiceOptions.MarshalError` 序列化 `*core.Failure` 至 `RuntimeError.cause`；
   - RPC 点分码与 Run 下划线终态码之间仅通过显式映射表互转，禁止字符串替换。
 - **提交边界**：接纳前错误直接由 RPC 返回；接纳后未能提交用户消息，由 `run_not_started.error` 携带同一失败结构。检查任务 Context：外层取消或超时优先；会话已关门拒绝进入写入时为 `request.conflict`。仅 `BeforeUserInput` 的显式拒绝映射 `input.rejected`。用户消息同步写入失败为 `execution.storage_error`。提交后的失败按 Run 结算，普通 Hook 故障从 `generic.internal_error` 映射为 `execution_failed`。

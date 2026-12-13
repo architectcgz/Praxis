@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"praxis/internal/provider"
 )
 
 type contentBlock interface{ blockType() string }
@@ -46,11 +48,11 @@ type contentBlockUnion struct {
 
 // UnmarshalJSON 按 content_block.type 建立具体类型，签名与加密数据不混入展示正文。
 func (b *contentBlockUnion) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
-	if err := validateRequiredFields(fields, "type"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "type"); err != nil {
 		return err
 	}
 	var blockType string
@@ -75,7 +77,7 @@ func (b *contentBlockUnion) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("anthropic unsupported content block %q", blockType)
 	}
-	if err := validateRequiredFields(fields, required...); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, required...); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(data, block); err != nil {
@@ -135,11 +137,11 @@ type contentDeltaUnion struct{ Value contentDelta }
 
 // UnmarshalJSON 分派第二层 delta.type，未知增量可能损坏已注册块，必须拒绝。
 func (d *contentDeltaUnion) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
-	if err := validateRequiredFields(fields, "type"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "type"); err != nil {
 		return err
 	}
 	var deltaType string
@@ -162,7 +164,7 @@ func (d *contentDeltaUnion) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("anthropic unsupported content delta %q", deltaType)
 	}
-	if err := validateRequiredFields(fields, field); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, field); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(data, delta); err != nil {

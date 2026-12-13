@@ -49,7 +49,7 @@ const (
 )
 
 // Client 持有共享底层连接池的普通与流式 HTTP 客户端，无请求态可变字段，可并发复用。
-// 普通请求（Do）受调用方 ctx 超时控制；流式请求（DoStream）额外启用 StreamTransport 读空闲超时。
+// 普通请求（DoJSON）受调用方 ctx 超时控制；流式请求（DoStream）额外启用流式读空闲超时。
 type Client struct {
 	transport *http.Transport
 	standard  *http.Client
@@ -81,17 +81,12 @@ func NewClient(proxy Proxy) *Client {
 		transport: transport,
 		standard:  &http.Client{Transport: transport},
 		stream: &http.Client{
-			Transport: StreamTransport{
-				Transport:   transport,
-				IdleTimeout: streamIdleTimeout,
+			Transport: streamTransport{
+				transport:   transport,
+				idleTimeout: streamIdleTimeout,
 			},
 		},
 	}
-}
-
-// Do 发起普通 HTTP 请求（用于非流式 Complete），生命周期与超时直接受 req.Context() 控制。
-func (c *Client) Do(req *http.Request) (*http.Response, error) {
-	return c.standard.Do(req)
 }
 
 // DoStream 发起流式 HTTP 请求（用于 SSE Stream），对响应体单次 Read 应用读空闲超时。
@@ -110,7 +105,7 @@ func (c *Client) CloseIdleConnections() {
 // DoJSON 执行单次非流式 JSON HTTP 请求并完成 B4 边界校验：2xx、application/json 与响应体上限。
 func (c *Client) DoJSON(req *http.Request) ([]byte, error) {
 	ctx := req.Context()
-	resp, err := c.Do(req)
+	resp, err := c.standard.Do(req)
 	if err != nil {
 		return nil, ClassifyTransportError(ctx, err)
 	}
@@ -141,17 +136,17 @@ func (c *Client) DoJSON(req *http.Request) ([]byte, error) {
 	return body, nil
 }
 
-// StreamTransport 限制响应体单次等待数据的时间，不限制持续到达数据的长流。
-type StreamTransport struct {
-	Transport   *http.Transport
-	IdleTimeout time.Duration
+// streamTransport 限制响应体单次等待数据的时间，不限制持续到达数据的长流。
+type streamTransport struct {
+	transport   *http.Transport
+	idleTimeout time.Duration
 }
 
 // RoundTrip 发起请求并为响应体包装单次读取空闲超时保护。
-func (t StreamTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+func (t streamTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	parent := request.Context()
 	ctx, cancel := context.WithCancel(parent)
-	response, err := t.Transport.RoundTrip(request.WithContext(ctx))
+	response, err := t.transport.RoundTrip(request.WithContext(ctx))
 	if err != nil {
 		cancel()
 		return nil, err
@@ -159,14 +154,11 @@ func (t StreamTransport) RoundTrip(request *http.Request) (*http.Response, error
 	response.Body = &idleBody{
 		ReadCloser: response.Body,
 		parent:     parent,
-		timeout:    t.IdleTimeout,
+		timeout:    t.idleTimeout,
 		cancel:     cancel,
 	}
 	return response, nil
 }
-
-// CloseIdleConnections 转发清理底层传输层空闲连接。
-func (t StreamTransport) CloseIdleConnections() { t.Transport.CloseIdleConnections() }
 
 type idleBody struct {
 	io.ReadCloser
@@ -213,15 +205,7 @@ func (e retryableError) Error() string { return e.cause.Error() }
 
 func (e retryableError) Unwrap() error { return e.cause }
 
-// MarkRetryable 将非空错误标注为可由上层重试包装器按退避策略重试的瞬态故障。
-func MarkRetryable(err error) error {
-	if _, already := errors.AsType[retryableError](err); already {
-		return err
-	}
-	return retryableError{cause: err}
-}
-
-// IsRetryable 判断错误是否为可重试的模型瞬态故障；外层 ctx 取消/超时与契约/鉴权错一律不可重试。
+// IsRetryable 判断错误是否为可重试的模型瞬态故障；外层 ctx 取消/超时与非瞬态错误一律不可重试。
 func IsRetryable(err error) bool {
 	if err == nil {
 		return false
@@ -229,18 +213,12 @@ func IsRetryable(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	switch core.CodeOf(err) {
-	case core.ErrConfigurationInvalid,
-		core.ErrExecutionContractError,
-		core.ErrContractError:
-		return false
-	}
 	_, ok := errors.AsType[retryableError](err)
 	return ok
 }
 
-// IsRetryableHTTPStatus 判断 HTTP 非 2xx 状态码是否属于瞬态可重试错误（408 / 429 / 5xx）。
-func IsRetryableHTTPStatus(statusCode int) bool {
+// isRetryableHTTPStatus 判断 HTTP 非 2xx 状态码是否属于瞬态可重试错误（408 / 429 / 5xx）。
+func isRetryableHTTPStatus(statusCode int) bool {
 	return statusCode == http.StatusRequestTimeout ||
 		statusCode == http.StatusTooManyRequests ||
 		(statusCode >= http.StatusInternalServerError && statusCode <= 599)
@@ -254,7 +232,7 @@ func ContractError(cause error) error {
 // ProviderError 构造上游服务商错误（execution_provider_error），按 retryable 显式标注可重试性。
 func ProviderError(params map[string]any, retryable bool, cause error) error {
 	if retryable {
-		cause = MarkRetryable(cause)
+		cause = retryableError{cause: cause}
 	}
 	return core.NewError(core.ErrExecutionProviderError, params, cause)
 }
@@ -309,7 +287,7 @@ func DecodeErrorResponse(response *http.Response) error {
 	}
 	return ProviderError(
 		map[string]any{core.ErrParamHTTPStatus: response.StatusCode},
-		IsRetryableHTTPStatus(response.StatusCode),
+		isRetryableHTTPStatus(response.StatusCode),
 		detailErr,
 	)
 }

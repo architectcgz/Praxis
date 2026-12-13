@@ -1,9 +1,7 @@
 package anthropicmessages
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -12,6 +10,7 @@ import (
 
 // Anthropic Messages 线缆协议常量。
 const (
+	protocolName         = "anthropic"
 	messagesEndpointPath = "/v1/messages"
 	anthropicVersion     = "2023-06-01"
 
@@ -141,36 +140,4 @@ func isRetryableAnthropicError(errType string) bool {
 	default:
 		return false
 	}
-}
-
-func parseJSONObject(data []byte) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return nil, err
-	}
-	if fields == nil {
-		return nil, errors.New("anthropic schema requires an object")
-	}
-	return fields, nil
-}
-
-func validateRequiredFields(fields map[string]json.RawMessage, required ...string) error {
-	for _, name := range required {
-		if raw := fields[name]; len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return fmt.Errorf("anthropic missing or null field %q", name)
-		}
-	}
-	return nil
-}
-
-// decodeObject 保留未知附加字段的扩展空间，但不补齐缺失或 null 的必填字段。
-func decodeObject(data []byte, target any, required ...string) error {
-	fields, err := parseJSONObject(data)
-	if err != nil {
-		return err
-	}
-	if err := validateRequiredFields(fields, required...); err != nil {
-		return err
-	}
-	return json.Unmarshal(data, target)
 }

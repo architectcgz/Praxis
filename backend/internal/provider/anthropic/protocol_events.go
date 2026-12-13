@@ -3,6 +3,8 @@ package anthropicmessages
 import (
 	"encoding/json"
 	"errors"
+
+	"praxis/internal/provider"
 )
 
 type messageEvent interface{ eventType() string }
@@ -81,7 +83,7 @@ type tokenCounts struct {
 
 // UnmarshalJSON 验证完整 Message 身份，流式生命周期或非流式终态由 Decoder 校验。
 func (m *messageSnapshot) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
@@ -89,7 +91,15 @@ func (m *messageSnapshot) UnmarshalJSON(data []byte) error {
 }
 
 func (m *messageSnapshot) decodeWithFields(data []byte, fields map[string]json.RawMessage) error {
-	if err := validateRequiredFields(fields, "id", "type", "model", "role", "content"); err != nil {
+	if err := provider.ValidateRequiredFields(
+		protocolName,
+		fields,
+		"id",
+		"type",
+		"model",
+		"role",
+		"content",
+	); err != nil {
 		return err
 	}
 	type wire messageSnapshot
@@ -105,7 +115,7 @@ func (m *messageSnapshot) decodeWithFields(data []byte, fields map[string]json.R
 // UnmarshalJSON 错误事件不允许缺失错误类型或错误消息。
 func (e *messageError) UnmarshalJSON(data []byte) error {
 	type wire messageError
-	if err := decodeObject(data, (*wire)(e), "type", "message"); err != nil {
+	if err := provider.DecodeObject(protocolName, data, (*wire)(e), "type", "message"); err != nil {
 		return err
 	}
 	if e.Type == "" || e.Message == "" {
@@ -115,11 +125,11 @@ func (e *messageError) UnmarshalJSON(data []byte) error {
 }
 
 func decodeMessageEvent(data []byte) (messageEvent, error) {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRequiredFields(fields, "type"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "type"); err != nil {
 		return nil, err
 	}
 	var eventType string
@@ -158,7 +168,7 @@ func decodeMessageEvent(data []byte) (messageEvent, error) {
 		// 顶层新增事件按协议扩展忽略，不据字段名称推断语义或修改现有块。
 		return &messageEventHeader{Type: eventType}, nil
 	}
-	if err := validateRequiredFields(fields, required...); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, required...); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(data, event); err != nil {

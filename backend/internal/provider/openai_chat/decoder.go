@@ -12,7 +12,6 @@ import (
 
 	"praxis/core"
 	"praxis/internal/provider"
-	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
 )
 
@@ -20,41 +19,50 @@ type decoder struct {
 	allowTools bool
 }
 
-// decodeResponse 解码非流式 Chat Completions JSON 响应并校验 B4 契约与工具声明边界。
+// decodeResponse 解码非流式 Chat Completions JSON 响应并校验 B4 契约与工具声明边界；
+// 协议违背返回原生 error，由 Complete 出口统一收口为 ContractError。
 func decodeResponse(data []byte, allowTools bool) (provider.Response, error) {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai chat response: %w", err))
+		return provider.Response{}, fmt.Errorf("decode openai chat response: %w", err)
 	}
-	if hasErr, err := decodeChatErrorEnvelope(fields); hasErr {
-		return provider.Response{}, err
+	if detail, err := decodeChatErrorEnvelope(fields); err != nil {
+		return provider.Response{}, fmt.Errorf("decode openai chat response: %w", err)
+	} else if detail != nil {
+		return provider.Response{}, classifyChatError(*detail)
 	}
-	if err := validateRequiredFields(fields, "id", "object", "created", "model", "choices"); err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai chat response: %w", err))
+	if err := provider.ValidateRequiredFields(
+		protocolName,
+		fields,
+		"id",
+		"object",
+		"created",
+		"model",
+		"choices",
+	); err != nil {
+		return provider.Response{}, fmt.Errorf("decode openai chat response: %w", err)
 	}
 	var raw chatCompletionResponse
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai chat response: %w", err))
+		return provider.Response{}, fmt.Errorf("decode openai chat response: %w", err)
 	}
 	if raw.Object != objectChatCompletion || raw.ID == "" || raw.Model == "" || raw.Created < 0 {
-		return provider.Response{}, httpclient.ContractError(errors.New("openai chat invalid response identity"))
+		return provider.Response{}, errors.New("openai chat invalid response identity")
 	}
 	if len(raw.Choices) != 1 {
-		return provider.Response{}, httpclient.ContractError(errors.New("openai chat requires exactly one choice"))
+		return provider.Response{}, errors.New("openai chat requires exactly one choice")
 	}
 	choice := raw.Choices[0]
 	if choice.Index == nil || *choice.Index != 0 || choice.Message == nil || choice.FinishReason == nil {
-		return provider.Response{}, httpclient.ContractError(errors.New("openai chat invalid response choice"))
+		return provider.Response{}, errors.New("openai chat invalid response choice")
 	}
 	if choice.Message.Role != roleAssistant {
-		return provider.Response{}, httpclient.ContractError(errors.New("openai chat invalid response message role"))
+		return provider.Response{}, errors.New("openai chat invalid response message role")
 	}
 
 	reason := mapStopReason(*choice.FinishReason)
 	if reason == provider.StopUnknown {
-		return provider.Response{}, httpclient.ContractError(
-			fmt.Errorf("openai chat invalid finish_reason %q", *choice.FinishReason),
-		)
+		return provider.Response{}, fmt.Errorf("openai chat invalid finish_reason %q", *choice.FinishReason)
 	}
 
 	var (
@@ -74,19 +82,13 @@ func decodeResponse(data []byte, allowTools bool) (provider.Response, error) {
 	}
 
 	if !allowTools && (len(choice.Message.ToolCalls) > 0 || reason == provider.StopToolCalls) {
-		return provider.Response{}, httpclient.ContractError(
-			errors.New("openai chat returned tool calls when no tools were declared"),
-		)
+		return provider.Response{}, errors.New("openai chat returned tool calls when no tools were declared")
 	}
 	if reason == provider.StopToolCalls && len(choice.Message.ToolCalls) == 0 {
-		return provider.Response{}, httpclient.ContractError(
-			errors.New("openai chat tool_calls finish without calls"),
-		)
+		return provider.Response{}, errors.New("openai chat tool_calls finish without calls")
 	}
 	if reason == provider.StopCompleted && len(choice.Message.ToolCalls) > 0 {
-		return provider.Response{}, httpclient.ContractError(
-			errors.New("openai chat tool calls conflict with finish_reason"),
-		)
+		return provider.Response{}, errors.New("openai chat tool calls conflict with finish_reason")
 	}
 
 	if refused && (reason == provider.StopCompleted || reason == provider.StopToolCalls) {
@@ -96,7 +98,7 @@ func decodeResponse(data []byte, allowTools bool) (provider.Response, error) {
 		toolCalls = make([]provider.ToolCall, 0, len(choice.Message.ToolCalls))
 		for _, call := range choice.Message.ToolCalls {
 			if seen[call.ID] {
-				return provider.Response{}, httpclient.ContractError(errors.New("openai chat duplicate tool call ID"))
+				return provider.Response{}, errors.New("openai chat duplicate tool call ID")
 			}
 			seen[call.ID] = true
 			toolCalls = append(toolCalls, provider.ToolCall{
@@ -106,6 +108,9 @@ func decodeResponse(data []byte, allowTools bool) (provider.Response, error) {
 			})
 			blocks = append(blocks, core.NewToolCallBlock(call.ID, call.Function.Name, call.Function.Arguments))
 		}
+	}
+	if len(blocks) == 0 {
+		return provider.Response{}, errors.New("openai chat response completed without content")
 	}
 
 	return provider.Response{
@@ -145,12 +150,12 @@ func (d decoder) Decode(
 		if data == sseDoneMarker {
 			return d.finishStream(stopReason, refused, calls, emit)
 		}
-		chunk, err := decodeChunk([]byte(data))
+		chunk, errDetail, err := decodeChunk([]byte(data))
 		if err != nil {
-			if _, isCore := errors.AsType[*core.Error](err); isCore {
-				return "", err
-			}
 			return "", fmt.Errorf("decode openai chat stream event: %w", err)
+		}
+		if errDetail != nil {
+			return "", classifyChatError(*errDetail)
 		}
 		if identity == nil {
 			identity = &chunk
@@ -270,7 +275,7 @@ func (d decoder) emitChatUsage(raw *json.RawMessage, emit streaming.EmitFunc) er
 
 func decodeChatUsage(raw *json.RawMessage) core.Usage {
 	var reported chatCompletionUsage
-	if !streaming.DecodeUsage(raw, &reported, string(core.ProviderProtocolOpenAIChatCompletions)) {
+	if !provider.DecodeUsage(raw, &reported, core.ProviderProtocolOpenAIChatCompletions) {
 		return core.Usage{}
 	}
 	usage := core.Usage{
@@ -280,11 +285,10 @@ func decodeChatUsage(raw *json.RawMessage) core.Usage {
 	if reported.PromptTokensDetails != nil {
 		usage.CacheReadInputTokens = reported.PromptTokensDetails.CachedTokens
 	}
-	validated, ok := streaming.ValidateUsage(usage, string(core.ProviderProtocolOpenAIChatCompletions))
-	if !ok {
+	if !provider.ValidateUsage(usage, core.ProviderProtocolOpenAIChatCompletions) {
 		return core.Usage{}
 	}
-	return validated
+	return usage
 }
 
 // mapStopReason 将 finish_reason 映射为统一结束语义；空值或未知值返回 StopUnknown。

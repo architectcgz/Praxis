@@ -11,7 +11,6 @@ import (
 
 	"praxis/core"
 	"praxis/internal/provider"
-	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
 	"praxis/internal/tools"
 )
@@ -54,7 +53,8 @@ type responseDecoderState struct {
 	Refused         bool
 }
 
-// decodeResponse 解码非流式 Responses JSON 响应并校验 B4 契约与工具声明边界。
+// decodeResponse 解码非流式 Responses JSON 响应并校验 B4 契约与工具声明边界；
+// 协议违背返回原生 error，由 Complete 出口统一收口为 ContractError。
 func decodeResponse(
 	data []byte,
 	target core.ModelConfig,
@@ -63,28 +63,25 @@ func decodeResponse(
 ) (provider.Response, error) {
 	var snapshot responseSnapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai responses body: %w", err))
+		return provider.Response{}, fmt.Errorf("decode openai responses body: %w", err)
 	}
 	status := snapshot.Status
 	usage := decodeResponseUsage(snapshot.Usage)
 
 	switch status {
 	case statusFailed:
-		if snapshot.Error != nil {
-			return provider.Response{}, classifyResponsesError(snapshot.Error.Code, snapshot.Error.Message)
+		var failed provider.Response
+		if usage.Reported() {
+			failed.Usage = usage
 		}
-		return provider.Response{}, httpclient.ProviderError(nil, false, errors.New("responses failed"))
+		return failed, classifyFailedResponse(snapshot.Error)
 	case statusCompleted:
 		if snapshot.Error != nil || snapshot.IncompleteDetails != nil {
-			return provider.Response{}, httpclient.ContractError(
-				errors.New("responses completed with error or incomplete details"),
-			)
+			return provider.Response{}, errors.New("responses completed with error or incomplete details")
 		}
 	case statusIncomplete:
 	default:
-		return provider.Response{}, httpclient.ContractError(
-			fmt.Errorf("responses unexpected synchronous status %q", status),
-		)
+		return provider.Response{}, fmt.Errorf("responses unexpected synchronous status %q", status)
 	}
 
 	var (
@@ -99,9 +96,7 @@ func decodeResponse(
 		switch item := output.Value.(type) {
 		case *responseMessageOutput:
 			if status == statusCompleted && item.Status != statusCompleted {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses completed with incomplete message"),
-				)
+				return provider.Response{}, errors.New("responses completed with incomplete message")
 			}
 			for _, part := range item.Content {
 				kind, text := part.Value.partText()
@@ -112,51 +107,39 @@ func decodeResponse(
 
 		case *responseReasoningOutput:
 			if status == statusCompleted && item.Status != nil && *item.Status != statusCompleted {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses completed with incomplete reasoning"),
-				)
+				return provider.Response{}, errors.New("responses completed with incomplete reasoning")
 			}
 			if status == statusCompleted && stringValue(item.EncryptedContent) != "" &&
 				len(output.Raw) > core.MaxReasoningStateBytes {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses reasoning state payload exceeds size limit"),
-				)
+				return provider.Response{}, errors.New("responses reasoning state payload exceeds size limit")
 			}
 
 		case *responseFunctionCallOutput:
 			if !allowTools {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses returned function_call when no tools were declared"),
-				)
+				return provider.Response{}, errors.New("responses returned function_call when no tools were declared")
 			}
 			if status == statusCompleted && item.Status != nil && *item.Status != statusCompleted {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses completed with incomplete function"),
-				)
+				return provider.Response{}, errors.New("responses completed with incomplete function")
 			}
 			if seenCalls[item.CallID] {
-				return provider.Response{}, httpclient.ContractError(errors.New("responses duplicate call_id"))
+				return provider.Response{}, errors.New("responses duplicate call_id")
 			}
 			seenCalls[item.CallID] = true
 
 		case *responseToolSearchCallOutput:
 			if !allowToolSearch {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses returned tool_search_call when tool search was not declared"),
+				return provider.Response{}, errors.New(
+					"responses returned tool_search_call when tool search was not declared",
 				)
 			}
 			if status == statusCompleted && item.Status != nil && *item.Status != statusCompleted {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses completed with incomplete tool search"),
-				)
+				return provider.Response{}, errors.New("responses completed with incomplete tool search")
 			}
 			if seenCalls[item.CallID] {
-				return provider.Response{}, httpclient.ContractError(errors.New("responses duplicate call_id"))
+				return provider.Response{}, errors.New("responses duplicate call_id")
 			}
 			if item.compactArgs == "" {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("responses tool search arguments must be a JSON object"),
-				)
+				return provider.Response{}, errors.New("responses tool search arguments must be a JSON object")
 			}
 			seenCalls[item.CallID] = true
 		}
@@ -219,38 +202,30 @@ func decodeResponse(
 		}
 	}
 
-	if status == statusIncomplete {
+	var reason provider.StopReason
+	switch {
+	case status == statusIncomplete:
 		detail := ""
 		if snapshot.IncompleteDetails != nil {
 			detail = stringValue(snapshot.IncompleteDetails.Reason)
 		}
-		reason := mapStopReason(status, detail, false, refused)
+		reason = mapStopReason(status, detail, false, refused)
 		if reason == provider.StopUnknown {
-			return provider.Response{}, httpclient.ContractError(
-				fmt.Errorf("responses unknown incomplete reason %q", detail),
-			)
+			return provider.Response{}, fmt.Errorf("responses unknown incomplete reason %q", detail)
 		}
-		return provider.Response{
-			Blocks:     blocks,
-			Text:       textBuf.String(),
-			StopReason: reason,
-			Usage:      usage,
-		}, nil
+	case refused:
+		reason = provider.StopRefused
+	default:
+		reason = mapStopReason(statusCompleted, "", len(toolCalls) > 0, false)
 	}
-
-	if refused {
-		return provider.Response{
-			Blocks:     blocks,
-			Text:       textBuf.String(),
-			StopReason: provider.StopRefused,
-			Usage:      usage,
-		}, nil
+	if len(blocks) == 0 {
+		return provider.Response{}, errors.New("responses completed without content")
 	}
 	return provider.Response{
 		Blocks:     blocks,
 		Text:       textBuf.String(),
 		ToolCalls:  toolCalls,
-		StopReason: mapStopReason(statusCompleted, "", len(toolCalls) > 0, false),
+		StopReason: reason,
 		Usage:      usage,
 	}, nil
 }
@@ -454,8 +429,8 @@ func (s *responseDecoderState) checkIdentity(response *responseSnapshot) error {
 }
 
 func (s *responseDecoderState) addItem(index int, output responseOutput) (*responseItemState, error) {
-	if index < 0 || s.Items[index] != nil {
-		return nil, errors.New("responses duplicate or invalid output index")
+	if s.Items[index] != nil {
+		return nil, errors.New("responses duplicate output index")
 	}
 	switch output.Value.(type) {
 	case *responseFunctionCallOutput:
@@ -596,11 +571,8 @@ func (s *responseDecoderState) updatePart(
 ) error {
 	kind := provider.StreamThinkingDelta
 	switch key.Kind {
-	case partTypeOutputText:
+	case partTypeOutputText, partTypeRefusal:
 		kind = provider.StreamTextDelta
-	case partTypeRefusal:
-		kind = provider.StreamTextDelta
-		s.Refused = true
 	case partTypeSummaryText, partTypeReasoningText:
 	default:
 		return fmt.Errorf("responses unsupported content part %q", key.Kind)
@@ -620,6 +592,9 @@ func (s *responseDecoderState) updatePart(
 			return err
 		}
 		part.Text += text
+		if key.Kind == partTypeRefusal {
+			s.Refused = true
+		}
 	}
 	return nil
 }
@@ -779,6 +754,13 @@ func (s *responseDecoderState) terminal(
 	if response.Status != status {
 		return "", errors.New("responses inconsistent terminal status")
 	}
+	// 失败终态优先保留合法用量并按上游错误码分类，跳过失败快照上的输出项完整性比对。
+	if status == statusFailed {
+		if err := s.emitResponseUsage(response.Usage, emit); err != nil {
+			return "", err
+		}
+		return "", classifyFailedResponse(response.Error)
+	}
 	for index := range s.Items {
 		if index >= len(response.Output) {
 			return "", errors.New("responses terminal snapshot is missing an output item")
@@ -803,12 +785,6 @@ func (s *responseDecoderState) terminal(
 	}
 	if err := s.emitResponseUsage(response.Usage, emit); err != nil {
 		return "", err
-	}
-	if status == statusFailed {
-		if response.Error != nil {
-			return "", classifyResponsesError(response.Error.Code, response.Error.Message)
-		}
-		return "", httpclient.ProviderError(nil, false, errors.New("responses failed"))
 	}
 	if status == statusIncomplete {
 		detail := ""
@@ -858,9 +834,6 @@ func (s *responseDecoderState) complete(
 			}
 			if seenCalls[item.CallID] {
 				return "", errors.New("responses duplicate call_id")
-			}
-			if item.compactArgs == "" {
-				return "", errors.New("responses tool search arguments must be a JSON object")
 			}
 			seenCalls[item.CallID] = true
 			toolCount++
@@ -934,7 +907,7 @@ func (s *responseDecoderState) emitResponseUsage(raw *json.RawMessage, emit stre
 
 func decodeResponseUsage(raw *json.RawMessage) core.Usage {
 	var reported responseUsage
-	if !streaming.DecodeUsage(raw, &reported, string(core.ProviderProtocolOpenAIResponses)) {
+	if !provider.DecodeUsage(raw, &reported, core.ProviderProtocolOpenAIResponses) {
 		return core.Usage{}
 	}
 	usage := core.Usage{
@@ -944,11 +917,10 @@ func decodeResponseUsage(raw *json.RawMessage) core.Usage {
 	if reported.InputTokensDetails != nil {
 		usage.CacheReadInputTokens = reported.InputTokensDetails.CachedTokens
 	}
-	validated, ok := streaming.ValidateUsage(usage, string(core.ProviderProtocolOpenAIResponses))
-	if !ok {
+	if !provider.ValidateUsage(usage, core.ProviderProtocolOpenAIResponses) {
 		return core.Usage{}
 	}
-	return validated
+	return usage
 }
 
 // mapStopReason 只将官方终态与明确截断原因映射为统一结束语义。

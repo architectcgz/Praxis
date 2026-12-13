@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"praxis/internal/provider"
 )
 
 type responseOutputValue interface{ outputIdentity() (string, string) }
@@ -69,11 +71,11 @@ func (i *responseFunctionCallOutput) outputIdentity() (string, string) {
 
 // UnmarshalJSON 根据 item.type 解码独立 Schema，未知功能不伪装为正常输出。
 func (i *responseOutput) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
-	if err := validateRequiredFields(fields, "type"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "type"); err != nil {
 		return err
 	}
 	var itemType string
@@ -83,7 +85,7 @@ func (i *responseOutput) UnmarshalJSON(data []byte) error {
 	var status *string
 	switch itemType {
 	case itemTypeMessage:
-		if err := validateRequiredFields(fields, "id", "role", "status", "content"); err != nil {
+		if err := provider.ValidateRequiredFields(protocolName, fields, "id", "role", "status", "content"); err != nil {
 			return err
 		}
 		var item responseMessageOutput
@@ -101,7 +103,7 @@ func (i *responseOutput) UnmarshalJSON(data []byte) error {
 		}
 		status, i.Value = &item.Status, &item
 	case itemTypeReasoning:
-		if err := validateRequiredFields(fields, "id", "summary"); err != nil {
+		if err := provider.ValidateRequiredFields(protocolName, fields, "id", "summary"); err != nil {
 			return err
 		}
 		var item responseReasoningOutput
@@ -113,7 +115,7 @@ func (i *responseOutput) UnmarshalJSON(data []byte) error {
 		}
 		status, i.Value = item.Status, &item
 	case itemTypeFunctionCall:
-		if err := validateRequiredFields(fields, "call_id", "name", "arguments"); err != nil {
+		if err := provider.ValidateRequiredFields(protocolName, fields, "call_id", "name", "arguments"); err != nil {
 			return err
 		}
 		var item responseFunctionCallOutput
@@ -125,7 +127,7 @@ func (i *responseOutput) UnmarshalJSON(data []byte) error {
 		}
 		status, i.Value = item.Status, &item
 	case itemTypeToolSearchCall:
-		if err := validateRequiredFields(fields, "call_id", "execution"); err != nil {
+		if err := provider.ValidateRequiredFields(protocolName, fields, "call_id", "execution"); err != nil {
 			return err
 		}
 		var item responseToolSearchCallOutput
@@ -186,11 +188,11 @@ func (p *responseReasoningText) partText() (string, string) { return p.Type, p.T
 
 // UnmarshalJSON 按 part.type 分派具体文本片段类型，不混用拒绝、摘要与推理字段。
 func (p *responsePart) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
-	if err := validateRequiredFields(fields, "type"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "type"); err != nil {
 		return err
 	}
 	var partType string
@@ -212,7 +214,7 @@ func (p *responsePart) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("responses unsupported content part %q", partType)
 	}
-	if err := validateRequiredFields(fields, required...); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, required...); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(data, target); err != nil {
@@ -225,7 +227,7 @@ func (p *responsePart) UnmarshalJSON(data []byte) error {
 // UnmarshalJSON 验证摘要片段的固定 discriminator，允许空字符串内容。
 func (p *responseSummaryText) UnmarshalJSON(data []byte) error {
 	type wire responseSummaryText
-	if err := decodeObject(data, (*wire)(p), "type", "text"); err != nil {
+	if err := provider.DecodeObject(protocolName, data, (*wire)(p), "type", "text"); err != nil {
 		return err
 	}
 	if p.Type != partTypeSummaryText {
@@ -237,7 +239,7 @@ func (p *responseSummaryText) UnmarshalJSON(data []byte) error {
 // UnmarshalJSON 验证原始推理文本片段的固定 discriminator。
 func (p *responseReasoningText) UnmarshalJSON(data []byte) error {
 	type wire responseReasoningText
-	if err := decodeObject(data, (*wire)(p), "type", "text"); err != nil {
+	if err := provider.DecodeObject(protocolName, data, (*wire)(p), "type", "text"); err != nil {
 		return err
 	}
 	if p.Type != partTypeReasoningText {

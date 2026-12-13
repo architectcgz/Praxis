@@ -101,13 +101,12 @@ func (r *Run) cancelCode() core.ErrorCode {
 
 func interrupted(ctx context.Context, err error) bool {
 	return !errors.Is(err, core.ErrExecutionStorageError) &&
-		!errors.Is(err, core.ErrStorageError) &&
 		errors.Is(ctx.Err(), context.Canceled)
 }
 
 func isTimeoutError(err error) bool {
 	code := core.CodeOf(err)
-	if code == core.ErrExecutionTimeout || code == core.ErrRequestTimeout {
+	if code == core.ErrExecutionTimeout {
 		return true
 	}
 	return code == "" && errors.Is(err, context.DeadlineExceeded)
@@ -131,12 +130,12 @@ func submitFailure(err error) core.Failure {
 func runFailure(err error, stage core.ModelRequestStage, fallback core.ErrorCode) core.Failure {
 	params := core.ParamsOf(err)
 	switch code := core.CodeOf(err); code {
-	case core.ErrExecutionTimeout, core.ErrRequestTimeout:
+	case core.ErrExecutionTimeout:
 		return core.Failure{
 			Code:   string(core.ErrExecutionTimeout),
 			Params: timeoutParams(params, stage),
 		}
-	case core.ErrExecutionProviderError, core.ErrProviderError:
+	case core.ErrExecutionProviderError:
 		return core.Failure{
 			Code:   string(core.ErrExecutionProviderError),
 			Params: pickParams(params, core.ErrParamHTTPStatus, core.ErrParamReason),
@@ -151,12 +150,10 @@ func runFailure(err error, stage core.ModelRequestStage, fallback core.ErrorCode
 			Code:   string(core.ErrExecutionResourceLimit),
 			Params: pickParams(params, core.ErrParamLimit),
 		}
-	case core.ErrExecutionStorageError, core.ErrStorageError:
+	case core.ErrExecutionStorageError:
 		return core.Failure{Code: string(core.ErrExecutionStorageError)}
-	case core.ErrExecutionContractError, core.ErrContractError:
+	case core.ErrExecutionContractError:
 		return core.Failure{Code: string(core.ErrExecutionContractError)}
-	case core.ErrExecutionInterrupted:
-		return core.Failure{Code: string(core.ErrExecutionInterrupted)}
 	case core.ErrRequestCanceled:
 		return core.Failure{Code: string(core.ErrRequestCanceled)}
 	case core.ErrExecutionCancelled:

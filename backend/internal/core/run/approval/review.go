@@ -90,7 +90,7 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 	}
 
 	if err != nil {
-		if isStorageError(err) {
+		if errors.Is(err, core.ErrExecutionStorageError) {
 			return result, err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -256,10 +256,6 @@ func truncateUTF8Bytes(text string, maxBytes int) string {
 		cut--
 	}
 	return strings.TrimSpace(text[:cut])
-}
-
-func isStorageError(err error) bool {
-	return errors.Is(err, core.ErrExecutionStorageError) || errors.Is(err, core.ErrStorageError)
 }
 
 func (r *RunGate) logReviewFallback(req Request, attempts int, reason string, err error) {

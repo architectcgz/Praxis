@@ -9,7 +9,6 @@ import (
 )
 
 type anthropicContext struct {
-	System     string
 	Messages   []anthropicMessage
 	Referenced map[string]bool
 }
@@ -26,7 +25,7 @@ func buildPayload(request provider.Request, stream bool) ([]byte, bool, error) {
 	for _, tool := range request.DeferredTools {
 		deferredNames[tool.Name] = true
 	}
-	encodedContext, err := encodeMessages(request.SystemPrompt, request.Messages, request.Model, deferredNames)
+	encodedContext, err := encodeMessages(request.Messages, request.Model, deferredNames)
 	if err != nil {
 		return nil, false, err
 	}
@@ -34,7 +33,7 @@ func buildPayload(request provider.Request, stream bool) ([]byte, bool, error) {
 	body := anthropicRequest{
 		Model:     request.Model.ModelID,
 		Messages:  encodedContext.Messages,
-		System:    encodedContext.System,
+		System:    request.SystemPrompt,
 		Stream:    stream,
 		MaxTokens: request.Model.MaxOutputTokens,
 		// 自动缓存随对话增长推进断点，复用工具定义与系统提示词前缀。
@@ -95,13 +94,11 @@ func buildPayload(request provider.Request, stream bool) ([]byte, bool, error) {
 
 // encodeMessages 将历史块平铺编码并按相邻同角色合并消息；tool_result 仅影响自身角色并排在用户正文前。
 func encodeMessages(
-	systemPrompt string,
 	entries []core.HistoryEntry,
 	target core.ModelConfig,
 	deferred map[string]bool,
 ) (anthropicContext, error) {
 	result := anthropicContext{
-		System:     systemPrompt,
 		Referenced: make(map[string]bool),
 	}
 	ids := provider.NormalizeToolCallIDs(entries)

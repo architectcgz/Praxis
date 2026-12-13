@@ -10,7 +10,6 @@ import (
 
 	"praxis/core"
 	"praxis/internal/provider"
-	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
 )
 
@@ -29,55 +28,54 @@ type contentBlockState struct {
 	ReasoningState   *core.ReasoningState
 }
 
-// decodeResponse 解码非流式 Anthropic Messages JSON 响应并校验 B4 契约与工具声明边界。
+// decodeResponse 解码非流式 Anthropic Messages JSON 响应并校验 B4 契约与工具声明边界；
+// 协议违背返回原生 error，由 Complete 出口统一收口为 ContractError。
 func decodeResponse(
 	data []byte,
 	target core.ModelConfig,
 	allowTools bool,
 ) (provider.Response, error) {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode anthropic response: %w", err))
+		return provider.Response{}, fmt.Errorf("decode anthropic response: %w", err)
 	}
-	if err := validateRequiredFields(fields, "type"); err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode anthropic response: %w", err))
+	if err := provider.ValidateRequiredFields(protocolName, fields, "type"); err != nil {
+		return provider.Response{}, fmt.Errorf("decode anthropic response: %w", err)
 	}
 	var bodyType string
 	if err := json.Unmarshal(fields["type"], &bodyType); err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode anthropic response: %w", err))
+		return provider.Response{}, fmt.Errorf("decode anthropic response: %w", err)
 	}
 	if bodyType == eventError {
-		if err := validateRequiredFields(fields, "error"); err != nil {
-			return provider.Response{}, httpclient.ContractError(err)
+		if err := provider.ValidateRequiredFields(protocolName, fields, "error"); err != nil {
+			return provider.Response{}, err
 		}
 		var errBody errorEvent
 		if err := json.Unmarshal(data, &errBody); err != nil {
-			return provider.Response{}, httpclient.ContractError(err)
+			return provider.Response{}, err
 		}
 		return provider.Response{}, classifyAnthropicError(errBody.Error.Type, errBody.Error.Message)
 	}
 
 	var snapshot messageSnapshot
 	if err := snapshot.decodeWithFields(data, fields); err != nil {
-		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode anthropic message: %w", err))
+		return provider.Response{}, fmt.Errorf("decode anthropic message: %w", err)
 	}
 	if snapshot.StopReason == nil {
-		return provider.Response{}, httpclient.ContractError(errors.New("anthropic message missing stop_reason"))
+		return provider.Response{}, errors.New("anthropic message missing stop_reason")
 	}
 	stopReason := *snapshot.StopReason
 	reason := mapStopReason(stopReason)
 	if reason == provider.StopUnknown {
-		return provider.Response{}, httpclient.ContractError(
-			fmt.Errorf("anthropic invalid stop_reason %q", stopReason),
-		)
+		return provider.Response{}, fmt.Errorf("anthropic invalid stop_reason %q", stopReason)
 	}
 	if (stopReason == stopReasonStopSequence) != (snapshot.StopSequence != nil) {
-		return provider.Response{}, httpclient.ContractError(errors.New("anthropic inconsistent stop_sequence"))
+		return provider.Response{}, errors.New("anthropic inconsistent stop_sequence")
 	}
 
 	var usage core.Usage
 	var reported tokenCounts
-	if streaming.DecodeUsage(snapshot.Usage, &reported, string(core.ProviderProtocolAnthropicMessages)) &&
+	if provider.DecodeUsage(snapshot.Usage, &reported, core.ProviderProtocolAnthropicMessages) &&
 		validateTokenCounts(reported) {
 		usage = normalizeMessageUsage(reported)
 	}
@@ -102,9 +100,7 @@ func decodeResponse(
 			}
 		case *thinkingBlock:
 			if normalFinish && block.Signature == "" {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("anthropic thinking block missing signature"),
-				)
+				return provider.Response{}, errors.New("anthropic thinking block missing signature")
 			}
 			if block.Thinking != "" {
 				blocks = append(blocks, core.NewThinkingBlock(block.Thinking))
@@ -112,12 +108,10 @@ func decodeResponse(
 			if normalFinish {
 				payload, err := json.Marshal(union.Raw)
 				if err != nil {
-					return provider.Response{}, httpclient.ContractError(err)
+					return provider.Response{}, err
 				}
 				if len(payload) > core.MaxReasoningStateBytes {
-					return provider.Response{}, httpclient.ContractError(
-						errors.New("anthropic reasoning state payload exceeds size limit"),
-					)
+					return provider.Response{}, errors.New("anthropic reasoning state payload exceeds size limit")
 				}
 				blocks = append(blocks, core.NewReasoningStateBlock(&core.ReasoningState{
 					ProviderID: target.ProviderID,
@@ -130,12 +124,10 @@ func decodeResponse(
 			if normalFinish {
 				payload, err := json.Marshal(union.Raw)
 				if err != nil {
-					return provider.Response{}, httpclient.ContractError(err)
+					return provider.Response{}, err
 				}
 				if len(payload) > core.MaxReasoningStateBytes {
-					return provider.Response{}, httpclient.ContractError(
-						errors.New("anthropic reasoning state payload exceeds size limit"),
-					)
+					return provider.Response{}, errors.New("anthropic reasoning state payload exceeds size limit")
 				}
 				blocks = append(blocks, core.NewReasoningStateBlock(&core.ReasoningState{
 					ProviderID: target.ProviderID,
@@ -146,12 +138,10 @@ func decodeResponse(
 			}
 		case *toolUseBlock:
 			if !allowTools {
-				return provider.Response{}, httpclient.ContractError(
-					errors.New("anthropic returned tool_use when no tools were declared"),
-				)
+				return provider.Response{}, errors.New("anthropic returned tool_use when no tools were declared")
 			}
 			if seenTools[block.ID] {
-				return provider.Response{}, httpclient.ContractError(errors.New("anthropic duplicate tool_use ID"))
+				return provider.Response{}, errors.New("anthropic duplicate tool_use ID")
 			}
 			seenTools[block.ID] = true
 			toolCount++
@@ -168,15 +158,14 @@ func decodeResponse(
 	}
 
 	if !allowTools && reason == provider.StopToolCalls {
-		return provider.Response{}, httpclient.ContractError(
-			errors.New("anthropic returned tool_use stop_reason when no tools were declared"),
-		)
+		return provider.Response{}, errors.New("anthropic returned tool_use stop_reason when no tools were declared")
 	}
 	if normalFinish && ((reason == provider.StopCompleted || reason == provider.StopSequence) && toolCount != 0 ||
 		reason == provider.StopToolCalls && toolCount == 0) {
-		return provider.Response{}, httpclient.ContractError(
-			errors.New("anthropic tool blocks conflict with stop_reason"),
-		)
+		return provider.Response{}, errors.New("anthropic tool blocks conflict with stop_reason")
+	}
+	if len(blocks) == 0 {
+		return provider.Response{}, errors.New("anthropic response completed without content")
 	}
 	return provider.Response{
 		Blocks:     blocks,
@@ -262,7 +251,8 @@ func (d decoder) Decode(
 			}
 			blocks[index] = state
 		case *contentBlockDeltaEvent:
-			state, index, err := activeContentBlock(blocks, e.Index)
+			index := *e.Index
+			state, err := activeContentBlock(blocks, index)
 			if err != nil {
 				return "", err
 			}
@@ -326,7 +316,7 @@ func (d decoder) Decode(
 				}
 			}
 		case *contentBlockStopEvent:
-			state, _, err := activeContentBlock(blocks, e.Index)
+			state, err := activeContentBlock(blocks, *e.Index)
 			if err != nil {
 				return "", err
 			}
@@ -397,11 +387,6 @@ func (d decoder) finishStream(
 	if reason == provider.StopUnknown {
 		return "", fmt.Errorf("anthropic invalid stop_reason %q", stopReason)
 	}
-	for index := range len(blocks) {
-		if blocks[index] == nil || !blocks[index].Closed {
-			return "", errors.New("anthropic missing or unclosed content block")
-		}
-	}
 	if !d.allowTools && reason == provider.StopToolCalls {
 		return "", errors.New("anthropic returned tool_use stop_reason when no tools were declared")
 	}
@@ -457,11 +442,12 @@ func (d decoder) finishStream(
 	return reason, nil
 }
 
-func activeContentBlock(blocks map[int]*contentBlockState, index *int) (*contentBlockState, int, error) {
-	if index == nil || *index < 0 || blocks[*index] == nil || blocks[*index].Closed {
-		return nil, 0, errors.New("anthropic event references missing or closed block")
+func activeContentBlock(blocks map[int]*contentBlockState, index int) (*contentBlockState, error) {
+	state := blocks[index]
+	if state == nil || state.Closed {
+		return nil, errors.New("anthropic event references missing or closed block")
 	}
-	return blocks[*index], *index, nil
+	return state, nil
 }
 
 // updateMessageUsage 合并协议分批上报的用量计数；未提供的分项沿用此前值。
@@ -471,7 +457,7 @@ func (d decoder) updateMessageUsage(
 	emit streaming.EmitFunc,
 ) (tokenCounts, error) {
 	var delta tokenCounts
-	if !streaming.DecodeUsage(raw, &delta, string(core.ProviderProtocolAnthropicMessages)) ||
+	if !provider.DecodeUsage(raw, &delta, core.ProviderProtocolAnthropicMessages) ||
 		!validateTokenCounts(delta) {
 		return previous, nil
 	}
@@ -499,16 +485,15 @@ func (d decoder) updateMessageUsage(
 }
 
 func validateTokenCounts(counts tokenCounts) bool {
-	_, ok := streaming.ValidateUsage(
+	return provider.ValidateUsage(
 		core.Usage{
 			InputTokens:              counts.InputTokens,
 			OutputTokens:             counts.OutputTokens,
 			CacheReadInputTokens:     counts.CacheReadInputTokens,
 			CacheCreationInputTokens: counts.CacheCreationInputTokens,
 		},
-		string(core.ProviderProtocolAnthropicMessages),
+		core.ProviderProtocolAnthropicMessages,
 	)
-	return ok
 }
 
 func normalizeMessageUsage(reported tokenCounts) core.Usage {

@@ -26,8 +26,6 @@ const (
 	ErrInputRejected            ErrorCode = "input.rejected"
 	ErrConflict                 ErrorCode = "request.conflict"
 	ErrStorageError             ErrorCode = "execution.storage_error"
-	ErrProviderError            ErrorCode = "execution.provider_error"
-	ErrContractError            ErrorCode = "execution.contract_error"
 )
 
 // 组 B：领域与数据状态码。

@@ -60,51 +60,59 @@ type chatError struct {
 	Code    *string `json:"code"`
 }
 
-func decodeChunk(data []byte) (chatCompletionChunk, error) {
+func decodeChunk(data []byte) (chatCompletionChunk, *chatError, error) {
 	var chunk chatCompletionChunk
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
-		return chunk, err
+		return chunk, nil, err
 	}
-	if hasErr, err := decodeChatErrorEnvelope(fields); hasErr {
-		return chunk, err
+	if detail, err := decodeChatErrorEnvelope(fields); err != nil || detail != nil {
+		return chunk, detail, err
 	}
-	if err := validateRequiredFields(fields, "id", "object", "created", "model", "choices"); err != nil {
-		return chunk, err
+	if err := provider.ValidateRequiredFields(
+		protocolName,
+		fields,
+		"id",
+		"object",
+		"created",
+		"model",
+		"choices",
+	); err != nil {
+		return chunk, nil, err
 	}
 	if err := json.Unmarshal(data, &chunk); err != nil {
-		return chunk, err
+		return chunk, nil, err
 	}
 	if chunk.Object != objectChatCompletionChunk || chunk.ID == "" || chunk.Model == "" || chunk.Created < 0 {
-		return chunk, errors.New("openai chat invalid chunk identity")
+		return chunk, nil, errors.New("openai chat invalid chunk identity")
 	}
 	if len(chunk.Choices) > 1 {
-		return chunk, errors.New("openai chat only supports choice index 0")
+		return chunk, nil, errors.New("openai chat only supports choice index 0")
 	}
 	for _, choice := range chunk.Choices {
 		if choice.Index == nil || *choice.Index != 0 || choice.Delta == nil {
-			return chunk, errors.New("openai chat invalid choice schema")
+			return chunk, nil, errors.New("openai chat invalid choice schema")
 		}
 		if choice.Delta.Role != nil && *choice.Delta.Role != roleAssistant {
-			return chunk, errors.New("openai chat invalid delta role")
+			return chunk, nil, errors.New("openai chat invalid delta role")
 		}
 		if choice.FinishReason != nil && mapStopReason(*choice.FinishReason) == provider.StopUnknown {
-			return chunk, errors.New("openai chat unsupported finish_reason")
+			return chunk, nil, errors.New("openai chat unsupported finish_reason")
 		}
 		for _, call := range choice.Delta.ToolCalls {
 			if call.Index == nil || *call.Index < 0 ||
 				(call.Type != nil && *call.Type != toolTypeFunction) ||
 				(call.ID != nil && *call.ID == "") {
-				return chunk, errors.New("openai chat invalid tool delta")
+				return chunk, nil, errors.New("openai chat invalid tool delta")
 			}
 		}
 	}
-	return chunk, nil
+	return chunk, nil, nil
 }
 
 // UnmarshalJSON 在协议边界拒绝废弃接口和当前无法无损表示的音频字段。
 func (d *chatCompletionDelta) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
@@ -122,14 +130,14 @@ func (d *chatCompletionDelta) UnmarshalJSON(data []byte) error {
 
 // UnmarshalJSON 可选不代表可空，工具分片只允许省略尚未到达的字段。
 func (d *chatCompletionToolCallDelta) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}
 	if err := rejectNullFields(fields, "id", "type", "function"); err != nil {
 		return err
 	}
-	if err := validateRequiredFields(fields, "index"); err != nil {
+	if err := provider.ValidateRequiredFields(protocolName, fields, "index"); err != nil {
 		return err
 	}
 	type wire chatCompletionToolCallDelta
@@ -138,7 +146,7 @@ func (d *chatCompletionToolCallDelta) UnmarshalJSON(data []byte) error {
 
 // UnmarshalJSON 函数名与参数均可独立到达，但提供时必须是字符串。
 func (d *chatFunctionDelta) UnmarshalJSON(data []byte) error {
-	fields, err := parseJSONObject(data)
+	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
 		return err
 	}

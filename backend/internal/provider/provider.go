@@ -1,4 +1,4 @@
-// Package provider 定义统一模型协议抽象接口、请求/响应/流事件契约、跨协议工具 ID 映射与体积估算。
+// Package provider 定义统一模型协议抽象接口、请求/响应/流事件契约、共享解码与用量校验原语、跨协议工具 ID 映射与体积估算。
 package provider
 
 import (

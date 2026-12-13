@@ -179,6 +179,8 @@ backend/
     │   └── retry.go                     # 通用重试函数 Retry（可选总超时、MaxAttempts、阶梯退避、传参 retryCount 与跨尝试用量聚合）
     ├── provider/                        # [design-provider | contract-events | REQ-MODEL-02, REQ-EXEC-02]
     │   ├── provider.go                  # 模型协议抽象接口（非流式 Complete 与流式 Stream）、请求/响应/流式增量与用量定义
+    │   ├── codec.go                     # 三大协议共享 JSON 对象解析与必填非空字段校验原语
+    │   ├── usage.go                     # 三大协议非流式与流式共享的可选用量容错解码与非负校验
     │   ├── tool_call_ids.go             # 跨协议工具调用 ID 规范化与兼容处理
     │   ├── router/
     │   │   └── router.go                # 按 Provider 类型分发到具体协议实现（Complete 与 Stream）
@@ -186,8 +188,7 @@ backend/
     │   │   └── http.go                  # 代理策略 HTTP 客户端（区分普通请求与流式读空闲超时）与严格上游错误响应脱敏
     │   ├── streaming/
     │   │   ├── sse.go                   # SSE 事件流解码器
-    │   │   ├── stream.go                # 流式读取与取消收敛封装
-    │   │   └── usage.go                 # 可选用量字段独立解码与异常告警
+    │   │   └── stream.go                # 流式读取与取消收敛封装
     │   ├── openai_chat/
     │   │   ├── provider.go              # OpenAI Chat Completions 协议实现入口（Complete 与 Stream）
     │   │   ├── encoder.go               # Chat Completions 请求编码（非流式/流式共享）
