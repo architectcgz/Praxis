@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"path/filepath"
 	"strings"
 
 	"praxis/core"
@@ -73,8 +72,7 @@ func (b *SystemBindings) OpenExternalURL(ctx context.Context, rawURL string) err
 }
 
 func (b *SystemBindings) revealPath(path string) error {
-	cleanPath := filepath.Clean(path)
-	command, err := revealFileCommand(cleanPath)
+	command, err := revealFileCommand(path)
 	if err != nil {
 		return wrapBindingError(core.NewError(core.ErrInternal, nil, err))
 	}
@@ -82,7 +80,7 @@ func (b *SystemBindings) revealPath(path string) error {
 		return wrapBindingError(core.NewError(
 			core.ErrInternal,
 			nil,
-			fmt.Errorf("start file manager for %s: %w", cleanPath, err),
+			fmt.Errorf("start file manager for %s: %w", path, err),
 		))
 	}
 	// 文件管理器独立运行，后台回收子进程句柄避免阻塞绑定调用。

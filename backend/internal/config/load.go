@@ -45,13 +45,13 @@ func Load(ctx context.Context, root DataRoot, registry ToolRegistryView) (*Confi
 	if err != nil {
 		return nil, err
 	}
-	settings, err := LoadSettings(ctx, root)
+	settings, titleChoice, err := LoadSettings(ctx, root)
 	if err != nil {
 		return nil, err
 	}
 	var titleModel *core.ModelConfig
-	if settings.TitleModel != nil {
-		model, err := catalog.Get(*settings.TitleModel)
+	if titleChoice != nil {
+		model, err := catalog.Get(*titleChoice)
 		if err != nil {
 			return nil, invalidConfigError(root.SettingsFile, "titleModel", "invalid", 0, err)
 		}

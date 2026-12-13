@@ -1,4 +1,4 @@
-import type { ApprovalMode, Failure } from '../../bindings/praxis/core'
+import type { Failure } from '../../bindings/praxis/core'
 
 export type { Failure } from '../../bindings/praxis/core'
 
@@ -74,16 +74,6 @@ const stageLabels: Record<string, string> = {
     risk_review: '自动风险审核',
 }
 
-const approvalLabels: Record<string, string> = {
-    ask: '人工确认 (ask)',
-    auto: '自动评估 (auto)',
-    bypass: '跳过审批 (bypass)',
-}
-
-export function formatApprovalModeLabel(mode: ApprovalMode): string {
-    return approvalLabels[mode] ?? String(mode)
-}
-
 const reasonLabels: Record<string, string> = {
     timeout: '操作超时',
     instance_locked: '已有另一个 Praxis 实例正在运行',
@@ -107,12 +97,17 @@ const reasonLabels: Record<string, string> = {
     deleting: '项目正在删除中',
     closing: '会话正在关闭中',
     title_conflict: '会话标题已更新，请关闭改名窗口，核对新标题后再试',
+    approval_updating: '会话审批模式正在更新，请稍后重试',
     already_resolved: '该审批单已处理或已失效',
     disabled: '工具已在配置中禁用',
     not_loaded: '延迟工具尚未加载',
     unauthorized: '超出当前代理的授权范围',
-    path_outside_root: '路径超出项目根目录范围',
-    symlink_escape: '符号链接指向项目根目录之外',
+    out_of_range: '超出有效范围',
+    not_boundary: '未对齐记录边界',
+    invalid: '格式或取值无效',
+    required: '缺少必填项',
+    empty: '不能为空',
+    missing: '缺少必要字段',
 }
 
 function formatReason(reason: string): string {
@@ -299,34 +294,30 @@ export function isToolErrorCode(code: string): code is ToolErrorCode {
 }
 
 export function formatRpcFailure(failure: Failure): string {
-    const code = typeof failure.code === 'string' ? failure.code : ''
-    if (isRpcErrorCode(code)) {
-        return RPC_ERROR_FORMATTERS[code](failure.params)
+    if (isRpcErrorCode(failure.code)) {
+        return RPC_ERROR_FORMATTERS[failure.code](failure.params)
     }
     return '操作未能完成，请重试或查看 praxis.log。'
 }
 
 export function formatRunFailure(failure: Failure): string {
-    const code = typeof failure.code === 'string' ? failure.code : ''
-    if (isRunErrorCode(code)) {
-        return RUN_ERROR_FORMATTERS[code](failure.params)
+    if (isRunErrorCode(failure.code)) {
+        return RUN_ERROR_FORMATTERS[failure.code](failure.params)
     }
     return '任务执行未正常完成，请查看 praxis.log。'
 }
 
 export function formatToolFailure(failure: Failure): string {
-    const code = typeof failure.code === 'string' ? failure.code : ''
-    if (isToolErrorCode(code)) {
-        return TOOL_ERROR_FORMATTERS[code](failure.params)
+    if (isToolErrorCode(failure.code)) {
+        return TOOL_ERROR_FORMATTERS[failure.code](failure.params)
     }
     return '工具调用未完成。'
 }
 
 export function formatFailure(failure: Failure): string {
-    const code = typeof failure.code === 'string' ? failure.code : ''
-    if (isRpcErrorCode(code)) return RPC_ERROR_FORMATTERS[code](failure.params)
-    if (isRunErrorCode(code)) return RUN_ERROR_FORMATTERS[code](failure.params)
-    if (isToolErrorCode(code)) return TOOL_ERROR_FORMATTERS[code](failure.params)
+    if (isRpcErrorCode(failure.code)) return RPC_ERROR_FORMATTERS[failure.code](failure.params)
+    if (isRunErrorCode(failure.code)) return RUN_ERROR_FORMATTERS[failure.code](failure.params)
+    if (isToolErrorCode(failure.code)) return TOOL_ERROR_FORMATTERS[failure.code](failure.params)
     return '操作未能完成，请重试或查看 praxis.log。'
 }
 
@@ -346,9 +337,8 @@ export class AppError extends Error {
 }
 
 export function failureToAppError(failure: Failure): AppError {
-    const rawCode = typeof failure.code === 'string' ? failure.code : ''
-    const code: ErrorCode = isRpcErrorCode(rawCode) || isRunErrorCode(rawCode) || isToolErrorCode(rawCode)
-        ? rawCode
+    const code: ErrorCode = isRpcErrorCode(failure.code) || isRunErrorCode(failure.code) || isToolErrorCode(failure.code)
+        ? failure.code
         : 'generic.internal_error'
-    return new AppError(code, failure.params ?? undefined, formatFailure(failure))
+    return new AppError(code, failure.params ?? undefined)
 }

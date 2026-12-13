@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/url"
@@ -93,7 +95,7 @@ func LoadModels(ctx context.Context, root DataRoot) (*core.ModelCatalog, Credent
 	if err != nil {
 		return nil, Credentials{}, err
 	}
-	rawAuth := map[string]authEntryFile{}
+	rawAuth := map[string]json.RawMessage{}
 	if err := decodeJSONObject(root.AuthFile, authData, &rawAuth); err != nil {
 		return nil, Credentials{}, err
 	}
@@ -484,9 +486,6 @@ func validateBaseURL(path, providerID, value string) error {
 	if err != nil ||
 		strings.ContainsAny(value, "?#") ||
 		parsed.User != nil ||
-		parsed.ForceQuery ||
-		parsed.RawQuery != "" ||
-		parsed.Fragment != "" ||
 		parsed.Hostname() == "" ||
 		(parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return invalidConfigError(
@@ -505,21 +504,40 @@ func validateBaseURL(path, providerID, value string) error {
 
 func buildCredentials(
 	path string,
-	raw map[string]authEntryFile,
+	raw map[string]json.RawMessage,
 	configuredProviders map[string]struct{},
 ) (Credentials, error) {
 	keys := make(map[string]string, len(configuredProviders))
-	for _, providerID := range slices.Sorted(maps.Keys(raw)) {
-		if !validConfigID(providerID) {
+	// 仅对 models.json 实际配置的 providerID 按需解码校验，自动忽略 $schema 等未知键及未引用的旧 Provider。
+	for _, providerID := range slices.Sorted(maps.Keys(configuredProviders)) {
+		rawEntry, exists := raw[providerID]
+		if !exists {
+			continue
+		}
+		trimmed := bytes.TrimSpace(rawEntry)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return Credentials{}, invalidConfigError(
 				path,
-				"providerId",
-				"invalid_id",
+				"",
+				"invalid_type",
 				0,
-				fmt.Errorf("auth config: invalid provider id %q", providerID),
+				fmt.Errorf("auth config: provider %q credential entry must be a JSON object", providerID),
 			)
 		}
-		entry := raw[providerID]
+		var entry authEntryFile
+		if err := json.Unmarshal(trimmed, &entry); err != nil {
+			return Credentials{}, invalidConfigError(
+				path,
+				"",
+				"invalid_type",
+				0,
+				fmt.Errorf(
+					"auth config: provider %q credential entry has unexpected JSON type: %w",
+					providerID,
+					err,
+				),
+			)
+		}
 		if entry.Type != credentialTypeAPIKey {
 			return Credentials{}, invalidConfigError(
 				path,
@@ -551,9 +569,7 @@ func buildCredentials(
 				),
 			)
 		}
-		if _, configured := configuredProviders[providerID]; configured {
-			keys[providerID] = entry.Key
-		}
+		keys[providerID] = entry.Key
 	}
 	return Credentials{keys: keys}, nil
 }

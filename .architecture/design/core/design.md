@@ -13,7 +13,7 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 
 - **负责**：
   - 定义全系统（`internal/**`、`sdk`、`wails` 及未来 Flutter 桥接）共用的纯数据结构：项目、会话元数据、Agent 身份与定义、模型选择与用量、耗时快照、历史文件头与 5 类历史记录、内容块、业务事件载荷及稳定错误码。
-  - 提供纯内存值对象的自检 `Validate()`、用量累加 `UsageTotals.Add(Usage)` 与结构化错误包装原语。
+  - 提供枚举合法性判别 `.Valid()`、协议推理续传状态自检 `ReasoningState.Validate()`、用量累加 `UsageTotals.Add(Usage)` 与结构化错误包装原语。
 - **不负责**：
   - 不包含任何 ID 生成算法（UUIDv7、前缀规则归属 `internal/platform`）；全部资源与执行 ID 直接采用普通 `string`。
   - 不包含磁盘序列化编解码、SQL、网络 I/O、运行期锁或秒表计时器（通用 `Span` 秒表归属 `internal/platform`）。
@@ -30,6 +30,8 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `core` | `EffectiveApprovalMode(global, session) ApprovalMode` | 计算有效审批模式 |
+| `ProjectState` / `SessionState` / `ApprovalMode` / `MessageRole` / `ModelRequestStage` / `RunOutcome` / `ProviderProtocol` | `Valid() bool` | 判断共享枚举值是否属于受支持集合，供边界校验直接复用 |
+| `ReasoningState` | `Validate() error` | 检查协议级推理续传状态的来源标识、受支持协议与限长合法 JSON 载荷 |
 | `HistoryEntry` | `WithoutReasoningState() HistoryEntry` | 构造不含私有续传内容的展示值 |
 | `UsageTotals` | `Add(value Usage)` | 仅累计已报告分项 |
 | `AgentTotals` | `AddRun(stats RunStats)` | 累加单次结算 |
@@ -70,9 +72,9 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`core` 仅包含值对象构造、校验与纯计算（如 `UsageTotals.Add`、`AgentTotals.AddRun`、`AgentTotals.AddModelUsage`），无 I/O 与后台协程。
+- **正常流程**：`core` 仅包含值对象构造、枚举判别与纯计算（如 `UsageTotals.Add`、`AgentTotals.AddRun`、`AgentTotals.AddModelUsage`），无 I/O 与后台协程；持久化记录的完整 B3 校验由 `storage` 统一承担。
 - **并发与锁边界**：所有发布后的结构体按不可变只读约定跨协程共享；无锁、无全局可变状态。
-- **失败与取消策略**：`Validate()` 仅做纯值不变量检查并返回带 `core.ErrorCode` 的错误，不静默修补输入值。
+- **失败与取消策略**：`ModelCatalog.Get`、`ContentBlock.MarshalJSON` 与 `ReasoningState.Validate` 仅做纯值检查并返回带 `core.ErrorCode` 的结构化错误，不静默修补输入值。
 
 ## 6. 代码落点
 

@@ -1,11 +1,6 @@
 package core
 
-import (
-	"errors"
-	"strings"
-	"time"
-	"unicode/utf8"
-)
+import "time"
 
 // SessionState 表示会话的持久化生命周期状态。
 type SessionState string
@@ -70,51 +65,4 @@ func NewSession(id, projectID, title string, at time.Time) Session {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-}
-
-// Validate 检查持久化会话元数据的最小完整性，不静默修补输入值。
-func (s Session) Validate() error {
-	if s.ID == "" || !utf8.ValidString(s.ID) {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "id", ErrParamReason: "invalid"},
-			errors.New("session id is required"),
-		)
-	}
-	if s.ProjectID == "" || !utf8.ValidString(s.ProjectID) {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "projectId", ErrParamReason: "invalid"},
-			errors.New("session project id is required"),
-		)
-	}
-	if !utf8.ValidString(s.Title) || strings.ContainsAny(s.Title, "\x00\r\n") {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "title", ErrParamReason: "invalid"},
-			errors.New("session title must be valid utf-8 without control characters"),
-		)
-	}
-	if !s.State.Valid() {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "state", ErrParamReason: "invalid"},
-			errors.New("session state is invalid"),
-		)
-	}
-	if s.ApprovalMode != nil && !s.ApprovalMode.Valid() {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "approvalMode", ErrParamReason: "invalid"},
-			errors.New("session approval mode is invalid"),
-		)
-	}
-	if s.CreatedAt.IsZero() || s.UpdatedAt.IsZero() {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "timestamps", ErrParamReason: "invalid"},
-			errors.New("session timestamps are required"),
-		)
-	}
-	return nil
 }

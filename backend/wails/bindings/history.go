@@ -1,7 +1,6 @@
 package bindings
 
 import (
-	"slices"
 	"time"
 
 	"praxis/core"
@@ -61,13 +60,9 @@ type HistoryPage struct {
 }
 
 func projectHistoryPage(page sdk.HistoryPage) HistoryPage {
-	var nextCursor *int64
-	if page.NextCursor != nil {
-		nextCursor = new(*page.NextCursor)
-	}
 	return HistoryPage{
 		Entries:    projectHistoryEntries(page.Entries),
-		NextCursor: nextCursor,
+		NextCursor: page.NextCursor,
 		HasMore:    page.HasMore,
 	}
 }
@@ -93,31 +88,31 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			out.Role = msg.Role
 			out.Origin = msg.Origin
 			out.Content = projectContentBlocks(msg.Content)
-			out.Model = cloneModelChoice(msg.Model)
+			out.Model = msg.Model
 			out.StopReason = msg.StopReason
-			out.Timing = cloneTiming(msg.Timing)
-			out.Usage = cloneUsage(msg.Usage)
+			out.Timing = msg.Timing
+			out.Usage = msg.Usage
 		}
 
 	case core.HistoryKindSummary:
 		if entry.Summary != nil {
 			sum := entry.Summary
 			out.Text = sum.Text
-			out.RetainedOffsets = slices.Clone(sum.RetainedOffsets)
-			out.LoadedTools = slices.Clone(sum.LoadedTools)
-			out.Model = cloneModelChoice(sum.Model)
-			out.Timing = cloneTiming(sum.Timing)
-			out.Usage = cloneUsage(sum.Usage)
-			out.Total = cloneAgentTotals(sum.Total)
+			out.RetainedOffsets = sum.RetainedOffsets
+			out.LoadedTools = sum.LoadedTools
+			out.Model = sum.Model
+			out.Timing = sum.Timing
+			out.Usage = sum.Usage
+			out.Total = sum.Total
 		}
 
 	case core.HistoryKindError:
 		if entry.ModelRequestError != nil {
 			modelErr := entry.ModelRequestError
 			out.Stage = modelErr.Stage
-			out.Error = new(sanitizeFailure(modelErr.Error))
+			out.Error = &modelErr.Error
 			out.Partial = projectContentBlocks(modelErr.Partial)
-			out.Timing = cloneTiming(modelErr.Timing)
+			out.Timing = modelErr.Timing
 		}
 
 	case core.HistoryKindInterrupted:
@@ -125,17 +120,17 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			interrupted := entry.ModelRequestInterrupted
 			out.Stage = interrupted.Stage
 			out.Partial = projectContentBlocks(interrupted.Partial)
-			out.Timing = cloneTiming(interrupted.Timing)
+			out.Timing = interrupted.Timing
 		}
 
 	case core.HistoryKindRunSummary:
 		if entry.RunSummary != nil {
 			rs := entry.RunSummary
 			out.Outcome = rs.Outcome
-			out.DurationMS = new(rs.DurationMS)
-			out.Error = sanitizeFailurePtr(rs.Error)
-			out.Run = new(rs.Run)
-			out.Total = new(rs.Total)
+			out.DurationMS = &rs.DurationMS
+			out.Error = rs.Error
+			out.Run = &rs.Run
+			out.Total = &rs.Total
 		}
 	}
 	return out
@@ -156,51 +151,10 @@ func projectContentBlocks(blocks []core.ContentBlock) []ContentBlock {
 			CallID:      block.CallID,
 			Name:        block.Name,
 			Input:       block.Input,
-			Error:       sanitizeFailurePtr(block.Error),
-			Timing:      cloneTiming(block.Timing),
-			LoadedTools: slices.Clone(block.LoadedTools),
+			Error:       block.Error,
+			Timing:      block.Timing,
+			LoadedTools: block.LoadedTools,
 		})
 	}
 	return out
-}
-
-func cloneModelChoice(value *core.ModelChoice) *core.ModelChoice {
-	if value == nil {
-		return nil
-	}
-	return new(*value)
-}
-
-func cloneTiming(value *core.Timing) *core.Timing {
-	if value == nil {
-		return nil
-	}
-	return new(*value)
-}
-
-func cloneAgentTotals(value *core.AgentTotals) *core.AgentTotals {
-	if value == nil {
-		return nil
-	}
-	return new(*value)
-}
-
-func cloneUsage(value *core.Usage) *core.Usage {
-	if value == nil {
-		return nil
-	}
-	out := core.Usage{}
-	if value.InputTokens != nil {
-		out.InputTokens = new(*value.InputTokens)
-	}
-	if value.OutputTokens != nil {
-		out.OutputTokens = new(*value.OutputTokens)
-	}
-	if value.CacheReadInputTokens != nil {
-		out.CacheReadInputTokens = new(*value.CacheReadInputTokens)
-	}
-	if value.CacheCreationInputTokens != nil {
-		out.CacheCreationInputTokens = new(*value.CacheCreationInputTokens)
-	}
-	return &out
 }

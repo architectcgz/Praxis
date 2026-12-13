@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -301,28 +303,40 @@ func parseProjectRow(raw rawProjectRow) (core.Project, error) {
 			raw.updatedAt,
 		)
 	}
+	if !platform.ValidResourceID(id) {
+		return core.Project{}, fmt.Errorf("corrupted project metadata resource id %q", id)
+	}
+	if strings.TrimSpace(name) == "" ||
+		!utf8.ValidString(name) ||
+		strings.ContainsAny(name, "\x00\r\n") {
+		return core.Project{}, fmt.Errorf("corrupted project metadata row %q: invalid name", id)
+	}
+	if path == "" ||
+		!utf8.ValidString(path) ||
+		strings.ContainsRune(path, '\x00') ||
+		!filepath.IsAbs(path) ||
+		filepath.Clean(path) != path {
+		return core.Project{}, fmt.Errorf("corrupted project metadata row %q: invalid path", id)
+	}
+	if pathKey != platform.PathKey(path) {
+		return core.Project{}, fmt.Errorf("corrupted project metadata row %q: path_key mismatch", id)
+	}
+	projectState := core.ProjectState(state)
+	if !projectState.Valid() {
+		return core.Project{}, fmt.Errorf("corrupted project metadata row %q: invalid state %q", id, state)
+	}
 	if createdAt <= 0 || updatedAt <= 0 {
 		return core.Project{}, fmt.Errorf("corrupted project metadata row %q: non-positive timestamp", id)
 	}
 
-	value := core.Project{
+	return core.Project{
 		ID:        id,
 		Name:      name,
 		Path:      path,
-		State:     core.ProjectState(state),
+		State:     projectState,
 		CreatedAt: time.Unix(0, createdAt).UTC(),
 		UpdatedAt: time.Unix(0, updatedAt).UTC(),
-	}
-	if err := value.Validate(); err != nil {
-		return core.Project{}, fmt.Errorf("corrupted project metadata row %q: %w", value.ID, err)
-	}
-	if !platform.ValidResourceID(value.ID) {
-		return core.Project{}, fmt.Errorf("corrupted project metadata resource id %q", value.ID)
-	}
-	if pathKey != platform.PathKey(value.Path) {
-		return core.Project{}, fmt.Errorf("corrupted project metadata row %q: path_key mismatch", value.ID)
-	}
-	return value, nil
+	}, nil
 }
 
 // 异常行也必须能生成下一次目录调用可接受的游标，否则不能承诺可以续页。

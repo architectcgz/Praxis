@@ -1,9 +1,6 @@
 package core
 
-import (
-	"errors"
-	"time"
-)
+import "time"
 
 const (
 	// HistoryVersion 是当前支持的 JSONL 历史文件格式版本号。
@@ -40,53 +37,6 @@ func NewHistoryHeader(
 		DefinitionID:  definitionID,
 		ParentAgentID: parentAgentID,
 	}
-}
-
-// Validate 检查历史文件头的最小格式完整性与版本兼容性。
-func (h HistoryHeader) Validate() error {
-	if h.Kind != HistoryHeaderKind {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "header.kind", ErrParamReason: "invalid"},
-			errors.New("history header kind must be agent_meta"),
-		)
-	}
-	if h.Version != HistoryVersion {
-		return NewError(
-			ErrStorageIncompatibleVersion,
-			map[string]any{ErrParamVersion: h.Version},
-			errors.New("history header version is not supported"),
-		)
-	}
-	if h.At.IsZero() {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "header.at", ErrParamReason: "invalid"},
-			errors.New("history header timestamp is required"),
-		)
-	}
-	if h.Role == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "header.role", ErrParamReason: "invalid"},
-			errors.New("history header role is required"),
-		)
-	}
-	if h.Name == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "header.name", ErrParamReason: "invalid"},
-			errors.New("history header name is required"),
-		)
-	}
-	if h.DefinitionID == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "header.definitionId", ErrParamReason: "invalid"},
-			errors.New("history header definitionId is required"),
-		)
-	}
-	return nil
 }
 
 // HistoryKind 标识 5 类业务历史记录（不含文件头 agent_meta）。
@@ -144,6 +94,11 @@ const (
 	ModelStageSummary    ModelRequestStage = "summary"
 	ModelStageRiskReview ModelRequestStage = "risk_review"
 )
+
+// Valid 判断模型请求业务阶段枚举是否合法。
+func (s ModelRequestStage) Valid() bool {
+	return s == ModelStageIteration || s == ModelStageSummary || s == ModelStageRiskReview
+}
 
 // RunOutcome 标识单次 Run 结算的终态结果。
 type RunOutcome string
@@ -278,48 +233,12 @@ type Summary struct {
 	Total           *AgentTotals `json:"total,omitempty"`
 }
 
-// Validate 检查上下文压缩摘要载荷的最小格式完整性。
-func (s Summary) Validate() error {
-	if s.Text == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "summary.text", ErrParamReason: "invalid"},
-			errors.New("summary text is required"),
-		)
-	}
-	return nil
-}
-
 // ModelRequestError 记录执行失败的单次实际模型请求事实（含失败原因与部分流式输出）。
 type ModelRequestError struct {
 	Stage   ModelRequestStage `json:"stage"`
 	Error   Failure           `json:"error"`
 	Partial []ContentBlock    `json:"partial,omitempty"`
 	Timing  *Timing           `json:"timing,omitempty"`
-}
-
-// Validate 检查失败模型请求记录的最小格式完整性。
-func (e ModelRequestError) Validate() error {
-	if e.Stage == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "modelRequestError.stage", ErrParamReason: "invalid"},
-			errors.New("model request error stage is required"),
-		)
-	}
-	if e.Error.Code == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "modelRequestError.error.code", ErrParamReason: "invalid"},
-			errors.New("model request error code is required"),
-		)
-	}
-	for _, block := range e.Partial {
-		if err := block.Validate(); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // ModelRequestInterrupted 记录被主动中止或取消的单次实际模型请求事实（不含 Failure）。
@@ -329,23 +248,6 @@ type ModelRequestInterrupted struct {
 	Timing  *Timing           `json:"timing,omitempty"`
 }
 
-// Validate 检查中止模型请求记录的最小格式完整性。
-func (i ModelRequestInterrupted) Validate() error {
-	if i.Stage == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "modelRequestInterrupted.stage", ErrParamReason: "invalid"},
-			errors.New("model request interrupted stage is required"),
-		)
-	}
-	for _, block := range i.Partial {
-		if err := block.Validate(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // RunSummary 记录单次 Run 结束时的本次统计与截至本次结束的全历史累计前缀和。
 type RunSummary struct {
 	Outcome    RunOutcome  `json:"outcome"`
@@ -353,25 +255,6 @@ type RunSummary struct {
 	Error      *Failure    `json:"error,omitempty"`
 	Run        RunStats    `json:"run"`
 	Total      AgentTotals `json:"total"`
-}
-
-// Validate 检查 Run 结算记录的最小格式完整性。
-func (r RunSummary) Validate() error {
-	if !r.Outcome.Valid() {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "runSummary.outcome", ErrParamReason: "invalid"},
-			errors.New("run summary outcome is invalid"),
-		)
-	}
-	if r.Error != nil && r.Error.Code == "" {
-		return NewError(
-			ErrInvalidValue,
-			map[string]any{ErrParamField: "runSummary.error.code", ErrParamReason: "invalid"},
-			errors.New("run summary error code is required"),
-		)
-	}
-	return nil
 }
 
 // HistoryEntry 是单条带物理字节偏移的业务历史项，Offset 由存储层赋予且不落盘。

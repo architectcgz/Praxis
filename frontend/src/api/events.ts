@@ -2,6 +2,7 @@ import { Events } from '@wailsio/runtime'
 import '../../bindings/events'
 import type { SessionEventEnvelope, SessionEventPayloads } from '../../bindings/praxis/wails/bindings'
 import { decodeEntry, type HistoryEntry } from './agents'
+import { AppError } from './errors'
 
 export type { SessionEventEnvelope }
 export const SESSION_EVENT_NAME = 'praxis:session_event'
@@ -39,28 +40,38 @@ type Listener = (event: SessionEvent) => void
 type Envelope = Omit<SessionEventEnvelope, 'kind'> & { kind: string }
 
 function isRouted(event: Envelope): event is Routed<SessionEventPayloads> {
-    if (!event.projectId || !event.sessionId || !event.data || typeof event.data !== 'object') return false
-    const body: Record<string, unknown> = event.data
-    if (event.kind === 'session_title_changed') {
-        return typeof body.title === 'string' && typeof body.updatedAt === 'string'
+    if (!event || !event.projectId || !event.sessionId || !event.data
+        || typeof event.data !== 'object' || Array.isArray(event.data)) {
+        return false
     }
-    if (event.kind === 'session_approval_updated') return typeof body.effectiveMode === 'string'
-    if (event.kind === 'history_appended') return Boolean(event.agentId) && Array.isArray(body.entries)
-    if (!event.agentId || !event.runId) return false
     switch (event.kind) {
-        case 'subagent_started': return Array.isArray(body.initialHistory)
-        case 'run_started': return typeof body.startedAt === 'string'
-        case 'run_not_started': case 'run_exited_uncommitted': return Boolean(body.error)
-        case 'run_ended': return Boolean(body.total && body.run)
-        case 'agent_state_changed': return typeof body.state === 'string'
-        case 'subagent_released': return true
-        case 'model_request_started': case 'model_request_ended': return typeof body.requestId === 'string'
-        case 'turn_started': case 'turn_ended': return Boolean(event.turnId)
-        case 'text_delta': case 'thinking_delta': return Boolean(event.turnId) && typeof body.text === 'string'
-        case 'tool_call': case 'tool_started': case 'tool_result':
-        case 'tool_approval_required': case 'tool_approval_resolved':
-            return Boolean(event.turnId) && typeof body.callId === 'string'
-        default: return false
+        case 'session_title_changed':
+        case 'session_approval_updated':
+            return true
+        case 'history_appended':
+            return Boolean(event.agentId)
+        case 'subagent_started':
+        case 'subagent_released':
+        case 'run_started':
+        case 'run_not_started':
+        case 'run_ended':
+        case 'run_exited_uncommitted':
+        case 'agent_state_changed':
+        case 'model_request_started':
+        case 'model_request_ended':
+            return Boolean(event.agentId && event.runId)
+        case 'turn_started':
+        case 'turn_ended':
+        case 'text_delta':
+        case 'thinking_delta':
+        case 'tool_call':
+        case 'tool_started':
+        case 'tool_approval_required':
+        case 'tool_approval_resolved':
+        case 'tool_result':
+            return Boolean(event.agentId && event.runId && event.turnId)
+        default:
+            return false
     }
 }
 
@@ -81,15 +92,34 @@ const tabs = new Map<string, Set<Listener>>()
 const directory = new Set<(event: TitleEvent) => void>()
 let unsubscribeGlobal: (() => void) | undefined
 
+function dispatch<T extends SessionEvent>(handlers: Iterable<(event: T) => void>, event: T) {
+    for (const handler of [...handlers]) {
+        try {
+            handler(event)
+        } catch (error) {
+            const code = error instanceof AppError ? error.code : 'generic.internal_error'
+            console.error('会话事件监听器执行失败', { kind: event.kind, code })
+        }
+    }
+}
+
 function connect() {
     unsubscribeGlobal ??= Events.On(SESSION_EVENT_NAME, ({ data }) => {
-        const event = decodeEvent(data)
+        let event: SessionEvent | null
+        try {
+            event = decodeEvent(data)
+        } catch (error) {
+            const code = error instanceof AppError ? error.code : 'generic.internal_error'
+            const kind = data && typeof data === 'object' && typeof data.kind === 'string' ? data.kind : 'unknown'
+            console.error('会话事件解码失败', { kind, code })
+            return
+        }
         if (!event) return
         if (event.kind === 'session_title_changed') {
-            for (const handler of [...directory]) handler(event)
+            dispatch(directory, event)
         }
         const listeners = tabs.get(event.sessionId)
-        if (listeners) for (const handler of [...listeners]) handler(event)
+        if (listeners) dispatch(listeners, event)
     })
 }
 

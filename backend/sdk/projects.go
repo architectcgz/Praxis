@@ -118,7 +118,7 @@ func (a *App) ListProjects(ctx context.Context, page core.PageRequest) (core.Pro
 		return core.ProjectList{}, err
 	}
 	defer a.leave()
-	if err := a.validatePage(page); err != nil {
+	if err := validatePage(page); err != nil {
 		return core.ProjectList{}, err
 	}
 	return a.rt.Database.ListProjects(ctx, page)

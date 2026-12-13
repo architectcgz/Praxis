@@ -71,11 +71,13 @@ read_when: 项目和会话共库、元数据分页、历史文件延迟创建、
 - 时间统一 UTC，整数纳秒。项目、项目内会话和全局搜索均以 `updated_at DESC, id ASC` 稳定排序，分页仅取所需元数据；项目内索引以 `project_id` 开头。续页条件为时间更早或同时间且 ID 更大；以本页末项产生下一游标。路径键与平台大小写规则一致。
 - 项目归属固定，不通过数据库级联绕过文件清理；不存运行期标志、标题来源、历史存在标记或用量副本。标题条件写使用 `WHERE id=? AND title=? AND project_id=?`，未命中仅在同一项目查询存在性，区分 `generic.not_found` 和 `request.conflict`。
 - 只使用目标库格式，不导入、迁移或清除其他数据。验证通过后启用 WAL，逐连接启用外键约束。已有空库、损坏、缺表或不兼容都不得当首次启动；保留现场并拒绝就绪，无重建入口。
+- `projects` 与 `sessions` 均作为 B3 持久化反序列化唯一校验入口：逐行以原始 `any` 承接列值并做严格类型断言（`string`/`int64`，仅 `sessions.approval_mode` 允许 `nil` 或 `string`），单遍完成资源 ID（`platform.ValidResourceID`）、有效 UTF-8 与禁控制字符、规范化绝对路径及 `path_key` 一致性、枚举 `.Valid()` 与正数时间戳校验；任意列类型或行值非法均返回 `storage.corrupted`，与 `generic.not_found` 及 I/O 错误严格分离。
 
 ### 历史：`~/.praxis/sessions/<sessionID>/agents/<agentID>.jsonl`
 
 - 新建、空会话打开、查看、改名和审批变更不建日志。目录缺失或主文件缺失表示没有相应历史，不能跳过仍存在的其他 Agent；零字节无记录。未知 Agent 与已有成员空历史不同。
-- 首次业务追加才建目录和文件，头与首条事实合批。读取既有文件拒绝链接、非法版本和损坏完整行，严格解码，拒绝未知字段和尾随数据。权限错误不能解释为空。
+- 首次业务追加才建目录和文件，头与首条事实合批。读取既有文件拒绝链接、非法版本和损坏完整行，权限错误不能解释为空。
+- `storage/history` 作为 JSONL 持久化反序列化唯一 B3 校验入口：校验整行有效 UTF-8、首行 `agent_meta` 版本兼容（`version != 1` 直接返回 `storage.incompatible_version`）、严格单行 JSON 解码（`DisallowUnknownFields` 且拒绝尾随数据）、5 类业务记录及 `ContentBlock` 跨字段与角色约束单遍核验（复用 `core` 枚举 `.Valid()` 与 `ReasoningState.Validate()`），并对全部 3 处持久化 `Failure` 落点执行按 `contract-error-protocol` 分组及逐错误码的 `Params` 白名单与值类型/范围校验（`tool_result.error` 仅允许组 D 8 个工具错误码，`error.error` 与 `run_summary.error` 仅允许组 C 9 个执行错误码，JSON 数字校验为合法区间内精确整数，字符串校验非空、有效 UTF-8、无控制字符且长度受限），任意违背返回 `storage.corrupted` 并保留原文件不动。
 
 ## 5. 关键流程与并发/异常边界
 

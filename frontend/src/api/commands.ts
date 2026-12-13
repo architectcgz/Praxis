@@ -11,3 +11,8 @@ export function revealSessionMainLog(projectId: string, sessionId: string): Canc
 export function revealPath(projectId: string, sessionId: string, path: string): CancellablePromise<void> {
     return callBinding(() => SystemBindings.RevealPath(projectId, sessionId, path))
 }
+
+/** 经后端权威协议核验后交由系统默认浏览器打开外部链接。 */
+export function openExternalURL(rawUrl: string): CancellablePromise<void> {
+    return callBinding(() => SystemBindings.OpenExternalURL(rawUrl))
+}

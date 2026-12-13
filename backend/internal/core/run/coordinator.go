@@ -199,9 +199,13 @@ func inputError(err error, prompt string) error {
 	}
 	// 仅接受专用用户提示。处理器负责内容脱敏，禁止将诊断字符串用作回退值。
 	message = strings.TrimSpace(message)
+	trimmedPrompt := strings.TrimSpace(prompt)
+	echoed := trimmedPrompt != "" &&
+		(strings.EqualFold(message, trimmedPrompt) ||
+			(len(trimmedPrompt) >= 8 && strings.Contains(message, trimmedPrompt)))
 	var params map[string]any
 	if message != "" && len(message) <= 512 && utf8.ValidString(message) &&
-		!strings.ContainsFunc(message, unicode.IsControl) && !strings.Contains(message, strings.TrimSpace(prompt)) {
+		!strings.ContainsFunc(message, unicode.IsControl) && !echoed {
 		params = map[string]any{core.ErrParamMessage: message}
 	}
 	return core.NewError(core.ErrInputRejected, params, nil)

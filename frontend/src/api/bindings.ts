@@ -78,13 +78,21 @@ export function normalizeBindingError(error: unknown): AppError {
 
 /**
  * Wails 3 生成绑定唯一调用包装出口：
- * - 透传返回 CancellablePromise<T>，调用 .cancel() 时同步转发取消底层 Wails 请求（实时取消 Go 侧 ctx）；
- * - 将底层 reject 统一经 normalizeBindingError 归约为 AppError。
+ * - 透传返回 CancellablePromise<R>，调用 .cancel() 时同步转发取消底层 Wails 请求（实时取消 Go 侧 ctx）；
+ * - 将底层 reject 与可选解码变换异常统一经 normalizeBindingError 归约为 AppError。
  */
-export function callBinding<T>(call: () => CancellablePromise<T>): CancellablePromise<T> {
+export function callBinding<T>(call: () => CancellablePromise<T>): CancellablePromise<T>
+export function callBinding<T, R>(
+    call: () => CancellablePromise<T>,
+    transform: (value: T) => R,
+): CancellablePromise<R>
+export function callBinding<T, R = T>(
+    call: () => CancellablePromise<T>,
+    transform?: (value: T) => R,
+): CancellablePromise<R> {
     let inner: CancellablePromise<T> | null = null
     let cancelled = false
-    return new CancellablePromise<T>(
+    return new CancellablePromise<R>(
         (resolve, reject) => {
             try {
                 inner = call()
@@ -94,8 +102,13 @@ export function callBinding<T>(call: () => CancellablePromise<T>): CancellablePr
             }
             void inner.then(
                 (value) => {
-                    if (!cancelled) {
-                        resolve(value)
+                    if (cancelled) {
+                        return
+                    }
+                    try {
+                        resolve(transform ? transform(value) : (value as unknown as R))
+                    } catch (error) {
+                        reject(normalizeBindingError(error))
                     }
                 },
                 (error: unknown) => {

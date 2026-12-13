@@ -128,10 +128,6 @@ func projectOpenedSession(opened sdk.OpenedSession) OpenedSession {
 		agents = append(agents, projectAgentSnapshot(opened.Session.ID, sub, activeByID[sub.ID]))
 	}
 
-	var sessionMode *core.ApprovalMode
-	if opened.Approval.SessionMode != nil {
-		sessionMode = new(*opened.Approval.SessionMode)
-	}
 	return OpenedSession{
 		Session:        opened.Session,
 		PrimaryAgentID: opened.Primary.ID,
@@ -140,7 +136,7 @@ func projectOpenedSession(opened sdk.OpenedSession) OpenedSession {
 		Approval: SessionApprovalState{
 			SessionID:     opened.Session.ID,
 			GlobalMode:    opened.Approval.GlobalMode,
-			SessionMode:   sessionMode,
+			SessionMode:   opened.Approval.SessionMode,
 			EffectiveMode: opened.Approval.EffectiveMode,
 		},
 	}

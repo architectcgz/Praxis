@@ -84,7 +84,7 @@ func (a *App) ListSessions(ctx context.Context, pid string, page core.PageReques
 	if !platform.ValidResourceID(pid) {
 		return core.SessionList{}, invalid("projectId")
 	}
-	if err := a.validatePage(page); err != nil {
+	if err := validatePage(page); err != nil {
 		return core.SessionList{}, err
 	}
 	return a.rt.Database.ListSessions(ctx, pid, page)
@@ -99,7 +99,7 @@ func (a *App) SearchSessions(ctx context.Context, query string, page core.PageRe
 	if !singleLine(query) {
 		return core.SessionList{}, invalid("query")
 	}
-	if err := a.validatePage(page); err != nil {
+	if err := validatePage(page); err != nil {
 		return core.SessionList{}, err
 	}
 	return a.rt.Database.SearchSessions(ctx, query, page)
@@ -466,9 +466,6 @@ func (a *App) ResolveRevealPath(ctx context.Context, pid, id, raw string) (strin
 			return "", revealError(err)
 		}
 		return resolved, nil
-	}
-	if _, err := os.Stat(candidate); err != nil {
-		return "", revealError(err)
 	}
 	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {

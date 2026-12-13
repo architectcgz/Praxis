@@ -35,7 +35,7 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `WorkspaceErrorBoundary` | `render(): ReactNode` | 顶层 React Class 错误边界，捕获未处理渲染异常并呈现含安全重载入口的降级视图，不向普通界面泄露底层堆栈 |
-| `api/bindings` | `callBinding<T>(call: () => CancellablePromise<T>): CancellablePromise<T>` | Wails 3 生成绑定唯一调用包装出口：直接透传 `CancellablePromise<T>` 的 `.cancel()` 至 Go 请求级 `ctx`，并将 `RuntimeError.cause` 或传输/框架 reject 统一归一为 `AppError`（不以 `System.IsDesktop()` 一刀切短路） |
+| `api/bindings` | `callBinding<T, R = T>(call: () => CancellablePromise<T>, transform?: (value: T) => R): CancellablePromise<R>` | Wails 3 生成绑定唯一调用包装出口：直接透传 `CancellablePromise` 的 `.cancel()` 至 Go 请求级 `ctx`，并将 `RuntimeError.cause`、解码变换异常或传输/框架 reject 统一归一为 `AppError`（不以 `System.IsDesktop()` 一刀切短路） |
 | `api/bindings` | `withSignal<T>(signal: AbortSignal, request: CancellablePromise<T>): Promise<T>` | 将查询取消转发至 Wails，并在请求结束时移除监听；已接纳写操作不因视图卸载而重放或撤销 |
 | `api/bindings` | `normalizeBindingError(error: unknown): AppError` | 从 Wails 3 `RuntimeError.cause` 解析受控 `{ code, params? }`；将 `ReferenceError`归一为 `binding_unavailable`，其他未知错归一为 `generic.internal_error` |
 | `api/errors` | `formatRpcFailure(failure: Failure): string` | 基于编译期穷尽 `Record<RpcErrorCode, Formatter>` 渲染组 A+B 全部 20 个错误码与受控白名单 `params` 的中文可行动文案 |
@@ -66,7 +66,7 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
 | `api/models` | `getRuntimeCatalog(): CancellablePromise<RuntimeCatalog>` | 调用生成的 `ModelBindings.GetRuntimeCatalog` 读取启动期只读模型分组目录与全局默认审批模式；若启动失败则经 `callBinding` 抛出结构化 `startupError` |
 | `api/commands` | `revealSessionMainLog(projectId: string, sessionId: string): CancellablePromise<void>` | 调用生成的 `SystemBindings.RevealSessionMainLog` 在系统文件管理器中定位会话主日志文件 |
 | `api/commands` | `revealPath(projectId: string, sessionId: string, path: string): CancellablePromise<void>` | 调用生成的 `SystemBindings.RevealPath` 在系统文件管理器中定位经后端核验归属当前会话项目目录或输出转存目录的文件 |
-| `api/externalLinks` | `openExternalURL(rawUrl: string): Promise<void>` | 前置核验 `http:` / `https:` 协议后调用生成的 `SystemBindings.OpenExternalURL` 交由系统浏览器安全打开 |
+| `api/commands` | `openExternalURL(rawUrl: string): CancellablePromise<void>` | 直接经 `callBinding` 调用生成的 `SystemBindings.OpenExternalURL`，由后端权威校验 `http:` / `https:` 协议后交由系统浏览器安全打开 |
 | `shared/errors` | `isAppError(error: unknown): error is AppError` | 类型守卫，统一判断捕获对象是否为受控结构化 `AppError` |
 | `shared/errors` | `hasErrorCode(error: unknown, code: ErrorCode): boolean` | 唯一推荐的程序分支错误判别函数，杜绝基于错误文案的条件判断 |
 | `shared/errors` | `toAppError(error: unknown): AppError` | 将任意未知异常安全归一为 `AppError`（未知错映射为 `generic.internal_error`），不泄露底层文本 |
@@ -90,8 +90,8 @@ read_when: 开发或修改前端挂载外壳、Wails 3 生成绑定错误归约�
   - 组 A+B（20 码）、组 C（9 码）、组 D（8 码）分别定义为独立 TypeScript 字符串联合类型并绑定 `Record<Code, FailureFormatter>` 映射表，确保契约增删任意错误码时 TypeScript 编译即强制同步补齐文案，零运行时遗漏；
   - 文案只消费 `contract-error-protocol` 中每码独立的白名单。仅 `input.rejected` 允许 `params.message` 作为纯文本展示；缺失或无效时显示本地化拒绝提示，禁止 Markdown、HTML 和按文案分支。配置或存储故障提示受影响路径与处理方式。
 - **静态事件通道按会话路由不变量（`api/events.ts`）**：
-  - 直接从生成的 `SessionEventEnvelope` 和 `SessionEventPayloads` 派生事件联合。自定义 JSON 的 `data` 在桥接入口按 `kind` 与作用域收窄，复用首屏历史投影；其中 `history_appended` 仅要求 `agentId` 必填并允许省略 `runId`（承接空闲主动压缩独立 `summary` 的实时推送），其余 Run/Turn 级事件仍严格要求 `agentId` 与 `runId`；业务层不另写同构 DTO。
-  - 全局仅一条 `Events.On("praxis:session_event", ...)`，首位监听创建，最后一个页签及目录监听均退出后才注销。按 sessionId 路由并核对 projectId；标题同时通知独立目录订阅。遍历快照派发，异常隔离、退订幂等。
+  - 直接从生成的 `SessionEventEnvelope` 和 `SessionEventPayloads` 派生事件联合。自定义 JSON 的 `data` 在桥接入口仅做最小动态对象守卫与按 `kind` 的路由坐标收窄（直接消费 Go 强类型值结构体字段），历史条目解码复用 `decodeEntry`（缺必要结构时抛出受控 `AppError('execution_contract_error')`）；其中 `history_appended` 仅要求 `agentId` 必填并允许省略 `runId`（承接空闲主动压缩独立 `summary` 的实时推送），其余 Run/Turn 级事件仍严格要求 `agentId` 与 `runId`；业务层不另写同构 DTO。
+  - 全局仅一条 `Events.On("praxis:session_event", ...)`，首位监听创建，最后一个页签及目录监听均退出后才注销。按 sessionId 路由并核对 projectId；标题同时通知独立目录订阅。全局回调以局部 `try/catch` 隔离 `decodeEvent` 与监听器异常并按 `{ kind, code }` 脱敏记录，遍历快照派发、退订幂等。
 - **焦点隔离与嵌套模态栈不变量（`components/ui/Overlay.tsx`）**：
   - 模块级维护打开层栈 `openOverlays: Set<HTMLElement>`，全部挂载至独立于 `#root` 的 `#overlay-root`；
   - 首层打开时缓存原始 `body.style.overflow` 并设 `hidden`，同时对 `#root` 设置 `inert = true` 与 `aria-hidden = 'true'`，彻底阻断背景鼠标点击、键盘焦点与辅助技术穿透；

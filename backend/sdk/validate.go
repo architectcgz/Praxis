@@ -67,7 +67,7 @@ func projectPath(path string) (string, error) {
 	return real, nil
 }
 
-func (a *App) validatePage(page core.PageRequest) error {
+func validatePage(page core.PageRequest) error {
 	if page.Limit <= 0 || page.Limit > listPageLimit {
 		return invalid("limit")
 	}

@@ -2,7 +2,6 @@ package bindings
 
 import (
 	"context"
-	"slices"
 
 	"praxis/core"
 )
@@ -49,16 +48,10 @@ func (b *ModelBindings) GetRuntimeCatalog(ctx context.Context) (RuntimeCatalog, 
 }
 
 func projectModelCatalog(catalog *core.ModelCatalog) ModelCatalog {
-	rawGroups := catalog.Groups()
-	groups := make([]core.ModelGroup, len(rawGroups))
-	copy(groups, rawGroups)
-
 	rawOptions := catalog.ListModels()
 	providers := make([]ProviderCatalogGroup, 0)
 	indexByProvider := make(map[string]int)
 	for _, option := range rawOptions {
-		cloned := option
-		cloned.ReasoningLevels = slices.Clone(option.ReasoningLevels)
 		idx, exists := indexByProvider[option.ProviderID]
 		if !exists {
 			idx = len(providers)
@@ -69,7 +62,7 @@ func projectModelCatalog(catalog *core.ModelCatalog) ModelCatalog {
 				Models:       make([]core.ModelOption, 0, 1),
 			})
 		}
-		providers[idx].Models = append(providers[idx].Models, cloned)
+		providers[idx].Models = append(providers[idx].Models, option)
 	}
 
 	var defaultModel *core.ModelChoice
@@ -78,7 +71,7 @@ func projectModelCatalog(catalog *core.ModelCatalog) ModelCatalog {
 	}
 
 	return ModelCatalog{
-		Groups:       groups,
+		Groups:       catalog.Groups(),
 		Providers:    providers,
 		DefaultModel: defaultModel,
 	}

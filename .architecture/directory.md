@@ -255,8 +255,7 @@ frontend/
     │   ├── sessions.ts                  # 会话搜索、冷打开与关闭接口封装
     │   ├── agents.ts                    # Run 启停、按 offset 历史分页与主代理审批裁决封装
     │   ├── models.ts                    # 启动状态、只读模型目录与默认审批模式查询封装
-    │   ├── commands.ts                  # 本地文件与主日志定位接口封装
-    │   └── externalLinks.ts             # 安全外部链接打开封装
+    │   └── commands.ts                  # 本地文件定位、主日志定位与系统外部链接打开封装
     ├── shared/                          # [design-frontend-foundation | REQ-UI-03]
     │   └── errors.ts                    # 跨特性共享结构化错误辅助函数
     ├── components/

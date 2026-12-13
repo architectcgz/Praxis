@@ -40,6 +40,7 @@ read_when: 开发或修改内部 ID 生成与资源名安全校验、跨平台�
 | `platform` | `NewRequestID() string` | 生成带 `req_` 前缀的 UUIDv7 模型请求标识，全 ASCII 安全且按时间大致有序 |
 | `platform` | `PrimaryAgentID(sessionID string) string` | 由合法 `sessionID` 确定性派生主代理 ID，使存储与运行层无需在 SQLite 额外持久化主代理 ID |
 | `platform` | `ValidResourceID(id string) bool` | 白名单校验会被拼入磁盘路径的资源 ID：非空、限长（`<= 128` 字节）、仅允许 `[a-zA-Z0-9_-]`、拒绝 `.`/`..`/路径分隔符与大小写不敏感的 Windows 保留设备名 |
+| `platform` | `IsWindowsReservedName(name string) bool` | 按大小写不敏感规则判断名称是否为 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`），供资源 ID 与 Agent 目录名等跨模块安全校验复用 |
 | `platform` | `PathKey(path string) string` | 生成跨平台路径等价键（Windows 下统一盘符与大小写，Unix 保留原大小写），供项目目录判重与补丁目标去重使用 |
 | `platform` | `NormalizePath(baseDir, rawPath string) (string, error)` | 统一 `/` 与 `\` 跨平台路径分隔符，将相对路径锚定至 `baseDir` 并返回清理后的绝对路径（允许绝对路径与跨目录访问，拒绝控制字符与 Windows 歧义路径） |
 | `platform` | `NormalizePathInRoot(root, rawPath string) (string, error)` | 在 `NormalizePath` 基础上追加词法根目录包含性检查（不访问文件系统，供内部数据目录与会话隔离边界使用） |
@@ -62,7 +63,7 @@ read_when: 开发或修改内部 ID 生成与资源名安全校验、跨平台�
 
 ## 4. 核心数据结构与状态不变量
 
-- **资源 ID 字符白名单不变量**：`ValidResourceID` 仅放行 `[a-zA-Z0-9_-]` 且拒绝 Windows 设备保留名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`），从根源阻断任意跨平台路径穿越与非法文件名。
+- **资源 ID 字符白名单与保留名不变量**：`ValidResourceID` 仅放行 `[a-zA-Z0-9_-]` 并调用 `IsWindowsReservedName` 拒绝 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`），从根源阻断任意跨平台路径穿越与非法文件名；`IsWindowsReservedName` 同时作为跨模块复用的单一保留名判定原语。
 - **反字符串前缀匹配与拒符号链接不变量（`path.go`）**：所有目录包含性判定必须基于 `filepath.Rel(realRoot, realTarget)` 检查不等于 `".."` 且不以 `".."+separator` 开头，**严禁使用 `strings.HasPrefix`**（防止 `/workspace/app` 误放行 `/workspace/app2`）；Windows 下额外校验盘符/卷名一致，拒绝跨卷与 UNC 越界访问；目标路径及根目录子树内任意中间段出现符号链接一律拒绝。
 - **准备与执行分离不变量**：工具参数准备阶段通过 `NormalizePath` 将相对路径锚定至当前项目根目录并冻结为绝对路径；执行前按目标形态实检存在性与文件/目录类型。对 `.praxis` 数据根目录与跨会话私有输出目录的隔离边界仍统一走 `ResolveInRoot` 实检。
 - **日志脱敏与有界体积不变量**：`Logger` 在字段属性边界强制替换疑似密钥键值为 `[REDACTED]`；字段与单条 JSON 均受内置长度上限截断，保证始终落盘合法单行 JSON；达到单文件体积上限时按内置保留份数自动轮转。

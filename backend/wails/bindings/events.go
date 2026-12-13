@@ -16,7 +16,7 @@ import (
 const SessionEventName = "praxis:session_event"
 
 func init() {
-	application.RegisterEvent[SessionEventEnvelope]("praxis:session_event")
+	application.RegisterEvent[SessionEventEnvelope](SessionEventName)
 }
 
 // HistoryAppendedEventData 是 history_appended 事件的展示载荷，携带扁平且含 offset 的可见条目。
@@ -87,7 +87,7 @@ type SessionEventEnvelope struct {
 	Payloads  *SessionEventPayloads `json:"payloads,omitempty"`
 }
 
-// EventBridge 负责订阅 SDK 事件、过滤脱敏并投影到单一静态 Wails 事件通道。
+// EventBridge 负责订阅 SDK 事件、剥离推理续传密文并投影到单一静态 Wails 事件通道。
 type EventBridge struct {
 	desktop *application.App
 	app     *sdk.App
@@ -158,37 +158,10 @@ func (b *EventBridge) handle(event core.Event) {
 func projectEvent(event core.Event) (SessionEventEnvelope, bool) {
 	var data any
 	switch payload := event.Payload.(type) {
-	case core.SessionTitleChanged:
-		data = payload
-
-	case core.SessionApprovalUpdated:
-		if payload.SessionMode != nil {
-			payload.SessionMode = new(*payload.SessionMode)
-		}
-		data = payload
-
 	case core.HistoryAppended:
 		data = HistoryAppendedEventData{
 			Entries: projectHistoryEntries(payload.Entries),
 		}
-
-	case core.RunNotStarted:
-		payload.Error = sanitizeFailure(payload.Error)
-		data = payload
-
-	case core.RunStarted:
-		data = payload
-
-	case core.RunEnded:
-		payload.Error = sanitizeFailurePtr(payload.Error)
-		data = payload
-
-	case core.RunExitedUncommitted:
-		payload.Error = sanitizeFailure(payload.Error)
-		data = payload
-
-	case core.AgentStateChanged:
-		data = payload
 
 	case core.SubagentStarted:
 		data = SubagentStartedEventData{
@@ -201,45 +174,25 @@ func projectEvent(event core.Event) (SessionEventEnvelope, bool) {
 			InitialHistory: projectHistoryEntries(payload.InitialHistory),
 		}
 
-	case core.SubagentReleased:
-		data = payload
-
-	case core.TurnStarted:
-		data = payload
-
-	case core.TurnEnded:
-		data = payload
-
-	case core.ModelRequestStarted:
-		data = payload
-
-	case core.ModelRequestEnded:
-		payload.Error = sanitizeFailurePtr(payload.Error)
-		payload.Timing = cloneTiming(payload.Timing)
-		payload.Usage = cloneUsage(payload.Usage)
-		data = payload
-
-	case core.TextDelta:
-		data = payload
-
-	case core.ThinkingDelta:
-		data = payload
-
-	case core.ToolCall:
-		data = payload
-
-	case core.ToolStarted:
-		data = payload
-
-	case core.ToolApprovalRequired:
-		data = payload
-
-	case core.ToolApprovalResolved:
-		data = payload
-
-	case core.ToolResult:
-		payload.Error = sanitizeFailurePtr(payload.Error)
-		payload.Timing = cloneTiming(payload.Timing)
+	case core.SessionTitleChanged,
+		core.SessionApprovalUpdated,
+		core.RunNotStarted,
+		core.RunStarted,
+		core.RunEnded,
+		core.RunExitedUncommitted,
+		core.AgentStateChanged,
+		core.SubagentReleased,
+		core.TurnStarted,
+		core.TurnEnded,
+		core.ModelRequestStarted,
+		core.ModelRequestEnded,
+		core.TextDelta,
+		core.ThinkingDelta,
+		core.ToolCall,
+		core.ToolStarted,
+		core.ToolApprovalRequired,
+		core.ToolApprovalResolved,
+		core.ToolResult:
 		data = payload
 
 	default:

@@ -3,6 +3,7 @@ import type { ApprovalDecision, CompactSessionRequest, SubmitUserInputRequest } 
 import { RunBindings, SessionBindings } from '../../bindings/praxis/wails/bindings'
 import type { HistoryEntry as WireEntry } from '../../bindings/praxis/wails/bindings'
 import { callBinding } from './bindings'
+import { AppError } from './errors'
 
 export type {
     AgentRole,
@@ -38,7 +39,7 @@ export type HistoryEntry = MessageHistoryEntry | SummaryHistoryEntry | ModelErro
     | RunSummaryHistoryEntry
 
 export function decodeEntry(entry: WireEntry): HistoryEntry {
-    switch (entry.kind) {
+    switch (entry?.kind) {
         case 'message':
             if (entry.role) return { ...entry, kind: entry.kind, role: entry.role, content: entry.content ?? [] }
             break
@@ -58,7 +59,7 @@ export function decodeEntry(entry: WireEntry): HistoryEntry {
                     total: entry.total, durationMs: entry.durationMs }
             }
     }
-    throw new Error('历史记录缺少必要字段')
+    throw new AppError('execution_contract_error')
 }
 
 export const EMPTY_USAGE_TOTALS: UsageTotals = {
@@ -79,8 +80,10 @@ export const EMPTY_AGENT_TOTALS: AgentTotals = { ...EMPTY_RUN_STATS, runs: 0 }
 export function readHistoryPage(
     projectId: string, sessionId: string, agentId: string, before?: number | null, limit = 50,
 ) {
-    return callBinding(() => SessionBindings.ReadHistoryPage(projectId, sessionId, agentId, before ?? null, limit))
-        .then((page) => ({ ...page, entries: (page.entries ?? []).map(decodeEntry) }))
+    return callBinding(
+        () => SessionBindings.ReadHistoryPage(projectId, sessionId, agentId, before ?? null, limit),
+        (page) => ({ ...page, entries: (page.entries ?? []).map(decodeEntry) }),
+    )
 }
 
 export type HistoryPage = Awaited<ReturnType<typeof readHistoryPage>>

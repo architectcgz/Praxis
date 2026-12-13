@@ -60,7 +60,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`design-frontend-foundation`（`api/agents`、`api/commands`、`api/externalLinks`、`api/errors`、`shared/errors`、`components/ui/AsyncStateView`）、`design-frontend-session`（`SessionAddress`、`SessionData`、`sessionKeys`、`SessionAgent`、`AgentHistory`、`PendingApproval`）。
+- 消费的下层端口：`design-frontend-foundation`（`api/agents`、`api/commands`、`api/errors`、`shared/errors`、`components/ui/AsyncStateView`）、`design-frontend-session`（`SessionAddress`、`SessionData`、`sessionKeys`、`SessionAgent`、`AgentHistory`、`PendingApproval`）。
 - 遵守的共享契约：
   - `contract-history-jsonl`：物理 `offset` 稳定列表 `key`、工具分页边界对齐保证、5 类历史条目结构、`Usage` 指针语义与 `UsageTotals.*Reports` 计数口径；
   - `contract-error-protocol`：组 C 与组 D 编译期穷尽错误码映射，以及非错误状态边界（`wait_subagent` `timed_out`、`bash` 非零 `exitCode`、`aiRiskReason` 纯文本提示）；

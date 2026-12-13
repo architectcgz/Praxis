@@ -7,12 +7,24 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sqlite3 "modernc.org/sqlite/lib"
 
 	"praxis/core"
 	"praxis/internal/platform"
 )
+
+// rawSessionRow 以原始列值承接扫描结果，防止 SQLite 列类型损坏在 Scan 阶段被静默转换或误归类为 I/O 错误。
+type rawSessionRow struct {
+	id           any
+	projectID    any
+	title        any
+	state        any
+	approvalMode any
+	createdAt    any
+	updatedAt    any
+}
 
 // CreateSession 在单个事务内插入会话元数据并刷新所属项目活跃时间，不访问历史日志文件。
 func (d *Database) CreateSession(ctx context.Context, value core.Session) (retErr error) {
@@ -328,70 +340,130 @@ func (d *Database) querySessionPage(
 }
 
 func (d *Database) scanSession(ctx context.Context, row rowScanner) (core.Session, error) {
-	var (
-		id           sql.NullString
-		projectID    sql.NullString
-		title        sql.NullString
-		state        sql.NullString
-		approvalMode sql.NullString
-		createdAt    sql.NullInt64
-		updatedAt    sql.NullInt64
-	)
-
-	err := row.Scan(
-		&id,
-		&projectID,
-		&title,
-		&state,
-		&approvalMode,
-		&createdAt,
-		&updatedAt,
-	)
+	raw, err := scanRawSession(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return core.Session{}, sessionNotFoundError(err)
 		}
 		return core.Session{}, d.mapDBError(ctx, "scan session metadata", err)
 	}
-
-	if !id.Valid || !projectID.Valid || !title.Valid || !state.Valid ||
-		!createdAt.Valid || !updatedAt.Valid {
-		return core.Session{}, corruptedDBError(
-			d.dbPath,
-			fmt.Errorf("corrupted session metadata row %q: null required column", id.String),
-		)
-	}
-	if createdAt.Int64 <= 0 || updatedAt.Int64 <= 0 {
-		return core.Session{}, corruptedDBError(
-			d.dbPath,
-			fmt.Errorf("corrupted session metadata row %q: non-positive timestamp", id.String),
-		)
-	}
-
-	value := core.Session{
-		ID:        id.String,
-		ProjectID: projectID.String,
-		Title:     title.String,
-		State:     core.SessionState(state.String),
-		CreatedAt: time.Unix(0, createdAt.Int64).UTC(),
-		UpdatedAt: time.Unix(0, updatedAt.Int64).UTC(),
-	}
-	if approvalMode.Valid {
-		value.ApprovalMode = new(core.ApprovalMode(approvalMode.String))
-	}
-	if err := value.Validate(); err != nil {
-		return core.Session{}, corruptedDBError(
-			d.dbPath,
-			fmt.Errorf("corrupted session metadata row %q: %w", value.ID, err),
-		)
-	}
-	if !platform.ValidResourceID(value.ID) || !platform.ValidResourceID(value.ProjectID) {
-		return core.Session{}, corruptedDBError(
-			d.dbPath,
-			fmt.Errorf("corrupted session metadata resource id %q / project id %q", value.ID, value.ProjectID),
-		)
+	value, rowErr := parseSessionRow(raw)
+	if rowErr != nil {
+		return core.Session{}, corruptedDBError(d.dbPath, rowErr)
 	}
 	return value, nil
+}
+
+func scanRawSession(row rowScanner) (rawSessionRow, error) {
+	var raw rawSessionRow
+	err := row.Scan(
+		&raw.id,
+		&raw.projectID,
+		&raw.title,
+		&raw.state,
+		&raw.approvalMode,
+		&raw.createdAt,
+		&raw.updatedAt,
+	)
+	return raw, err
+}
+
+func parseSessionRow(raw rawSessionRow) (core.Session, error) {
+	id, ok := raw.id.(string)
+	if !ok {
+		return core.Session{}, fmt.Errorf("corrupted session metadata row: invalid id column type %T", raw.id)
+	}
+	projectID, ok := raw.projectID.(string)
+	if !ok {
+		return core.Session{}, fmt.Errorf(
+			"corrupted session metadata row %q: invalid project_id column type %T",
+			id,
+			raw.projectID,
+		)
+	}
+	title, ok := raw.title.(string)
+	if !ok {
+		return core.Session{}, fmt.Errorf(
+			"corrupted session metadata row %q: invalid title column type %T",
+			id,
+			raw.title,
+		)
+	}
+	state, ok := raw.state.(string)
+	if !ok {
+		return core.Session{}, fmt.Errorf(
+			"corrupted session metadata row %q: invalid state column type %T",
+			id,
+			raw.state,
+		)
+	}
+	var approvalMode *core.ApprovalMode
+	if raw.approvalMode != nil {
+		rawMode, ok := raw.approvalMode.(string)
+		if !ok {
+			return core.Session{}, fmt.Errorf(
+				"corrupted session metadata row %q: invalid approval_mode column type %T",
+				id,
+				raw.approvalMode,
+			)
+		}
+		mode := core.ApprovalMode(rawMode)
+		if !mode.Valid() {
+			return core.Session{}, fmt.Errorf(
+				"corrupted session metadata row %q: invalid approval_mode %q",
+				id,
+				rawMode,
+			)
+		}
+		approvalMode = &mode
+	}
+	createdAt, ok := raw.createdAt.(int64)
+	if !ok {
+		return core.Session{}, fmt.Errorf(
+			"corrupted session metadata row %q: invalid created_at column type %T",
+			id,
+			raw.createdAt,
+		)
+	}
+	updatedAt, ok := raw.updatedAt.(int64)
+	if !ok {
+		return core.Session{}, fmt.Errorf(
+			"corrupted session metadata row %q: invalid updated_at column type %T",
+			id,
+			raw.updatedAt,
+		)
+	}
+
+	if !platform.ValidResourceID(id) {
+		return core.Session{}, fmt.Errorf("corrupted session metadata resource id %q", id)
+	}
+	if !platform.ValidResourceID(projectID) {
+		return core.Session{}, fmt.Errorf(
+			"corrupted session metadata row %q: invalid project id %q",
+			id,
+			projectID,
+		)
+	}
+	if !utf8.ValidString(title) || strings.ContainsAny(title, "\x00\r\n") {
+		return core.Session{}, fmt.Errorf("corrupted session metadata row %q: invalid title", id)
+	}
+	sessionState := core.SessionState(state)
+	if !sessionState.Valid() {
+		return core.Session{}, fmt.Errorf("corrupted session metadata row %q: invalid state %q", id, state)
+	}
+	if createdAt <= 0 || updatedAt <= 0 {
+		return core.Session{}, fmt.Errorf("corrupted session metadata row %q: non-positive timestamp", id)
+	}
+
+	return core.Session{
+		ID:           id,
+		ProjectID:    projectID,
+		Title:        title,
+		State:        sessionState,
+		ApprovalMode: approvalMode,
+		CreatedAt:    time.Unix(0, createdAt).UTC(),
+		UpdatedAt:    time.Unix(0, updatedAt).UTC(),
+	}, nil
 }
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)

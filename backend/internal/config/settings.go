@@ -27,7 +27,6 @@ type Proxy struct {
 
 // Settings 保存进程级全局审批默认模式与网络代理策略。
 type Settings struct {
-	TitleModel   *core.ModelChoice
 	ApprovalMode core.ApprovalMode
 	Proxy        Proxy
 }
@@ -39,25 +38,26 @@ type settingsFile struct {
 	ProxyURL     string            `json:"proxyUrl,omitempty"`
 }
 
-// LoadSettings 只读加载 settings.json，解析全局默认审批模式（缺省 ask）与网络代理策略（缺省 environment）。
-func LoadSettings(ctx context.Context, root DataRoot) (Settings, error) {
+// LoadSettings 只读加载 settings.json，返回运行期设置（审批默认模式缺省 ask、代理策略缺省 environment）
+// 以及未解析的可选标题模型选择。
+func LoadSettings(ctx context.Context, root DataRoot) (Settings, *core.ModelChoice, error) {
 	if err := contextError(ctx); err != nil {
-		return Settings{}, err
+		return Settings{}, nil, err
 	}
 	data, err := readConfigFile(root.SettingsFile)
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, nil, err
 	}
 	var raw settingsFile
 	if err := decodeJSONObject(root.SettingsFile, data, &raw); err != nil {
-		return Settings{}, err
+		return Settings{}, nil, err
 	}
 
 	approvalMode := raw.ApprovalMode
 	if approvalMode == "" {
 		approvalMode = core.ApprovalAsk
 	} else if !approvalMode.Valid() {
-		return Settings{}, invalidConfigError(
+		return Settings{}, nil, invalidConfigError(
 			root.SettingsFile,
 			"approvalMode",
 			"invalid",
@@ -68,13 +68,12 @@ func LoadSettings(ctx context.Context, root DataRoot) (Settings, error) {
 
 	proxy, err := parseProxy(root.SettingsFile, raw.ProxyMode, raw.ProxyURL)
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, nil, err
 	}
 	return Settings{
-		TitleModel:   raw.TitleModel,
 		ApprovalMode: approvalMode,
 		Proxy:        proxy,
-	}, nil
+	}, raw.TitleModel, nil
 }
 
 func parseProxy(path string, rawMode ProxyMode, rawURL string) (Proxy, error) {
@@ -118,9 +117,6 @@ func parseProxy(path string, rawMode ProxyMode, rawURL string) (Proxy, error) {
 			strings.ContainsAny(rawURL, "?#") ||
 			parsed.Hostname() == "" ||
 			parsed.Path != "" ||
-			parsed.ForceQuery ||
-			parsed.RawQuery != "" ||
-			parsed.Fragment != "" ||
 			(parsed.Scheme != "http" && parsed.Scheme != "https") {
 			// proxyUrl 可能含代理鉴权凭据，错误根因严禁回显原始 URL。
 			return Proxy{}, invalidConfigError(

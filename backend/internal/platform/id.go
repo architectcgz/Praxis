@@ -58,29 +58,30 @@ func ValidResourceID(id string) bool {
 			return false
 		}
 	}
-	return !isWindowsReservedName(id)
+	return !IsWindowsReservedName(id)
 }
 
-func isWindowsReservedName(id string) bool {
-	if len(id) != 3 && len(id) != 4 {
+// IsWindowsReservedName 按大小写不敏感规则判断名称是否为 Windows 保留设备名（CON/PRN/AUX/NUL/COM1..9/LPT1..9）。
+func IsWindowsReservedName(name string) bool {
+	if len(name) != 3 && len(name) != 4 {
 		return false
 	}
 	var lower [4]byte
-	for i := 0; i < len(id); i++ {
-		c := id[i]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
 		lower[i] = c
 	}
-	name := string(lower[:len(id)])
-	if len(id) == 3 {
-		switch name {
+	normalized := string(lower[:len(name)])
+	if len(name) == 3 {
+		switch normalized {
 		case "con", "prn", "aux", "nul":
 			return true
 		}
 		return false
 	}
-	prefix := name[:3]
+	prefix := normalized[:3]
 	return (prefix == "com" || prefix == "lpt") && lower[3] >= '1' && lower[3] <= '9'
 }

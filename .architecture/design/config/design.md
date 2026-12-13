@@ -24,7 +24,7 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐或模型
 ### 构造与装配依赖
 
 - 纯包级只读加载函数，无可变全局状态；全量加载时注入最小只读视图 `ToolRegistryView`（用于核验 `tools.json` 中工具已注册且非系统内置，避免与 `tools` 包形成强耦合）。
-- 产出只读共享结构体 `*Config`（含 `Catalog *core.ModelCatalog`、`Credentials`（仅按 `providerID` 查询，不提供全量明文遍历）、`Agents core.AgentDefinitions`、`EnabledTools map[string]bool`、`Settings`）。
+- 产出只读共享结构体 `*Config`（含可选已解析 `TitleModel *core.ModelConfig`、`Catalog *core.ModelCatalog`、`Credentials`（仅按 `providerID` 查询，不提供全量明文遍历）、`Agents core.AgentDefinitions`、`EnabledTools map[string]bool`、`Settings`（仅保留运行期消费的 `ApprovalMode` 与 `Proxy`））。
 
 ### 方法清单
 
@@ -34,10 +34,10 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐或模型
 | `DataRoot` | `EnsureDirectories() error` | 准备用户数据根与配置目录，不创建项目或会话历史目录 |
 | `DataRoot` | `InitializeDefaults(ctx) error` | 首启以不覆写方式（`O_EXCL`）补齐基础 JSON 与默认 `agents/primary/AGENT.md`、`agents/delegate/AGENT.md` |
 | `config` | `Load(ctx, root DataRoot, registry ToolRegistryView) (*Config, error)` | 聚合只读加载并交叉校验全部配置文件，产出全进程不可变 `*Config` |
-| `config` | `LoadModels(ctx, root DataRoot) (*core.ModelCatalog, Credentials, error)` | 解析 `models.json` 与 `auth.json` 并校验协议枚举、窗口/输出上限、默认模型与推理档位合法性 |
+| `config` | `LoadModels(ctx, root DataRoot) (*core.ModelCatalog, Credentials, error)` | 解析 `models.json` 与 `auth.json`（顶层严检语法并按 `models.json` 已配置 Provider 按需解码校验 `api_key` 凭据），校验协议枚举、窗口/输出上限、默认模型与推理档位合法性 |
 | `config` | `LoadAgents(ctx, root DataRoot) (core.AgentDefinitions, error)` | 解析 `agents/<id>/AGENT.md`（YAML frontmatter + 正文），核验必需存在非符号链接的 `primary` 与 `delegate` |
 | `config` | `LoadTools(ctx, root DataRoot, registry ToolRegistryView) (map[string]bool, error)` | 解析 `tools.json` 启停开关，校验工具名已注册且非系统内置，未配置项默认启用 |
-| `config` | `LoadSettings(ctx, root DataRoot) (Settings, error)` | 加载审批默认、可选标题模型及代理策略 |
+| `config` | `LoadSettings(ctx, root DataRoot) (Settings, *core.ModelChoice, error)` | 加载运行期 `Settings`（审批默认与代理策略）及待模型目录解析的可选标题模型选择 |
 
 ## 3. 依赖契约
 
@@ -48,13 +48,13 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐或模型
 
 - **固定配置文件布局（`.praxis/config/`）**：
   - `models.json`：分组、Provider（`id`/`displayName`/`baseUrl`）、模型能力（`id`/`displayName`/`groupId`/`apiFormat`/`contextWindow`/`maxOutputTokens`/`reasoningLevels`/`defaultReasoningLevel`/`thinking`）及可选 `defaultModel`。
-  - `auth.json`：`providerID -> { type: "api_key", key }`，与模型目录物理隔离。
+  - `auth.json`：顶层 JSON 对象按 `providerID -> { type: "api_key", key }` 组织，与模型目录物理隔离；顶层解码为 `map[string]json.RawMessage` 后仅对 `models.json` 中已配置的 `providerID` 按需解码校验 `api_key` 类型与非空无控制字符密钥，自动忽略 `$schema` 等未知顶层键及未被引用的旧 Provider 条目；已配置但缺失凭据保持调用期缺凭据语义。
   - `tools.json`：`{ tools: { <toolName>: { enabled: bool } } }`，未声明的已注册可配置工具默认启用。
   - `settings.json`：全局 `approvalMode` 缺省 `ask`，`proxyMode` 缺省 `environment`，可选 `direct`、`explicit` 与 `proxyUrl`。可选 `titleModel` 使用 `core.ModelChoice` 的提供方、模型与推理档位。省略时关闭智能命名，不回退到主模型或全局默认模型。
-  - 显式配置标题模型时按模型目录核验引用及可选档位；引用无效为 `configuration.invalid`。仅普通标题不依赖模型；运行时标题调用失败不影响主任务。
+  - `LoadSettings` 将未解析的可选 `titleModel`（`*core.ModelChoice`）作为第二返回值交给 `Load` 经模型目录核验并解析为 `Config.TitleModel *core.ModelConfig`，运行期 `Settings` 仅保留 `ApprovalMode` 与 `Proxy`；显式配置标题模型但引用或档位无效时返回 `configuration.invalid`。仅普通标题不依赖模型；运行时标题调用失败不影响主任务。
   - `agents/<id>/AGENT.md`：YAML frontmatter（`name` 必填、`description` 可选）+ Markdown 指令正文；必需存在 `primary` 与 `delegate`。
 - **“只校验我们需要的部分”原则**：
-  - 忽略 JSON 与 YAML frontmatter 中的未知多余字段（不启用 `DisallowUnknownFields` / `KnownFields(true)`），允许用户添加 `$schema`、注释字段或自定义标签，并兼容版本字段演进。
+  - 忽略 JSON 与 YAML frontmatter 中的未知多余字段（不启用 `DisallowUnknownFields` / `KnownFields(true)`），`auth.json` 亦按 `models.json` 已配置 Provider 集合按需解码条目，允许用户添加 `$schema`、注释字段、自定义标签或保留未被引用的旧 Provider，并兼容版本字段演进。
   - 严格校验 JSON/YAML 基础语法、无尾随脏数据，以及本系统实际消费字段的必填性与业务语义：合法协议枚举、正数窗口与输出上限、合法 HTTP/HTTPS URL、`defaultModel` 与 `defaultReasoningLevel` 存在性、有效 `api_key` 非空密钥、已注册且非系统内置的工具名、非符号链接的必需 Agent 目录与非空指令。
   - 面向展示的文本字段（`displayName`、Agent `name` 与正文外围空白）在加载边界统一 `TrimSpace` 一次，不因前后多打空格报错；API Key 原样保留不裁剪。
 

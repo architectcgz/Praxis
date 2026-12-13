@@ -13,14 +13,17 @@ export function searchSessions(query: string, after?: PageCursor) {
 }
 
 export function openSession(projectId: string, sessionId: string) {
-    return callBinding(() => SessionBindings.OpenSession(projectId, sessionId)).then((opened) => ({
-        ...opened,
-        agents: opened.agents ?? [],
-        primaryHistory: {
-            ...opened.primaryHistory,
-            entries: (opened.primaryHistory.entries ?? []).map(decodeEntry),
-        },
-    }))
+    return callBinding(
+        () => SessionBindings.OpenSession(projectId, sessionId),
+        (opened) => ({
+            ...opened,
+            agents: opened.agents ?? [],
+            primaryHistory: {
+                ...opened.primaryHistory,
+                entries: (opened.primaryHistory.entries ?? []).map(decodeEntry),
+            },
+        }),
+    )
 }
 
 export function closeSession(projectId: string, sessionId: string) {

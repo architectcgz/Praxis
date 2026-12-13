@@ -222,16 +222,5 @@ func validAgentDefinitionID(id string) bool {
 			return false
 		}
 	}
-	return !isWindowsReservedDeviceName(id)
-}
-
-func isWindowsReservedDeviceName(id string) bool {
-	switch id {
-	case "con", "prn", "aux", "nul":
-		return true
-	}
-	if len(id) == 4 && (id[:3] == "com" || id[:3] == "lpt") && id[3] >= '1' && id[3] <= '9' {
-		return true
-	}
-	return false
+	return !platform.IsWindowsReservedName(id)
 }
