@@ -356,9 +356,6 @@ function parseJsonObject(raw?: string): JsonObject | undefined {
 
 function extractSpillPath(result: JsonObject): string | undefined {
     const raw = readString(result, 'outputFile')
-        || readString(result, 'spillPath')
-        || readString(result, 'savedPath')
-        || readString(result, 'fullOutputPath')
     return raw ? normalizeDisplayPath(raw) : undefined
 }
 

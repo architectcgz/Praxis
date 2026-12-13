@@ -8,7 +8,7 @@ import {
     type RunSummaryHistoryEntry,
     type SummaryHistoryEntry,
 } from '../../../api'
-import type { StreamingSegment } from '../../run/streaming'
+import type { StreamingToolSegment } from '../../run/streaming'
 import { formatDuration } from '../../timing/timing'
 import type { ConversationBlock } from '../history/entries'
 import { formatUsageSummary } from '../modelUsage'
@@ -18,8 +18,6 @@ import { MessageMarkdown } from './MarkdownViews'
 import { MessageTiming } from './MessageTiming'
 import { ThinkingDetails } from './ThinkingDetails'
 import { ToolPanelGroup, type ToolPanelItem } from './tools'
-
-type StreamingToolSegment = Extract<StreamingSegment, { kind: 'tool' }>
 
 const stageLabels: Record<ModelErrorHistoryEntry['stage'], string> = {
     '': '模型请求',

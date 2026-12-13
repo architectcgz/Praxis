@@ -13,7 +13,6 @@ import {
 
 const INPUT_FIELD_LABELS: Record<string, string> = {
     path: '路径',
-    workdir: '工作目录',
     startLine: '起始行号',
     endLine: '结束行号',
     offset: '起始偏移（字节）',
@@ -42,9 +41,6 @@ const RESULT_FIELD_LABELS: Record<string, string> = {
     status: '状态',
     outcome: '结果',
     outputFile: '转存文件路径',
-    spillPath: '转存文件路径',
-    savedPath: '转存文件路径',
-    fullOutputPath: '转存文件路径',
     size: '大小（字节）',
     startLine: '起始行号',
     endLine: '结束行号',
@@ -166,7 +162,7 @@ function renderInputValue(key: string, value: JsonValue) {
     const text = String(value)
     if (key === 'mode') return <span>{text === 'all' ? '全部完成 (all)' : text === 'any' ? '任一汇报 (any)' : text}</span>
     if (key === 'task' || key === 'text') return <span className="output-kv-text">{text}</span>
-    if (key === 'path' || key === 'workdir') return <code>{normalizeDisplayPath(text)}</code>
+    if (key === 'path') return <code>{normalizeDisplayPath(text)}</code>
     return <code>{text}</code>
 }
 

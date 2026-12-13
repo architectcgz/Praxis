@@ -19,7 +19,7 @@ import { getToolLayout, resolveToolCall } from './registry'
 export type ToolPanelTone = 'done' | 'live' | 'wait' | 'bad' | 'idle'
 
 /** 工具状态映射到五档视觉语义：已沉淀 / 正在发生 / 需要你 / 失败 / 等待。 */
-export function toolPanelTone(status: ToolStatus): ToolPanelTone {
+function toolPanelTone(status: ToolStatus): ToolPanelTone {
     if (status === 'completed') return 'done'
     if (status === 'running' || status === 'retrying') return 'live'
     if (status === 'awaiting_approval') return 'wait'

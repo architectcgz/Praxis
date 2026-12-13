@@ -8,18 +8,14 @@ import {
     Pencil,
     Trash2,
 } from 'lucide-react'
-import type { AppError, Project, Session } from '../../api'
+import type { Project } from '../../api'
 import { AsyncStateView, DateTime, type AsyncViewState } from '../../components/ui'
 import { CopyIconButton } from '../agent/output/CopyIconButton'
+import type { PaginatedSessionList } from './types'
 
 export type ProjectOverviewProps = {
     project: Project
-    sessions: Session[]
-    sessionsLoading: boolean
-    sessionsLoaded: boolean
-    sessionsHasMore: boolean
-    sessionsLoadingMore: boolean
-    sessionsError: AppError | null
+    sessions: PaginatedSessionList
     selectedSessionID: string
     openedSessionIDs: readonly string[]
     openTabCount: number
@@ -33,8 +29,6 @@ export type ProjectOverviewProps = {
     onEditProject: (project: Project) => void
     onRestoreProject: (project: Project) => void
     onRequestDeleteProject: (project: Project) => void
-    onLoadMoreSessions: () => void
-    onRetrySessions: () => void
 }
 
 /**
@@ -45,11 +39,6 @@ export type ProjectOverviewProps = {
 export function ProjectOverview({
     project,
     sessions,
-    sessionsLoading,
-    sessionsLoaded,
-    sessionsHasMore,
-    sessionsLoadingMore,
-    sessionsError,
     selectedSessionID,
     openedSessionIDs,
     openTabCount,
@@ -63,32 +52,30 @@ export function ProjectOverview({
     onEditProject,
     onRestoreProject,
     onRequestDeleteProject,
-    onLoadMoreSessions,
-    onRetrySessions,
 }: ProjectOverviewProps) {
-    const latestSession = sessions[0]
+    const latestSession = sessions.items[0]
     const openedSet = new Set(openedSessionIDs)
     const archived = project.state === 'archived'
     const projectMutating = deleting || updating
     const canCreateSession = !archived && !projectMutating && !busy
-    const countLabel = sessionsLoaded
-        ? `${sessions.length}${sessionsHasMore ? '+' : ''}`
+    const countLabel = sessions.loaded
+        ? `${sessions.items.length}${sessions.hasMore ? '+' : ''}`
         : '—'
 
-    const sessionsState: AsyncViewState = sessionsLoading && !sessionsLoaded
+    const sessionsState: AsyncViewState = sessions.loading && !sessions.loaded
         ? {
             status: 'loading',
             label: '正在加载项目会话',
         }
-        : sessionsError && sessions.length === 0
+        : sessions.error && sessions.items.length === 0
             ? {
                 status: 'error',
                 title: '加载会话列表失败',
-                error: sessionsError,
-                onRetry: onRetrySessions,
+                error: sessions.error,
+                onRetry: sessions.onRetry,
                 retryLabel: '重试加载',
             }
-            : sessions.length === 0
+            : sessions.items.length === 0
                 ? {
                     status: 'empty',
                     content: <p className="muted-copy">这个项目还没有会话。</p>,
@@ -210,7 +197,7 @@ export function ProjectOverview({
                     </div>
                     <AsyncStateView state={sessionsState} compact>
                         <div className="project-overview-sessions">
-                            {sessions.map((session) => {
+                            {sessions.items.map((session) => {
                                 const closing = closingSessionIds.has(session.id)
                                 const sessionDeleting = deletingSessionIds.has(session.id)
                                 const rowDisabled = projectMutating || closing || sessionDeleting
@@ -241,24 +228,24 @@ export function ProjectOverview({
                                 )
                             })}
                         </div>
-                        {sessionsError && sessions.length > 0 && (
+                        {sessions.error && sessions.items.length > 0 && (
                             <div className="project-sessions-error" role="alert">
-                                <span>{sessionsError.message}</span>
-                                <button type="button" className="quiet-button" onClick={onRetrySessions}>重试加载</button>
+                                <span>{sessions.error.message}</span>
+                                <button type="button" className="quiet-button" onClick={sessions.onRetry}>重试加载</button>
                             </div>
                         )}
-                        {sessionsHasMore && (
+                        {sessions.hasMore && (
                             <div className="project-overview-load-more">
                                 <button
                                     className="quiet-button"
                                     type="button"
-                                    disabled={sessionsLoadingMore}
-                                    onClick={onLoadMoreSessions}
+                                    disabled={sessions.loadingMore}
+                                    onClick={sessions.onLoadMore}
                                 >
-                                    {sessionsLoadingMore && (
+                                    {sessions.loadingMore && (
                                         <LoaderCircle size={14} className="is-spinning" aria-hidden="true" />
                                     )}
-                                    <span>{sessionsLoadingMore ? '正在加载更多会话…' : '加载更多会话'}</span>
+                                    <span>{sessions.loadingMore ? '正在加载更多会话…' : '加载更多会话'}</span>
                                 </button>
                             </div>
                         )}

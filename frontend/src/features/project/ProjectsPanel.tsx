@@ -18,7 +18,12 @@ import { AsyncStateView, type AsyncViewState } from '../../components/ui'
 import { useSessionCatalog } from '../session/useSessionCatalog'
 import { filterProjects, partitionProjects } from './projectGroups'
 import { SessionActions } from './SessionActions'
-import type { ProjectPanelProps } from './types'
+import type {
+    ProjectPanelProjectActions,
+    ProjectPanelProps,
+    ProjectPanelSelection,
+    ProjectPanelSessionActions,
+} from './types'
 
 const DEFAULT_EXPANDED_ACTIVE_PROJECTS = 3
 
@@ -30,76 +35,38 @@ const DEFAULT_EXPANDED_ACTIVE_PROJECTS = 3
  */
 export function ProjectsPanel({
     projects,
-    projectsById,
-    invalidProjects,
-    projectsLoading,
-    projectsLoaded,
-    projectsHasMore,
-    projectsLoadingMore,
-    projectsError,
-    sessionsCount,
-    selectedSessionID,
-    selectedProjectID,
-    activeProjectID,
-    closingSessionIds,
-    deletingSessionIds,
-    deletingProjectIds,
-    updatingProjectIds,
-    lookupID,
-    searchOpen,
-    searchSessions,
-    searchLoading,
-    searchLoaded,
-    searchHasMore,
-    searchLoadingMore,
-    searchError,
-    collapsedProjects,
-    archivedOpen,
+    search,
+    selection,
+    display,
+    projectActions,
+    sessionActions,
     busy,
     actionsDisabled,
-    onLookupChange,
-    onLoadSession,
-    onToggleSearch,
-    onRetryCatalog,
-    onLoadMoreProjects,
-    onLoadMoreSearch,
-    onRetrySearch,
-    onOpenProject,
-    onOpenSession,
-    onSelectProject,
-    onSelectSession,
-    onToggleProject,
-    onToggleArchived,
-    onDeleteSession,
-    onRenameSession,
-    onRevealSessionFile,
-    onCloseNavigation,
-    onInnerModalChange,
 }: ProjectPanelProps) {
-    const query = searchOpen ? lookupID.trim() : ''
+    const query = search.open ? search.query.trim() : ''
     const { active: activeProjects, archived: archivedProjects } = useMemo(
-        () => partitionProjects(projects),
-        [projects],
+        () => partitionProjects(projects.items),
+        [projects.items],
     )
     const matchedProjects = useMemo(
-        () => (query ? filterProjects(projects, query) : []),
-        [projects, query],
+        () => (query ? filterProjects(projects.items, query) : []),
+        [projects.items, query],
     )
 
-    const listState: AsyncViewState = !projectsLoaded && projectsLoading
+    const listState: AsyncViewState = !projects.loaded && projects.loading
         ? {
             status: 'loading',
             label: '正在加载项目目录',
         }
-        : projectsError && projects.length === 0 && invalidProjects.length === 0
+        : projects.error && projects.items.length === 0 && projects.invalid.length === 0
             ? {
                 status: 'error',
                 title: '加载项目目录失败',
-                error: projectsError,
-                onRetry: onRetryCatalog,
+                error: projects.error,
+                onRetry: projects.onRetry,
                 retryLabel: '重试加载',
             }
-            : projects.length === 0 && invalidProjects.length === 0 && sessionsCount === 0
+            : projects.loaded && projects.items.length === 0 && projects.invalid.length === 0
                 ? {
                     status: 'empty',
                     content: (
@@ -108,7 +75,7 @@ export function ProjectsPanel({
                             <button
                                 className="quiet-button"
                                 type="button"
-                                onClick={onOpenProject}
+                                onClick={projectActions.onCreate}
                                 disabled={busy || actionsDisabled}
                             >
                                 <FolderPlus size={14} strokeWidth={1.8} aria-hidden="true" />
@@ -119,20 +86,20 @@ export function ProjectsPanel({
                 }
                 : { status: 'ready' }
 
-    const searchState: AsyncViewState = searchLoading && !searchLoaded
+    const searchState: AsyncViewState = search.loading && !search.loaded
         ? {
             status: 'loading',
             label: '正在跨项目搜索会话',
         }
-        : searchError && searchSessions.length === 0
+        : search.error && search.items.length === 0
             ? {
                 status: 'error',
                 title: '搜索会话失败',
-                error: searchError,
-                onRetry: onRetrySearch,
+                error: search.error,
+                onRetry: search.onRetry,
                 retryLabel: '重试搜索',
             }
-            : searchSessions.length === 0 && matchedProjects.length === 0
+            : search.items.length === 0 && matchedProjects.length === 0
                 ? {
                     status: 'empty',
                     content: (
@@ -141,13 +108,13 @@ export function ProjectsPanel({
                 }
                 : { status: 'ready' }
 
-    const projectCountLabel = `${projects.length}${projectsHasMore ? '+' : ''}`
+    const projectCountLabel = `${projects.items.length}${projects.hasMore ? '+' : ''}`
 
     const resolveCollapsed = (project: Project, index: number, isArchivedSection: boolean): boolean => {
-        if (project.id in collapsedProjects) {
-            return collapsedProjects[project.id]
+        if (project.id in display.collapsedProjects) {
+            return display.collapsedProjects[project.id]
         }
-        if (project.id === selectedProjectID || project.id === activeProjectID) {
+        if (project.id === selection.projectId || project.id === selection.activeProjectId) {
             return false
         }
         if (isArchivedSection) {
@@ -167,28 +134,28 @@ export function ProjectsPanel({
                         type="button"
                         title="新建项目"
                         aria-label="新建项目"
-                        onClick={onOpenProject}
+                        onClick={projectActions.onCreate}
                         disabled={busy || actionsDisabled}
                     >
                         <FolderPlus size={16} strokeWidth={1.8} aria-hidden="true" />
                     </button>
                     <button
-                        className={`icon-button ${searchOpen ? 'active' : ''}`}
+                        className={`icon-button ${search.open ? 'active' : ''}`}
                         type="button"
                         title="跨项目搜索会话或按会话 ID 定位"
-                        aria-label={searchOpen ? '关闭跨项目搜索' : '跨项目搜索会话或项目'}
-                        aria-expanded={searchOpen}
-                        onClick={onToggleSearch}
+                        aria-label={search.open ? '关闭跨项目搜索' : '跨项目搜索会话或项目'}
+                        aria-expanded={search.open}
+                        onClick={search.onToggle}
                     >
                         <Search size={16} strokeWidth={1.8} aria-hidden="true" />
                     </button>
-                    {onCloseNavigation && (
+                    {display.onCloseNavigation && (
                         <button
                             className="icon-button"
                             type="button"
                             title="收起项目目录 (Ctrl+K)"
                             aria-label="收起项目目录"
-                            onClick={onCloseNavigation}
+                            onClick={display.onCloseNavigation}
                         >
                             <PanelLeftClose size={16} strokeWidth={1.8} aria-hidden="true" />
                         </button>
@@ -196,26 +163,26 @@ export function ProjectsPanel({
                 </div>
             </div>
 
-            {searchOpen && (
-                <form className="session-lookup" onSubmit={onLoadSession}>
+            {search.open && (
+                <form className="session-lookup" onSubmit={search.onSubmit}>
                     <label htmlFor="session-id">跨项目搜索标题或会话 ID</label>
                     <div className="lookup-row">
                         <div className="lookup-input-wrap">
                             <input
                                 id="session-id"
-                                value={lookupID}
-                                onChange={(event) => onLookupChange(event.target.value)}
+                                value={search.query}
+                                onChange={(event) => search.onQueryChange(event.target.value)}
                                 placeholder="会话标题、会话 ID 或项目名"
                                 autoComplete="off"
                                 autoFocus
                             />
-                            {lookupID && (
+                            {search.query && (
                                 <button
                                     className="icon-button lookup-clear"
                                     type="button"
                                     title="清空搜索"
                                     aria-label="清空搜索"
-                                    onClick={() => onLookupChange('')}
+                                    onClick={() => search.onQueryChange('')}
                                 >
                                     <X size={13} strokeWidth={1.8} aria-hidden="true" />
                                 </button>
@@ -226,7 +193,7 @@ export function ProjectsPanel({
                             type="submit"
                             title="打开匹配会话"
                             aria-label="打开匹配会话"
-                            disabled={!lookupID.trim() || busy || actionsDisabled}
+                            disabled={!search.query.trim() || busy || actionsDisabled}
                         >
                             <ArrowRight size={16} strokeWidth={1.8} aria-hidden="true" />
                         </button>
@@ -235,14 +202,14 @@ export function ProjectsPanel({
             )}
 
             <div className="scroll-region scroll">
-                {invalidProjects.length > 0 && (
+                {projects.invalid.length > 0 && (
                     <section className="invalid-projects-banner" role="alert" aria-label="损坏项目配置提示">
                         <div className="invalid-projects-head">
                             <AlertTriangle size={14} strokeWidth={1.9} aria-hidden="true" />
-                            <strong>发现 {invalidProjects.length} 个损坏的项目记录</strong>
+                            <strong>发现 {projects.invalid.length} 个损坏的项目记录</strong>
                         </div>
                         <ul className="invalid-projects-list">
-                            {invalidProjects.map((item, index) => (
+                            {projects.invalid.map((item, index) => (
                                 <li key={`${item.id}-${item.path}-${index}`}>
                                     <code>{item.path || item.id}</code>
                                     <span>{formatRpcFailure(item.error)}</span>
@@ -261,15 +228,15 @@ export function ProjectsPanel({
                                     <div className="project-list">
                                         {matchedProjects.map((project) => {
                                             const archived = project.state === 'archived'
-                                            const selected = project.id === selectedProjectID
-                                            const deleting = deletingProjectIds.has(project.id)
+                                            const selected = project.id === selection.projectId
+                                            const deleting = projects.deletingIds.has(project.id)
                                             return (
                                                 <button
                                                     key={project.id}
                                                     type="button"
                                                     className={`search-project-row ${selected ? 'selected' : ''}`}
                                                     disabled={deleting}
-                                                    onClick={() => onSelectProject(project)}
+                                                    onClick={() => projectActions.onSelect(project)}
                                                 >
                                                     <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
                                                     <span className="search-project-copy">
@@ -288,23 +255,23 @@ export function ProjectsPanel({
                                 </div>
                             )}
 
-                            {searchSessions.length > 0 && (
+                            {search.items.length > 0 && (
                                 <div className="search-results-group">
                                     <span className="search-results-heading">
-                                        匹配的会话（{searchSessions.length}{searchHasMore ? '+' : ''}）
+                                        匹配的会话（{search.items.length}{search.hasMore ? '+' : ''}）
                                     </span>
                                     <div className="session-list is-search-list">
-                                        {searchSessions.map((item) => {
+                                        {search.items.map((item) => {
                                             const { id, projectId, title } = item
-                                            const project = projectsById.get(projectId)
+                                            const project = projects.byId.get(projectId)
                                             const sessionTitle = item.title || '未命名会话'
-                                            const sessionClosing = closingSessionIds.has(item.id)
-                                            const sessionDeleting = deletingSessionIds.has(item.id)
-                                            const projectBusy = deletingProjectIds.has(item.projectId)
-                                                || updatingProjectIds.has(item.projectId)
+                                            const sessionClosing = sessionActions.closingIds.has(item.id)
+                                            const sessionDeleting = sessionActions.deletingIds.has(item.id)
+                                            const projectBusy = projects.deletingIds.has(item.projectId)
+                                                || projects.updatingIds.has(item.projectId)
                                             const rowDisabled = projectBusy || sessionClosing || sessionDeleting
                                             const archived = project?.state === 'archived'
-                                            const classes = sessionRowClasses(id === selectedSessionID, rowDisabled)
+                                            const classes = sessionRowClasses(id === selection.sessionId, rowDisabled)
                                             const projectLabel = project ? project.name : `项目 ${item.projectId}`
                                             const statusTooltip = sessionClosing
                                                 ? '会话正在关闭中'
@@ -324,7 +291,7 @@ export function ProjectsPanel({
                                                         type="button"
                                                         disabled={rowDisabled}
                                                         title={statusTooltip}
-                                                        onClick={() => onSelectSession(projectId, id, title)}
+                                                        onClick={() => sessionActions.onSelect(projectId, id, title)}
                                                     >
                                                         <span className="session-row-copy">
                                                             <strong className="name">{sessionTitle}</strong>
@@ -344,12 +311,12 @@ export function ProjectsPanel({
                                                         title={item.title}
                                                         busy={busy || rowDisabled}
                                                         disabled={busy || actionsDisabled || rowDisabled}
-                                                        onDelete={() => onDeleteSession(projectId, id)}
+                                                        onDelete={() => sessionActions.onDelete(projectId, id)}
                                                         onRename={(expected, next) =>
-                                                            onRenameSession(projectId, id, expected, next)
+                                                            sessionActions.onRename(projectId, id, expected, next)
                                                         }
-                                                        onRevealFile={() => onRevealSessionFile(projectId, id)}
-                                                        onModalOpenChange={onInnerModalChange}
+                                                        onRevealFile={() => sessionActions.onRevealFile(projectId, id)}
+                                                        onModalOpenChange={display.onInnerModalChange}
                                                     />
                                                 </div>
                                             )
@@ -358,25 +325,25 @@ export function ProjectsPanel({
                                 </div>
                             )}
 
-                            {searchError && searchSessions.length > 0 && (
+                            {search.error && search.items.length > 0 && (
                                 <div className="project-sessions-error" role="alert">
-                                    <span>{searchError.message}</span>
-                                    <button type="button" className="quiet-button" onClick={onRetrySearch}>
+                                    <span>{search.error.message}</span>
+                                    <button type="button" className="quiet-button" onClick={search.onRetry}>
                                         重试搜索
                                     </button>
                                 </div>
                             )}
-                            {searchHasMore && (
+                            {search.hasMore && (
                                 <button
                                     className="catalog-load-more"
                                     type="button"
-                                    disabled={searchLoadingMore}
-                                    onClick={onLoadMoreSearch}
+                                    disabled={search.loadingMore}
+                                    onClick={search.onLoadMore}
                                 >
-                                    {searchLoadingMore && (
+                                    {search.loadingMore && (
                                         <LoaderCircle size={13} className="is-spinning" aria-hidden="true" />
                                     )}
-                                    <span>{searchLoadingMore ? '正在加载更多结果…' : '加载更多搜索结果'}</span>
+                                    <span>{search.loadingMore ? '正在加载更多结果…' : '加载更多搜索结果'}</span>
                                 </button>
                             )}
                         </div>
@@ -389,23 +356,15 @@ export function ProjectsPanel({
                                     key={project.id}
                                     project={project}
                                     collapsed={resolveCollapsed(project, index, false)}
-                                    selectedSessionID={selectedSessionID}
-                                    selectedProjectID={selectedProjectID}
-                                    activeProjectID={activeProjectID}
-                                    closingSessionIds={closingSessionIds}
-                                    deletingSessionIds={deletingSessionIds}
-                                    projectDeleting={deletingProjectIds.has(project.id)}
-                                    projectUpdating={updatingProjectIds.has(project.id)}
+                                    selection={selection}
+                                    projectDeleting={projects.deletingIds.has(project.id)}
+                                    projectUpdating={projects.updatingIds.has(project.id)}
                                     busy={busy}
                                     actionsDisabled={actionsDisabled}
-                                    onSelectSession={onSelectSession}
-                                    onSelectProject={onSelectProject}
-                                    onToggleProject={onToggleProject}
-                                    onOpenSession={onOpenSession}
-                                    onDeleteSession={onDeleteSession}
-                                    onRenameSession={onRenameSession}
-                                    onRevealSessionFile={onRevealSessionFile}
-                                    onInnerModalChange={onInnerModalChange}
+                                    onToggleProject={display.onToggleProject}
+                                    onInnerModalChange={display.onInnerModalChange}
+                                    projectActions={projectActions}
+                                    sessionActions={sessionActions}
                                 />
                             ))}
                         </div>
@@ -415,11 +374,11 @@ export function ProjectsPanel({
                                 <button
                                     className="archived-section-toggle"
                                     type="button"
-                                    aria-expanded={archivedOpen}
-                                    onClick={onToggleArchived}
+                                    aria-expanded={display.archivedOpen}
+                                    onClick={display.onToggleArchived}
                                 >
                                     <span
-                                        className={`project-chevron ${archivedOpen ? '' : 'collapsed'}`}
+                                        className={`project-chevron ${display.archivedOpen ? '' : 'collapsed'}`}
                                         aria-hidden="true"
                                     >
                                         <ChevronDown size={14} strokeWidth={2.2} />
@@ -428,30 +387,22 @@ export function ProjectsPanel({
                                     <span className="archived-section-label">归档区</span>
                                     <span className="project-count count">{archivedProjects.length}</span>
                                 </button>
-                                {archivedOpen && (
+                                {display.archivedOpen && (
                                     <div className="project-list archived-project-list">
                                         {archivedProjects.map((project, index) => (
                                             <ProjectSection
                                                 key={project.id}
                                                 project={project}
                                                 collapsed={resolveCollapsed(project, index, true)}
-                                                selectedSessionID={selectedSessionID}
-                                                selectedProjectID={selectedProjectID}
-                                                activeProjectID={activeProjectID}
-                                                closingSessionIds={closingSessionIds}
-                                                deletingSessionIds={deletingSessionIds}
-                                                projectDeleting={deletingProjectIds.has(project.id)}
-                                                projectUpdating={updatingProjectIds.has(project.id)}
+                                                selection={selection}
+                                                projectDeleting={projects.deletingIds.has(project.id)}
+                                                projectUpdating={projects.updatingIds.has(project.id)}
                                                 busy={busy}
                                                 actionsDisabled={actionsDisabled}
-                                                onSelectSession={onSelectSession}
-                                                onSelectProject={onSelectProject}
-                                                onToggleProject={onToggleProject}
-                                                onOpenSession={onOpenSession}
-                                                onDeleteSession={onDeleteSession}
-                                                onRenameSession={onRenameSession}
-                                                onRevealSessionFile={onRevealSessionFile}
-                                                onInnerModalChange={onInnerModalChange}
+                                                onToggleProject={display.onToggleProject}
+                                                onInnerModalChange={display.onInnerModalChange}
+                                                projectActions={projectActions}
+                                                sessionActions={sessionActions}
                                             />
                                         ))}
                                     </div>
@@ -459,17 +410,17 @@ export function ProjectsPanel({
                             </section>
                         )}
 
-                        {projectsHasMore && (
+                        {projects.hasMore && (
                             <button
                                 className="catalog-load-more"
                                 type="button"
-                                disabled={projectsLoadingMore}
-                                onClick={onLoadMoreProjects}
+                                disabled={projects.loadingMore}
+                                onClick={projects.onLoadMore}
                             >
-                                {projectsLoadingMore && (
+                                {projects.loadingMore && (
                                     <LoaderCircle size={13} className="is-spinning" aria-hidden="true" />
                                 )}
-                                <span>{projectsLoadingMore ? '正在加载更多项目…' : '加载更多项目'}</span>
+                                <span>{projects.loadingMore ? '正在加载更多项目…' : '加载更多项目'}</span>
                             </button>
                         )}
                     </AsyncStateView>
@@ -492,45 +443,29 @@ function SessionStatus({ closing, deleting }: { closing: boolean; deleting: bool
 type ProjectSectionProps = {
     project: Project
     collapsed: boolean
-    selectedSessionID: string
-    selectedProjectID: string
-    activeProjectID: string
-    closingSessionIds: ReadonlySet<string>
-    deletingSessionIds: ReadonlySet<string>
+    selection: ProjectPanelSelection
     projectDeleting: boolean
     projectUpdating: boolean
     busy: boolean
     actionsDisabled: boolean
-    onSelectSession: (projectId: string, sessionId: string, title?: string) => void
-    onSelectProject: (project: Project) => void
     onToggleProject: (id: string, nextCollapsed: boolean) => void
-    onOpenSession: (project: Project) => void
-    onDeleteSession: (projectId: string, sessionId: string) => Promise<boolean>
-    onRenameSession: (projectId: string, sessionId: string, expectedTitle: string, nextTitle: string) => Promise<boolean>
-    onRevealSessionFile: (projectId: string, sessionId: string) => Promise<boolean>
     onInnerModalChange?: (open: boolean) => void
+    projectActions: ProjectPanelProjectActions
+    sessionActions: ProjectPanelSessionActions
 }
 
 function ProjectSection({
     project,
     collapsed,
-    selectedSessionID,
-    selectedProjectID,
-    activeProjectID,
-    closingSessionIds,
-    deletingSessionIds,
+    selection,
     projectDeleting,
     projectUpdating,
     busy,
     actionsDisabled,
-    onSelectSession,
-    onSelectProject,
     onToggleProject,
-    onOpenSession,
-    onDeleteSession,
-    onRenameSession,
-    onRevealSessionFile,
     onInnerModalChange,
+    projectActions,
+    sessionActions,
 }: ProjectSectionProps) {
     const projectSessions = useSessionCatalog({
         mode: 'project',
@@ -539,9 +474,9 @@ function ProjectSection({
     })
 
     const sessionListID = `project-sessions-${encodeURIComponent(project.id)}`
-    const selected = project.id === selectedProjectID
-    const hasActiveSession = project.id === activeProjectID
-        || projectSessions.sessions.some((item) => item.id === selectedSessionID)
+    const selected = project.id === selection.projectId
+    const hasActiveSession = project.id === selection.activeProjectId
+        || projectSessions.sessions.some((item) => item.id === selection.sessionId)
     const archived = project.state === 'archived'
     const projectMutating = projectDeleting || projectUpdating
     const newSessionDisabled = busy || actionsDisabled || archived || projectMutating
@@ -573,7 +508,7 @@ function ProjectSection({
                     disabled={projectDeleting}
                     title={`${project.name} (${project.path})`}
                     aria-label={`打开项目概览 ${project.name}`}
-                    onClick={() => onSelectProject(project)}
+                    onClick={() => projectActions.onSelect(project)}
                 >
                     <span className="project-heading-copy">
                         <strong className="name">
@@ -599,7 +534,7 @@ function ProjectSection({
                                     : `在 ${project.name} 中新建会话`
                     }
                     aria-label={`在 ${project.name} 中新建会话`}
-                    onClick={() => onOpenSession(project)}
+                    onClick={() => projectActions.onCreateSession(project)}
                     disabled={newSessionDisabled}
                 >
                     <MessageSquarePlus size={15} strokeWidth={1.8} aria-hidden="true" />
@@ -632,8 +567,8 @@ function ProjectSection({
                 )}
                 {projectSessions.sessions.map((item) => {
                     const sessionTitle = item.title || '未命名会话'
-                    const sessionClosing = closingSessionIds.has(item.id)
-                    const sessionDeleting = deletingSessionIds.has(item.id)
+                    const sessionClosing = sessionActions.closingIds.has(item.id)
+                    const sessionDeleting = sessionActions.deletingIds.has(item.id)
                     const rowDisabled = projectMutating || sessionClosing || sessionDeleting
                     const rowTooltip = sessionClosing
                         ? '会话正在关闭中'
@@ -646,7 +581,7 @@ function ProjectSection({
                                     : sessionTitle
                     return (
                         <div
-                            className={sessionRowClasses(item.id === selectedSessionID, rowDisabled)}
+                            className={sessionRowClasses(item.id === selection.sessionId, rowDisabled)}
                             key={item.id}
                         >
                             <button
@@ -654,7 +589,7 @@ function ProjectSection({
                                 type="button"
                                 disabled={rowDisabled}
                                 title={rowTooltip}
-                                onClick={() => onSelectSession(project.id, item.id, item.title)}
+                                onClick={() => sessionActions.onSelect(project.id, item.id, item.title)}
                             >
                                 <span className="session-row-copy">
                                     <strong className="name">{sessionTitle}</strong>
@@ -665,11 +600,11 @@ function ProjectSection({
                                 title={item.title}
                                 busy={busy || rowDisabled}
                                 disabled={busy || actionsDisabled || collapsed || rowDisabled}
-                                onDelete={() => onDeleteSession(project.id, item.id)}
+                                onDelete={() => sessionActions.onDelete(project.id, item.id)}
                                 onRename={(expectedTitle, nextTitle) =>
-                                    onRenameSession(project.id, item.id, expectedTitle, nextTitle)
+                                    sessionActions.onRename(project.id, item.id, expectedTitle, nextTitle)
                                 }
-                                onRevealFile={() => onRevealSessionFile(project.id, item.id)}
+                                onRevealFile={() => sessionActions.onRevealFile(project.id, item.id)}
                                 onModalOpenChange={onInnerModalChange}
                             />
                         </div>

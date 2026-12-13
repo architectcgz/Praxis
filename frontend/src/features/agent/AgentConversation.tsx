@@ -58,6 +58,7 @@ export function AgentConversation({
     const active = Boolean(agent.run.activeRunId)
     const hasStreamingTurns = Boolean(streamingOutput && streamingOutput.turns.length > 0)
     const nonTurnReq = streamingOutput?.activeNonTurnRequest
+    const liveToolsByCallId = streamingOutput?.liveToolsByCallId ?? null
     const waitingForOutput = active && !busy && !hasStreamingTurns && !nonTurnReq
 
     const threadEmpty = history.entries.length === 0
@@ -157,6 +158,10 @@ export function AgentConversation({
         setShowScrollButton(false)
     }, [])
 
+    const handleRetryHistory = useCallback(() => {
+        void onRetryHistory()
+    }, [onRetryHistory])
+
     return (
         <div className="agent-conversation">
             <div className="message-thread-container">
@@ -190,12 +195,12 @@ export function AgentConversation({
                             agentDirectory={agentDirectory}
                             sessionId={agent.sessionId}
                             activeRunId={agent.run.activeRunId}
-                            streamingOutput={streamingOutput}
+                            liveToolsByCallId={liveToolsByCallId}
                             hasEarlier={history.hasMore}
                             historyLoading={history.loadingEarlier}
                             historyError={history.earlierError}
                             onLoadEarlier={captureAnchorAndLoadEarlier}
-                            onRetryHistory={() => void onRetryHistory()}
+                            onRetryHistory={handleRetryHistory}
                             onOpenSubagent={onOpenSubagent}
                         />
                     )}

@@ -7,7 +7,7 @@ export {
     type DrawerProps,
 } from './Modal'
 export { Toast, type ToastProps } from './Toast'
-export { AsyncStateView, type AsyncStateViewProps, type AsyncViewState, type AsyncViewStatus } from './AsyncStateView'
+export { AsyncStateView, type AsyncStateViewProps, type AsyncViewState } from './AsyncStateView'
 export {
     ErrorBoundary,
     RenderFallback,

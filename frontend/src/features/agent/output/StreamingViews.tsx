@@ -1,15 +1,13 @@
 import { memo, type ReactNode } from 'react'
 import { CircleAlert, LoaderCircle } from 'lucide-react'
 import { formatRunFailure, type Failure } from '../../../api'
-import type { ActiveModelRequest, StreamingSegment, StreamingTurn } from '../../run/streaming'
+import type { ActiveModelRequest, StreamingToolSegment, StreamingTurn } from '../../run/streaming'
 import { RunDuration } from '../../timing/DurationLabel'
 import type { AgentDirectory } from '../types'
 import { MessageMarkdown } from './MarkdownViews'
 import { MessageTiming } from './MessageTiming'
 import { ThinkingDetails } from './ThinkingDetails'
 import { ToolPanelGroup, type ToolPanelItem } from './tools'
-
-type StreamingToolSegment = Extract<StreamingSegment, { kind: 'tool' }>
 
 const stageStatusLabels: Record<ActiveModelRequest['stage'], string> = {
     '': '等待模型响应',
@@ -18,7 +16,7 @@ const stageStatusLabels: Record<ActiveModelRequest['stage'], string> = {
     risk_review: '正在进行自动风险审核',
 }
 
-export const StreamingOutputView = memo(function StreamingOutputView({
+const StreamingOutputView = memo(function StreamingOutputView({
     content,
     sessionId,
 }: {

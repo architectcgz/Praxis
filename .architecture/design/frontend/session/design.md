@@ -37,7 +37,7 @@ read_when: 多页签隔离、提交回执与终态乱序、草稿确认、历史
 | `sessionQueries` | `clearSession(client, projectId, sessionId): void` | 按双坐标移除缓存与在途查询 |
 | `sessionQueries` | `useSnapshot(addr: SessionAddress)` | 订阅已打开会话的快照 |
 | `applySessionEvent` | `applySessionEvent(data, output, event)` | 纯归约名册、运行、统计、审批与瞬态输出 |
-| `streaming` | `reduceStreamingTurn(current, event)` | 按任务和回合归并实时输出 |
+| `streaming` | `reduceStreamingTurn(current, event)` / `markAssistantSaved(output)` | 按任务和回合归并实时输出与定稿接管，并维护引用稳定的 `liveToolsByCallId` |
 | `useSessionCatalog` | `useSessionCatalog(options: SessionCatalogOptions)` | 按项目或关键词检索元数据页 |
 | `useSessionData` | `useSessionData(addr, selectedId, observe)` | 协调会话打开与关闭、订阅及冷开重放 |
 | `useSessionCommands` | `useSessionCommands(deps)` | 新建、改名、删除与定位日志 |
@@ -65,7 +65,7 @@ read_when: 多页签隔离、提交回执与终态乱序、草稿确认、历史
   - `run.uncommittedExit: Failure | null` 记录 `run_exited_uncommitted` 携带的 `execution_storage_error`，仅在新的有效 Run 启动时清除。
 - **全部 21 种事件纯归约矩阵（`applySessionEvent`）**：
   - **分组 A 会话元数据（2 种，无 `runId` 过滤）**：`session_title_changed` 更新标题与时间；`session_approval_updated` 同步 `globalMode`、`sessionMode?` 与 `effectiveMode`。
-  - **分组 B 持久化交付（1 种）**：`history_appended` 校验归属后按 Agent 和 `offset` 去重合并，允许无 `runId` 的非 Run 历史追加（如空闲主动压缩独立 `summary`），不能要求先收到 `run_started`。只对主代理、当前选中或活跃子代理加入正文；仅在事件携带非空 `runId` 且匹配当前流式输出容器 `output.runId` 时，收到定稿 `assistant` 消息才将流式正文接管给历史列表（无 `runId` 的非 Run 追加不触碰流式输出容器）；收到携带 `summary.total` 的独立摘要时，依据其 `total` 实时更新对应 Agent 的累计统计 `stats.baseTotal`（不改动 `lastOutcome`）；`run_summary` 仅在对应非过期结算时校准 `baseTotal` 与 `lastOutcome`，旧任务迟到记录不能回退累计或覆盖新状态。
+  - **分组 B 持久化交付（1 种）**：`history_appended` 校验归属后按 Agent 和 `offset` 去重合并，允许无 `runId` 的非 Run 历史追加（如空闲主动压缩独立 `summary`），不能要求先收到 `run_started`。只对主代理、当前选中或活跃子代理加入正文；仅在事件携带非空 `runId` 且匹配当前流式输出容器 `output.runId` 时，收到定稿 `assistant` 消息才经 `markAssistantSaved` 将正文/思考段交由历史列表接管，同时保留工具段并投影至 `liveToolsByCallId` 供历史卡片续接审批与执行进度（无 `runId` 的非 Run 追加不触碰流式输出容器）；收到携带 `summary.total` 的独立摘要时，依据其 `total` 实时更新对应 Agent 的累计统计 `stats.baseTotal`（不改动 `lastOutcome`）；`run_summary` 仅在对应非过期结算时校准 `baseTotal` 与 `lastOutcome`，旧任务迟到记录不能回退累计或覆盖新状态。
     - 仅携带匹配本次主任务 `runId` 的用户消息确认后清除对应版本的草稿并递增 `submissionRevision`。保留此后新输入，模型失败或中断也不撤回已保存的消息。
   - **分组 C Run 生命周期与状态（5 种）**：
     - `run_not_started`：记录结束 ID，解除该次提交或停止状态，保留草稿，不产生历史、结算或次数；拒绝提示按专用白名单展示，取消与故障分别处理。
@@ -79,8 +79,8 @@ read_when: 多页签隔离、提交回执与终态乱序、草稿确认、历史
   - **分组 E 运行期流式与主代理审批（11 种，全部强制 `activeRunId === runId && !endedRuns.has(runId)`）**：
     - `turn_started` / `turn_ended`：按 `turnId` 创建与闭合临时流式容器，`turn_ended` 累加 `activeRunProgress.turns`；
     - `model_request_started` / `model_request_ended`：更新实时请求阶段（`iteration`/`summary`/`risk_review`）与尝试序号（`retryCount > 0` 清除前次尝试错误提示），闭合时实时累加 `activeRunProgress.modelRequests` 与 `usage`（严格维护 `*Reports`）；
-    - `text_delta` / `thinking_delta`：仅变更对应 Agent 的 `output` 键，不写入会话快照；
-    - `tool_call` / `tool_started` / `tool_result`：更新流式工具卡片状态（严格依据结构化 `error` 判态），`tool_result` 递增 `activeRunProgress.toolCalls`；
+    - `text_delta` / `thinking_delta`：仅变更对应 Agent 的 `output` 键，不写入会话快照；归并正文与思考增量时原样复用 `output.liveToolsByCallId` 引用（`===`，无活跃历史工具时恒为 `null`），将高频流式更新与历史列表渲染彻底隔离；
+    - `tool_call` / `tool_started` / `tool_result`：更新流式工具卡片状态（严格依据结构化 `error` 判态），仅在影响历史卡片可见工具态时重建 `liveToolsByCallId` 引用（清理完毕后归回 `null`），`tool_result` 递增 `activeRunProgress.toolCalls`；
     - `tool_approval_required`：**仅当 `agentId === data.primaryAgentId` 时接纳**，按 `(runId, callId)` 幂等插入主代理 `pendingApprovals`；
     - `tool_approval_resolved`：立即从 `pendingApprovals` 删除匹配 `(runId, callId)` 的审批项。
 - **回执和事件防乱序**：
@@ -110,6 +110,6 @@ read_when: 多页签隔离、提交回执与终态乱序、草稿确认、历史
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（按数据更新频率拆键）**：快照、历史页、已刷盘增量和瞬态输出独立订阅，翻页不会覆盖实时追加，文本增量无需重绘页签和目录。
+- **取舍 1（按数据更新频率拆键与引用隔离）**：快照、历史页、已刷盘增量和瞬态输出独立订阅，并在 `AgentStreamingOutput` 内以引用稳定的 `liveToolsByCallId` 隔离高频文本/思考增量与历史工具状态；翻页不会覆盖实时追加，文本增量既不重绘页签和目录，也不击穿历史列表的 `memo` 边界。
 - **取舍 2（按事实更新）**：接纳、消息保存、正式启动和终态分别控制停止目标、草稿、计时与释放；不构造无物理偏移的假消息。
 - **取舍 3（按副作用划界）**：有资源登记、提交或撤销副作用的调用走 Mutation；等待与防重复由业务动作协调。可重复读取的元数据与历史才可由查询重新获取。

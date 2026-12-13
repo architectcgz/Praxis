@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { useQueries } from '@tanstack/react-query'
 import { Activity, AlertCircle, ArrowLeft, Bot, LayoutGrid, Square, X } from 'lucide-react'
 import { AsyncStateView, type AsyncViewState } from '../../components/ui'
@@ -200,10 +200,10 @@ export function SubagentDeck({
     const inspectedRunId = inspectedSubagent?.run.activeRunId
     const inspectedStopping = Boolean(inspectedSubagent && stoppingAgentIds.has(inspectedSubagent.id))
 
-    const openAgent = (id: string) => {
+    const openAgent = useCallback((id: string) => {
         setRosterOpen(false)
         onSelectSubagent(id)
-    }
+    }, [onSelectSubagent])
 
     const totalDenom = Math.max(1, counts.total)
     const donePct = Math.round((counts.done / totalDenom) * 100)

@@ -266,7 +266,7 @@ function tableText(table: HTMLTableElement | null) {
     )).join('\n')
 }
 
-export function extractTextContent(children: ReactNode): string {
+function extractTextContent(children: ReactNode): string {
     if (typeof children === 'string') return children
     if (Array.isArray(children)) return children.map(extractTextContent).join('')
     if (isValidElement<{ children?: ReactNode }>(children)) return extractTextContent(children.props.children)

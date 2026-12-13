@@ -44,17 +44,16 @@ export function approvalKey(runId: string, callId: string) {
 export function initialSnapshot(opened: OpenedSession): SessionData {
     const agentsById: Record<string, SessionAgent> = {}
     for (const agent of opened.agents) {
-        const primary = agent.role === 'primary'
         agentsById[agent.id] = {
             id: agent.id, sessionId: agent.sessionId, role: agent.role,
-            name: agent.name || (primary ? 'Main Agent' : '子代理'),
-            definitionId: agent.definitionId || (primary ? 'primary' : 'delegate'),
+            name: agent.name,
+            definitionId: agent.definitionId,
             parentAgentId: agent.parentAgentId, createdAt: agent.createdAt,
             run: {
                 status: agent.state, activeRunId: agent.activeRunId, startedAt: agent.runStartedAt,
                 lastOutcome: agent.lastOutcome, uncommittedExit: null,
             },
-            stats: { baseTotal: agent.baseTotal, activeRunProgress: agent.activeRunProgress ?? EMPTY_RUN_STATS },
+            stats: { baseTotal: agent.baseTotal, activeRunProgress: agent.activeRunProgress },
         }
     }
     return {

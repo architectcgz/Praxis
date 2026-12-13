@@ -1,73 +1,95 @@
 import { useCallback, useMemo } from 'react'
-import { flattenCatalogModels, type ModelCatalog, type ModelChoice, type ModelOption } from '../../api'
+import type { ModelCatalog, ModelChoice, ModelOption, ProviderCatalogGroup } from '../../api'
+
+const EMPTY_PROVIDERS: ProviderCatalogGroup[] = []
+const EMPTY_MODELS: ModelOption[] = []
+
+type ResolvedModelSelection = {
+    providers: ProviderCatalogGroup[]
+    providerModels: ModelOption[]
+    selectedProvider: ProviderCatalogGroup | null
+    selectedModel: ModelOption | null
+    modelChoice: ModelChoice | null
+    reasoning: string
+}
 
 /**
- * 按“显式会话选择 -> 全局默认模型 -> 目录首个可用模型 -> null”派生有效模型选择；
+ * 按“显式会话选择 -> 全局默认模型 -> 目录首个可用模型 -> null”一次性派生有效模型与选择器视图状态；
  * 目录为空时绝不虚构预选，且运行中途切换仅影响下一次提交。
  */
-export function resolveEffectiveModelChoice(
+function resolveEffectiveModelChoice(
     catalog: ModelCatalog | null,
     override: ModelChoice | null,
-): {
-    models: ModelOption[]
-    effectiveChoice: ModelChoice | null
-    selectedProviderId: string
-    selectedModelId: string
-    selectedReasoning: string
-} {
-    const models = flattenCatalogModels(catalog)
-    if (models.length === 0) {
+): ResolvedModelSelection {
+    const providers = catalog?.providers ?? EMPTY_PROVIDERS
+    if (providers.length === 0) {
         return {
-            models: [],
-            effectiveChoice: null,
-            selectedProviderId: '',
-            selectedModelId: '',
-            selectedReasoning: '',
+            providers: EMPTY_PROVIDERS,
+            providerModels: EMPTY_MODELS,
+            selectedProvider: null,
+            selectedModel: null,
+            modelChoice: null,
+            reasoning: '',
         }
     }
 
-    const matchOption = (choice: ModelChoice | null | undefined): ModelOption | undefined => {
+    const matchPair = (
+        choice: ModelChoice | null | undefined,
+    ): { provider: ProviderCatalogGroup; model: ModelOption } | undefined => {
         if (!choice?.providerId || !choice?.modelId) return undefined
-        return models.find((item) => item.providerId === choice.providerId && item.modelId === choice.modelId)
+        const provider = providers.find((item) => item.providerId === choice.providerId)
+        const model = provider?.models.find((item) => item.modelId === choice.modelId)
+        return provider && model ? { provider, model } : undefined
     }
 
-    // 允许用户先选 Provider 再选具体模型，此时保留 override.providerId 以便展开该 Provider 列表。
-    if (override && override.providerId && !override.modelId) {
-        const providerExists = catalog?.providers.some((p) => p.providerId === override.providerId)
-        if (providerExists) {
-            return {
-                models,
-                effectiveChoice: null,
-                selectedProviderId: override.providerId,
-                selectedModelId: '',
-                selectedReasoning: '',
-            }
+    const firstPair = (): { provider: ProviderCatalogGroup; model: ModelOption } | undefined => {
+        for (const provider of providers) {
+            const firstModel = provider.models[0]
+            if (firstModel) return { provider, model: firstModel }
+        }
+        return undefined
+    }
+
+    const matched = matchPair(override) ?? matchPair(catalog?.defaultModel) ?? firstPair()
+    if (!matched) {
+        return {
+            providers,
+            providerModels: EMPTY_MODELS,
+            selectedProvider: null,
+            selectedModel: null,
+            modelChoice: null,
+            reasoning: '',
         }
     }
 
-    const chosenOption = matchOption(override) ?? matchOption(catalog?.defaultModel) ?? models[0]
-    const rawLevel = override && chosenOption.providerId === override.providerId && chosenOption.modelId === override.modelId
+    const { provider: selectedProvider, model: selectedModel } = matched
+    const rawLevel = override
+        && selectedModel.providerId === override.providerId
+        && selectedModel.modelId === override.modelId
         ? override.reasoningLevel
-        : catalog?.defaultModel && chosenOption.providerId === catalog.defaultModel.providerId && chosenOption.modelId === catalog.defaultModel.modelId
+        : catalog?.defaultModel
+            && selectedModel.providerId === catalog.defaultModel.providerId
+            && selectedModel.modelId === catalog.defaultModel.modelId
             ? catalog.defaultModel.reasoningLevel
-            : chosenOption.defaultReasoningLevel
+            : selectedModel.defaultReasoningLevel
 
-    const reasoningLevel = rawLevel && chosenOption.reasoningLevels.includes(rawLevel)
+    const reasoning = rawLevel && selectedModel.reasoningLevels.includes(rawLevel)
         ? rawLevel
-        : (chosenOption.defaultReasoningLevel && chosenOption.reasoningLevels.includes(chosenOption.defaultReasoningLevel)
-            ? chosenOption.defaultReasoningLevel
-            : (chosenOption.reasoningLevels[0] ?? ''))
+        : (selectedModel.defaultReasoningLevel && selectedModel.reasoningLevels.includes(selectedModel.defaultReasoningLevel)
+            ? selectedModel.defaultReasoningLevel
+            : (selectedModel.reasoningLevels[0] ?? ''))
 
     return {
-        models,
-        effectiveChoice: {
-            providerId: chosenOption.providerId,
-            modelId: chosenOption.modelId,
-            reasoningLevel: reasoningLevel || undefined,
+        providers,
+        providerModels: selectedProvider.models,
+        selectedProvider,
+        selectedModel,
+        modelChoice: {
+            providerId: selectedModel.providerId,
+            modelId: selectedModel.modelId,
+            reasoningLevel: reasoning || undefined,
         },
-        selectedProviderId: chosenOption.providerId,
-        selectedModelId: chosenOption.modelId,
-        selectedReasoning: reasoningLevel,
+        reasoning,
     }
 }
 
@@ -84,11 +106,8 @@ export function useAgentTaskInput(
     )
 
     const selectModel = useCallback((providerId: string, modelId: string) => {
-        if (!modelId) {
-            onModelSelectionChange({ providerId, modelId: '', reasoningLevel: '' })
-            return
-        }
-        const matched = resolved.models.find((item) => item.providerId === providerId && item.modelId === modelId)
+        const provider = resolved.providers.find((item) => item.providerId === providerId)
+        const matched = provider?.models.find((item) => item.modelId === modelId)
         if (!matched) return
         const defaultLevel = matched.defaultReasoningLevel && matched.reasoningLevels.includes(matched.defaultReasoningLevel)
             ? matched.defaultReasoningLevel
@@ -98,28 +117,27 @@ export function useAgentTaskInput(
             modelId: matched.modelId,
             reasoningLevel: defaultLevel || undefined,
         })
-    }, [onModelSelectionChange, resolved.models])
+    }, [onModelSelectionChange, resolved.providers])
 
     const selectReasoning = useCallback((level: string) => {
-        const matched = resolved.models.find(
-            (item) => item.providerId === resolved.selectedProviderId && item.modelId === resolved.selectedModelId,
-        )
+        const matched = resolved.selectedModel
         if (!matched || !matched.reasoningLevels.includes(level)) return
         onModelSelectionChange({
             providerId: matched.providerId,
             modelId: matched.modelId,
             reasoningLevel: level,
         })
-    }, [onModelSelectionChange, resolved.models, resolved.selectedModelId, resolved.selectedProviderId])
+    }, [onModelSelectionChange, resolved.selectedModel])
 
     return {
         input: draft,
         setInput: onDraftChange,
-        models: resolved.models,
-        modelChoice: resolved.effectiveChoice,
-        selectedProviderID: resolved.selectedProviderId,
-        selectedModelID: resolved.selectedModelId,
-        reasoning: resolved.selectedReasoning,
+        providers: resolved.providers,
+        providerModels: resolved.providerModels,
+        selectedProvider: resolved.selectedProvider,
+        selectedModel: resolved.selectedModel,
+        modelChoice: resolved.modelChoice,
+        reasoning: resolved.reasoning,
         selectModel,
         selectReasoning,
     }

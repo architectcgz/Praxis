@@ -20,8 +20,6 @@ export type AsyncViewState =
         content?: ReactNode
     }
 
-export type AsyncViewStatus = AsyncViewState['status']
-
 export type AsyncStateViewProps = {
     state: AsyncViewState
     compact?: boolean

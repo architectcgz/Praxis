@@ -82,7 +82,7 @@ function extractWaitReports(result: JsonObject): WaitSubagentReport[] {
                 params: isJsonObject(rawError.params) ? rawError.params : undefined,
             }
             : undefined
-        const text = readString(entry, 'text').trim() || readString(entry, 'message').trim() || undefined
+        const text = readString(entry, 'text').trim() || undefined
         return [{
             agentId,
             outcome: readString(entry, 'outcome') || undefined,
@@ -134,11 +134,10 @@ function parseWaitSubagent(base: ToolBaseState): WaitSubagentToolModel {
     const label = '等待子代理'
     const result = base.resultObj ?? {}
     const agentIds = readStringArray(base.inputObj, 'agentIds')
-    const fallbackIds = agentIds.length > 0 ? agentIds : readStringArray(base.inputObj, 'ids')
     const mode: 'all' | 'any' = readString(base.inputObj, 'mode') === 'all' ? 'all' : 'any'
     const reports = extractWaitReports(result)
     const timedOut = !base.error && base.hasResult && result.status === 'timed_out'
-    const baseSummary = `等待 ${fallbackIds.length} 个子代理 · ${mode === 'all' ? '全部' : '任一'}`
+    const baseSummary = `等待 ${agentIds.length} 个子代理 · ${mode === 'all' ? '全部' : '任一'}`
 
     return {
         name: base.name || 'wait_subagent',
@@ -149,7 +148,7 @@ function parseWaitSubagent(base: ToolBaseState): WaitSubagentToolModel {
         notice: timedOut ? '等待到达超时上限，尚未结束的子代理会继续运行。' : base.notice,
         error: base.error,
         hasResult: base.hasResult,
-        agentIds: fallbackIds,
+        agentIds,
         mode,
         timedOut,
         reports,
@@ -158,7 +157,7 @@ function parseWaitSubagent(base: ToolBaseState): WaitSubagentToolModel {
 
 function parseCancelSubagent(base: ToolBaseState): CancelSubagentToolModel {
     const label = '取消子代理'
-    const targetId = readString(base.inputObj, 'agentId') || readString(base.inputObj, 'id')
+    const targetId = readString(base.inputObj, 'agentId')
     return {
         name: base.name || 'cancel_subagent',
         label,
@@ -174,7 +173,7 @@ function parseCancelSubagent(base: ToolBaseState): CancelSubagentToolModel {
 
 function parseReportToMain(base: ToolBaseState): ReportToMainToolModel {
     const label = '向主代理汇报'
-    const message = readString(base.inputObj, 'text').trim() || readString(base.inputObj, 'message').trim()
+    const message = readString(base.inputObj, 'text').trim()
     return {
         name: base.name || 'report_to_main',
         label,

@@ -37,17 +37,17 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 | `AgentConversation` | `AgentConversation(props: AgentConversationProps): ReactNode` | 单 Agent 唯一滚动容器（L2 Scroll），实现向上翻页锚点保活、贴底跟随策略与持久化历史 + 实时流无缝衔接 |
 | `SubagentDeck` | `SubagentDeck(props: SubagentDeckProps): ReactNode` | 可收起右侧纯监控子代理面板：固定“总览”Tab + 子代理标签轨、点选按需懒加载历史、独立停单个运行中子代理、`Esc` 返回总览 |
 | `ToolApprovals` | `ToolApprovals(props: ToolApprovalsProps): ReactNode` | 仅主代理的冻结参数审批闸口卡片：完整展示冻结命令/补丁差异与纯文本 `aiRiskReason`，防连点提交 `resolveApproval` |
-| `AgentTaskInput` | `AgentTaskInput(props: AgentTaskInputProps): ReactNode` | 主输入区容器，集成多行草稿框、快捷键发送/换行、模型与推理选择器、`ApprovalModeSelect`、斜杠指令菜单及停止主任务按钮 |
+| `AgentTaskInput` | `AgentTaskInput(props: AgentTaskInputProps): ReactNode` | 主输入区容器，直接消费单一派生后的模型与推理选择器 props，集成多行草稿框、快捷键发送/换行、`ApprovalModeSelect`、斜杠指令菜单及停止主任务按钮 |
 | `ApprovalModeSelect` | `ApprovalModeSelect(props: ApprovalModeSelectProps): ReactNode` | 会话级审批策略选择器（`ask` / `auto` / `bypass` / 继承全局），变更立即持久化并作用于本会话后续新操作 |
 | `SlashCommandMenu` | `SlashCommandMenu(props: SlashCommandMenuProps): ReactNode` | 输入 `/` 唤起的锚定快捷指令菜单（`/new` 新建会话、`/compact [focus]` 主动压缩上下文），支持上下方向键、`Tab` 补全、回车执行与 `Escape` 关闭 |
 | `useAgentData` | `useAgentData(addr: SessionAddress)` | 订阅名册和快照；按 Agent 独立使用 `useInfiniteQuery` 向上翻页、懒加载历史和局部重试 |
-| `useAgentTaskInput` | `useAgentTaskInput(options: TaskInputOptions): TaskInputController` | 编排输入草稿、`Enter`/`Shift+Enter` 键盘行为、斜杠菜单开关与指令派发 |
-| `useInputPickers` | `useInputPickers(catalog: ModelCatalog \| null, selection: ModelChoice \| null, onChange): InputPickerState` | 依据只读模型目录派生可选 Provider、模型与推理档位；执行“全局默认 -> 首个模型 -> 空”策略，目录为空绝不虚构预选 |
+| `useAgentTaskInput` | `useAgentTaskInput(catalog, draft, modelSelection, onDraftChange, onModelSelectionChange)` | 模型目录选择的唯一派生入口：按“显式会话选择 -> 全局默认模型 -> 目录首个可用模型 -> null”一次性派生 `providers`、`providerModels`、`selectedProvider`、`selectedModel`、`modelChoice` 与 `reasoning`，并暴露草稿与选择变更回调 |
+| `useInputPickers` | `useInputPickers({ busy, hasModels, reasoningAvailable })` | 管理输入区四个选择器（`provider` / `model` / `reasoning` / `approval`）的互斥开关、Region 边界内定位、键盘导航与外部交互关闭 |
 | `history/entries` | `buildConversationBlocks(entries: readonly HistoryEntry[]): ConversationBlock[]` | 纯变换函数：按记录顺序配对 `tool_call` 与 `tool_result`、将相邻未被隔断的 `assistant` 消息合并为连续回复组 |
 | `modelUsage` | `combineAgentTotals(base: AgentTotals, progress: RunStats): AgentTotals` | 将持久化累计前缀和与运行中实时增量无失真叠加，产出单 Agent 完整统计 |
 | `modelUsage` | `aggregateSessionTotals(agents: readonly AgentTotals[]): AgentTotals` | 汇总主代理与全部子代理的完整累计统计，不重复计算缓存，不受分页或未点开子代理影响 |
 | `modelUsage` | `formatUsageSummary(totals: UsageTotals, expectedRequests: number): FormattedUsage` | 严格依据 `*Reports` 区分“未知/未上报”与“已知零值”，部分未上报标下限 `+`，生成展示标签与悬停精确明细 |
-| `output/EntryHistory` | `EntryHistory(props: EntryHistoryProps): ReactNode` | 渲染顶部向上翻页控制、局部 `AsyncStateView` 错误重试及已分组的历史条目列表 |
+| `output/EntryHistory` | `EntryHistory(props: EntryHistoryProps): ReactNode` | `memo` 隔离的历史列表容器：仅接收稳定的 `liveToolsByCallId` 与翻页/重试/跳转回调，渲染顶部翻页控制、局部失败重试并仅向含未配对工具的助手条目下发实时工具态 |
 | `output/EntryView` | `EntryView(props: EntryViewProps): ReactNode` | 分派 `message` / `summary` / `error` / `interrupted` / `run_summary` 五类业务历史记录与委派/汇报专用视图 |
 | `output/toolPresentation` | `presentToolCall(call: ToolCallView, result?: ToolResultView): ToolPresentation` | 依据组 D 稳定错误码映射工具状态、将 `read_file` 准确格式化为行号区间或 UTF-8 字节范围、规范化跨平台路径并识别超长输出转存路径 |
 | `output/PatchViews` | `PatchViews(props: PatchViewsProps): ReactNode` | 解析并渲染 `apply_patch` 完整补丁差异（兼容 `/` 与 `\` 路径，使用仪器域 `--inst-add-*` / `--inst-del-*` 样式） |
@@ -73,7 +73,13 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
   - 向上翻页触发前记录当前滚动容器内首条可见条目的 `offset` 与其相对容器顶部的偏移 `topDelta`（以及兜底 `scrollHeight`）；
   - 新页合并后在 `useLayoutEffect`（浏览器绘制前）重新定位该 `offset` 节点并按 `scrollTop += newTopDelta - oldTopDelta` 补偿，保证阅读位置零跳动；
   - 仅在 `submissionRevision` 递增（本次用户消息收到已保存确认）或用户原本处于底部贴底阈值内时自动滚动到底部，用户向上翻阅历史期间绝不强制拉回底部。
-- **工具配对与准确呈现不变量（`history/entries.ts` & `output/toolPresentation.ts`）**：
+- **流式增量与历史列表渲染隔离不变量（`AgentConversation` & `output/EntryHistory` & `output/EntryView`）**：
+  - `AgentConversation` 仅向 `memo(EntryHistory)` 传入引用仅随活跃历史工具状态变化的 `liveToolsByCallId`（无活跃历史工具时恒为 `null`）与 `useCallback` 稳定的翻页、重试、子代理跳转回调，绝不透传随 `text_delta`/`thinking_delta` 逐字重建的整包 `streamingOutput`；
+  - `EntryHistory` 仅对仍含未配对 `tool_call` 的助手条目透传 `activeRunId` 及命中的 `liveToolsByCallId`，已完成或无未配对工具的历史 `memo(EntryView)` 一律接收 `undefined`，确保高频流式输出与后续轮次工具运行均不击穿已完成历史卡片的 `memo` 边界。
+- **模型选择器单一派生不变量（`useAgentTaskInput` & `AgentTaskInput`）**：
+  - `useAgentTaskInput` 作为只读模型目录的唯一派生边界，按“显式会话选择 -> 全局默认模型 -> 目录首个可用模型 -> null”一次性产出 `providers`、`providerModels`、`selectedProvider`、`selectedModel`、`modelChoice` 与 `reasoning`；目录为空时不虚构预选，切换 Provider 直接选定其首个可用模型，不存在仅有 Provider 无模型的半选态；
+  - `AgentTaskInput` 直接消费上述派生 props 渲染选择器，不对模型目录做二次过滤或查找。
+- **工具配对与准确呈现不变量（`history/entries.ts` & `output/tools/`）**：
   - 后端 `ReadBackward` 已保证不拆散工具调用与回执；前端按 `offset` 升序扫描，将 `role === "tool"` 中的 `tool_result` 精确配对至前方最近未闭合 `assistant` 的同 `callId` `tool_call`；
   - 同轮连续工具调用收拢入单张活动账本 `.acts`（展开体 `.act-body` 为扁平仪器域，禁止嵌套圆角卡片）；
   - `read_file` 按行模式明确展示 `startLine`/`endLine`/`nextLine` 行号范围并从精确 `startLine` 起算代码行号，字节模式明确使用 `字节` 单位（`offset`/`limit`/`size`/`nextOffset`），两者绝不混淆或伪造行号；
@@ -102,7 +108,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 - **并发与异步边界**：
   - `useAgentData` 以双坐标和代理 ID 隔离分页查询。连续触顶使用 `cancelRefetch: false` 复用在途读取；切离已结束代理时取消查询并清理正文。
   - 归档页签保留浏览，禁用发送和审批模式修改；项目启用后直接恢复。快捷命令（如 `/compact [focus]`）执行期间经 `busy` 锁定输入与发送防并发重复触发。提交与运行中共用停止入口，回执到达前可登记停止意图，等待停止时禁用重复点击。
-  - `useInputPickers` 允许在主 Run 执行期间自由切换模型与推理档位，变更只更新 当前页签的 React 模型选择状态 供下次提交使用，绝不干扰后端已冻结快照的运行中 Run；
+  - `useAgentTaskInput` 允许在主 Run 执行期间自由切换模型与推理档位，变更只更新当前页签的 React 模型选择状态供下次提交使用，绝不干扰后端已冻结快照的运行中 Run；
   - 主代理与子代理输出按 ID 分键；子代理面板按需组合总览与详情，不订阅主代理的高频输出。
 - **失败与异常边界**：
   - 模型目录为空（`catalog.providers.length === 0`）时，选择器明确显示“未配置可用模型”（不虚构默认项），点击发送或触发 `/compact` 前均阻断并统一复用 `AppError('model.not_configured')` 给出配置文件修复指引；

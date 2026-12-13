@@ -39,14 +39,14 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 | `useProjectWorkspace` | `useProjectWorkspace(): WorkspaceController` | 工作区总编排 Hook：管理打开页签集、活动视图（会话/项目概览/空台）、窄窗抽屉开关（含弹窗开启时延迟折叠保护）、`closing`/`deleting` 集合与二次确认弹窗状态 |
 | `useWorkspaceData` | `useWorkspaceData(): WorkspaceDataController` | 启动并行拉取只读 `getRuntimeCatalog`、项目列表与会话目录；区分启动配置损坏与合法空目录；提供非破坏性目录刷新不清空任何草稿 |
 | `useWorkspaceCommands` | `useWorkspaceCommands(options: WorkspaceCommandOptions)` | 解析并执行会话输入区快捷命令（`/new` 新建会话、`/compact [focus]` 主动压缩上下文），维护单次命令忙态、前置模型校验（复用 `AppError('model.not_configured')`）及命令错误与通知反馈 |
-| `useSessionPage` | `useSessionPage(options: SessionPageOptions): SessionPageController` | 衔接单页签的 `useSessionData`、`useAgentData`、`useRunSubmission`、`useRunControl` 与 `useWorkspaceCommands`，汇总命令/关闭忙态与页签操作反馈清理，向顶栏回传状态与标题摘要 |
-| `useColorTheme` | `useColorTheme(): ColorThemeController` | 管理 `light` / `dark` / `system` 三态主题偏好，同步 `<html data-theme>` 并监听 `prefers-color-scheme` 系统变化 |
+| `useSessionPage` | `useSessionPage(options: SessionPageOptions): SessionPageController` | 衔接单页签的 `useSessionData`、`useAgentData`、`useRunSubmission`、`useRunControl` 与 `useWorkspaceCommands`，汇总命令/关闭忙态、以单一 `SessionOperationFeedback`（`error` / `notice` 互斥）统一持有页签写操作最新反馈，并向顶栏回传状态与标题摘要 |
+| `useColorTheme` | `useColorTheme(): ColorThemeController` | 对外暴露 `{ preference, cycleTheme }`：以纯函数 updater 轮转 `light` / `dark` / `system` 偏好，由独立 `useEffect` 分别持久化至 `localStorage`、同步 `<html data-theme>` 并监听 `prefers-color-scheme` 系统变化 |
 | `themePreference` | `readThemePreference(): ThemePreference` | 安全读取持久化主题偏好（缺失或存储不可用时回退 `'system'`） |
 | `themePreference` | `writeThemePreference(pref: ThemePreference): void` | 持久化用户显式选择的主题偏好至 `localStorage` |
 | `sessionPreference` | `readSessionViewPreference(): SessionViewPreference` | 读取桌面侧栏展开态等轻量本地视图偏好（不强行恢复上次全部已打开页签） |
 | `sessionPreference` | `writeSessionViewPreference(pref: SessionViewPreference): void` | 持久化轻量工作区视图偏好 |
-| `ProjectsPanel` | `ProjectsPanel(props: ProjectsPanelProps): ReactNode` | 项目与会话目录面板（桌面侧栏与窄窗 `Overlay` 抽屉共用同一组件），含关键字/ID 搜索框、单项目损坏提示条与 `AsyncStateView` 项目树 |
-| `ProjectOverview` | `ProjectOverview(props: ProjectOverviewProps): ReactNode` | 选中项目的概览视图：只读展示路径与活跃状态、提供新建会话（`archived` 禁用）、打开编辑弹窗与触发级联删除入口 |
+| `ProjectsPanel` | `ProjectsPanel(props: ProjectPanelProps): ReactNode` | 项目与会话目录面板（桌面侧栏与窄窗 `Overlay` 抽屉共用同一组件）：按领域职责分组接收 `projects`、`search`、`selection`、`display`、`projectActions` 与 `sessionActions`，含关键字/ID 跨项目搜索框、单项目损坏提示条与 `AsyncStateView` 项目树 |
+| `ProjectOverview` | `ProjectOverview(props: ProjectOverviewProps): ReactNode` | 选中项目的概览视图：复用 `PaginatedSessionList` 分页展示项目会话，只读展示路径与活跃状态，提供新建会话（`archived` 禁用）、打开编辑弹窗与触发级联删除入口 |
 | `NewProjectDialog` | `NewProjectDialog(props: NewProjectDialogProps): ReactNode` | 基于 `Overlay` 的新项目注册弹窗：支持 `pickProjectDirectory` 原生选目录或手填路径，失败保留表单输入并定位错误 |
 | `EditProjectDialog` | `EditProjectDialog(props: EditProjectDialogProps): ReactNode` | 基于 `Overlay` 的项目编辑弹窗：修改名称与 `active`/`archived` 启停状态，路径字段严格只读不可改 |
 | `SessionActions` | `SessionActions(props: SessionActionsProps): ReactNode` | 会话项锚定操作菜单：提供重命名（带 `expectedTitle`）、定位主日志（`revealSessionMainLog`）与二次确认删除，受 `closing`/`deleting` 禁用约束 |
@@ -66,7 +66,7 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
 - **多页签保活与去重不变量**：
   - `openSessions` 固定保存项目与会话双坐标，按全局唯一会话 ID 去重。重复点击激活原页签，不重新打开，不从当前目录页反推项目。
   - 所有已打开 `SessionWorkspace` 始终保留挂载在工作舞台内，仅通过 `hidden={!active}` 控制显示，保障后台页签草稿、模型选择、滚动状态与按 `sessionId` 路由的实时事件同步零中断；
-  - 仅当前 `active` 页签才渲染其错误横幅与 `Toast`（且位于 `#root` 内，受 `Overlay` 的 `#root` `inert` 完整隔离）；单页签内的快捷命令（`/new`、`/compact [focus]`）隔离维护命令忙态、错误与结果通知，缺模型前置校验统一复用 `AppError('model.not_configured')`，且在发起新提交、触发新命令或关闭提示时统一清理过期的页签操作反馈（提交错误、停止错误、命令错误/通知与关闭错误），避免跨操作残留误导。
+  - 仅当前 `active` 页签才渲染其错误横幅与 `Toast`（且位于 `#root` 内，受 `Overlay` 的 `#root` `inert` 完整隔离）；`useSessionPage` 以单一互斥状态 `feedback`（`error` / `notice`）独占持有页签写操作反馈，将普通提交、快捷命令（`/new`、`/compact [focus]`，缺模型前置校验统一复用 `AppError('model.not_configured')`）、停止主/子代理与已加载会话关闭的失败或成功提示按到达先后吸收覆盖并清空来源槽位，在发起新页签写操作时主动清空当前反馈，确保最新操作结果始终可见；冷开加载失败 `sessionError`、历史分页失败与未确认落盘警示保持独立展示通道。
 - **`closing` 与 `deleting` 交互禁点不变量**：
   - 会话关闭与删除分别展示“正在关闭”和“正在删除”，共享互斥禁点；禁止相互升级或重开。关闭等待 RPC 真实结果，不增设关闭事件或轮询。
   - 任意关联页签（含加载、空闲、关闭或删除中）均阻止项目归档、删除。前端提示先关闭，SDK 负责最终判定；项目变更中禁用冲突操作。
@@ -76,11 +76,12 @@ read_when: 项目目录分页、归档区、只读打开与恢复启用、页签
   - 窄窗下目录抽屉通过 `Overlay` 挂载至 `#overlay-root` 并复用同一个 `ProjectsPanel`，抽屉宽度上限 `320px` 且保留至少 `44px` 遮罩区；
   - 当窄窗抽屉内正打开会话改名或确认弹窗时，若窗口被拉宽突破 `860px`，延迟等待内层确认/编辑弹窗关闭后再切回桌面固定侧栏，避免断点切换直接卸载弹窗丢失输入草稿。
 - **项目异常与启动故障**：
+  - `ProjectsPanel` 按领域职责分组接收项目目录分页（`projects`）、跨项目搜索分页（`search`，与 `ProjectOverview` 共用 `PaginatedSessionList`）、当前选中（`selection`）、折叠与抽屉联动（`display`）、项目操作（`projectActions`）和会话操作（`sessionActions`）；目录空态直接依据项目目录加载完成态与有效/异常项目列表判定。
   - 个别项目记录异常单独显示，其他项目可正常翻页。整库损坏、版本不兼容或权限失败不是空目录，停止工作区初始化，提示用户自行处理，不自动重置资料。
   - 配置错误展示受控的路径、字段和修复重启指引；合法空模型目录仍可进入工作区。
 - **精简导航与双主题不变量**：
   - `WorkspaceRail` 仅渲染真实可用入口，绝不保留未实现或非目标占位项；
-  - `useColorTheme` 维护 `light | dark | system` 偏好，实际生效主题通过 `document.documentElement.dataset.theme = resolvedTheme` 驱动 `global.css` / `theme-dark.css` 切换。
+  - `useColorTheme` 仅对外暴露 `{ preference, cycleTheme }`，状态切换 updater 保持纯函数；通过独立 `useEffect` 分别将 `light | dark | system` 偏好写入 `localStorage`、依据系统主题与当前偏好解析生效值并写入 `document.documentElement.dataset.theme` 驱动 `global.css` / `theme-dark.css` 切换。
 
 ## 5. 关键流程与并发/异常边界
 

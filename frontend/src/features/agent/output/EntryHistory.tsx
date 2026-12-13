@@ -1,12 +1,10 @@
 import { memo, useMemo } from 'react'
 import { AsyncStateView, ErrorBoundary, RenderFallback } from '../../../components/ui'
 import type { AppError, HistoryEntry } from '../../../api'
-import type { AgentStreamingOutput, StreamingSegment } from '../../run/streaming'
-import { buildConversationBlocks } from '../history/entries'
+import type { StreamingToolSegment } from '../../run/streaming'
+import { buildConversationBlocks, type ConversationBlock } from '../history/entries'
 import { EntryView } from './EntryView'
 import type { AgentDirectory } from '../types'
-
-type StreamingToolSegment = Extract<StreamingSegment, { kind: 'tool' }>
 
 export type EntryHistoryProps = {
     entries: readonly HistoryEntry[]
@@ -14,13 +12,36 @@ export type EntryHistoryProps = {
     agentDirectory?: AgentDirectory
     sessionId?: string
     activeRunId?: string
-    streamingOutput: AgentStreamingOutput | null
+    liveToolsByCallId: ReadonlyMap<string, StreamingToolSegment> | null
     hasEarlier: boolean
     historyLoading: boolean
     historyError: AppError | null
     onLoadEarlier: () => void
     onRetryHistory: () => void
     onOpenSubagent?: (id: string) => void
+}
+
+function inspectBlockLiveTools(
+    block: ConversationBlock,
+    liveToolsByCallId: ReadonlyMap<string, StreamingToolSegment> | null,
+): { hasUnpairedTools: boolean; matchedLiveTools: ReadonlyMap<string, StreamingToolSegment> | undefined } {
+    if (block.kind !== 'message' || block.entry.role !== 'assistant') {
+        return { hasUnpairedTools: false, matchedLiveTools: undefined }
+    }
+    let hasUnpairedTools = false
+    let hasMatchedLive = false
+    for (const item of block.entry.content) {
+        if (item.kind !== 'tool_call' || !item.callId || block.pairedResults?.[item.callId]) continue
+        hasUnpairedTools = true
+        if (liveToolsByCallId?.has(item.callId)) {
+            hasMatchedLive = true
+            break
+        }
+    }
+    return {
+        hasUnpairedTools,
+        matchedLiveTools: hasMatchedLive ? (liveToolsByCallId ?? undefined) : undefined,
+    }
 }
 
 /** 渲染顶部向上翻页控制、局部失败重试与按 offset 排序分组的全部持久化历史条目。 */
@@ -30,7 +51,7 @@ export const EntryHistory = memo(function EntryHistory({
     agentDirectory,
     sessionId,
     activeRunId,
-    streamingOutput,
+    liveToolsByCallId,
     hasEarlier,
     historyLoading,
     historyError,
@@ -39,19 +60,6 @@ export const EntryHistory = memo(function EntryHistory({
     onOpenSubagent,
 }: EntryHistoryProps) {
     const blocks = useMemo(() => buildConversationBlocks(entries), [entries])
-
-    const liveToolsByCallId = useMemo(() => {
-        const map = new Map<string, StreamingToolSegment>()
-        if (!streamingOutput) return map
-        for (const turn of streamingOutput.turns) {
-            for (const segment of turn.segments) {
-                if (segment.kind === 'tool' && segment.callId) {
-                    map.set(segment.callId, segment)
-                }
-            }
-        }
-        return map
-    }, [streamingOutput])
 
     return (
         <>
@@ -82,35 +90,38 @@ export const EntryHistory = memo(function EntryHistory({
                     />
                 </div>
             )}
-            {blocks.map((block) => (
-                <ErrorBoundary
-                    key={block.offset}
-                    resetKeys={[sessionId, block.offset]}
-                    onError={(error, info) => {
-                        console.error('历史记录条目渲染失败。', { sessionId, offset: block.offset }, error, info)
-                    }}
-                    fallback={({ reset }) => (
-                        <article className="message" data-entry-offset={block.offset}>
-                            <RenderFallback
-                                compact
-                                title="该条内容显示异常"
-                                description="这条对话记录发生意外的界面渲染异常，其余内容不受影响。"
-                                onRetry={reset}
-                            />
-                        </article>
-                    )}
-                >
-                    <EntryView
-                        block={block}
-                        agentName={agentName}
-                        agentDirectory={agentDirectory}
-                        sessionId={sessionId}
-                        activeRunId={activeRunId}
-                        liveToolsByCallId={liveToolsByCallId}
-                        onOpenSubagent={onOpenSubagent}
-                    />
-                </ErrorBoundary>
-            ))}
+            {blocks.map((block) => {
+                const { hasUnpairedTools, matchedLiveTools } = inspectBlockLiveTools(block, liveToolsByCallId)
+                return (
+                    <ErrorBoundary
+                        key={block.offset}
+                        resetKeys={[sessionId, block.offset]}
+                        onError={(error, info) => {
+                            console.error('历史记录条目渲染失败。', { sessionId, offset: block.offset }, error, info)
+                        }}
+                        fallback={({ reset }) => (
+                            <article className="message" data-entry-offset={block.offset}>
+                                <RenderFallback
+                                    compact
+                                    title="该条内容显示异常"
+                                    description="这条对话记录发生意外的界面渲染异常，其余内容不受影响。"
+                                    onRetry={reset}
+                                />
+                            </article>
+                        )}
+                    >
+                        <EntryView
+                            block={block}
+                            agentName={agentName}
+                            agentDirectory={agentDirectory}
+                            sessionId={sessionId}
+                            activeRunId={hasUnpairedTools ? activeRunId : undefined}
+                            liveToolsByCallId={matchedLiveTools}
+                            onOpenSubagent={onOpenSubagent}
+                        />
+                    </ErrorBoundary>
+                )
+            })}
         </>
     )
 })

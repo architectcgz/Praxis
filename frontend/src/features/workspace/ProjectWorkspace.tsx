@@ -23,9 +23,10 @@ import { EditProjectDialog } from '../project/EditProjectDialog'
 import { NewProjectDialog } from '../project/NewProjectDialog'
 import { ProjectOverview } from '../project/ProjectOverview'
 import { ProjectsPanel } from '../project/ProjectsPanel'
+import type { PaginatedSessionList } from '../project/types'
 import { useProjectDetail } from '../project/useProjectData'
 import { SessionPanel } from '../session/SessionPanel'
-import { useSessionCatalog } from '../session/useSessionCatalog'
+import { useSessionCatalog, type SessionCatalogController } from '../session/useSessionCatalog'
 import { SessionWorkspace, type SessionPageControls } from './SessionWorkspace'
 import { useProjectWorkspace } from './useProjectWorkspace'
 import { WorkspaceHeader, type WorkspaceSessionTab } from './WorkspaceHeader'
@@ -41,6 +42,19 @@ function deleteRecordEntry<T>(record: Record<string, T>, key: string): Record<st
     const next: Record<string, T> = Object.assign({}, record)
     delete next[key]
     return next
+}
+
+function toPaginatedSessionList(catalog: SessionCatalogController): PaginatedSessionList {
+    return {
+        items: catalog.sessions,
+        loading: catalog.loading,
+        loaded: catalog.loaded,
+        hasMore: catalog.hasMore,
+        loadingMore: catalog.loadingMore,
+        error: catalog.error,
+        onLoadMore: () => { void catalog.loadMore() },
+        onRetry: () => { void catalog.refresh() },
+    }
 }
 
 export function ProjectWorkspace() {
@@ -270,54 +284,57 @@ export function ProjectWorkspace() {
 
     const projectsPanelNode = (
         <ProjectsPanel
-            projects={projectCatalog.projects}
-            projectsById={data.projectsById}
-            invalidProjects={projectCatalog.invalidProjects}
-            projectsLoading={projectCatalog.loading}
-            projectsLoaded={projectCatalog.loaded}
-            projectsHasMore={projectCatalog.hasMore}
-            projectsLoadingMore={projectCatalog.loadingMore}
-            projectsError={projectCatalog.error}
-            sessionsCount={recentSessions.sessions.length}
-            selectedSessionID={workspace.activeView === 'session' ? workspace.activeSessionId : ''}
-            selectedProjectID={workspace.activeView === 'project' ? workspace.selectedProjectId : ''}
-            activeProjectID={workspace.activeView === 'session' ? (activeProject?.id ?? '') : ''}
-            closingSessionIds={workspace.closingSessionIds}
-            deletingSessionIds={workspace.deletingSessionIds}
-            deletingProjectIds={projectCatalog.deletingProjectIds}
-            updatingProjectIds={projectCatalog.updatingProjectIds}
-            lookupID={lookupID}
-            searchOpen={searchOpen}
-            searchSessions={searchCatalog.sessions}
-            searchLoading={searchCatalog.loading}
-            searchLoaded={searchCatalog.loaded}
-            searchHasMore={searchCatalog.hasMore}
-            searchLoadingMore={searchCatalog.loadingMore}
-            searchError={searchCatalog.error}
-            collapsedProjects={collapsedProjects}
-            archivedOpen={archivedOpen}
+            projects={{
+                items: projectCatalog.projects,
+                byId: data.projectsById,
+                invalid: projectCatalog.invalidProjects,
+                loading: projectCatalog.loading,
+                loaded: projectCatalog.loaded,
+                hasMore: projectCatalog.hasMore,
+                loadingMore: projectCatalog.loadingMore,
+                error: projectCatalog.error,
+                deletingIds: projectCatalog.deletingProjectIds,
+                updatingIds: projectCatalog.updatingProjectIds,
+                onLoadMore: () => { void projectCatalog.loadMore() },
+                onRetry: () => { void data.refreshCatalog() },
+            }}
+            search={{
+                ...toPaginatedSessionList(searchCatalog),
+                open: searchOpen,
+                query: lookupID,
+                onToggle: () => setSearchOpen((open) => !open),
+                onQueryChange: setLookupID,
+                onSubmit: handleLookupSubmit,
+            }}
+            selection={{
+                sessionId: workspace.activeView === 'session' ? workspace.activeSessionId : '',
+                projectId: workspace.activeView === 'project' ? workspace.selectedProjectId : '',
+                activeProjectId: workspace.activeView === 'session' ? (activeProject?.id ?? '') : '',
+            }}
+            display={{
+                collapsedProjects,
+                archivedOpen,
+                onToggleProject: (id, nextCollapsed) =>
+                    setCollapsedProjects((current) => setRecordEntry(current, id, nextCollapsed)),
+                onToggleArchived: () => setArchivedOpen((open) => !open),
+                onCloseNavigation: workspace.closeNavigation,
+                onInnerModalChange: workspace.isNarrow ? workspace.setDrawerInnerModalOpen : undefined,
+            }}
+            projectActions={{
+                onCreate: () => { workspace.clearError(); setNewProjectOpen(true) },
+                onSelect: selectProject,
+                onCreateSession: handleCreateSession,
+            }}
+            sessionActions={{
+                closingIds: workspace.closingSessionIds,
+                deletingIds: workspace.deletingSessionIds,
+                onSelect: workspace.openOrActivateSession,
+                onDelete: handleDeleteSession,
+                onRename: workspace.renameSession,
+                onRevealFile: workspace.revealSessionLog,
+            }}
             busy={workspace.busy}
             actionsDisabled={Boolean(data.startupError)}
-            onLookupChange={setLookupID}
-            onLoadSession={handleLookupSubmit}
-            onToggleSearch={() => setSearchOpen((open) => !open)}
-            onRetryCatalog={() => { void data.refreshCatalog() }}
-            onLoadMoreProjects={() => { void projectCatalog.loadMore() }}
-            onLoadMoreSearch={() => { void searchCatalog.loadMore() }}
-            onRetrySearch={() => { void searchCatalog.refresh() }}
-            onOpenProject={() => { workspace.clearError(); setNewProjectOpen(true) }}
-            onOpenSession={handleCreateSession}
-            onDeleteSession={handleDeleteSession}
-            onRenameSession={workspace.renameSession}
-            onRevealSessionFile={workspace.revealSessionLog}
-            onSelectProject={selectProject}
-            onSelectSession={workspace.openOrActivateSession}
-            onToggleProject={(id, nextCollapsed) =>
-                setCollapsedProjects((current) => setRecordEntry(current, id, nextCollapsed))
-            }
-            onToggleArchived={() => setArchivedOpen((open) => !open)}
-            onCloseNavigation={workspace.closeNavigation}
-            onInnerModalChange={workspace.isNarrow ? workspace.setDrawerInnerModalOpen : undefined}
         />
     )
 
@@ -468,12 +485,7 @@ export function ProjectWorkspace() {
                                                     </div>
                                                     <ProjectOverview
                                                         project={selectedProject}
-                                                        sessions={overviewSessions.sessions}
-                                                        sessionsLoading={overviewSessions.loading}
-                                                        sessionsLoaded={overviewSessions.loaded}
-                                                        sessionsHasMore={overviewSessions.hasMore}
-                                                        sessionsLoadingMore={overviewSessions.loadingMore}
-                                                        sessionsError={overviewSessions.error}
+                                                        sessions={toPaginatedSessionList(overviewSessions)}
                                                         selectedSessionID={workspace.activeSessionId}
                                                         openedSessionIDs={workspace.openSessionIds}
                                                         openTabCount={workspace.countProjectOpenTabs(projectId)}
@@ -489,8 +501,6 @@ export function ProjectWorkspace() {
                                                             void workspace.restoreProject(project.id)
                                                         }}
                                                         onRequestDeleteProject={setConfirmDeleteProject}
-                                                        onLoadMoreSessions={() => { void overviewSessions.loadMore() }}
-                                                        onRetrySessions={() => { void overviewSessions.refresh() }}
                                                     />
                                                 </>
                                             ) : (

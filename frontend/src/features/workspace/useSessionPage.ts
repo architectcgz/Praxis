@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { setSessionApprovalMode, type ApprovalMode, type ModelCatalog, type ModelChoice } from '../../api'
 import { useAgentData } from '../agent/useAgentData'
@@ -23,7 +23,25 @@ export type SubagentProgressSummary = {
     failed: number
 }
 
-/** 每个页签独立持有草稿和模型选择，服务端数据只从双坐标缓存读取。 */
+export type SessionOperationFeedback =
+    | { kind: 'error'; message: string }
+    | { kind: 'notice'; message: string }
+
+/** 将子 Hook 产出的最新错误或成功提示一次性归入页签单一反馈态，并清空来源槽位以避免陈旧结果遮蔽。 */
+function useIngestFeedback(
+    message: string,
+    kind: SessionOperationFeedback['kind'],
+    onIngest: (next: SessionOperationFeedback) => void,
+    clearSource: () => void,
+) {
+    useEffect(() => {
+        if (!message) return
+        onIngest({ kind, message })
+        clearSource()
+    }, [clearSource, kind, message, onIngest])
+}
+
+/** 每个页签独立持有草稿、模型选择与单一操作反馈态，服务端数据只从双坐标缓存读取。 */
 export function useSessionPage({
     sessionID,
     projectID,
@@ -39,6 +57,7 @@ export function useSessionPage({
     )
     const sessionData = useSessionData(address, agent.selectedAgentId, runSubmission.observe)
     const [model, setModel] = useState<ModelChoice | null>(null)
+    const [feedback, setFeedback] = useState<SessionOperationFeedback | null>(null)
     const taskInput = useAgentTaskInput(catalog, runSubmission.draft, model, runSubmission.setDraft, setModel)
 
     const effectiveProjectID = agent.session?.projectId || projectID
@@ -53,33 +72,38 @@ export function useSessionPage({
     const { submissionRevision } = runSubmission
 
     const primaryAgent = agent.primaryAgent
+    const hasLoadedSession = Boolean(agent.session && primaryAgent)
     const mainActiveRunId = primaryAgent?.run.activeRunId
     const mainActive = runSubmission.submitting || Boolean(mainActiveRunId)
 
-    const clearSubmissionError = runSubmission.clearError
-    const clearRunControlError = runControl.clearError
-    const clearCommandError = commands.clearError
-    const clearCommandNotice = commands.clearCommandNotice
-    const clearCloseError = sessionData.reset
-    const clearError = useCallback(() => {
-        clearCloseError()
-        clearSubmissionError()
-        clearRunControlError()
-        clearCommandError()
-    }, [clearCloseError, clearCommandError, clearRunControlError, clearSubmissionError])
+    useEffect(() => {
+        setFeedback(null)
+    }, [projectID, sessionID])
 
-    // 发起新页签操作前统一清理各路陈旧错误与命令提示，避免旧错遮蔽新失败或吞掉成功 Toast。
-    const clearOperationFeedback = useCallback(() => {
-        clearError()
-        clearCommandNotice()
-    }, [clearCommandNotice, clearError])
+    // 所有页签写操作结果按到达先后覆盖单一 feedback；冷开加载失败 sessionError 在 !hasLoadedSession 时保持独立。
+    useIngestFeedback(runSubmission.error?.message ?? '', 'error', setFeedback, runSubmission.clearError)
+    useIngestFeedback(runControl.error?.message ?? '', 'error', setFeedback, runControl.clearError)
+    useIngestFeedback(commands.error?.message ?? '', 'error', setFeedback, commands.clearError)
+    useIngestFeedback(commands.commandNotice, 'notice', setFeedback, commands.clearCommandNotice)
+    useIngestFeedback(
+        hasLoadedSession ? (sessionData.error?.message ?? '') : '',
+        'error',
+        setFeedback,
+        sessionData.reset,
+    )
+
+    const clearFeedback = useCallback(() => setFeedback(null), [])
+    const clearNotice = useCallback(() => {
+        setFeedback((current) => (current?.kind === 'notice' ? null : current))
+    }, [])
 
     const executeCommand = commands.runCommand
+    const commandBusy = commands.busy
     const runCommand = useCallback(async (command: string): Promise<boolean> => {
-        if (disabled || !command.trim()) return false
-        clearOperationFeedback()
+        if (disabled || commandBusy || !command.trim()) return false
+        clearFeedback()
         return executeCommand(command)
-    }, [clearOperationFeedback, disabled, executeCommand])
+    }, [clearFeedback, commandBusy, disabled, executeCommand])
 
     const submitInput = useCallback(async () => {
         if (disabled) return
@@ -89,39 +113,39 @@ export function useSessionPage({
             await runCommand(trimmed)
             return
         }
-        clearOperationFeedback()
+        clearFeedback()
         await runSubmission.submit(taskInput.modelChoice)
-    }, [clearOperationFeedback, disabled, runCommand, runSubmission, taskInput.input, taskInput.modelChoice])
+    }, [clearFeedback, disabled, runCommand, runSubmission, taskInput.input, taskInput.modelChoice])
 
     const stopMain = useCallback(async () => {
         if (!mainActive) return
-        clearOperationFeedback()
+        clearFeedback()
         await runSubmission.stopMain()
-    }, [clearOperationFeedback, mainActive, runSubmission])
+    }, [clearFeedback, mainActive, runSubmission])
 
     const stopRunControl = runControl.stop
     const stopSubagent = useCallback(async (agentId: string, runId: string) => {
         if (!agentId || !runId) return
-        clearOperationFeedback()
+        clearFeedback()
         await stopRunControl(agentId, runId)
-    }, [clearOperationFeedback, stopRunControl])
+    }, [clearFeedback, stopRunControl])
 
     const releaseSession = sessionData.releaseSession
     const close = useCallback(() => {
-        clearOperationFeedback()
+        clearFeedback()
         return releaseSession()
-    }, [clearOperationFeedback, releaseSession])
+    }, [clearFeedback, releaseSession])
+
+    const resetCloseError = sessionData.reset
+    const reloadSessionData = sessionData.reload
+    const reloadSession = useCallback(() => {
+        resetCloseError()
+        return reloadSessionData()
+    }, [reloadSessionData, resetCloseError])
 
     const { mutateAsync: changeApprovalMode } = useMutation({
         mutationFn: (mode: ApprovalMode | null) => setSessionApprovalMode(projectID, sessionID, mode),
     })
-
-    const operationError = runSubmission.error?.message
-        || runControl.error?.message
-        || commands.error?.message
-        || ''
-    const bannerError = operationError
-        || (agent.session && sessionData.error ? sessionData.error.message : '')
 
     const status = agent.pendingApprovals.length > 0
         ? 'waiting'
@@ -162,7 +186,7 @@ export function useSessionPage({
         effectiveProjectID,
         sessionLoading: sessionData.loading,
         sessionError: sessionData.error,
-        reloadSession: sessionData.reload,
+        reloadSession,
         closing: sessionData.closing,
         close,
         mainActive,
@@ -172,15 +196,14 @@ export function useSessionPage({
         busy: commands.busy || sessionData.closing,
         status,
         subagentSummary,
-        bannerError,
-        clearError,
+        feedback,
+        clearFeedback,
+        clearNotice,
         submitInput,
         submissionRevision,
         stopMain,
         stopSubagent,
         changeApprovalMode,
         runCommand,
-        commandNotice: commands.commandNotice,
-        clearCommandNotice,
     }
 }

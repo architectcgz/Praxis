@@ -33,7 +33,7 @@ function parseBashTool(base: ToolBaseState): BashToolModel {
     const label = '终端'
     const result = base.resultObj ?? {}
     const command = readString(base.inputObj, 'command')
-    const rawWorkdir = readString(base.inputObj, 'workdir') || readString(base.inputObj, 'path')
+    const rawWorkdir = readString(base.inputObj, 'path')
     const workdir = rawWorkdir && rawWorkdir !== '.' ? normalizeDisplayPath(rawWorkdir) : ''
     const output = extractPrimaryText(result) ?? base.resultText
     const lines = output.trim() ? output.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n') : []

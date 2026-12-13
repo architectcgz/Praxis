@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
 import { ArrowUp, Brain, ChevronDown, Cpu, Server, Square } from 'lucide-react'
-import type { ApprovalMode, ModelCatalog, ModelOption, SessionApprovalState } from '../../api'
+import type { ApprovalMode, ModelOption, ProviderCatalogGroup, SessionApprovalState } from '../../api'
 import { ApprovalModeSelect } from './ApprovalModeSelect'
 import { useSlashCommandMenu } from './SlashCommandMenu'
 import { useInputPickers } from './useInputPickers'
@@ -14,10 +14,10 @@ export type AgentTaskInputProps = {
     readOnly: boolean
     input: string
     setInput: (value: string) => void
-    catalog: ModelCatalog | null
-    models: ModelOption[]
-    selectedProviderID: string
-    selectedModelID: string
+    providers: ProviderCatalogGroup[]
+    providerModels: ModelOption[]
+    selectedProvider: ProviderCatalogGroup | null
+    selectedModel: ModelOption | null
     reasoning: string
     busy: boolean
     disabled?: boolean
@@ -39,10 +39,10 @@ export function AgentTaskInput({
     readOnly,
     input,
     setInput,
-    catalog,
-    models,
-    selectedProviderID,
-    selectedModelID,
+    providers,
+    providerModels,
+    selectedProvider,
+    selectedModel,
     reasoning,
     busy,
     disabled = false,
@@ -61,12 +61,8 @@ export function AgentTaskInput({
     const reasoningSliderID = useId()
 
     const interactionDisabled = busy || disabled
-    const hasModels = models.length > 0
+    const hasModels = selectedModel !== null
     const slash = useSlashCommandMenu(input, setInput, commands, onCommand, interactionDisabled, inputRef)
-    const providerGroups = catalog?.providers ?? []
-    const providerModels = models.filter((model) => !selectedProviderID || model.providerId === selectedProviderID)
-    const selectedProvider = providerGroups.find((provider) => provider.providerId === selectedProviderID)
-    const selectedModel = models.find((model) => model.providerId === selectedProviderID && model.modelId === selectedModelID)
     const reasoningLevels = selectedModel?.reasoningLevels ?? []
     const reasoningAvailable = reasoningLevels.length > 0
     const selectedReasoningIndex = Math.max(0, reasoningLevels.indexOf(reasoning))
@@ -167,27 +163,32 @@ export function AgentTaskInput({
                         </button>
                         {providerPickerOpen && (
                             <div className="model-picker-menu" id={providerMenuID} role="menu" aria-label="Provider 选择">
-                                {providerGroups.map((provider) => (
-                                    <button
-                                        className={`model-picker-option ${provider.providerId === selectedProviderID ? 'is-selected' : ''}`}
-                                        type="button"
-                                        role="menuitem"
-                                        tabIndex={-1}
-                                        key={provider.providerId}
-                                        aria-current={provider.providerId === selectedProviderID ? 'true' : undefined}
-                                        onClick={() => {
-                                            if (provider.providerId !== selectedProviderID) {
-                                                const firstModel = provider.models[0]
-                                                onModelChange(provider.providerId, firstModel?.modelId ?? '')
-                                            }
-                                            closePickers()
-                                            providerPickerRef.current?.querySelector('button')?.focus({ preventScroll: true })
-                                        }}
-                                    >
-                                        <span className="model-picker-option-label">{provider.providerName}</span>
-                                        <span className="model-picker-option-provider">{provider.providerId}</span>
-                                    </button>
-                                ))}
+                                {providers.map((provider) => {
+                                    const selected = provider.providerId === selectedProvider?.providerId
+                                    return (
+                                        <button
+                                            className={`model-picker-option ${selected ? 'is-selected' : ''}`}
+                                            type="button"
+                                            role="menuitem"
+                                            tabIndex={-1}
+                                            key={provider.providerId}
+                                            aria-current={selected ? 'true' : undefined}
+                                            onClick={() => {
+                                                if (!selected) {
+                                                    const firstModel = provider.models[0]
+                                                    if (firstModel) {
+                                                        onModelChange(provider.providerId, firstModel.modelId)
+                                                    }
+                                                }
+                                                closePickers()
+                                                providerPickerRef.current?.querySelector('button')?.focus({ preventScroll: true })
+                                            }}
+                                        >
+                                            <span className="model-picker-option-label">{provider.providerName}</span>
+                                            <span className="model-picker-option-provider">{provider.providerId}</span>
+                                        </button>
+                                    )
+                                })}
                             </div>
                         )}
                     </div>
@@ -211,7 +212,8 @@ export function AgentTaskInput({
                         {modelPickerOpen && (
                             <div className="model-picker-menu" id={modelMenuID} role="menu" aria-label="模型选择">
                                 {providerModels.map((model) => {
-                                    const selected = model.providerId === selectedProviderID && model.modelId === selectedModelID
+                                    const selected = model.providerId === selectedModel?.providerId
+                                        && model.modelId === selectedModel?.modelId
                                     return (
                                         <button
                                             className={`model-picker-option ${selected ? 'is-selected' : ''}`}

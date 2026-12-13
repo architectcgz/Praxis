@@ -31,10 +31,6 @@ export function systemColorTheme(): ColorTheme {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
-export function resolveColorTheme(preference: ThemePreference): ColorTheme {
-    return preference === 'system' ? systemColorTheme() : preference
-}
-
 /** 主题只体现在 <html data-theme> 上，CSS 按该属性切换同名令牌取值。 */
 export function applyColorTheme(theme: ColorTheme): void {
     document.documentElement.dataset.theme = theme

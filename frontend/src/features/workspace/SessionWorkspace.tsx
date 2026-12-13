@@ -145,11 +145,11 @@ export function SessionWorkspace({
 
     return (
         <div className="session-workspace" hidden={!active}>
-            {active && page.bannerError && createPortal(
+            {active && page.feedback?.kind === 'error' && createPortal(
                 <div className="error-banner" role="alert" aria-atomic="true">
                     <span className="error-banner-message">
                         <CircleAlert size={18} strokeWidth={1.8} aria-hidden="true" />
-                        <span>{page.bannerError}</span>
+                        <span>{page.feedback.message}</span>
                     </span>
                     <div className="error-banner-actions">
                         <button
@@ -157,7 +157,7 @@ export function SessionWorkspace({
                             type="button"
                             title="关闭提示"
                             aria-label="关闭错误提示"
-                            onClick={page.clearError}
+                            onClick={page.clearFeedback}
                         >
                             <X size={15} strokeWidth={1.8} aria-hidden="true" />
                         </button>
@@ -173,7 +173,7 @@ export function SessionWorkspace({
                         <div className="workbench-sheet-head">
                             <div className="workbench-sheet-head-left">
                                 <span className={`deck-dot ${mainActive ? 'is-live' : 'is-done'}`} aria-hidden="true" />
-                                <strong className="workbench-sheet-title">{primaryAgent.name || 'Main Agent'}</strong>
+                                <strong className="workbench-sheet-title">{primaryAgent.name}</strong>
                                 <span className="workbench-sheet-subtitle">
                                     {readOnly ? '只读' : page.submitting ? '正在提交…' : '主对话与任务编排'}
                                 </span>
@@ -223,10 +223,10 @@ export function SessionWorkspace({
                                         readOnly={readOnly}
                                         input={taskInput.input}
                                         setInput={taskInput.setInput}
-                                        catalog={catalog}
-                                        models={taskInput.models}
-                                        selectedProviderID={taskInput.selectedProviderID}
-                                        selectedModelID={taskInput.selectedModelID}
+                                        providers={taskInput.providers}
+                                        providerModels={taskInput.providerModels}
+                                        selectedProvider={taskInput.selectedProvider}
+                                        selectedModel={taskInput.selectedModel}
                                         reasoning={taskInput.reasoning}
                                         busy={page.busy}
                                         disabled={disabled || readOnly}
@@ -303,7 +303,12 @@ export function SessionWorkspace({
                 )}
                 </ProjectIdContext>
             </div>
-            {active && <Toast message={page.bannerError ? '' : page.commandNotice} onDismiss={page.clearCommandNotice} />}
+            {active && (
+                <Toast
+                    message={page.feedback?.kind === 'notice' ? page.feedback.message : ''}
+                    onDismiss={page.clearNotice}
+                />
+            )}
         </div>
     )
 }

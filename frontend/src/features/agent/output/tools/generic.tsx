@@ -20,7 +20,6 @@ const GENERIC_TOOL_LABELS: Record<string, string> = {
     search_files: '搜索',
     list_subagents: '子代理状态',
     list_subagent_definitions: '代理角色',
-    list_agent_definitions: '代理角色',
 }
 
 type GenericToolModel = ToolPanelModel & {

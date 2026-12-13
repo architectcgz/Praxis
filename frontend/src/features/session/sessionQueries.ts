@@ -1,6 +1,6 @@
 import { queryOptions, skipToken, useQuery, type InfiniteData, type QueryClient } from '@tanstack/react-query'
 import type { AgentTotals, HistoryEntry, HistoryPage, OpenedSession, SessionEvent } from '../../api'
-import type { AgentStreamingOutput } from '../run/streaming'
+import { markAssistantSaved, type AgentStreamingOutput } from '../run/streaming'
 import { applySessionEvent, initialSnapshot, type SessionData } from './applySessionEvent'
 
 export type SessionAddress = Pick<SessionEvent, 'projectId' | 'sessionId'>
@@ -72,10 +72,7 @@ export function receiveSessionEvent(client: QueryClient, event: SessionEvent, se
             // 同一代理串行执行回合。正文定稿后由历史接管，审批和工具进度仍更新同一张历史卡片。
             client.setQueryData<AgentStreamingOutput | null>(outputKey, (output) => {
                 if (!event.runId || output?.runId !== event.runId) return
-                const turns = output.turns.map((turn) => ({
-                    ...turn, assistantSaved: true, segments: turn.segments.filter((s) => s.kind === 'tool'),
-                }))
-                return { ...output, turns }
+                return markAssistantSaved(output)
             })
         }
         return
