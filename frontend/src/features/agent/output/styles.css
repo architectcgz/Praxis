@@ -1,25 +1,24 @@
-/* 工具调用（方案 A 统一细线账本）、终端、文件补丁与 Agent 交接卡片样式。
+/* 工具调用（独立细线项 + 8px 间隔）、终端、文件补丁与 Agent 交接卡片样式。
 
    三条结构约定：
-   1) 连续普通工具调用归入同一张统一细线账本（.acts），项与项之间仅以 1px 细线分隔，
+   1) 连续普通工具调用放入 `.acts` 纵向网格，彼此保留清晰间隔与各自独立细边框圆角，
       折叠态通过语义图标动词、主参数与内联结果微指标一扫即明。
    2) 展开后的参数与输出属于仪器域，内部严格扁平：只有分区与 1px 分隔线，不嵌套圆角盒子。
    3) Agent 交接（委派、补充指令、同步等待、子代理汇报、子代理收到的委派任务）独立于用户气泡
-      与普通工具账本，全部采用均匀 1px 细边框卡片或轻态同步条呈现。 */
+      与普通工具调用，全部采用均匀 1px 细边框卡片或轻态同步条呈现。 */
 
 /* =====================================================================
-   方案 A：统一细线活动账本（正文列）
+   普通工具调用列表（正文列）
    ===================================================================== */
 .output-activity {
     margin-top: 0;
 }
 
 .acts {
-    overflow: hidden;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
     margin: var(--message-content-gap, 14px) 0;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-card);
-    background: var(--panel-sub);
 }
 
 .agent-activity .acts {
@@ -27,12 +26,28 @@
 }
 
 .act {
-    border-bottom: 1px solid var(--line);
-    background: transparent;
+    min-width: 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--panel-sub);
+    transition: border-color var(--motion-duration) var(--ease-standard);
 }
 
-.act:last-child {
-    border-bottom: 0;
+.act[open] {
+    border-color: var(--line-strong);
+}
+
+.act[data-tone='live'] {
+    border-color: var(--live-line);
+}
+
+.act[data-tone='wait'] {
+    border-color: var(--warn-line);
+}
+
+.act[data-tone='bad'] {
+    border-color: var(--danger-line);
 }
 
 .act-row {
@@ -692,6 +707,88 @@ button.handoff-agent-pill:hover {
     white-space: nowrap;
 }
 
+/* 工具目录精简清册（list_tools / load_tools）：分组细线 + 名称与单行省略描述 */
+.instrument .tool-catalog-section {
+    padding: 10px 14px 12px;
+    font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+}
+
+.instrument .tool-catalog-section + .tool-catalog-section {
+    border-top: 1px solid var(--inst-line);
+}
+
+.instrument .tool-catalog-head {
+    display: flex;
+    align-items: center;
+    margin-bottom: 6px;
+}
+
+.instrument .tool-catalog-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--inst-dim);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.3;
+}
+
+.instrument .tool-catalog-dot {
+    width: 6px;
+    height: 6px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--inst-accent);
+}
+
+.instrument .tool-catalog-dot.is-deferred {
+    border: 1.5px solid var(--inst-dim);
+    background: transparent;
+}
+
+.instrument .tool-catalog-list {
+    display: grid;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.instrument .tool-catalog-row {
+    display: grid;
+    grid-template-columns: minmax(160px, 28%) minmax(0, 1fr);
+    align-items: baseline;
+    gap: 12px;
+    padding: 4px 0;
+    font-size: var(--font-size-meta);
+    line-height: var(--line-height-meta);
+}
+
+.instrument .tool-catalog-row + .tool-catalog-row {
+    border-top: 1px solid color-mix(in srgb, var(--inst-line) 65%, transparent);
+}
+
+.instrument .tool-catalog-name {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--inst-ink);
+    font-family: var(--mono);
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.instrument .tool-catalog-row.is-deferred .tool-catalog-name {
+    color: var(--inst-dim);
+}
+
+.instrument .tool-catalog-desc {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--inst-dim);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 /* read_file 带行号内容区 */
 .instrument .output-file-numbered {
     gap: 0;
@@ -1310,6 +1407,12 @@ button.handoff-agent-pill:hover {
         flex-wrap: wrap;
         padding: 6px 10px;
     }
+
+    .instrument .tool-catalog-row {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 1px;
+        padding: 6px 0;
+    }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1319,48 +1422,94 @@ button.handoff-agent-pill:hover {
 }
 
 /* =====================================================================
-   新版执行汇总、未确认落盘警示、转存路径与主代理审批风险提示
+   无框 Run 收尾统计、未确认落盘警示、转存路径与主代理审批风险提示
    ===================================================================== */
-.entry-run-summary {
-    display: grid;
-    gap: 8px;
-    padding: 8px 12px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-card);
-    background: var(--panel-sub);
-    font-size: var(--font-size-meta);
+.run-summary-slot {
+    margin-top: 12px;
 }
 
-.entry-run-summary.is-failed {
-    border-color: var(--danger-line);
-    background: var(--danger-soft);
+.run-summary-slot,
+.run-summary-standalone {
+    --run-tone-ink: var(--muted);
 }
 
-.entry-run-summary-bar {
+.run-summary-slot.is-failed,
+.run-summary-standalone.is-failed {
+    --run-tone-ink: var(--danger-ink);
+}
+
+.run-summary-slot.is-interrupted,
+.run-summary-standalone.is-interrupted {
+    --run-tone-ink: var(--warn-ink);
+}
+
+.run-summary-notice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    margin-bottom: 6px;
+    padding-left: 10px;
+    border-left: 2px solid var(--run-tone-ink);
+    color: var(--muted);
+    font-size: var(--font-size-ui);
+    line-height: var(--line-height-meta);
+    overflow-wrap: anywhere;
+}
+
+.run-summary-notice strong {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 5px;
+    color: var(--run-tone-ink);
+    font-weight: 650;
+}
+
+.run-summary-line {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px 14px;
+    gap: 4px 10px;
+    color: var(--faint);
+    font-size: var(--font-size-meta);
+    line-height: var(--line-height-meta);
+    cursor: help;
 }
 
-.entry-run-summary-left,
-.entry-run-summary-right {
+.run-summary-group {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 2px 8px;
 }
 
-.entry-run-summary-metrics,
-.entry-run-summary-time {
+.run-summary-group > span {
+    white-space: nowrap;
+}
+
+.run-summary-val {
     color: var(--muted);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    transition: color var(--motion-duration) var(--ease-standard);
+}
+
+.run-summary-cache {
+    color: var(--accent-ink);
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
 }
 
-.entry-run-summary-error {
-    margin-top: 0;
+.run-summary-sep {
+    width: 1px;
+    height: 10px;
+    flex: none;
+    background: var(--line-strong);
+}
+
+.run-summary-line:hover .run-summary-val {
+    color: var(--ink);
 }
 
 .uncommitted-exit-banner {

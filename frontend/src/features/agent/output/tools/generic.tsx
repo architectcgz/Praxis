@@ -9,7 +9,6 @@ import {
     normalizeDisplayPath,
     readNumber,
     readString,
-    readStringArray,
     type GenericToolOutput,
     type JsonObject,
     type ToolBaseState,
@@ -19,8 +18,6 @@ import { ToolInputFields, ToolResultContent } from './shared'
 
 const GENERIC_TOOL_LABELS: Record<string, string> = {
     search_files: '搜索',
-    list_tools: '发现工具',
-    load_tools: '加载工具',
     list_subagents: '子代理状态',
     list_subagent_definitions: '代理角色',
     list_agent_definitions: '代理角色',
@@ -40,14 +37,11 @@ type GenericToolModel = ToolPanelModel & {
 function parseGenericTool(base: ToolBaseState): GenericToolModel {
     const label = GENERIC_TOOL_LABELS[base.name] || base.name || '工具'
     const result = base.resultObj ?? {}
-    const loadedNames = base.name === 'load_tools' ? readStringArray(base.inputObj, 'names') : []
     const pattern = readString(base.inputObj, 'pattern').trim()
     const genericPath = normalizeDisplayPath(readString(base.inputObj, 'path'))
-    const summary = loadedNames.length > 0
-        ? loadedNames.join(', ')
-        : pattern
-            ? (genericPath ? `${pattern} · ${genericPath}` : pattern)
-            : genericPath || label
+    const summary = pattern
+        ? (genericPath ? `${pattern} · ${genericPath}` : pattern)
+        : genericPath || label
 
     const resultSize = readNumber(result, 'size')
     const nextOffset = readNumber(result, 'nextOffset')

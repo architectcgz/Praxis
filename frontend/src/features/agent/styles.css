@@ -97,10 +97,6 @@
     }
 }
 
-.agent-activity .thinking-details-streaming {
-    padding-right: 0;
-}
-
 @media (max-width: 720px) {
     .agent-conversation {
         --session-gutter: 16px;

@@ -4,18 +4,20 @@ import { formatDuration } from './timing'
 import './styles.css'
 
 /** 耗时直接来自所属条目；是否正在执行由调用方的业务状态决定。 */
-export function DurationLabel({ record, running = false, label = '耗时', compact = false }: {
+export function DurationLabel({ record, running = false, label = '耗时', compact = false, title }: {
     record?: Timing | null
     running?: boolean
     label?: string
     compact?: boolean
+    title?: string
 }) {
     const elapsed = useElapsed(record?.startedAt, running, record?.durationMs ?? undefined)
     if (!record) return null
     const value = elapsed === undefined ? '未知（中断）' : `${running ? '约 ' : ''}${formatDuration(elapsed)}`
     const text = label ? `${label} ${value}` : value
     const firstResponse = record.firstResponseMs == null ? '' : ` · 首响应 ${formatDuration(record.firstResponseMs)}`
-    return <span className="operation-duration" title={`${text}${firstResponse}${running ? '；运行中为估算值，结束后使用后端实测耗时' : ''}`}>
+    const defaultTitle = `${text}${firstResponse}${running ? '；运行中为估算值，结束后使用后端实测耗时' : ''}`
+    return <span className="operation-duration" title={title || defaultTitle}>
         {text}{compact ? '' : firstResponse}
     </span>
 }

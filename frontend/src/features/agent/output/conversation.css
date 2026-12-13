@@ -750,25 +750,25 @@
 }
 
 /* =====================================================================
-   思考摘要：一行，可展开，不占独立卡片
+   思考摘要：方案 B 无底色编者注（左箭头与工具轴线对齐，收起/展开全宽零位移）
    ===================================================================== */
 .thinking-details {
     min-width: 0;
     max-width: 100%;
     margin: 0 0 var(--message-content-gap, 14px);
-    color: var(--faint);
+    color: var(--muted);
 }
 
 .thinking-toggle {
     display: flex;
-    min-height: 28px;
+    width: 100%;
+    min-height: 30px;
     align-items: center;
     gap: 8px;
-    padding: 3px 10px;
-    margin-left: 0;
-    border: 1px solid var(--line);
+    padding: 0 12px;
+    border: 0;
     border-radius: var(--radius-control);
-    background: var(--paper-2);
+    background: transparent;
     color: var(--muted);
     font-size: var(--font-size-meta);
     cursor: pointer;
@@ -781,7 +781,7 @@
 }
 
 .thinking-toggle:hover {
-    background: var(--fill);
+    background: var(--fill-soft);
     color: var(--ink);
 }
 
@@ -790,49 +790,83 @@
     outline-offset: 2px;
 }
 
-.thinking-mark,
-.thinking-chevron {
+.thinking-chevron,
+.thinking-mark {
     flex: none;
+    color: var(--faint);
 }
 
 .thinking-chevron {
-    transition: transform var(--motion-duration) var(--ease-standard);
+    transition: transform var(--motion-duration-emphasized) var(--ease-standard), color var(--motion-duration) var(--ease-standard);
+}
+
+.thinking-toggle:hover .thinking-chevron,
+.thinking-details[open] > .thinking-toggle .thinking-chevron {
+    color: var(--ink);
+}
+
+.thinking-details[open] > .thinking-toggle .thinking-chevron {
+    transform: rotate(90deg);
+}
+
+.thinking-label {
+    flex: none;
+    color: inherit;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.thinking-details-streaming .thinking-label {
+    color: var(--live-ink);
+}
+
+.thinking-details-streaming .thinking-mark {
+    color: var(--live);
 }
 
 .thinking-preview {
     min-width: 0;
     flex: 1;
+    margin: 0 4px;
     overflow: hidden;
+    color: color-mix(in srgb, var(--muted) 45%, var(--faint));
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
-.thinking-details[open] > .thinking-toggle {
-    width: fit-content;
-    max-width: 100%;
-}
-
-.thinking-label {
-    color: var(--muted);
-    font-weight: 600;
-    white-space: nowrap;
-}
-
-.thinking-details[open] > .thinking-toggle .thinking-chevron {
-    transform: rotate(180deg);
+.thinking-details[open] > .thinking-toggle .thinking-preview {
+    height: 1px;
+    color: transparent;
+    background: repeating-linear-gradient(to right, var(--line-strong) 0 2px, transparent 2px 6px);
 }
 
 .thinking-content {
     min-width: 0;
-    margin: 8px 0 4px 6px;
-    padding: 2px 0 4px 14px;
-    border-inline-start: 2px solid var(--line-strong);
+    padding: 4px 16px 8px 34px;
 }
 
 .thinking-content .message-markdown {
     color: var(--muted);
     font-size: var(--font-size-ui);
     line-height: var(--line-height-body);
+    counter-reset: thinking-para;
+}
+
+.thinking-content .message-markdown > p {
+    position: relative;
+    counter-increment: thinking-para;
+}
+
+.thinking-content .message-markdown > p::before {
+    content: counter(thinking-para, decimal-leading-zero);
+    position: absolute;
+    top: 2px;
+    right: calc(100% + 9px);
+    width: 2ch;
+    color: var(--faint);
+    font: 11px/22px var(--mono);
+    text-align: right;
+    user-select: none;
 }
 
 .thinking-content :is(strong, h1, h2, h3, h4, h5, h6) {
@@ -842,7 +876,7 @@
 }
 
 .thinking-content .message-markdown > :not(:last-child) {
-    margin-bottom: 10px;
+    margin-bottom: 8px;
 }
 
 /* =====================================================================
@@ -913,6 +947,21 @@
 
 .message-copy-actions:empty {
     display: none;
+}
+
+.run-summary-slot + .message-copy-actions {
+    margin-top: 6px;
+}
+
+.message-timing-elapsed .operation-duration {
+    cursor: help;
+    transition: color var(--motion-duration) var(--ease-standard);
+}
+
+.message-timing-elapsed .operation-duration:hover {
+    color: var(--accent-ink);
+    text-decoration: underline dotted var(--accent-line);
+    text-underline-offset: 4px;
 }
 
 .message-timing,

@@ -189,6 +189,7 @@ export function StreamingTurnView({
                         usage={currentReq.usage}
                         record={currentReq.timing ?? { startedAt: currentReq.startedAt }}
                         running={active && currentReq.status === 'running'}
+                        durationOnly
                     />
                 </div>
             )}

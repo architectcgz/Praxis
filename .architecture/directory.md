@@ -348,8 +348,9 @@ frontend/
     │   │           ├── bash.tsx         # bash 终端工具逻辑、UI 与冻结审批预览实现
     │   │           ├── readFile.tsx     # read_file UTF-8 字节文件读取工具逻辑、UI 与审批详情实现
     │   │           ├── applyPatch.tsx   # apply_patch 跨平台补丁差异工具逻辑、UI 与冻结审批预览实现
+    │   │           ├── discovery.tsx    # list_tools / load_tools 工具目录精简清册逻辑与 UI 实现
     │   │           ├── subagent.tsx     # 主子协作工具（委派/等待汇报/取消/主动汇报）独立卡片逻辑与 UI 实现
-    │   │           └── generic.tsx      # 通用兜底工具（含元工具与未来扩展工具）参数/输出面板实现
+    │   │           └── generic.tsx      # 通用兜底工具（含未来扩展工具）参数/输出面板实现
     │   └── timing/                      # [design-frontend-agent | REQ-EXEC-02]
     │       ├── DurationLabel.tsx        # 等宽数字时长展示组件
     │       ├── timing.ts                # 毫秒时长格式化工具

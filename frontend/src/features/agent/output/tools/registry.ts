@@ -9,6 +9,7 @@ import {
     type ToolResultInput,
     type ToolStatus,
 } from './definition'
+import { discoveryTools } from './discovery'
 import { genericTool } from './generic'
 import { readFileTool } from './readFile'
 import { subagentTools } from './subagent'
@@ -17,6 +18,7 @@ const REGISTERED_TOOLS: readonly RegisteredTool[] = [
     bashTool,
     readFileTool,
     applyPatchTool,
+    ...discoveryTools,
     ...subagentTools,
 ]
 

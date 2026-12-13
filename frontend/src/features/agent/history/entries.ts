@@ -16,6 +16,7 @@ export type ConversationBlock =
         hasContinuation: boolean
         copyContent: string
         pairedResults?: Record<string, PairedToolResult>
+        runSummary?: RunSummaryHistoryEntry
     }
     | {
         kind: 'summary'
@@ -122,7 +123,7 @@ export function buildConversationBlocks(entries: readonly HistoryEntry[]): Conve
     }
 
     let currentGroupTexts: string[] = []
-    return rawBlocks.map((block, index) => {
+    const groupedBlocks: ConversationBlock[] = rawBlocks.map((block, index) => {
         if (!isAssistantBlock(block)) {
             if (breaksAssistantGroup(block)) {
                 currentGroupTexts = []
@@ -169,4 +170,21 @@ export function buildConversationBlocks(entries: readonly HistoryEntry[]): Conve
             pairedResults: block.pairedResults,
         }
     })
+
+    // 第四趟：将紧跟在助手回复末尾的 run_summary 归属到该回复块内，避免作为孤立横幅打断阅读流。
+    const mergedBlocks: ConversationBlock[] = []
+    for (const block of groupedBlocks) {
+        if (block.kind === 'run_summary') {
+            const previous = mergedBlocks[mergedBlocks.length - 1]
+            if (previous?.kind === 'message' && previous.entry.role === 'assistant' && !previous.runSummary) {
+                mergedBlocks[mergedBlocks.length - 1] = {
+                    ...previous,
+                    runSummary: block.entry,
+                }
+                continue
+            }
+        }
+        mergedBlocks.push(block)
+    }
+    return mergedBlocks
 }

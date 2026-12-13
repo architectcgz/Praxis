@@ -121,7 +121,7 @@ type GroupedToolSegment =
 
 /**
  * 通用工具组容器：
- * 依据注册表声明的布局类型，自动将连续账本工具收拢进同一张 `.acts`，将独立卡片工具放入 `.handoff-slot`。
+ * 依据注册表声明的布局类型，自动将连续普通工具排列进 `.acts` 间隔列表，将独立卡片工具放入 `.handoff-slot`。
  */
 export function ToolPanelGroup({
     items,

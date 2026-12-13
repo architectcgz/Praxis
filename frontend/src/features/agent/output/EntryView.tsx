@@ -1,6 +1,6 @@
 import { memo, type ReactNode } from 'react'
-import { Archive, CheckCircle2, ChevronDown, CircleAlert, CornerDownRight, Flag } from 'lucide-react'
-import { DateTime } from '../../../components/ui'
+import { Archive, ChevronDown, CircleAlert, CircleStop, CornerDownRight } from 'lucide-react'
+import { DateTime, formatDateTime } from '../../../components/ui'
 import {
     formatRunFailure,
     type ContentBlock,
@@ -16,7 +16,6 @@ import type { AgentDirectory } from '../types'
 import { CopyIconButton } from './CopyIconButton'
 import { MessageMarkdown } from './MarkdownViews'
 import { MessageTiming } from './MessageTiming'
-import { OutputStatus } from './OutputStatus'
 import { ThinkingDetails } from './ThinkingDetails'
 import { ToolPanelGroup, type ToolPanelItem } from './tools'
 
@@ -54,7 +53,7 @@ export const EntryView = memo(function EntryView({
         return <ModelErrorEntryCard entry={block.entry} sessionId={sessionId} />
     }
     if (block.kind === 'run_summary') {
-        return <RunSummaryEntryCard entry={block.entry} />
+        return <RunSummaryMeta entry={block.entry} standalone />
     }
 
     const message = block.entry
@@ -133,8 +132,15 @@ export const EntryView = memo(function EntryView({
                     }) : textContent && <MessageMarkdown content={textContent} sessionId={sessionId} />}
                 </>
             ) : textContent && <p>{textContent}</p>}
+            {block.runSummary && <RunSummaryMeta entry={block.runSummary} />}
             <MessageActions content={block.hasContinuation ? '' : block.copyContent}>
-                {messageRole === 'assistant' && <MessageTiming usage={message.usage} record={message.timing} />}
+                {messageRole === 'assistant' && !block.runSummary && (
+                    <MessageTiming
+                        usage={message.usage}
+                        record={message.timing}
+                        durationOnly={block.hasContinuation}
+                    />
+                )}
             </MessageActions>
         </article>
     )
@@ -246,48 +252,86 @@ function ModelErrorEntryCard({ entry, sessionId }: { entry: ModelErrorHistoryEnt
     )
 }
 
-function RunSummaryEntryCard({ entry }: { entry: RunSummaryHistoryEntry }) {
-    const outcomeStatus = entry.outcome === 'completed'
-        ? 'completed'
-        : entry.outcome === 'interrupted'
-            ? 'cancelled'
-            : 'failed'
+function RunSummaryMeta({ entry, standalone = false }: { entry: RunSummaryHistoryEntry; standalone?: boolean }) {
     const outcomeLabel = entry.outcome === 'completed'
         ? '执行完成'
         : entry.outcome === 'interrupted'
             ? '已中止'
             : '执行失败'
     const formattedUsage = formatUsageSummary(entry.run.usage, entry.run.modelRequests, '本次执行累计用量')
+    const finishedAt = formatDateTime(entry.at)
+    const hasTokenSegment = formattedUsage.hasAnyReport || entry.run.modelRequests > 0
+    const tooltip = [
+        `${outcomeLabel} · ${entry.run.turns} 轮 · ${entry.run.modelRequests} 次请求 · ${entry.run.toolCalls} 次工具`,
+        `耗时：${formatDuration(entry.durationMs)}`,
+        formattedUsage.details,
+        finishedAt.valid ? `结束时间：${finishedAt.formatted}` : '',
+    ].filter(Boolean).join('\n')
 
-    return (
-        <article className={`message entry-run-summary is-${entry.outcome}`} data-entry-offset={entry.offset}>
-            <div className="entry-run-summary-bar">
-                <div className="entry-run-summary-left">
-                    {entry.outcome === 'completed'
-                        ? <CheckCircle2 size={13} strokeWidth={1.9} aria-hidden="true" />
-                        : <Flag size={13} strokeWidth={1.9} aria-hidden="true" />}
-                    <OutputStatus status={outcomeStatus} label={outcomeLabel} />
-                    <span className="entry-run-summary-metrics">
-                        {entry.run.turns} 轮 · {entry.run.modelRequests} 次请求 · {entry.run.toolCalls} 次工具
-                    </span>
-                </div>
-                <div className="entry-run-summary-right">
-                    <span className="operation-duration">{formatDuration(entry.durationMs)}</span>
-                    {formattedUsage.labels.length > 0 && (
-                        <span className="operation-token-usage" title={formattedUsage.details}>
-                            {formattedUsage.labels.map((label) => <span key={label}>{label}</span>)}
-                        </span>
-                    )}
-                    <DateTime value={entry.at} className="entry-run-summary-time" fallback="未知时间" />
-                </div>
-            </div>
-            {entry.error && (
-                <div className="message-error-box entry-run-summary-error" role="alert">
-                    <CircleAlert size={14} strokeWidth={1.8} aria-hidden="true" />
-                    <span>{formatRunFailure(entry.error)}</span>
+    const content = (
+        <>
+            {entry.outcome !== 'completed' && (
+                <div className="run-summary-notice" role={entry.outcome === 'failed' ? 'alert' : 'status'}>
+                    <strong>
+                        {entry.outcome === 'failed'
+                            ? <CircleAlert size={13} strokeWidth={1.9} aria-hidden="true" />
+                            : <CircleStop size={13} strokeWidth={1.9} aria-hidden="true" />}
+                        {outcomeLabel}
+                    </strong>
+                    {entry.error && <span>{formatRunFailure(entry.error)}</span>}
                 </div>
             )}
-        </article>
+            <div className="run-summary-line" title={tooltip} aria-label={tooltip}>
+                <span className="run-summary-group">
+                    <span className="run-summary-val">{formatDuration(entry.durationMs)}</span>
+                </span>
+                {hasTokenSegment && (
+                    <>
+                        <span className="run-summary-sep" aria-hidden="true" />
+                        <span className="run-summary-group">
+                            {formattedUsage.hasAnyReport ? (
+                                <>
+                                    <span>总计 <span className="run-summary-val">{formattedUsage.totalLabel}</span></span>
+                                    <span>输入 <span className="run-summary-val">{formattedUsage.inputLabel}</span></span>
+                                    <span>输出 <span className="run-summary-val">{formattedUsage.outputLabel}</span></span>
+                                    {formattedUsage.cacheRate !== null && (
+                                        <span>
+                                            缓存{' '}
+                                            <span className={formattedUsage.cacheRate > 0 ? 'run-summary-cache' : 'run-summary-val'}>
+                                                {formattedUsage.cacheRate}%
+                                            </span>
+                                        </span>
+                                    )}
+                                </>
+                            ) : (
+                                <span>用量未上报</span>
+                            )}
+                        </span>
+                    </>
+                )}
+                <span className="run-summary-sep" aria-hidden="true" />
+                <span className="run-summary-group">
+                    <span><span className="run-summary-val">{entry.run.modelRequests}</span> 次请求</span>
+                    {entry.run.toolCalls > 0 && (
+                        <span><span className="run-summary-val">{entry.run.toolCalls}</span> 次工具</span>
+                    )}
+                </span>
+            </div>
+        </>
+    )
+
+    if (standalone) {
+        return (
+            <article className={`message run-summary-standalone is-${entry.outcome}`} data-entry-offset={entry.offset}>
+                {content}
+            </article>
+        )
+    }
+
+    return (
+        <div className={`run-summary-slot is-${entry.outcome}`} data-entry-offset={entry.offset}>
+            {content}
+        </div>
     )
 }
 
