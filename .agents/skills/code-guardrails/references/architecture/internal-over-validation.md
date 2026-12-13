@@ -15,7 +15,7 @@ rule: 只有证明同一保证覆盖所有相关入口且到使用点一直有�
 
 ## 适用边界
 
-只判断一处已有或拟新增的内部检查、回退、过滤或拷贝是否必要。谁应建立原始保证见[校验归属](./validation-boundaries.md)，对外错误映射见[错误契约](../logic/error-protocol.md)。
+只判断一处已有或拟新增的内部检查、回退、过滤或拷贝是否必要。谁应建立原始保证见[校验归属](./validation-boundaries.md)，若分支由上游返回契约过宽（通用 `error`、双通道失败或允许传出 `nil`）逼出先看[上游契约](./upstream-contract-narrowing.md)，对外错误映射见[错误契约](../logic/error-protocol.md)。
 
 ## 审查要点
 

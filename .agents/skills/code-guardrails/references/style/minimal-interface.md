@@ -19,7 +19,7 @@ rule: 接口与方法须守住单一职责与最小能力边界，只接收本�
 
 ## 适用边界
 
-这里只判断接口能力范围、函数参数最小化、方法职责内聚与文件划分。替换实现后的行为兼容归[行为可替换性](../logic/behavioral-substitution.md)，函数内防御分支归[内部防御](../architecture/internal-over-validation.md)，整包字段解包与对象所有权穿透归[字段归属](./explicit-field-ownership.md)，线性循环内的回调控制反转归[控制流](./control-flow.md)，取消信号检查点归属归[取消边界](../logic/cancellation-boundaries.md)。
+这里只判断接口能力范围、函数参数最小化、方法职责内聚与文件划分。返回契约过宽、错误归属与按生命周期分层持有依赖归[上游契约](../architecture/upstream-contract-narrowing.md)，替换实现后的行为兼容归[行为可替换性](../logic/behavioral-substitution.md)，函数内防御分支归[内部防御](../architecture/internal-over-validation.md)，整包字段解包与对象所有权穿透归[字段归属](./explicit-field-ownership.md)，线性循环内的回调控制反转归[控制流](./control-flow.md)，取消信号检查点归属归[取消边界](../logic/cancellation-boundaries.md)。
 
 **[EXCEPTION]**
 - 导出 API、接口实现、框架回调、生成绑定、反射注册或平台专用代码可能没有直接引用。核实支持的构建目标与外部契约；不能排除间接消费时列为待核实。
