@@ -32,7 +32,7 @@ read_when: 开发或修改应用启动初始化、默认配置补齐接入、内
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `bootstrap` | `Assemble(ctx context.Context, opts Options) (*Runtime, error)` | 按确定性拓扑完成目录、日志、工具表、配置、元数据库初始化与存储打开、引擎与核心运行域装配，产出 `*Runtime`；任一步失败立即逆序关闭已开资源并透传 `*core.Error` |
-| `bootstrap` | `RegisterBuiltinTools(spill tools.OutputSpill, policy config.Policy) *tools.ToolRegistry` | 构造并冻结全局工具注册表：注册可配置业务工具（`read_file`、`search_files`（注入解析得到的随包 `rg` 路径）、`apply_patch`、`bash`）并保留系统内置元工具与主子协作工具名，供 `config.Load` 与运行期只读共享 |
+| `bootstrap` | `RegisterBuiltinTools() (*tools.ToolRegistry, error)` | 构造并冻结全局工具注册表：注册可配置业务工具（`read_file`、`search_files`（注入解析得到的随包 `rg` 路径）、`apply_patch`、`bash`）并保留系统内置元工具与主子协作工具名，供 `config.Load` 与运行期只读共享 |
 | `bootstrap` | `LoadInitialConfig(ctx context.Context, root config.DataRoot, registry *tools.ToolRegistry) (*config.Config, error)` | 执行目录就绪、首启不覆写默认补齐（`O_EXCL`）与 `config.Load` 全量消费字段校验，产出全进程不可变共享 `*config.Config` |
 | `Runtime` | `CloseResources(ctx context.Context) error` | 仅在 SDK 完成排空后关闭数据库和日志；平级错误汇总，清理次错不遮盖主错 |
 

@@ -27,8 +27,8 @@ read_when: 开发或修改主代理审批策略（ask/auto/bypass）、冻结参
 
 ### 构造与装配依赖
 
-- `NewGate(deps Dependencies) *Gate`
-  - 注入依赖：`Emitter func(core.Event)`（跨会话共享的事件出口）与 `ReviewPolicy`（`Timeout`、`MaxTextBytes`、`TargetReasonChars`、`MaxReasonBytes` 等审核常量）；风险审核详情与降级诊断直接经进程默认 `slog` 写入 `praxis.log`；装配完成后配置与事件出口只读，跨会话并发复用。
+- `NewGate(emitter func(core.Event)) *Gate`
+  - 注入依赖：跨会话共享的事件出口 `emitter`；风险审核超时（1 分钟）、输入截断上限（4 KiB）、目标理由字数（200 字符）与理由字节上限（1000 字节）均内聚为 `approval` 包内常量；风险审核详情与降级诊断直接经进程默认 `slog` 写入 `praxis.log`；装配完成后事件出口只读，跨会话并发复用。
 
 ### 方法清单
 
@@ -53,7 +53,7 @@ read_when: 开发或修改主代理审批策略（ask/auto/bypass）、冻结参
 - **冻结输入防漂移不变量**：`core.ToolApprovalRequired` 与风险审核提示词均消费同一份 `FrozenInput json.RawMessage`（已由 `tools.Prepare` 归一化冻结），用户与审核模型所见即批准后实际执行内容。
 - **风险审核非流式结构化输出不变量（B5）**：
   - 审核提示词明确将用户任务、工具名与参数视为不可信数据防提示注入，强制通过 `OutputSchema` 要求 JSON `{ "verdict": "safe" | "dangerous" | "uncertain", "reason": string }`，并直接通过 `CompleteReview` 走非流式请求一次取回完整响应；
-  - `approval/review.go` 在 `CompleteReview` 返回后校验 `StopReason == completed`、严格 JSON 解码（拒绝多余字段、重复键与尾随数据）、枚举合法性及 `reason` 长度/UTF-8 裁剪（`MaxReasonBytes`）；
+  - `approval/review.go` 在 `CompleteReview` 返回后校验 `StopReason == completed`、严格 JSON 解码（拒绝多余字段、重复键与尾随数据）、枚举合法性及 `reason` 长度/UTF-8 裁剪（上限 1000 字节）；
   - 升级人工确认时，`aiRiskReason` 仅作界面纯文本风险提示标注，绝不参与任何程序控制分支；即便审核失败并降级人工确认，其返回的累计 `Attempts` 与 `TotalUsage` 仍一并随 `Result` 回传不漏账。
 
 ## 5. 关键流程与并发/异常边界

@@ -14,8 +14,8 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 - **负责**：
   - 提供单次执行前的初始模型上下文构建 `Build`：将 `Session.ReadContextHistory` 返回的历史切片（最近一条 `Summary`、其 `RetainedOffsets` 原文及后续 `Message`）组装为协议中立 `ModelContext`，自动过滤不回传模型的 `thinking` 块与非上下文条目（`ModelRequestError`、`ModelRequestInterrupted`、`RunSummary`）。
   - 提供单次 ReAct 循环内的纯内存上下文演进方法 `ModelContext.Append`、`ModelContext.LoadedTools` 与 `CompressResult.CommitSummaryOffset`：与 `Build` 共用同一套单条目过滤规则，供 `Loop` 在每条新产出落盘拿到物理偏移后增量更新局部 `workingCtx`，不在 `Session` 上常驻缓存历史切片。
-  - 提供单次 ReAct 循环局部变量 `Budget`：内聚持有 `BudgetPolicy`（安全余量、请求结构预留与 90% 高水位触发阈值）及基于实测 `input_tokens` 与消息前缀散列的锚点缓存，按 `provider` 实际协议编码口径通过 `Check` 判定预算是否充足或需触发压缩，通过 `Observe` 校准实测锚点、通过 `Reset` 清空锚点。
-  - 提供无状态压缩器 `Compressor`：内聚持有 `CompressionPolicy`（含 `BudgetPolicy`、10%–20% 目标水位与 `MaxSummaryTokens`）与 `Hooks *hook.Dispatcher`（`BeforeCompression`/`AfterCompression`），在预算不足时通过 `Compress` 完成自动尾定位当前输入、三档阶梯保留（`retainedTail -> inputOnly -> summaryOnly`）与滚动摘要压缩；必留内容超限时返回 `execution_resource_limit`，严禁静默截断用户输入或进入无限压缩循环。
+  - 提供单次 ReAct 循环局部变量 `Budget`：内置安全余量、请求结构预留与 90% 高水位触发阈值，并维护基于实测 `input_tokens` 与消息前缀散列的锚点缓存，按 `provider` 实际协议编码口径通过 `Check` 判定预算是否充足或需触发压缩，通过 `Observe` 校准实测锚点、通过 `Reset` 清空锚点。
+  - 提供无状态压缩器 `Compressor`：内置 10%–20% 目标水位（默认 15%）与摘要长度上限（4096 tokens），持有 `Hooks *hook.Dispatcher`（`BeforeCompression`/`AfterCompression`），在预算不足时通过 `Compress` 完成自动尾定位当前输入、三档阶梯保留（`retainedTail -> inputOnly -> summaryOnly`）与滚动摘要压缩；必留内容超限时返回 `execution_resource_limit`，严禁静默截断用户输入或进入无限压缩循环。
 - **不负责**：
   - 不直接操作磁盘文件、JSONL 日志或 `storage`（历史切片与摘要模型调用均通过参数与回调函数注入）。
   - 不发起网络请求或处理上游重试（由调用方将非流式摘要模型请求封装为 `RequestSummaryFunc` 注入）。
@@ -25,10 +25,10 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 
 ### 构造与装配依赖
 
-- `NewBudget(policy BudgetPolicy) *Budget`
-  - 每次进入 `Loop.Execute` 时在局部栈帧内构造，注入只读 `BudgetPolicy`（`MinMarginTokens`/`MarginPercent`/`RequestReserveTokens`/`NearLimitPercent=90`），用于该次 Run 的协议对齐预算判定与实测 `input_tokens` 前缀锚点校准（不跨 Run 持久化）。
-- `NewCompressor(policy CompressionPolicy, hooks *hook.Dispatcher) *Compressor`
-  - 装配期注入不可变 `CompressionPolicy`（内嵌 `BudgetPolicy`，以及 `TargetUsagePercent=15`（10%–20% 区间）、`MaxSummaryTokens`）与 `Hooks *hook.Dispatcher`（负责 `BeforeCompression` / `AfterCompression`；`AfterCompression` 失败直接经进程默认 `slog` 写入 `praxis.log`）；实例无可变运行态，全进程并发复用，上层 `Loop` 无需感知压缩算法、日志器或额外注入 `Hooks`。
+- `NewBudget() *Budget`
+  - 每次进入 `Loop.Execute` 时在局部栈帧内构造，使用包内固化的预算阈值常量（最小余量 256 tokens、2% 余量、请求结构预留 128 tokens、90% 高水位），用于该次 Run 的协议对齐预算判定与实测 `input_tokens` 前缀锚点校准（不跨 Run 持久化）。
+- `NewCompressor(hooks *hook.Dispatcher) *Compressor`
+  - 装配期仅注入 `Hooks *hook.Dispatcher`（负责 `BeforeCompression` / `AfterCompression`；`AfterCompression` 失败直接经进程默认 `slog` 写入 `praxis.log`），压缩目标水位（15%，处于 10%–20% 区间）与摘要长度上限（4096 tokens）为包内常量；实例无可变运行态，全进程并发复用，上层 `Loop` 无需感知压缩算法、日志器或额外注入 `Hooks`。
 
 ### 方法清单
 
@@ -51,7 +51,7 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 
 ## 4. 核心数据结构与状态不变量
 
-- **预算判定与压缩执行分离不变量**：`Budget`（内聚 `BudgetPolicy` 与实测前缀锚点）唯一负责常态容量估算、硬超限拦截与 90% 高水位判定；`Compressor`（内聚 `CompressionPolicy` 与 `Hooks`）不持有也不接收 `*Budget`，仅在预算不足时执行压缩，策略阈值与 Hook 编排均收敛在 `context` 包内，不向调用方泄漏。
+- **预算判定与压缩执行分离不变量**：`Budget`（内聚预算阈值常量与实测前缀锚点）唯一负责常态容量估算、硬超限拦截与 90% 高水位判定；`Compressor`（内聚压缩目标常量与 `Hooks`）不持有也不接收 `*Budget`，仅在预算不足时执行压缩，策略阈值与 Hook 编排均收敛在 `context` 包内，不向调用方泄漏。
 - **前缀锚点校准不变量（`Budget`）**：`Budget` 仅在 `shapeHash(model/tools/system)` 与历史前缀逐条可见内容散列全部命中时复用上次真实 `actualInputTokens` 并叠加新增尾部估算；只要发生压缩、切模型或展开新工具导致前缀失配，立即清空锚点并回退全量估算。
 - **冷建与热演进同构不变量**：
   - `Build` 内部直接复用与 `ModelContext.Append` 相同的单条目规范化逻辑（过滤 `thinking` 块，跳过 `ModelRequestError`、`ModelRequestInterrupted` 与 `RunSummary`）；
@@ -59,7 +59,7 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 - **自定位与 10%–20% 压缩目标不变量**：
   - 无需外部传入输入偏移——`Compressor` 直接从历史尾部倒找最近一条本轮输入（主代理：`role == "user"` 且 `origin == ""`；子代理：`origin == "directive"`）；
   - 保留最近工具上下文时始终按完整 `(assistant tool_call, role:tool tool_result)` 成对保留，并将所留条目的物理偏移写入 `Summary.RetainedOffsets`；
-  - 预算高水位触发阈值 **90%**，压缩后总输入占用目标压至可用窗口的 **10%–20%（默认 15%）**，摘要请求线缆输出上限沿用配置边界已校验的 `Model.MaxOutputTokens`，摘要目标长度由提示词与 `min(MaxSummaryTokens, Model.MaxOutputTokens, percent(availableBudget, TargetUsagePercent))` 共同约束，并经 `StopReason` 正常终态校验与保留档位容量验收，确保单次压缩释放约 80%–85% 空间且绝不写入半成品摘要；
+  - 预算高水位触发阈值 **90%**，压缩后总输入占用目标压至可用窗口的 **10%–20%（默认 15%）**，摘要请求线缆输出上限沿用配置边界已校验的 `Model.MaxOutputTokens`，摘要目标长度由提示词与 `min(4096, Model.MaxOutputTokens, percent(availableBudget, 15%))` 共同约束，并经 `StopReason` 正常终态校验与保留档位容量验收，确保单次压缩释放约 80%–85% 空间且绝不写入半成品摘要；
   - 按预算余量依次尝试三档无损保留：`retainedTail`（当前本轮输入 + 最近完整工具对，放不下则直接并入摘要正文） -> `inputOnly`（仅保留当前本轮输入） -> `summaryOnly`（仅摘要）；若连 `summaryOnly` 仍无法容纳或压缩后仍超预算，直接返回 `execution_resource_limit`。
 - **延迟工具与防注入不变量**：
   - `Summary.LoadedTools` 完整继承压缩前 `value.LoadedTools()`，确保连续多次压缩不丢失已加载能力（下轮仍与当前 Run 授权集求交集）；
@@ -67,7 +67,7 @@ read_when: 开发或修改活跃历史窗口构建与增量演进、前缀缓存
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`Run 启动前 Build 构造初始 ModelContext -> 进入 Loop 局部栈帧初始化 budget := NewBudget(budgetPolicy) -> 每轮先调用 budget.Check(workingCtx, req, shapeKey) -> 若未达高水位且未超窗直接发起模型请求；若 check.NeedsCompression 为真，调用 compressor.Compress(ctx, workingCtx, opts, requestSummary) 执行 BeforeCompression -> 确定保留档位并分片滚动归并摘要 -> 校验压缩后总占用 <= 可用预算 -> AfterCompression -> 返回 Summary 交 Loop 落盘，经 CommitSummaryOffset 切换至 NextContext 并调用 budget.Reset() -> 发起模型请求，成功后调用 budget.Observe 校准锚点 -> 新产出的 assistant/tool 条目落盘后经 ModelContext.Append 增量进入下轮`。
+- **正常流程**：`Run 启动前 Build 构造初始 ModelContext -> 进入 Loop 局部栈帧初始化 budget := NewBudget() -> 每轮先调用 budget.Check(workingCtx, req, shapeKey) -> 若未达高水位且未超窗直接发起模型请求；若 check.NeedsCompression 为真，调用 compressor.Compress(ctx, workingCtx, opts, requestSummary) 执行 BeforeCompression -> 确定保留档位并分片滚动归并摘要 -> 校验压缩后总占用 <= 可用预算 -> AfterCompression -> 返回 Summary 交 Loop 落盘，经 CommitSummaryOffset 切换至 NextContext 并调用 budget.Reset() -> 发起模型请求，成功后调用 budget.Observe 校准锚点 -> 新产出的 assistant/tool 条目落盘后经 ModelContext.Append 增量进入下轮`。
 - **并发与锁边界**：`Compressor` 与 `Build` 无可变运行态，全进程并发安全复用；`ModelContext` 与 `Budget` 均归单次 ReAct 循环单协程栈帧独占访问，无需内部锁。
 - **失败与取消边界**：
   - 若 `BeforeCompression` 返回错误，立刻中止并返回 `generic.internal_error`；`AfterCompression` 错误仅记日志不回滚摘要；

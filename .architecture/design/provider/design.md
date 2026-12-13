@@ -25,8 +25,8 @@ read_when: 开发或修改 OpenAI Chat / OpenAI Responses / Anthropic 三大协�
 
 ### 构造与装配依赖
 
-- `router.New(deps router.Dependencies) *router.Router`
-  - 注入依赖：`Credentials`（只读凭据读取接口，按 `ProviderID` 取得 API Key）、`HTTPClient`（由 `httpclient.NewClient` 构造的普通/流式代理 HTTP 客户端）、`StreamLimits streaming.Limits`（单帧上限 2 MiB、事件通道缓冲 16、错误体上限）与 `MaxResponseBytes`（非流式 JSON 响应体上限）。
+- `router.New(credentials Credentials, client *httpclient.Client) *router.Router`
+  - 注入依赖：`credentials`（只读凭据读取接口，按 `ProviderID` 取得 API Key）与 `client`（由 `httpclient.NewClient(proxy)` 构造的普通/流式代理 HTTP 客户端）；HTTP 超时、非流式 JSON 响应体上限（4 MiB）、上游错误体上限（16 KiB）与 SSE 流单帧上限（2 MiB）/事件通道缓冲（16）分别内聚为 `httpclient` 与 `streaming` 的包内常量。
 
 ### 方法清单
 
@@ -38,7 +38,7 @@ read_when: 开发或修改 OpenAI Chat / OpenAI Responses / Anthropic 三大协�
 | `provider` 包函数 | `ActiveTools(req Request) []tools.ToolDefinition` | 结合 `Tools`、`DeferredTools` 与 `LoadedTools` 计算本轮实际参与编码的工具目录 |
 | `provider` 包函数 | `NormalizeToolCallIDs(...)` | 跨协议确定性规范化 `tool_call_id`，确保单轮内 `tool_call` 与 `tool_result` 严格配对 |
 | `provider` 包函数 | `EstimateTokens(req Request) int` | 按目标协议真实编码口径估算请求输入 Token 体积，供 `context` 预算评估复用 |
-| `httpclient` 包 | `NewClient(proxy, timeouts)` / `DecodeErrorResponse(resp, maxBodyBytes) error` | 构造遵循代理策略的 HTTP 客户端（流式走带单次读空闲超时的 `StreamTransport`，非流式走普通请求并响应 `ctx` 超时）及限长脱敏错误解码 |
+| `httpclient` 包 | `NewClient(proxy)` / `DoJSON(req)` / `DecodeErrorResponse(resp) error` | 构造遵循代理策略的 HTTP 客户端（流式走带 1 分钟读空闲超时的 `StreamTransport`，非流式走普通请求并响应 `ctx` 超时与内置 4 MiB 响应体上限）及内置 16 KiB 限长脱敏错误解码 |
 | `streaming` 包 | `Open` / `Start` / `SSEReader` / `DecodeUsage` | 校验 SSE 响应、有界缓冲流式解码、取消即时回收连接与可选用量字段容错解码 |
 
 ## 3. 依赖契约

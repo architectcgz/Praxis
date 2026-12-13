@@ -38,7 +38,7 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-TOOL-01` | 项目范围内的文件读写与本地命令能力 | `[IN_PROGRESS]` | `contract-error-protocol`, `contract-validation`, `design-platform`, `design-hook`, `design-tools`, `design-toolexecution`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-agent` | - | - |
+| `REQ-TOOL-01` | 本地文件读写、搜索与命令能力 | `[IN_PROGRESS]` | `contract-error-protocol`, `contract-validation`, `design-platform`, `design-hook`, `design-tools`, `design-toolexecution`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-agent` | - | - |
 | `REQ-TOOL-02` | 工具启停开关与最小暴露 | `[IN_PROGRESS]` | `contract-validation`, `design-config`, `design-tools`, `design-toolexecution`, `design-bootstrap`, `design-sdk` | - | - |
 | `REQ-TOOL-03` | 分级审批策略与知情确认 | `[IN_PROGRESS]` | `contract-events`, `design-approval`, `design-toolexecution`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
 

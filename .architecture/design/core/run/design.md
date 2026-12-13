@@ -28,7 +28,7 @@ read_when: 开发或修改纯运行期执行调度 Coordinator、主/子同构 R
 ### 构造与装配依赖
 
 - `NewCoordinator(deps CoordinatorDependencies) *Coordinator`
-  - 注入依赖：`Config *config.Config`（启动期只读不可变配置）、`Registry *tools.ToolRegistry`、`ModelClient modelcall.Client`（纯净单次模型请求器）、`RetryPolicy modelcall.RetryPolicy`（通用重试策略）、`Loop *Loop`（同包 ReAct 循环驱动器，内部已注入 `Emitter`、`context.BudgetPolicy`、`*context.Compressor` 与 `*toolexecution.Executor`）、`ApprovalGate *approval.Gate`（主代理审批门控，已注入 `Emitter` 与审核策略）、`Hooks *hook.Dispatcher`、`Emitter func(core.Event)`（跨会话共享的事件发射出口）、`CommitTimeout` 与 `ActiveSubagents`（运行期诊断日志直接经进程默认 `slog` 写入 `praxis.log`）。
+  - 注入依赖：`Config *config.Config`（启动期只读不可变配置）、`Registry *tools.ToolRegistry`、`ModelClient modelcall.Client`（纯净单次模型请求器）、`Loop *Loop`（同包 ReAct 循环驱动器，内部已注入 `Emitter`、`*context.Compressor` 与 `*toolexecution.Executor`）、`ApprovalGate *approval.Gate`（主代理审批门控，已注入 `Emitter`）、`Hooks *hook.Dispatcher` 与 `Emitter func(core.Event)`（跨会话共享的事件发射出口）；模型默认重试策略（最多 8 次、总超时 10 分钟、阶梯退避）、提交/摘要超时、最大轮次（100）与并发子代理上限（10）均内聚为 `run` 包内常量，运行期诊断日志直接经进程默认 `slog` 写入 `praxis.log`。
 
 ### 方法清单
 
@@ -62,8 +62,8 @@ read_when: 开发或修改纯运行期执行调度 Coordinator、主/子同构 R
     - `modelcall.Stream` 的 `onDelta(Delta)`：流式增量消费。
   - **全部运行期事件携带统一 `core.EventSource` 直发 `Emitter`**：对外传输协议裁剪与 JSON 投影隔离在 `sdk/events.go` 与 `wails/bindings/events.go` 边界。
 - **单次模型尝试收口与重试不变量**：
-  - `Run` 通过单一私有方法调用 `modelcall.Retry(ctx, r.retryPolicy, attempt)` 统一承接 `iteration`（`Stream`）、`summary`（`Complete`）与 `risk_review`（`Complete`）；
-  - 每次 `attempt(attemptCtx, retryCount)` 严格按序执行：生成内部 `RequestID` -> `BeforeModelRequest` Hook -> 发射 `model_request_started(retryCount)` -> 调纯净 `modelClient.Complete` 或 `Stream` -> 失败时以 `CommitTimeout` 调 `Session.AppendHistory` 落盘 1 条 `core.ModelRequestError`（含 `Stage`、`Error`、`Partial`、`Timing`），主动中止/取消时落盘 1 条 `core.ModelRequestInterrupted`（含 `Stage`、`Partial`、`Timing`，不含 `Failure`；任何已上报 `Usage` 仍经 `model_request_ended` 与 `RunStats` 计入统计，并由 `Session` 推 `history_appended`）-> 发射 `model_request_ended(retryCount)` -> 锁外调用 `AfterModelRequest`；
+  - `Run` 通过单一私有方法调用 `modelcall.Retry(ctx, defaultRetryPolicy, attempt)` 统一承接 `iteration`（`Stream`）、`summary`（`Complete`）与 `risk_review`（`Complete`）；
+  - 每次 `attempt(attemptCtx, retryCount)` 严格按序执行：生成内部 `RequestID` -> `BeforeModelRequest` Hook -> 发射 `model_request_started(retryCount)` -> 调纯净 `modelClient.Complete` 或 `Stream` -> 失败时以独立提交超时（30 秒）调 `Session.AppendHistory` 落盘 1 条 `core.ModelRequestError`（含 `Stage`、`Error`、`Partial`、`Timing`），主动中止/取消时落盘 1 条 `core.ModelRequestInterrupted`（含 `Stage`、`Partial`、`Timing`，不含 `Failure`；任何已上报 `Usage` 仍经 `model_request_ended` 与 `RunStats` 计入统计，并由 `Session` 推 `history_appended`）-> 发射 `model_request_ended(retryCount)` -> 锁外调用 `AfterModelRequest`；
   - 若 `BeforeModelRequest` 返回错误（`generic.internal_error`）或 `ModelRequestError`/`ModelRequestInterrupted` 写盘失败（以 `execution_storage_error` 为唯一主错经 `%w` 返回，原错误以 `%v` 附作诊断上下文写入 `praxis.log`，不污染 `errors.Is` 取消分支），因均为不可重试错误，`modelcall.Retry` 自动立即终止且绝不重试。
 - **主/子同构纯单 Agent `Run` 与审批归属不变量**：
   - `Run` 持有本次执行绑定依赖与冻结快照（`ID`、`Session`、`Agent`、`Model`、`SystemPrompt`、`Tools *tools.ToolSet`、`Authorizer toolexecution.Authorizer`）、无锁实时运行态（`waiting atomic.Bool`、`stats atomic.Pointer[core.RunStats]` 配合单调 `Span` 秒表）与生命周期控制（`ctx`）；
@@ -80,7 +80,7 @@ read_when: 开发或修改纯运行期执行调度 Coordinator、主/子同构 R
 
 1. 占槽后异步调用 `BeforeUserInput`。只有主用户消息走该检查。按 `contract-error-protocol` 区分拒绝、故障、外层任务取消或超时。首错、任务取消或超时、关闭拒绝进入提交点、输入写入失败均以 `run_not_started` 终止；不发开始事件、不结算、不计次、不调后置输入或运行 Hook。
 2. **取消与关门**：普通关闭或删除遇到正在执行的输入检查，等它自然返回；不强杀 Hook。`BeginInputCommit` 在 Session 锁下决定关门与写入先后；取得资格后，在主槽短锁下检查取消并标记进入写入，StopRun 与此步骤互斥。任一步未通过都不写。停运回调即使遇到尚未标记写入的任务也必须登记停止意图并等待，不能只扫描正式 Run。应用停运可直接取消输入检查。两把锁不嵌套，均不跨 I/O。
-3. 以独立 `CommitTimeout` 提交原始 `user` 消息，`Session.AppendHistoryAndSync` 成功才跨越分界线。写入中只记录停止意图，不撤销写入。成功后发 `history_appended(user)`，确定正式开始时间并发出 `run_started`。失败走未启动出口，不发布假消息。
+3. 以独立提交超时（30 秒）提交原始 `user` 消息，`Session.AppendHistoryAndSync` 成功才跨越分界线。写入中只记录停止意图，不撤销写入。成功后发 `history_appended(user)`，确定正式开始时间并发出 `run_started`。失败走未启动出口，不发布假消息。
 4. 同步 `AfterUserInput`。若写入中已请求停止，直接中断结算，禁止请求模型；否则执行 `BeforeRun`。拦截时保留原文并按失败结算；不重复追加用户消息。子任务使用 `directive`，不触发两个用户输入 Hook，仍需独立执行与收尾。
 
 ### 执行与结算

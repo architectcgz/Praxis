@@ -54,7 +54,7 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
 | `RunBindings` | `ResolveApproval(ctx, decision) error` | 裁决含项目、会话、主代理、运行与调用身份 |
 | `ModelBindings` | `GetRuntimeCatalog(ctx) (RuntimeCatalog, error)` | 返回只读模型分组目录 `ModelCatalog` 与全局默认审批模式；若存在 `startupError` 直接返回对应安全错误 |
 | `SystemBindings` | `RevealSessionMainLog(ctx, projectID, sessionID string) error` | 经 `sdk.MainLogPath` 核验会话并取主日志绝对路径后，调用平台原生文件管理器高亮选中该文件 |
-| `SystemBindings` | `RevealPath(ctx, projectID, sessionID, path string) error` | 经 `sdk.ResolveRevealPath(ctx, projectID, sessionID, path)` 核验目标归属该项目目录或当前会话私有输出转存目录后，调用平台原生文件管理器高亮选中该文件 |
+| `SystemBindings` | `RevealPath(ctx, projectID, sessionID, path string) error` | 经 `sdk.ResolveRevealPath(ctx, projectID, sessionID, path)` 规范化并核验目标存在（工具转存目录保持当前会话隔离）后，调用平台原生文件管理器高亮选中该文件 |
 | `SystemBindings` | `OpenExternalURL(ctx, rawURL string) error` | 解析 URL 并严格校验 scheme 仅允许 `http` / `https` 后交由系统浏览器打开，拒绝 `file://`/`javascript:` 等危险协议 |
 | `bindings` | `wrapBindingError(err error) error` | 保留受控 Failure，对外 Error 仅给稳定码 |
 | `bindings` | `marshalBindingError(err error) []byte` | 编码白名单 Failure 至 RuntimeError.cause |

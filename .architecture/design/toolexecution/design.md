@@ -19,14 +19,14 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
 - **不负责**：
   - 不提供单工具独立停止接口（无 `StopCall`）；工具取消统一跟随所属 Run 的 `context.Context`。
   - 不持久化工具回执消息、不透传历史写入回调，也不直接推进模型循环（归属 `run`）。
-  - 不实现具体业务工具逻辑、文件防逃逸算法、发现元工具可见性策略或审批挂起状态机（分别归属 `tools`、`platform/path` 与 `run/approval`）。
+  - 不实现具体业务工具逻辑、路径规范化原语、发现元工具可见性策略或审批挂起状态机（分别归属 `tools`、`platform/path` 与 `run/approval`）。
 
 ## 2. 对外接口
 
 ### 构造与装配依赖
 
 - `NewExecutor(deps Dependencies) *Executor`
-  - 注入依赖：`Emitter func(core.Event)`（跨会话共享的事件出口）、`Hooks *hook.Dispatcher`、`Spill tools.OutputSpill`、`InlineResultBytes int`、`MaxReadOnlyConcurrency int`（调用方按运行策略保证为正数）；运行期异常诊断直接经进程默认 `slog` 写入 `praxis.log`；构造完成后内部状态完全只读、无可变请求态，全进程并发安全复用。
+  - 注入依赖：`Emitter func(core.Event)`（跨会话共享的事件出口）、`Hooks *hook.Dispatcher`、`Spill tools.OutputSpill`；只读最大并发度（8）为包内常量，工具回执内联上限复用 `tools.InlineResultBytes`（50 KiB）；运行期异常诊断直接经进程默认 `slog` 写入 `praxis.log`；构造完成后内部状态完全只读、无可变请求态，全进程并发安全复用。
 
 ### 方法清单
 
@@ -54,7 +54,7 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
   5. **执行与输出截断**：发射 `core.ToolStarted` -> 执行 `PreparedCall.Execute(ctx) tools.ToolResult` -> 经 `Spill.BoundResult` 限制内联体积并转存超长正文 -> 若存在非取消诊断 `Cause` 仅按错误码记安全告警 -> 发射 `core.ToolResult`。
   6. **后置扩展钩子**：仅对实际进入执行路径的调用，在结果定型后同步触发 `Hooks.AfterToolExecution`（错误仅记 `praxis.log`，不影响已产出结果）。
 - **并发与串行屏障不变量**：
-  - 单层顺序遍历 `req.Calls`，以通道信号量（上限 `MaxReadOnlyConcurrency`）和 `sync.WaitGroup` 跟踪在途并行只读调用：不可用项当场回执；只读且免审批项直接有界并发执行；遇到非只读或需审批项时先 `wg.Wait()` 等待在途并行调用收尾，再按声明顺序独占串行执行；
+  - 单层顺序遍历 `req.Calls`，以通道信号量（包内只读并发上限 8）和 `sync.WaitGroup` 跟踪在途并行只读调用：不可用项当场回执；只读且免审批项直接有界并发执行；遇到非只读或需审批项时先 `wg.Wait()` 等待在途并行调用收尾，再按声明顺序独占串行执行；
   - 无论内部并发完成先后，最终 `BatchResult.Results` 严格保持与 `req.Calls` 一致的索引顺序，确保历史记录中 `tool_call` 与 `tool_result` 确定性对齐。
 - **双类错误归属不变量**：
   - **工具级可恢复失败**（`tool_not_available`、`invalid_tool_call`、`tool_risk_denied`、`tool_approval_denied`、`tool_execution_failed`、`tool_output_save_failed`、`tool_timeout`、`tool_interrupted`）：统一编码进 `CallResult.Result` 正常返回，让模型在同一轮回执中看到准确原因并自主修正；
@@ -67,7 +67,7 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
 - **失败与取消边界**：
   - 若 `ctx` 在某批中途被取消，在途工具直接随外层 `ctx` 中断，尚未启动的后续调用不再启动并补齐为 `tool_interrupted{reason:"canceled"}`；
   - 审批异常中存储故障优先于外层取消，确保 `abortErr` 与跳过槽位 `reason` 与 `run` 终态结算口径一致；
-  - 工具回执内联体积受 `InlineResultBytes` 限制，超出部分由 `Spill.BoundResult` 完整落盘至当前会话私有临时目录并返回查阅路径；写入临时文件失败时产出 `tool_output_save_failed` 并记 `praxis.log`，不破坏主历史日志。
+  - 工具回执内联体积受 `tools.InlineResultBytes` 限制，超出部分由 `Spill.BoundResult` 完整落盘至当前会话私有临时目录并返回查阅路径；写入临时文件失败时产出 `tool_output_save_failed` 并记 `praxis.log`，不破坏主历史日志。
 
 ## 6. 代码落点
 

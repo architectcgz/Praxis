@@ -4,7 +4,7 @@ layer: module
 access: read-only
 covers: [REQ-WS-02, REQ-MODEL-01, REQ-MODEL-02, REQ-TOOL-02]
 depends: [contract-error-protocol, contract-validation, design-core]
-read_when: 开发或修改本地配置文件路径、首启默认补齐、模型/凭据/Agent/工具/设置加载校验或进程内置默认策略配置时读取。
+read_when: 开发或修改本地配置文件路径、首启默认补齐或模型/凭据/Agent/工具/设置加载校验时读取。
 ---
 
 # 本地配置（`config`）设计
@@ -15,7 +15,6 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐、模型
   - 定位固定数据根目录 `.praxis/` 及 `.praxis/config/` 下全部配置文件路径（不提供环境变量覆写）。
   - 首次启动时以不覆写方式（`O_EXCL`）自动补齐缺失的基础配置文件及必需的默认 `agents/primary/AGENT.md`、`agents/delegate/AGENT.md`。
   - 启动时一次性只读加载并校验模型目录、Provider 凭据、Agent 定义、工具启停和全局设置，产出全进程不可变共享 `*Config` 对象；修改本地配置文件后重启应用生效。
-  - 提供进程级内置默认策略与上限配置 `DefaultPolicy()`（超时、重试、并发、预算、日志轮转与分页上限）。
 - **不负责**：
   - 不提供配置写回、界面配置页或运行期热重载（本地文件是唯一编辑来源）。
   - 不向调用方返回面向界面拼接好的 `PublicMessage` 文本（只返回稳定错误码与受控结构化参数）。
@@ -39,7 +38,6 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐、模型
 | `config` | `LoadAgents(ctx, root DataRoot) (core.AgentDefinitions, error)` | 解析 `agents/<id>/AGENT.md`（YAML frontmatter + 正文），核验必需存在非符号链接的 `primary` 与 `delegate` |
 | `config` | `LoadTools(ctx, root DataRoot, registry ToolRegistryView) (map[string]bool, error)` | 解析 `tools.json` 启停开关，校验工具名已注册且非系统内置，未配置项默认启用 |
 | `config` | `LoadSettings(ctx, root DataRoot) (Settings, error)` | 加载审批默认、可选标题模型及代理策略 |
-| `config` | `DefaultPolicy() Policy` | 返回进程级内置默认策略与上限配置（模型超时、最多 4 次尝试、只读并发 8、子代理上限 10、压缩 90%->15% 水位、工具与分页上限） |
 
 ## 3. 依赖契约
 

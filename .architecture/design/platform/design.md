@@ -13,7 +13,7 @@ read_when: 开发或修改内部 ID 生成与资源名安全校验、跨平台�
 
 - **负责**：
   - 提供全后端共用的普通 `string` ID 生成与资源名安全校验（`id.go`）：基于 UUIDv7 生成时间有序、带业务前缀的执行与资源标识，确定性派生会话主代理 ID，并通过白名单校验阻止路径穿越与 Windows 保留名。
-  - 提供跨平台路径防逃逸原语（`path.go`）：提供跨平台路径等价键（`PathKey`）、词法归一化防穿越（`NormalizePathInRoot`）以及面向已存在路径的符号链接拒绝与根目录子树实检（`ResolveInRoot`），产出领域无关的哨兵错误供各调用方映射为对应边界错误码。
+  - 提供跨平台路径规范化与内部目录隔离原语（`path.go`）：提供跨平台路径等价键（`PathKey`）、无目录限制的跨平台路径规范化（`NormalizePath`，供工具与定位解析任意本机路径）、词法归一化防穿越（`NormalizePathInRoot`）以及面向内部数据根目录与跨会话输出目录的符号链接拒绝与子树实检（`ResolveInRoot`），产出领域无关的哨兵错误供各调用方映射为对应边界错误码。
   - 提供 `.praxis/praxis.log` 结构化运行诊断日志封装（`logging.go`）：统一承接消费边界单点故障记录（`Handle Errors Once`）与 `auto` 风险审核明细落盘，内置敏感字段脱敏、单条长度限制与按单文件体积上限轮转。
   - 提供全后端共用的单调时钟秒表原语 `Span`（`timing.go`）：统一测量模型请求、工具执行、压缩摘要与整次 Run 的首次响应与总耗时，产出只读 `*core.Timing` 快照。
 - **不负责**：
@@ -26,7 +26,7 @@ read_when: 开发或修改内部 ID 生成与资源名安全校验、跨平台�
 ### 构造与装配依赖
 
 - `id.go` 与 `path.go` 均为零全局状态的纯包级函数，无需构造；`path.go` 导出领域无关哨兵错误 `ErrInvalidPath`、`ErrPathOutsideRoot`、`ErrPathNotFound`、`ErrSymlinkNotAllowed`。
-- `OpenLogger(path string, opts LogOptions) (*Logger, error)`（`logging.go`）：在 `bootstrap.Assemble` 首步打开已由配置层解析就绪的 `.praxis/praxis.log` 并直接消费调用方传入的有效 `LogOptions`（单文件体积上限、轮转保留份数、单条最大字节数），并通过 `slog.SetDefault(logger.Slog())` 注册为进程默认诊断日志器；退出时由 `bootstrap.Runtime.CloseResources` 调用 `Close()` 刷盘关闭。
+- `OpenLogger(path string) (*Logger, error)`（`logging.go`）：在 `bootstrap.Assemble` 首步打开已由配置层解析就绪的 `.praxis/praxis.log`，内置单文件体积上限（10 MiB）、轮转保留份数（3 份）与单条最大字节数（64 KiB）护栏，并通过 `slog.SetDefault(logger.Slog())` 注册为进程默认诊断日志器；退出时由 `bootstrap.Runtime.CloseResources` 调用 `Close()` 刷盘关闭。
 
 ### 方法清单
 
@@ -41,9 +41,10 @@ read_when: 开发或修改内部 ID 生成与资源名安全校验、跨平台�
 | `platform` | `PrimaryAgentID(sessionID string) string` | 由合法 `sessionID` 确定性派生主代理 ID，使存储与运行层无需在 SQLite 额外持久化主代理 ID |
 | `platform` | `ValidResourceID(id string) bool` | 白名单校验会被拼入磁盘路径的资源 ID：非空、限长（`<= 128` 字节）、仅允许 `[a-zA-Z0-9_-]`、拒绝 `.`/`..`/路径分隔符与大小写不敏感的 Windows 保留设备名 |
 | `platform` | `PathKey(path string) string` | 生成跨平台路径等价键（Windows 下统一盘符与大小写，Unix 保留原大小写），供项目目录判重与补丁目标去重使用 |
-| `platform` | `NormalizePathInRoot(root, rawPath string) (string, error)` | 统一 `/` 与 `\` 跨平台路径分隔符，将相对路径锚定至 `root` 并完成词法防穿越校验（不访问文件系统，允许目标尚不存在） |
+| `platform` | `NormalizePath(baseDir, rawPath string) (string, error)` | 统一 `/` 与 `\` 跨平台路径分隔符，将相对路径锚定至 `baseDir` 并返回清理后的绝对路径（允许绝对路径与跨目录访问，拒绝控制字符与 Windows 歧义路径） |
+| `platform` | `NormalizePathInRoot(root, rawPath string) (string, error)` | 在 `NormalizePath` 基础上追加词法根目录包含性检查（不访问文件系统，供内部数据目录与会话隔离边界使用） |
 | `platform` | `ResolveInRoot(root, targetPath string) (string, error)` | 解析已存在目标的真实路径：对 `root` 与 `targetPath` 执行符号链接解析，拒绝符号链接并经 `filepath.Rel` 严检位于 `root` 子树内 |
-| `platform` | `OpenLogger(path string, opts LogOptions) (*Logger, error)` | 打开或创建 `praxis.log`（拒绝符号链接并限制 `0o600` 权限），直接按调用方传入的 `LogOptions` 启用脱敏、截断与按体积轮转 |
+| `platform` | `OpenLogger(path string) (*Logger, error)` | 打开或创建 `praxis.log`（拒绝符号链接并限制 `0o600` 权限），启用内置脱敏、截断与按体积轮转 |
 | `Logger` | `Slog() *slog.Logger` | 返回底层带脱敏、截断与轮转能力的 `*slog.Logger`，供启动装配期通过 `slog.SetDefault` 注册为进程默认诊断日志器 |
 | `Logger` | `Info(msg string, attrs ...any)` | 并发安全写入 INFO 级别单行 JSON 诊断日志，自动脱敏敏感键名并按体积上限轮转 |
 | `Logger` | `Warn(msg string, attrs ...any)` | 并发安全写入 WARN 级别单行 JSON 诊断日志，自动脱敏敏感键名并按体积上限轮转 |
@@ -63,8 +64,8 @@ read_when: 开发或修改内部 ID 生成与资源名安全校验、跨平台�
 
 - **资源 ID 字符白名单不变量**：`ValidResourceID` 仅放行 `[a-zA-Z0-9_-]` 且拒绝 Windows 设备保留名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`），从根源阻断任意跨平台路径穿越与非法文件名。
 - **反字符串前缀匹配与拒符号链接不变量（`path.go`）**：所有目录包含性判定必须基于 `filepath.Rel(realRoot, realTarget)` 检查不等于 `".."` 且不以 `".."+separator` 开头，**严禁使用 `strings.HasPrefix`**（防止 `/workspace/app` 误放行 `/workspace/app2`）；Windows 下额外校验盘符/卷名一致，拒绝跨卷与 UNC 越界访问；目标路径及根目录子树内任意中间段出现符号链接一律拒绝。
-- **TOCTOU 最小化不变量**：工具参数准备阶段仅做词法规范化（`NormalizePathInRoot`）；真正读取、打补丁或启动 `bash` 工作目录前必须在执行边界再次实时调用 `ResolveInRoot`（新建目标由调用方定位最近已存在父目录后交 `ResolveInRoot` 核验），防止运行期间目录内新建符号链接绕出边界。
-- **日志脱敏与有界体积不变量**：`Logger` 在字段属性边界强制替换疑似密钥键值为 `[REDACTED]`；字段与单条 JSON 均受长度上限截断，保证始终落盘合法单行 JSON；达到单文件体积上限时按调用方传入的保留份数轮转。
+- **准备与执行分离不变量**：工具参数准备阶段通过 `NormalizePath` 将相对路径锚定至当前项目根目录并冻结为绝对路径；执行前按目标形态实检存在性与文件/目录类型。对 `.praxis` 数据根目录与跨会话私有输出目录的隔离边界仍统一走 `ResolveInRoot` 实检。
+- **日志脱敏与有界体积不变量**：`Logger` 在字段属性边界强制替换疑似密钥键值为 `[REDACTED]`；字段与单条 JSON 均受内置长度上限截断，保证始终落盘合法单行 JSON；达到单文件体积上限时按内置保留份数自动轮转。
 
 ## 5. 关键流程与并发/异常边界
 

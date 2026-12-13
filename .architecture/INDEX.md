@@ -25,7 +25,7 @@ read_when: 任何任务开始前必读，用于确认文档权限规则并定位
 | 工作区 | `requirements/workspace.md` | `REQ-WS-01..03` | 项目归档与启用、会话命名与检索、页签保活及关闭删除 |
 | 主任务执行 | `requirements/execution.md` | `REQ-EXEC-01..04` | 提交与输入确认、实时反馈、停止和长对话保护 |
 | 模型配置 | `requirements/models.md` | `REQ-MODEL-01..02` | 文件配置与首启引导、会话模型与推理选择 |
-| 工具安全 | `requirements/tools.md` | `REQ-TOOL-01..03` | 项目内工具能力与边界、工具开关、分级审批与知情确认 |
+| 工具安全 | `requirements/tools.md` | `REQ-TOOL-01..03` | 本地文件与命令工具能力、工具开关、分级审批与知情确认 |
 | 主子协作 | `requirements/collaboration.md` | `REQ-COLLAB-01..03` | 最小权限子代理委派、过程可控回流、主子同生共死 |
 | 历史恢复 | `requirements/history.md` | `REQ-HIST-01..03` | 主/子历史回看翻阅、异常安全恢复与损坏保护、全量统计 |
 | 桌面体验 | `requirements/interaction.md` | `REQ-UI-01..03` | 桌面窄窗与键盘焦点、主题与精简界面、状态区分与报错 |
@@ -41,7 +41,7 @@ read_when: 任何任务开始前必读，用于确认文档权限规则并定位
 | `contract-validation` | `design/contracts/validation.md` | `REQ-WS-01..02`, `REQ-EXEC-01`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-HIST-02` | `contract-error-protocol` | 任意新增接口入参、配置文件、磁盘反序列化、外部模型响应、工具参数或安全路径校验前必读，防止校验乱层与重复校验。 |
 | `design-core` | `design/core/design.md` | `REQ-WS-01..02`, `REQ-EXEC-02`, `REQ-MODEL-02`, `REQ-HIST-01..03`, `REQ-UI-03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 开发或修改跨层共享领域模型、历史条目内存结构、用量与耗时统计、业务事件或错误码原语时读取。 |
 | `design-storage` | `design/storage/design.md` | `REQ-WS-01..02`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 项目和会话共库、元数据分页、历史文件延迟创建、首尾探针、物理恢复及删除时读取。 |
-| `design-config` | `design/config/design.md` | `REQ-WS-02`, `REQ-MODEL-01..02`, `REQ-TOOL-02` | `contract-error-protocol`, `contract-validation` | 开发或修改本地配置文件路径、首启默认补齐、模型/凭据/Agent/工具/设置加载校验或进程内置默认策略配置时读取。 |
+| `design-config` | `design/config/design.md` | `REQ-WS-02`, `REQ-MODEL-01..02`, `REQ-TOOL-02` | `contract-error-protocol`, `contract-validation` | 开发或修改本地配置文件路径、首启默认补齐或模型/凭据/Agent/工具/设置加载校验时读取。 |
 | `design-sdk` | `design/sdk/design.md` | `REQ-WS-01..03`, `REQ-EXEC-01..04`, `REQ-MODEL-01..02`, `REQ-TOOL-01..03`, `REQ-COLLAB-01..03`, `REQ-HIST-01..03`, `NFR-02` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 开发或修改纯 Go SDK 公开应用门面、B1 外部入参校验、项目 CRUD 及项目下会话编排、只读模型目录或跨宿主事件订阅时读取。 |
 | `design-wails` | `design/wails/design.md` | `REQ-WS-01..03`, `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-01`, `REQ-UI-03`, `NFR-01..02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗口生命周期与启动容错、ServiceOptions.MarshalError 错误编码、静态注册事件投影或原生目录选择/文件定位时读取。 |
 | `design-bootstrap` | `design/bootstrap/design.md` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-COLLAB-03`, `REQ-HIST-02` | `contract-error-protocol` | 开发或修改应用启动初始化、默认配置补齐接入、内置工具注册、内部依赖装配拓扑或资源收尾关闭时读取。 |

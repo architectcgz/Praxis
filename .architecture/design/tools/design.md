@@ -28,7 +28,7 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 - `NewRegistry() *ToolRegistry`：启动期注册全部业务工具与系统保留名，装配完成后只读共享。
 - `NewToolSet(authorized []Tool) *ToolSet`：按冻结授权工具列表构造只读 `ToolSet`，存在延迟工具时自动挂载 `list_tools` / `load_tools`。
 - `NewOutputSpill(baseDir string) OutputSpill`：构造基于临时根目录的会话私有输出转存管理器。
-- 内置工具工厂：`NewReadFile(limits)`、`NewSearchFiles(rgPath, limits)`、`NewApplyPatch(maxPatchBytes)`、`NewBash(shell, limits)`、`NewSubagentTools(host SubagentRuntime)`、`NewListTools(list)`、`NewLoadTools(load)`。
+- 内置工具工厂：`NewReadFile()`、`NewSearchFiles(rgPath)`、`NewApplyPatch()`、`NewBash(shell)`、`NewSubagentTools(host SubagentRuntime)`、`NewListTools(list)`、`NewLoadTools(load)`；各工具内置读写/超时/补丁护栏常量，并共享包级常量 `InlineResultBytes`（50 KiB）。
 - `ResolveRipgrepBinary() string`：解析随桌面应用打包的 `rg`（Windows 下 `rg.exe`）路径——优先定位当前可执行文件同级目录随包分发的 `rg` 二进制，开发期可回退至 `PATH` 中的 `rg`。
 
 ### 方法清单
@@ -62,7 +62,7 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`（`AgentRole`、`Failure`、`Error`、`ToolInterruptReason`）、`backend/internal/platform`（跨平台路径规范化与符号链接防逃逸）。
+- 消费的下层端口：`backend/core`（`AgentRole`、`Failure`、`Error`、`ToolInterruptReason`）、`backend/internal/platform`（跨平台路径规范化与路径键）。
 - 遵守的共享契约：`contract-error-protocol`、`contract-validation`（B5 模型参数校验 + B6 真实 OS 副作用前路径实检）。
 
 ## 4. 核心数据结构与状态不变量
@@ -87,15 +87,16 @@ read_when: 开发或修改工具接口、注册表、授权工具集 ToolSet 与
 - **延迟加载原子与上下文感知解析不变量**：
   - `load_tools` 整批原子校验传入名称，只要存在任一未注册、被禁用或超出当前 Agent 授权的工具名即整体返回 `*CallError` 拒绝，不部分加载；重复加载已直出或已加载工具幂等成功且只记录延迟工具名；
   - `ToolSet.Resolve` 对已授权但未加载的延迟工具明确返回 `reason: "not_loaded"` 并引导调用 `load_tools`；对其他不可用工具仅在存在发现元工具时提示 `list_tools`，在子代理等无发现工具上下文中仅告知当前上下文不可用。
-- **路径、转存与内置 `rg` 安全不变量**：
-  - `read_file` 仅允许读取所属 `active` 项目目录或**当前会话私有**输出转存目录内的普通文件（返回明确的 UTF-8 字节 `offset`/`limit`/`size`/`nextOffset` 元数据）；
-  - `search_files` 仅接收结构化参数（`pattern`、`path`、`glob`、`fixedStrings`、`ignoreCase`、`maxResults`），通过 `exec.CommandContext` 直接调用随包 `rg` 二进制（不经过 shell、严禁透传任意原生 CLI 标志以阻断 `--pre` 等命令执行开关），强制附加 `--no-follow`、`--color=never` 与 `--` 参数分隔，并经 `platform.ResolveInRoot` 锁死搜索路径位于所属 `active` 项目目录内；`rg` 退出码 `1` 归一为空匹配成功结果；
+- **路径、转存与内置 `rg` 不变量**：
+  - 全部内置文件与命令工具（`read_file`、`search_files`、`apply_patch`、`bash`）在准备阶段通过 `platform.NormalizePath(env.ProjectPath, path)` 将相对路径默认锚定至所属项目根目录，同时允许传入任意本机绝对路径或跨目录路径；
+  - `read_file` 读取任意可访问本地普通 UTF-8 文件（含项目文件、当前会话输出转存文件与项目外文件，遵循符号链接），返回明确的 UTF-8 字节 `offset`/`limit`/`size`/`nextOffset` 元数据；
+  - `search_files` 仅接收结构化参数（`pattern`、`path`、`glob`、`fixedStrings`、`ignoreCase`、`maxResults`），通过 `exec.CommandContext` 直接调用随包 `rg` 二进制（不经过 shell、严禁透传任意原生 CLI 标志以阻断 `--pre` 等命令执行开关），强制附加 `--json`、`--no-follow`、`--no-require-git`、`--color=never`、`--max-filesize` 与 `--` 参数分隔；命中项目内文件返回相对路径，命中项目外文件返回规范化绝对路径；`rg` 退出码 `1` 归一为空匹配成功结果，退出码 `2` 但已收集有效匹配时保留匹配结果；
   - `rg` 各平台预编译二进制在 `backend/Taskfile.yml` 打包阶段按目标架构下载并校验 SHA256 随应用输出目录分发，不将预编译二进制提交入源码仓，也不在运行期从主程序自解压可执行文件；
-  - `apply_patch` 统一处理 `/` 与 `\` 跨平台路径并防逃逸（新建或移动目标在目标尚不存在时，沿父链定位最近已存在目录并经 `platform.ResolveInRoot` 实检）；`bash` 仅校验起始工作目录位于项目内，不提供 OS 级进程沙箱。
+  - `apply_patch` 支持相对或绝对目标目录 `path` 及补丁头中的相对/绝对文件路径，写入前核验目标文件形态与父链可创建性；`bash` 校验起始工作目录存在且为目录，不限制路径也不提供 OS 级进程沙箱。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`B5 严格解码 -> Tool.Prepare 归一化路径、校验参数并冻结强类型输入 -> （主代理高风险工具经 approval 放行） -> PreparedCall.Execute 在 B6 实检真实路径/符号链接后执行并返回 ToolResult -> OutputSpill.BoundResult 截断超长输出并落盘返回查阅路径`。
+- **正常流程**：`B5 严格解码 -> Tool.Prepare 归一化路径、校验参数并冻结强类型输入 -> （主代理高风险工具经 approval 放行） -> PreparedCall.Execute 实检目标存在性与文件/目录类型后执行并返回 ToolResult -> OutputSpill.BoundResult 截断超长输出并落盘返回查阅路径`。
 - **并发与锁边界**：`ToolRegistry` 与 `ToolSet` 在装配/配置加载后完全只读无锁并发共享；每个 `Tool` 实例无可变调用状态，单次执行数据全部封装在 `PreparedCall` 闭包与 `Environment` 值拷贝中。
 - **失败与取消边界**：
   - 参数非法返回 `invalid_tool_call`；工具未加载或越权返回 `tool_not_available`；执行失败（含随包 `rg` 缺失、异常退出或子代理注册故障）返回 `tool_execution_failed`；工具单次执行超时返回 `tool_timeout`（`bash` 超时同时在结构化 JSON 中交付已捕获的部分输出或转存路径及 `timedOut: true`）；超长输出转存失败返回带勿重跑提示的 `tool_output_save_failed`；

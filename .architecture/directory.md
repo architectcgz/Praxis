@@ -17,7 +17,7 @@ read_when: 从目标代码路径反查所属设计与需求，或从需求/设�
 | `backend/sdk/` | `design-sdk` | `REQ-WS-01..03`, `REQ-EXEC-01..04`, `REQ-MODEL-01..02`, `REQ-TOOL-01..03`, `REQ-COLLAB-01..03`, `REQ-HIST-01..03`, `NFR-02` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 应用准入、项目注册表、元数据与会话编排、任务提交、事件订阅及退出排空 |
 | `backend/wails/`, `backend/wails/bindings/` | `design-wails` | `REQ-WS-01..03`, `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-01`, `REQ-UI-03`, `NFR-01..02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 极薄 Wails 3 桌面宿主壳（仅消费 `backend/sdk/` 与 `backend/core/`）、原生 `SingleInstance`、启动容错、系统目录/文件定位、`ServiceOptions.MarshalError` 错误编码与静态注册事件投影（不重复校验入参） |
 | `backend/internal/bootstrap/` | `design-bootstrap` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-COLLAB-03`, `REQ-HIST-02` | `contract-error-protocol` | 内部依赖装配、首启初始化、内置工具注册、失败逆序清理与资源收尾关闭 |
-| `backend/internal/platform/` | `design-platform` | `REQ-WS-01`, `REQ-EXEC-02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-validation` | 内部 ID 生成（UUIDv7/前缀/资源名校验）、跨平台目录防逃逸与符号链接实检（B6）、`praxis.log` 脱敏诊断日志与通用单调秒表 `Span` |
+| `backend/internal/platform/` | `design-platform` | `REQ-WS-01`, `REQ-EXEC-02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-validation` | 内部 ID 生成（UUIDv7/前缀/资源名校验）、跨平台路径规范化与内部目录隔离（B6）、`praxis.log` 脱敏诊断日志与通用单调秒表 `Span` |
 | `backend/internal/config/` | `design-config` | `REQ-WS-02`, `REQ-MODEL-01..02`, `REQ-TOOL-02` | `contract-error-protocol`, `contract-validation` | `.praxis/config/` 定位、首启默认配置与 `primary`/`delegate` 补齐、启动一次性按需字段校验与加载不可变 `*Config` |
 | `backend/internal/storage/sqlite/`, `backend/internal/storage/history/` | `design-storage` | `REQ-WS-01..02`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 统一项目和会话元数据、独立 Agent 历史的延迟创建、分页与物理恢复 |
 | `backend/internal/core/project/` | `design-project` | `REQ-WS-01..03`, `REQ-EXEC-01` | `contract-validation`, `contract-error-protocol` | 共享项目状态、归属会话注册及按实例注销 |
@@ -78,6 +78,7 @@ backend/
 ├── build/                               # Wails 桌面打包与 Windows 资源配置（不含 bin/ 产物）
 │   ├── appicon.png                      # 应用图标源文件
 │   ├── config.yml                       # Wails 3 构建与开发环境配置
+│   ├── prepare_ripgrep.go               # 按目标架构下载并校验 SHA256 的随包 ripgrep 准备脚本
 │   └── windows/
 │       ├── icon.ico                     # Windows 图标
 │       ├── info.json                    # Windows 版本元信息
@@ -121,7 +122,7 @@ backend/
     │   └── tools.go                     # 内置工具与主子协作工具注册装配
     ├── platform/                        # 内部基础设施原语（不对外暴露）[design-platform | REQ-WS-01, REQ-EXEC-02, REQ-TOOL-01, REQ-UI-03, NFR-03]
     │   ├── id.go                        # UUIDv7、前缀 ID 生成、主代理 ID 派生与资源名安全校验
-    │   ├── path.go                      # 跨平台路径等价键、词法防穿越、目录内符号链接防逃逸解析与目录元数据刷盘 SyncDir
+    │   ├── path.go                      # 跨平台路径等价键、通用路径规范化、内部目录防逃逸解析与目录元数据刷盘 SyncDir
     │   ├── logging.go                   # praxis.log 结构化运行诊断日志（含风险审核明细）
     │   └── timing.go                    # 跨模块共用的单调时钟秒表 Span（产出只读 *core.Timing 快照）
     ├── config/                          # [design-config | REQ-WS-02, REQ-MODEL-01..02, REQ-TOOL-02]
@@ -131,8 +132,7 @@ backend/
     │   ├── models.go                    # models.json 与 auth.json 加载及消费字段校验
     │   ├── agents.go                    # agents/<id>/AGENT.md 解析与必需角色校验
     │   ├── tools.go                     # tools.json 启停配置与工具注册表校验
-    │   ├── settings.go                  # 全局审批默认、网络代理及可选标题模型
-    │   └── policy.go                    # 进程级内置默认策略与上限配置（DefaultPolicy）
+    │   └── settings.go                  # 全局审批默认、网络代理及可选标题模型
     ├── storage/                         # [design-storage | contract-history-jsonl | REQ-WS-01..02, REQ-HIST-01..03]
     │   ├── sqlite/
     │   │   ├── database.go              # praxis.db 缺失初始化、版本及表结构核验、连接生命周期
@@ -171,8 +171,8 @@ backend/
     │           └── hooks.go                 # 只读输入与专用拒绝值、运行结果、模型、工具和压缩观察接口
     ├── context/                         # [design-context | REQ-EXEC-04]
     │   ├── builder.go                   # 初始 ModelContext 构建（Build）、增量演进（Append）与已加载延迟工具清单（LoadedTools）
-    │   ├── budget.go                    # BudgetPolicy 与单 Run 预算检查（Budget.Check/Observe/Reset：实测 input_tokens 锚点、前缀散列缓存与 90% 高水位判定）
-    │   └── compress.go                  # CompressionPolicy 与无状态压缩器 Compressor（Compress：预算不足时按三档保留与滚动摘要压至 10%-20% 目标并编排压缩 Hook）
+    │   ├── budget.go                    # 单 Run 预算检查（Budget.Check/Observe/Reset：实测 input_tokens 锚点、前缀散列缓存与 90% 高水位判定）
+    │   └── compress.go                  # 无状态压缩器 Compressor（Compress：预算不足时按三档保留与滚动摘要压至 10%-20% 目标并编排压缩 Hook）
     ├── modelcall/                       # [design-modelcall | REQ-MODEL-02, REQ-EXEC-02]
     │   ├── client.go                    # 纯净抽象模型请求接口 Client（非流式 Complete、流式 Stream、增量回调与块保序组装）及非侵入计时装饰器 WithTiming
     │   └── retry.go                     # 通用重试函数 Retry（可选总超时、MaxAttempts、阶梯退避、传参 retryCount 与跨尝试用量聚合）
@@ -212,11 +212,11 @@ backend/
         ├── registry.go                  # 全局工具注册表（BusinessTool/SystemTool）与配置校验视图
         ├── toolset.go                   # Agent 冻结授权工具集（初始/延迟目录、FilterLoaded、Resolve 与最小只读委派校验）
         ├── discovery.go                 # list_tools / load_tools 延迟发现与原子加载实现
-        ├── read_file.go                 # 项目目录与当前会话输出目录文件读取工具（明确 UTF-8 字节元数据）
-        ├── search_files.go              # 基于随包 ripgrep (rg) 的项目目录只读搜索工具（免审批、可委派）
-        ├── apply_patch.go               # 项目目录内代码补丁写入工具
-        ├── apply_patch_parse.go         # 跨平台补丁语法解析与路径规范化校验
-        ├── bash.go                      # 项目工作目录本地命令执行工具（非进程沙箱）
+        ├── read_file.go                 # 本地 UTF-8 文件读取工具（支持相对项目与任意绝对路径，明确 UTF-8 字节元数据）
+        ├── search_files.go              # 基于随包 ripgrep (rg) 的本地只读搜索工具（免审批、可委派、支持跨目录与非 Git .gitignore）
+        ├── apply_patch.go               # 本地代码补丁写入工具（支持相对项目与绝对目标路径）
+        ├── apply_patch_parse.go         # 跨平台补丁语法解析与目标路径规范化校验
+        ├── bash.go                      # 本地命令执行工具（支持任意工作目录，非进程沙箱）
         ├── subagent.go                  # 主子协作工具（list_subagents/start_subagent/wait_subagent 直出，模板查询/取消延迟加载，report_to_main）
         └── spill.go                     # 超长工具输出流式截断与当前会话私有转存路径管理
 ```

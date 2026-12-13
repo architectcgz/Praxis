@@ -38,7 +38,7 @@ read_when: 开发或修改纯净模型请求接口 Client（非流式 Complete /
 | `Client`（抽象接口） | `Complete(ctx context.Context, req provider.Request) (Response, error)` | 非流式模型请求入口：直接委派 `provider.Complete` 一次 HTTP JSON 往返并记录 `Timing`，返回完整 `Response`（适用于 `risk_review`、`summary` 等无需流式展示的场景） |
 | `Client`（抽象接口） | `Stream(ctx context.Context, req provider.Request, onDelta func(Delta)) (Response, error)` | 流式模型请求入口：委派 `provider.Stream` 消费 SSE 事件流，按需通过 `onDelta` 回调实时增量并按 `OutputIndex` 组装有序块，返回完整 `Response`（适用于 `iteration` 等实时流式场景） |
 | `modelcall` 包函数 | `WithTiming(base Client) Client` | 非侵入计时装饰器：包裹任意 `Client`，复用 `platform.Span` 测量 `Complete` 与 `Stream` 首次增量和总耗时并回填 `Response.Timing` |
-| `modelcall` 包函数 | `Retry(ctx context.Context, policy RetryPolicy, attempt func(ctx context.Context, retryCount int) (Response, error)) (Response, error)` | 通用重试执行器：按装配层从 `config.Policy` 注入的 `RetryPolicy`（默认 `MaxAttempts=8`、`RequestTimeout=10m`、`Backoffs=[1s, 3s, 5s, 10s, 30s]`，超出阶梯沿用 `30s`；`RequestTimeout <= 0` 时沿用调用方 `ctx`）驱动单次尝试闭包，按尝试序号传入 `retryCount`，仅对可重试瞬态故障按阶梯退避重试，并跨全部尝试累加 `Attempts` 与 `TotalUsage` |
+| `modelcall` 包函数 | `Retry(ctx context.Context, policy RetryPolicy, attempt func(ctx context.Context, retryCount int) (Response, error)) (Response, error)` | 通用重试执行器：按调用方传入的 `RetryPolicy`（`run` 侧默认 `MaxAttempts=8`、`RequestTimeout=10m`、`Backoffs=[1s, 3s, 5s, 10s, 30s]`，超出阶梯沿用 `30s`；`RequestTimeout <= 0` 时沿用调用方 `ctx`）驱动单次尝试闭包，按尝试序号传入 `retryCount`，仅对可重试瞬态故障按阶梯退避重试，并跨全部尝试累加 `Attempts` 与 `TotalUsage` |
 
 ## 3. 依赖契约
 
