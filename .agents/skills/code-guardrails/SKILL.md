@@ -73,8 +73,8 @@ description: >-
 - [失败顺序](./references/logic/fail-fast-by-cost.md) — 已确定必要的检查能否在昂贵操作前安全完成？
 - [临界区](./references/logic/critical-sections.md) — 已有并发下，状态切换、锁外等待与资源回收是否正确？
 - [文件持久化](./references/logic/file-persistence.md) — 替换或追加在哪一步生效，失败后如何恢复？
-- [取消边界](./references/logic/cancellation-boundaries.md) — 取消信号在哪里透传、观察和生效？
-- [错误契约](./references/logic/error-protocol.md) — 失败如何分类、脱敏、保留主次错误并对外表达？
+- [取消边界](./references/logic/cancellation-boundaries.md) — 取消信号在哪里透传、观察和生效，取消与局部超时错误归谁转换？
+- [错误契约](./references/logic/error-protocol.md) — 错误码如何解耦 What/Where，失败如何一次分类、保真透传、脱敏、保留主次错并单点记录？
 - [异步状态](./references/logic/async-state-machine.md) — 加载、分页与实时增量如何衔接，是否丢数据？
 - [响应式生命周期](./references/logic/reactive-effect-lifecycle.md) — 渲染、订阅、过期响应与清理由谁管理？
 

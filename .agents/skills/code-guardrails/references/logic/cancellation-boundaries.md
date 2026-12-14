@@ -2,37 +2,38 @@
 stage: logic
 scope: universal
 triggers:
-  - 编写跨层传递 context.Context、AbortSignal、CancellationToken 或 Python asyncio/CancelScope 取消信号的调用链
-  - 在薄路由、装饰器、透传函数入口条件反射重复写 ctx.Err() / throwIfAborted() / is_cancelled()，或在长循环/局部超时/竞态处漏查或误吞取消
-rule: 查明取消信号能传到哪里、何时生效；在真实中断点检查，避免在纯透传层重复设卡。
+  - 编写跨层传递 context.Context、AbortSignal、CancellationToken 或 Python asyncio/CancelScope 的调用链与局部子超时
+  - 薄透传层重复查取消、长循环/竞态漏查、底层提前把调用方 ctx.Err() 转业务码，或自派生局部超时裸漏 DeadlineExceeded
+rule: 取消信号在真实中断点检查而不由薄层重复设卡；调用方取消透传至所属生命周期边界唯一转码，自派生局部超时就地隔离不外泄。
 ---
 
-# 取消信号透传与检查点归属
+# 取消信号透传、检查点与超时错误边界
 
 ## 根本错因
 
-取消信号（Go `context.Context`、TypeScript `AbortSignal`、Python `asyncio.CancelledError` / `anyio.CancelScope` / `threading.Event`、Rust/C# `CancellationToken`）的常见误用呈两极分化：
-
-1. **条件反射层层设卡**：见到函数签名带 `ctx` / `signal` / `cancel_token`，不管该函数是不是纯薄路由、透传包装或装饰器，第一行一律贴上 `if ctx.Err() != nil` / `signal.throwIfAborted()`。同一条微秒级同步调用链里连续检查四五遍，既制造视觉噪音，又让人误以为不写入口检查就会漏取消（实际上底层 `http.Client.Do`、`fetch`、`await` 原语本就会检查）。
-2. **该拦截或分流的真实边界反倒失守**：在真正产生状态变更/副作用/记账前、纯 CPU 批处理循环内、局部超时与外层取消并存的收口处，或 `select` 多路同时就绪的竞态点上缺少取消检查，或者在 `except` / 错误包装里把外层取消吞成普通重试错误，导致已取消任务继续产生副作用、浪费重试或假死。
+取消信号（Go `context.Context`、TS `AbortSignal`、Python `asyncio.CancelledError`/`CancelScope`、Rust/C# `CancellationToken`）的常见误用有三类：
+1. **薄层条件反射设卡**：纯路由、装饰器或透传入口重复写 `ctx.Err()` / `throwIfAborted()`，制造噪音却不消除真实盲区；
+2. **真实中断点失守**：状态变更/副作用/记账前、纯 CPU 批处理循环或 `select` 多路就绪竞态漏查，或在异常捕获中吞掉外层取消；
+3. **取消/超时错误归属越界**：低层基础设施擅自把调用方 `ctx.Err()` 译为请求/运行错误码（同一组件在启动、请求、关闭期语义不同，造成错误码分裂）；反过来，本层自派生的局部子超时却把子 `DeadlineExceeded` 裸漏给外层，被上层误判为整个调用超时。
 
 ## 适用边界
 
-这里只判断信号传播和取消时机。取消后的资源归还见[临界区](./critical-sections.md)，对外错误表达见[错误契约](./error-protocol.md)。不能假设任何带 `ctx` 的包装、普通文件读写或 `await` 都会中断底层工作。
+只判断取消信号的传播、检查点以及调用方取消与自派生子超时的错误归属边界。取消后的资源回收见[临界区](./critical-sections.md)；非取消类的错误分类、跨层包装、脱敏、主次错保留与日志归属见[错误契约](./error-protocol.md)。不能假设任何带 `ctx` 的包装、普通文件读写或 `await` 都会中断底层工作。
 
 ## 审查要点
 
-先核实底层是否实际接收并观察该信号。能直接透传且没有独立副作用的薄层不重复设卡；不能中断的步骤要说明响应延迟。重点检查以下节点：
+先核实底层是否实际观察该信号；无副作用薄层直接透传不重复设卡，不可中断步骤说明响应延迟。重点核对：
 
-1. **动状态、产生副作用或记账之前（一次即可）**：往下走会修改共享状态、写盘、发事件、弹人工确认或递增尝试/计时统计（如重试循环开启下一轮、单次请求决定是否计入 `Attempts = 1`、登记待审批单）时，在动作之前检查一次，避免区分不了“发前已取消”与“发后中途取消”或留下残余副作用。
-2. **纯 CPU / 非 I/O 批处理循环的迭代检查点**：纯内存循环（如逐帧解码、分块摘要、批量文件处理、Python 同步循环）不会自动挂起响应取消，在每轮循环开头显式检查一次取消信号。
-3. **区分“外层取消”与“局部超时 / 下游普通报错”的收口处**：当逻辑内部派生了更短的局部超时（如 Go `context.WithTimeoutCause`、Python `asyncio.timeout`、TS `AbortSignal.timeout` + `AbortSignal.any`），或底层网络/流错误需要分类时，优先核对外层取消信号，确保外层取消立即向上终止，绝不被归类成可重试故障或保守降级。
-4. **多路就绪时取消优先**：收到结果后复核已可见的取消。检查与提交之间仍可能发生取消；若要求两者严格互斥，必须由同一状态转换决定先后，不能靠多查一次信号实现。
+1. **副作用与记账前检查一次**：修改共享状态、写盘、发事件、人工确认或递增尝试/计时统计前检查一次，避免残留副作用或混淆“发前已取消”与“中途取消”。
+2. **纯 CPU / 同步批处理循环迭代检查**：不自动挂起的内存循环（逐帧解码、分块摘要、批量文件处理）在每轮开头显式查取消。
+3. **调用方 `ctx.Err()` 归所属生命周期边界唯一转码**：底层/仓储/协议/通用辅助层严禁将调用方 `ctx.Err()` 提前翻译为 `ErrRequestCanceled`/`ErrRequestTimeout` 等业务码，须原样透传（或 `fmt.Errorf("...: %w", ctx.Err())`）至唯一拥有该 `ctx` 语义的请求/运行/启动/关闭边界统一转码。
+4. **自派生局部子超时就地隔离且外层取消优先**：本层派生短超时（如 Go `WithTimeoutCause`、Python `asyncio.timeout`、TS `AbortSignal.timeout` + `AbortSignal.any`）时，收口处先查外层取消并立即上抛（绝不降级/重试）；确认仅局部超时触发后，必须就地转为专属错误或哨兵，严禁将子 `context.DeadlineExceeded` 裸漏给外层混淆调用方超时。
+5. **多路就绪时取消优先**：`select` 收到结果后复核已可见取消；若要求严格互斥，必须由同一状态转换决定先后而非多查一次信号。
 
 **重点拦截反模式**：
-- 纯薄路由、透传层、无副作用装饰器（如 `Router`、`timedClient`）入口重复写 `if ctx.Err() != nil` / `signal.throwIfAborted()`；
-- 同一函数入口查完取消，紧接着进入 `for` 循环首行立刻又查一遍（且中间无耗时或昂贵资源分配）；
-- Python 中用宽泛捕获（`except BaseException`）或异步清理吞掉 `asyncio.CancelledError` 后未重新抛出，或将外层取消误判为局部 `TimeoutError` 继续降级/重试。
+- 薄路由/无副作用装饰器重复查取消，或入口查完紧接循环首行再查（中间无耗时/分配）；
+- 存储/工具层把 `ctx.Err()` 提前包成 `ErrRequestTimeout` 且丢弃底层诊断错，或子超时直接返回裸 `childCtx.Err()`；
+- Python 用 `except BaseException` 吞掉 `CancelledError`，或把外层取消当局部 `TimeoutError` 降级/重试。
 
 ## 正反例对照
 
@@ -167,3 +168,91 @@ case <-ctx.Done():
 	return Outcome{}, ctx.Err()
 }
 ```
+
+### 例 4（Go）：调用方 `ctx.Err()` 透传至生命周期边界，自派生局部子超时就地隔离
+
+前提：`RecordStore` 同时被启动恢复、RPC 请求和优雅关闭复用，自身不拥有调用方 `ctx` 的业务语义；`summarizeWithBudget` 在外层 `parentCtx` 内为摘要步骤单独派生 15 秒子超时，且上层入口会对未分类的 `context.DeadlineExceeded` 判定为整个请求超时。
+
+**[BAD] 底层仓储提前把调用方 `ctx.Err()` 译为请求错误码，且子超时步骤把子 `DeadlineExceeded` 裸漏给外层**
+
+```go
+// 错误 1：底层存储不拥有请求生命周期语义，却抢先翻译调用方 ctx.Err()，还丢弃了驱动原始错误
+func (s *RecordStore) Find(ctx context.Context, id string) (Record, error) {
+	rec, err := s.db.QueryRecord(ctx, id)
+	if err != nil {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return Record{}, NewError(ErrRequestTimeout, nil, ctx.Err())
+			}
+			return Record{}, NewError(ErrRequestCanceled, nil, ctx.Err())
+		}
+		return Record{}, s.mapDBError(err)
+	}
+	return rec, nil
+}
+
+// 错误 2：自派生子超时直接透传含子 context.DeadlineExceeded 的错误，外层会误判为整个请求超时
+func (c *Summarizer) summarizeWithBudget(parentCtx context.Context, prompt string) (string, error) {
+	subCtx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+	defer cancel()
+	return c.model.Complete(subCtx, prompt)
+}
+```
+
+**[GOOD] 底层原样透传调用方 `ctx.Err()` 由唯一边界转码；自派生子超时先判外层取消再就地转专属错并阻断 `DeadlineExceeded` 外泄**
+
+```go
+var errSummaryBudget = errors.New("summary step timeout")
+
+// 正确 1：底层仓储透传调用方 ctx.Err()（驱动未包裹 ctx.Err() 时用 %w 保 ctx.Err()、%v 留痕驱动错误）
+func (s *RecordStore) Find(ctx context.Context, id string) (Record, error) {
+	rec, err := s.db.QueryRecord(ctx, id)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return Record{}, fmt.Errorf("find record: %w", err)
+			}
+			return Record{}, fmt.Errorf("find record: %w (driver: %v)", ctxErr, err)
+		}
+		return Record{}, s.mapDBError(err)
+	}
+	return rec, nil
+}
+
+// 正确 2：外层取消绝对优先；仅子预算超时时就地转为专属错误并用 %v 隔离 subCtx 的 DeadlineExceeded
+func (c *Summarizer) summarizeWithBudget(parentCtx context.Context, prompt string) (string, error) {
+	subCtx, cancel := context.WithTimeoutCause(parentCtx, 15*time.Second, errSummaryBudget)
+	defer cancel()
+
+	text, err := c.model.Complete(subCtx, prompt)
+	if err != nil {
+		if parentErr := parentCtx.Err(); parentErr != nil {
+			if errors.Is(err, parentErr) {
+				return "", fmt.Errorf("summarize: %w", err)
+			}
+			return "", fmt.Errorf("summarize: %w (cause: %v)", parentErr, err)
+		}
+		if errors.Is(context.Cause(subCtx), errSummaryBudget) {
+			return "", NewError(ErrSummaryTimeout, nil, fmt.Errorf("summary budget exceeded: %v", err))
+		}
+		return "", fmt.Errorf("summarize: %w", err)
+	}
+	return text, nil
+}
+
+// 仅在唯一拥有该 ctx 语义的顶层请求/运行边界做一次转码
+func mapRequestContextError(err error) error {
+	if _, ok := errors.AsType[*AppError](err); ok { // 已有结构化错误码则直接放行
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return NewError(ErrRequestTimeout, nil, err)
+	}
+	if errors.Is(err, context.Canceled) {
+		return NewError(ErrRequestCanceled, nil, err)
+	}
+	return err
+}
+```
+
+**[EXCEPTION]** 顶层 RPC/HTTP/SDK 入口或运行控制器本身就是调用方 `ctx` 的唯一语义归属者，在该边界将 `ctx.Err()` 统一映射为 `ErrRequestTimeout` / `ErrRequestCanceled`（或运行级取消码）是预期行为；同理，若某入口派生超时正是为了执行与调用方约定的总请求超时预算，则在该边界映射为 `ErrRequestTimeout` 合理，不属子超时泄漏。

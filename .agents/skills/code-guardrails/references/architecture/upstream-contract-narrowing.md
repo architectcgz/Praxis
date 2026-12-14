@@ -15,7 +15,7 @@ rule: 当下游被迫用判空、类型断言、错误分类或并发归约弥�
 
 ## 适用边界
 
-只判断跨模块或跨层接口的返回契约宽度、失败归属、入口前置不变量与生命周期依赖分层。不可信外部输入由谁校验见[校验归属](./validation-boundaries.md)；上游已建立保证后的局部复检见[内部防御](./internal-over-validation.md)；异构载荷解码与互斥数据模型见[类型解析](./type-boundary-parsing.md)；既定上抛错误的包装、脱敏与主次错保留见[错误契约](../logic/error-protocol.md)；消费方入参最小化与方法纯度见[最小接口](../style/minimal-interface.md)。
+只判断跨模块或跨层接口的返回契约宽度、失败归属、入口前置不变量与生命周期依赖分层。不可信外部输入由谁校验见[校验归属](./validation-boundaries.md)；上游已建立保证后的局部复检见[内部防御](./internal-over-validation.md)；异构载荷解码与互斥数据模型见[类型解析](./type-boundary-parsing.md)；既定上抛错误的边界分类、跨层包装、脱敏、主次错保留与单点日志见[错误契约](../logic/error-protocol.md)；消费方入参最小化与方法纯度见[最小接口](../style/minimal-interface.md)。
 
 **[EXCEPTION]**
 - 存在开放的系统级或外部 I/O 故障（如网络、持久化、外层取消）且调用方按通用错误链传播时，返回标准 `error` 是正确契约，不强行收窄为具体错误类型。
