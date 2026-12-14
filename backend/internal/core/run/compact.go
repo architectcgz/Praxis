@@ -92,7 +92,7 @@ func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction
 	instructions := c.deps.Config.Agents.Primary().Instructions
 	modelCtx := modelctx.Build(instructions, entries)
 	catalog := tools.DescribeToolSet(
-		tools.EnabledBusinessTools(c.deps.Registry, c.deps.Config.EnabledTools, core.AgentRolePrimary),
+		c.deps.Registry.ToolsForRole(core.AgentRolePrimary),
 		tools.SubagentDescriptors(core.AgentRolePrimary),
 	)
 	baseReq := provider.Request{

@@ -41,7 +41,7 @@ type settingsFile struct {
 // LoadSettings 只读加载 settings.json，返回运行期设置（审批默认模式缺省 ask、代理策略缺省 environment）
 // 以及未解析的可选标题模型选择。
 func LoadSettings(ctx context.Context, root DataRoot) (Settings, *core.ModelChoice, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return Settings{}, nil, err
 	}
 	data, err := readConfigFile(root.SettingsFile)

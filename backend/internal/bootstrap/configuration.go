@@ -7,19 +7,14 @@ import (
 	"praxis/internal/modelcall"
 	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/router"
-	"praxis/internal/tools"
 )
 
 // loadInitialConfig 在数据根就绪后以 O_EXCL 补齐缺失配置，再只读加载全进程共享配置。
-func loadInitialConfig(
-	ctx context.Context,
-	root config.DataRoot,
-	registry *tools.ToolRegistry,
-) (*config.Config, error) {
+func loadInitialConfig(ctx context.Context, root config.DataRoot) (*config.Config, error) {
 	if err := root.InitializeDefaults(ctx); err != nil {
 		return nil, err
 	}
-	return config.Load(ctx, root, registry)
+	return config.Load(ctx, root)
 }
 
 // newModelClient 按启动期代理策略组装底层 HTTP 客户端、协议路由器与非侵入计时模型调用器。

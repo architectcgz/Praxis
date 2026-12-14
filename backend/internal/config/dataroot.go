@@ -17,7 +17,6 @@ type DataRoot struct {
 	ToolOutput     string
 	ModelsFile     string
 	AuthFile       string
-	ToolsFile      string
 	SettingsFile   string
 	AgentsDir      string
 }
@@ -48,7 +47,6 @@ func ResolveDataRoot() (DataRoot, error) {
 		ToolOutput:     filepath.Join(os.TempDir(), "praxis", "tool-output"),
 		ModelsFile:     filepath.Join(configDir, "models.json"),
 		AuthFile:       filepath.Join(configDir, "auth.json"),
-		ToolsFile:      filepath.Join(configDir, "tools.json"),
 		SettingsFile:   filepath.Join(configDir, "settings.json"),
 		AgentsDir:      filepath.Join(configDir, "agents"),
 	}, nil

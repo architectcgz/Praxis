@@ -26,6 +26,8 @@ const codeLanguageLabels: Record<string, string> = {
     json: 'JSON',
     markdown: 'Markdown',
     md: 'Markdown',
+    powershell: 'PowerShell',
+    ps1: 'PowerShell',
     py: 'Python',
     python: 'Python',
     sh: 'Shell',

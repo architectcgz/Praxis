@@ -13,8 +13,8 @@ type listedTool struct {
 	Loaded      bool   `json:"loaded"`
 }
 
-// ListToolsDefinition 返回系统内置元工具 list_tools 的只读定义。
-func ListToolsDefinition() ToolDefinition {
+// listToolsDefinition 返回系统内置元工具 list_tools 的只读定义。
+func listToolsDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name: ToolNameListTools,
 		Description: "List tools authorized for this run, including name, description, delegatable, and loaded. " +
@@ -24,8 +24,8 @@ func ListToolsDefinition() ToolDefinition {
 	}
 }
 
-// LoadToolsDefinition 返回系统内置元工具 load_tools 的只读定义。
-func LoadToolsDefinition() ToolDefinition {
+// loadToolsDefinition 返回系统内置元工具 load_tools 的只读定义。
+func loadToolsDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name: ToolNameLoadTools,
 		Description: "Atomically load deferred tools authorized for this run by name. " +
@@ -41,7 +41,7 @@ func LoadToolsDefinition() ToolDefinition {
 
 // newListTools 构造绑定当前工具目录快照的 list_tools 系统元工具。
 func newListTools(list func() []listedTool) Tool {
-	definition := ListToolsDefinition()
+	definition := listToolsDefinition()
 	return Function[struct{}]{
 		Name:             definition.Name,
 		Description:      definition.Description,
@@ -57,7 +57,7 @@ func newListTools(list func() []listedTool) Tool {
 
 // newLoadTools 构造原子加载延迟工具的 load_tools 系统元工具；load 须返回去重升序的工具列表。
 func newLoadTools(load func([]string) ([]Tool, *CallError)) Tool {
-	definition := LoadToolsDefinition()
+	definition := loadToolsDefinition()
 	return Function[loadToolsArguments]{
 		Name:             definition.Name,
 		Description:      definition.Description,

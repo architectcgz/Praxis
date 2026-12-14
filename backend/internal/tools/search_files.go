@@ -106,7 +106,7 @@ func NewSearchFiles(rgPath string) Tool {
 	return Function[searchFilesArguments]{
 		Name: ToolNameSearchFiles,
 		Description: "Preferred read-only code and text search tool powered by bundled ripgrep " +
-			"(faster than bash grep/find, approval-free, and safe to run concurrently). " +
+			"(faster than shell grep/find/Select-String, approval-free, and safe to run concurrently). " +
 			"Respects .gitignore (including outside git repos) and does not follow symlinks. " +
 			"Relative paths resolve from project root; absolute paths are also supported. Supports glob, " +
 			"fixedStrings, ignoreCase, and maxResults; returns JSON matches with path (relative inside project, " +

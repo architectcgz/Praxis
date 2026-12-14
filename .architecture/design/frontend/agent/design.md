@@ -13,7 +13,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 
 - **负责**：
   - 渲染主代理与子代理对话流（`features/agent/` 与 `features/agent/output/`）：仅在对话区域局部订阅 对应代理的输出查询键，实现基于物理 `offset` 游标的**锚点保活向上翻页**、工具调用与回执配对、连续助手回复分组、5 类历史条目（`message` / `summary` / `error` / `interrupted` / `run_summary`）与未确认落盘警示渲染。
-  - 提供高保真工具与协作呈现：严格依据组 D 结构化错误码渲染工具状态、`read_file` 准确区分行号范围与 UTF-8 **字节单位**、`apply_patch` 兼容 Windows `\` 与 POSIX `/` 路径规范化及仪器域 Diff 渲染、`bash` 区分非零退出码与工具故障、超长输出展示完整转存路径并支持本地定位，以及将 `origin === "directive"` 与 `wait_subagent` 回执渲染为独立委派/汇报卡片（区分等待超时与已汇合结果，杜绝伪造用户消息）。
+  - 提供高保真工具与协作呈现：严格依据组 D 结构化错误码渲染工具状态、`read_file` 准确区分行号范围与 UTF-8 **字节单位**、`apply_patch` 兼容 Windows `\` 与 POSIX `/` 路径规范化及仪器域 Diff 渲染、`bash` 与 `powershell` 统一以“终端”面板呈现（区分 `$` 与 `PS>` 命令提示符及非零退出码与工具故障）、超长输出展示完整转存路径并支持本地定位，以及将 `origin === "directive"` 与 `wait_subagent` 回执渲染为独立委派/汇报卡片（区分等待超时与已汇合结果，杜绝伪造用户消息）。
   - 实现**仅主代理的冻结参数审批卡片**（`ToolApprovals`）：固定贴附主输入区正上方，一次展示 1 条待决审批及队列计数，完整呈现冻结命令或完整补丁差异、显式标注纯文本 `aiRiskReason`、单条防连点裁决及失效收敛。
   - 实现**纯监控、按需懒加载的可收起子代理面板**（`SubagentDeck`）：集中展示全部活跃与历史子代理的状态与全历史统计、点选历史子代理时按需懒加载正文并支持向上翻页，以及对单个仍在运行的子代理提供独立停止控制（零审批入口、零输入框或追问指令）。
   - 实现主输入区、快捷指令与选择器（`AgentTaskInput`、`useAgentTaskInput`、`useInputPickers`、`ApprovalModeSelect`、`SlashCommandMenu`）：按会话独立选择 Provider / 模型 / 推理档位与审批覆盖模式（`ask` / `auto` / `bypass` / 继承全局），以及全量消耗统计与未知/零值区分格式化（`modelUsage.ts`）。
@@ -21,7 +21,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 - **不负责**：
   - 不拥有会话状态仓库、21 种事件归约、提交 `runId` 采纳或页签保活外壳（分别归属 `design-frontend-session` 与 `design-frontend-workspace`）。
   - `features/timing/` 严禁反向依赖 `features/agent/`；`features/agent/` 严禁直接导入 `features/project/` 或 `features/workspace/`。
-  - 不提供子代理审批界面、运行中子代理插话输入、审批规则库（`ruleId`）或界面级模型/工具配置编辑。
+  - 不提供子代理审批界面、运行中子代理插话输入、审批规则库（`ruleId`）或界面级模型配置编辑。
 
 ## 2. 对外接口
 
@@ -49,10 +49,8 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 | `modelUsage` | `formatUsageSummary(totals: UsageTotals, expectedRequests: number): FormattedUsage` | 严格依据 `*Reports` 区分“未知/未上报”与“已知零值”，部分未上报标下限 `+`，生成展示标签与悬停精确明细 |
 | `output/EntryHistory` | `EntryHistory(props: EntryHistoryProps): ReactNode` | `memo` 隔离的历史列表容器：仅接收稳定的 `liveToolsByCallId` 与翻页/重试/跳转回调，渲染顶部翻页控制、局部失败重试并仅向含未配对工具的助手条目下发实时工具态 |
 | `output/EntryView` | `EntryView(props: EntryViewProps): ReactNode` | 分派 `message` / `summary` / `error` / `interrupted` / `run_summary` 五类业务历史记录与委派/汇报专用视图 |
-| `output/toolPresentation` | `presentToolCall(call: ToolCallView, result?: ToolResultView): ToolPresentation` | 依据组 D 稳定错误码映射工具状态、将 `read_file` 准确格式化为行号区间或 UTF-8 字节范围、规范化跨平台路径并识别超长输出转存路径 |
-| `output/PatchViews` | `PatchViews(props: PatchViewsProps): ReactNode` | 解析并渲染 `apply_patch` 完整补丁差异（兼容 `/` 与 `\` 路径，使用仪器域 `--inst-add-*` / `--inst-del-*` 样式） |
-| `output/TerminalOutput` | `TerminalOutput(props: TerminalOutputProps): ReactNode` | 渲染 `bash` 命令、工作目录、终端输出与非零退出码（不把非零 `exitCode` 误标为工具系统错误） |
-| `output/HandoffViews` | `HandoffViews(props: HandoffViewsProps): ReactNode` | 渲染子代理初始 `origin === "directive"` 委派任务卡片及 `wait_subagent` 结构化汇报卡片（明确区分 `timed_out` 与 `completed`） |
+| `output/tools/registry` | `resolveToolCall(call: ToolCallInput, resultView?: ToolResultInput, pendingStatus?: ToolStatus): ResolvedTool` | 依据组 D 稳定错误码映射工具状态，按工具注册表分派 `bash`/`powershell`、`read_file`、`apply_patch`、发现元工具、主子协作工具或通用兜底面板 |
+| `output/tools/terminal` | `terminalTool` | 统一承载 `bash` 与 `powershell` 的“终端”工具面板：区分 `$` 与 `PS>` 提示符，渲染工作目录、终端输出、超长转存路径与非零退出码（不把非零 `exitCode` 误标为工具系统错误），并提供冻结命令审批预览 |
 | `output/MessageTiming` | `MessageTiming(props: MessageTimingProps): ReactNode` | 组合单次请求 `DurationLabel` 耗时与分项 Token 展示，将精确计数与首响应耗时写入 `title` |
 | `output/messageLinks` | `handleMessageLink(href: string, kind: 'external' \| 'path'): Promise<void>` | 安全分派正文链接：仅 `http:`/`https:` 经 `openExternalURL` 打开，项目内路径经 `revealPath` 定位，拦截危险协议 |
 | `timing` | `formatDuration(durationMs: number): string` | 独立纯函数，将毫秒时长格式化为紧凑可读文本（`ms` / `s` / `m s`），零 `agent/` 依赖 |
@@ -63,7 +61,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
 - 消费的下层端口：`design-frontend-foundation`（`api/agents`、`api/commands`、`api/errors`、`shared/errors`、`components/ui/AsyncStateView`）、`design-frontend-session`（`SessionAddress`、`SessionData`、`sessionKeys`、`SessionAgent`、`AgentHistory`、`PendingApproval`）。
 - 遵守的共享契约：
   - `contract-history-jsonl`：物理 `offset` 稳定列表 `key`、工具分页边界对齐保证、5 类历史条目结构、`Usage` 指针语义与 `UsageTotals.*Reports` 计数口径；
-  - `contract-error-protocol`：组 C 与组 D 编译期穷尽错误码映射，以及非错误状态边界（`wait_subagent` `timed_out`、`bash` 非零 `exitCode`、`aiRiskReason` 纯文本提示）；
+  - `contract-error-protocol`：组 C 与组 D 编译期穷尽错误码映射，以及非错误状态边界（`wait_subagent` `timed_out`、`bash` / `powershell` 非零 `exitCode`、`aiRiskReason` 纯文本提示）；
   - `contract-events`：实时流式视图与 `history_appended` 定稿记录无缝衔接、主代理审批单实时增删与 `run_exited_uncommitted` 终态警示。
 
 ## 4. 核心数据结构与状态不变量
@@ -87,7 +85,7 @@ read_when: 开发或修改 Agent 对话流锚点保活翻页、工具配对与�
   - 工具成功/失败/超时/拒绝/中断徽章 **100% 依据 `tool_result.error?.code` 判定**（组 D 8 个稳定码），绝不对工具输出正文做字符串或正则匹配；超长输出被截断时解析并完整展示转存路径，附带一键 `revealPath` 定位按钮。
 - **主代理冻结审批安全不变量（`ToolApprovals`）**：
   - 仅消费主代理 `pendingApprovals`（子代理详情与总览面板严禁渲染审批组件）；
-  - 完整呈现冻结原文 `input`：`bash` 展示完整命令、起始工作目录与“不限制路径且不提供 OS 级进程沙箱”安全提示；`apply_patch` 完整展示目标目录（当非项目默认根时）与全部补丁差异；绝不省略或截断待审批内容；
+  - 完整呈现冻结原文 `input`：`bash` 与 `powershell` 均展示完整命令（分别带 `$` 与 `PS>` 提示符）、起始工作目录与“不限制路径且不提供 OS 级进程沙箱”安全提示；`apply_patch` 完整展示目标目录（当非项目默认根时）与全部补丁差异；绝不省略或截断待审批内容；
   - 存在 `aiRiskReason` 时以独立辅助说明区明确标注“AI 风险提示（仅供参考）”，绝不作为批准/拒绝逻辑分支；
   - 单条审批点击“批准”或“拒绝”后立即置 `resolving = true` 禁用双按钮，防误连点；后端返回 `generic.not_found` 或 `request.conflict` 时说明审批已失效/已裁决并等待或配合 `tool_approval_resolved` 移除。
 - **纯监控懒加载子代理面板不变量（`SubagentDeck`）**：

@@ -72,7 +72,7 @@ type authEntryFile struct {
 
 // LoadModels 只读解析并校验 models.json 与 auth.json，返回不可变模型目录与只读凭据容器。
 func LoadModels(ctx context.Context, root DataRoot) (*core.ModelCatalog, Credentials, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, Credentials{}, err
 	}
 	modelsData, err := readConfigFile(root.ModelsFile)
@@ -88,7 +88,7 @@ func LoadModels(ctx context.Context, root DataRoot) (*core.ModelCatalog, Credent
 		return nil, Credentials{}, err
 	}
 
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, Credentials{}, err
 	}
 	authData, err := readConfigFile(root.AuthFile)

@@ -53,7 +53,7 @@ func (c *Coordinator) newMainRun(slot *mainSlot, prompt string) *Run {
 	}
 	r.startClock()
 	r.children = newSubagentGroup(r)
-	authorized := tools.EnabledBusinessTools(c.deps.Registry, c.deps.Config.EnabledTools, core.AgentRolePrimary)
+	authorized := c.deps.Registry.ToolsForRole(core.AgentRolePrimary)
 	r.bindTools(authorized, r.children)
 	r.authorizer = c.deps.ApprovalGate.ForRun(approval.RunContext{
 		ProjectPath:      r.sess.ProjectPath(),

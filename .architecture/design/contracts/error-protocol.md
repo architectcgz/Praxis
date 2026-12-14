@@ -104,9 +104,9 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
 | 错误码 | 语义 | 允许的 `params` 白名单 |
 | --- | --- | --- |
 | `invalid_tool_call` | 模型传入的工具参数缺失、非法或路径/目标类型无效 | `field?`, `reason?` |
-| `tool_not_available` | 工具未注册、已禁用、延迟工具未加载或超出子代理最小权限 | `reason?` |
+| `tool_not_available` | 工具未注册、在当前宿主不可用、延迟工具未加载或超出子代理最小权限 | `reason?` |
 | `tool_execution_failed` | 工具执行期失败（含原生工具执行错误与补丁应用失败） | `reason?` |
-| `tool_timeout` | 工具单次执行超过超时上限（如 `bash`、`search_files`；`bash` 保留已捕获的部分输出或转存路径避免重复执行副作用） | 无 |
+| `tool_timeout` | 工具单次执行超过超时上限（如 `bash`、`powershell`、`search_files`；本地命令工具保留已捕获的部分输出或转存路径避免重复执行副作用） | 无 |
 | `tool_interrupted` | 工具被外部取消、崩溃恢复闭合或结果未确认 | `reason`（`"canceled"\|"interrupted"\|"unconfirmed"`） |
 | `tool_output_save_failed` | 超长输出写入临时转存文件失败 | 无 |
 | `tool_risk_denied` | `auto` 模式模型风险审核判定危险并拒绝 | 无 |
@@ -115,7 +115,7 @@ application.NewServiceWithOptions(svc, application.ServiceOptions{
 ### 2.3 明确不进入错误码表的非错误状态
 
 - `subagent_wait` 超时（正常业务状态 `status: "timed_out"`，子代理继续运行）；
-- `bash` 命令的非零 `exitCode`（工具本身正常执行完毕并交付输出与退出码）；
+- `bash` 与 `powershell` 命令的非零 `exitCode`（工具本身正常执行完毕并交付输出与退出码）；
 - 模型正常 `stopReason`（如 `completed`、`tool_calls`、`max_tokens`）；
 - AI 风险审核升级人工审批时展示的纯文本风险提示（仅作人工审批界面的信息提示，不混入 `tool_risk_denied` 错误载荷，也不参与程序分支）。
 

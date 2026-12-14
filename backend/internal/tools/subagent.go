@@ -195,11 +195,11 @@ var (
 	}
 )
 
-// SubagentDescriptors 返回适用于指定角色的主子协作工具只读描述符；role 为空时返回全部 6 个描述符。
+// SubagentDescriptors 返回适用于指定角色的主子协作工具只读描述符。
 func SubagentDescriptors(role core.AgentRole) []ToolDescriptor {
 	descriptors := make([]ToolDescriptor, 0, len(subagentToolSpecs))
 	for _, spec := range subagentToolSpecs {
-		if role != "" && spec.role != role {
+		if spec.role != role {
 			continue
 		}
 		descriptors = append(descriptors, ToolDescriptor{

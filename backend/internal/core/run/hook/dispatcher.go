@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+
+	"praxis/core"
 )
 
 const (
@@ -41,7 +43,7 @@ func NewDispatcher(hooks ...any) (*Dispatcher, error) {
 	dispatcher := &Dispatcher{}
 	for _, candidate := range hooks {
 		if isNilHook(candidate) {
-			return nil, errors.New("hook registration is nil")
+			return nil, invalidHookRegistrationError(errors.New("hook registration is nil"))
 		}
 
 		matched := false
@@ -86,10 +88,21 @@ func NewDispatcher(hooks ...any) (*Dispatcher, error) {
 			matched = true
 		}
 		if !matched {
-			return nil, fmt.Errorf("unsupported hook registration %T", candidate)
+			return nil, invalidHookRegistrationError(fmt.Errorf("unsupported hook registration %T", candidate))
 		}
 	}
 	return dispatcher, nil
+}
+
+func invalidHookRegistrationError(cause error) *core.Error {
+	return core.NewError(
+		core.ErrInvalidValue,
+		map[string]any{
+			core.ErrParamField:  "hooks",
+			core.ErrParamReason: "invalid",
+		},
+		cause,
+	)
 }
 
 // BeforeUserInput 按注册顺序检查原文，外层取消或超时优先返回，否则遇首个非 nil 错误立即中止。

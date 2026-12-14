@@ -24,6 +24,7 @@ const (
 	ToolNameSearchFiles             = "search_files"
 	ToolNameApplyPatch              = "apply_patch"
 	ToolNameBash                    = "bash"
+	ToolNamePowerShell              = "powershell"
 	ToolNameListSubagents           = "list_subagents"
 	ToolNameStartSubagent           = "start_subagent"
 	ToolNameWaitSubagent            = "wait_subagent"

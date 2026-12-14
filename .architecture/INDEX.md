@@ -25,7 +25,7 @@ read_when: 任何任务开始前必读，用于确认文档权限规则并定位
 | 工作区 | `requirements/workspace.md` | `REQ-WS-01..03` | 项目归档与启用、会话命名与检索、页签保活及关闭删除 |
 | 主任务执行 | `requirements/execution.md` | `REQ-EXEC-01..04` | 提交与输入确认、实时反馈、停止和长对话保护 |
 | 模型配置 | `requirements/models.md` | `REQ-MODEL-01..02` | 文件配置与首启引导、会话模型与推理选择 |
-| 工具安全 | `requirements/tools.md` | `REQ-TOOL-01..03` | 本地文件与命令工具能力、工具开关、分级审批与知情确认 |
+| 工具安全 | `requirements/tools.md` | `REQ-TOOL-01..03` | 本地文件与命令工具能力、按需暴露与最小权限、分级审批与知情确认 |
 | 主子协作 | `requirements/collaboration.md` | `REQ-COLLAB-01..03` | 最小权限子代理委派、过程可控回流、主子同生共死 |
 | 历史恢复 | `requirements/history.md` | `REQ-HIST-01..03` | 主/子历史回看翻阅、异常安全恢复与损坏保护、全量统计 |
 | 桌面体验 | `requirements/interaction.md` | `REQ-UI-01..03` | 桌面窄窗与键盘焦点、主题与精简界面、状态区分与报错 |
@@ -41,15 +41,15 @@ read_when: 任何任务开始前必读，用于确认文档权限规则并定位
 | `contract-validation` | `design/contracts/validation.md` | `REQ-WS-01..02`, `REQ-EXEC-01`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-HIST-02` | `contract-error-protocol` | 任意新增接口入参、配置文件、磁盘反序列化、外部模型响应、工具参数或安全路径校验前必读，防止校验乱层与重复校验。 |
 | `design-core` | `design/core/design.md` | `REQ-WS-01..02`, `REQ-EXEC-02`, `REQ-MODEL-02`, `REQ-HIST-01..03`, `REQ-UI-03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 开发或修改跨层共享领域模型、历史条目内存结构、用量与耗时统计、业务事件或错误码原语时读取。 |
 | `design-storage` | `design/storage/design.md` | `REQ-WS-01..02`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 项目和会话共库、元数据分页、历史文件延迟创建、首尾探针、物理恢复及删除时读取。 |
-| `design-config` | `design/config/design.md` | `REQ-WS-02`, `REQ-MODEL-01..02`, `REQ-TOOL-02` | `contract-error-protocol`, `contract-validation` | 开发或修改本地配置文件路径、首启默认补齐或模型/凭据/Agent/工具/设置加载校验时读取。 |
+| `design-config` | `design/config/design.md` | `REQ-WS-02`, `REQ-MODEL-01..02` | `contract-error-protocol`, `contract-validation` | 开发或修改本地配置文件路径、首启默认补齐或模型/凭据/Agent/设置加载校验时读取。 |
 | `design-sdk` | `design/sdk/design.md` | `REQ-WS-01..03`, `REQ-EXEC-01..04`, `REQ-MODEL-01..02`, `REQ-TOOL-01..03`, `REQ-COLLAB-01..03`, `REQ-HIST-01..03`, `NFR-02` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 开发或修改纯 Go SDK 公开应用门面、B1 外部入参校验、项目 CRUD 及项目下会话编排、只读模型目录或跨宿主事件订阅时读取。 |
 | `design-wails` | `design/wails/design.md` | `REQ-WS-01..03`, `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-01`, `REQ-UI-03`, `NFR-01..02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗口生命周期与启动容错、ServiceOptions.MarshalError 错误编码、静态注册事件投影或原生目录选择/文件定位时读取。 |
-| `design-bootstrap` | `design/bootstrap/design.md` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-COLLAB-03`, `REQ-HIST-02` | `contract-error-protocol` | 开发或修改应用启动初始化、默认配置补齐接入、内置工具注册、内部依赖装配拓扑或资源收尾关闭时读取。 |
+| `design-bootstrap` | `design/bootstrap/design.md` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-COLLAB-03`, `REQ-HIST-02` | `contract-error-protocol` | 开发或修改应用启动初始化、默认配置补齐接入、内置工具自动探测注册、内部依赖装配拓扑或资源收尾关闭时读取。 |
 | `design-platform` | `design/platform/design.md` | `REQ-WS-01`, `REQ-EXEC-02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-validation`, `design-core` | 涉及内部 ID 生成与资源名安全校验、跨平台路径规范化与符号链接防逃逸（B6）、`praxis.log` 结构化诊断日志或通用单调秒表 `Span` 时 |
 | `design-hook` | `design/hook/design.md` | `REQ-WS-02`, `REQ-EXEC-01..02`, `REQ-TOOL-01` | `contract-error-protocol` | 只读输入检查、拒绝与取消分类、主消息提交后观察、Run 结果或模型与工具扩展点时读取。 |
 | `design-provider` | `design/provider/design.md` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation`, `design-core` | 涉及三大模型协议编解码、非流式 `Complete` 与流式 `Stream`、代理 HTTP、SSE 流与上游脱敏时 |
 | `design-modelcall` | `design/modelcall/design.md` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation`, `design-platform`, `design-provider` | 涉及纯净模型请求接口 `Client`（非流式 `Complete` / 流式 `Stream`）、流保序组装、非侵入计时装饰器 `WithTiming` 或通用重试函数 `Retry` 时 |
-| `design-tools` | `design/tools/design.md` | `REQ-TOOL-01..02`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation`, `design-core` | 涉及工具接口、注册表、延迟发现加载、内置目录工具、主子协作工具或超长输出转存时 |
+| `design-tools` | `design/tools/design.md` | `REQ-TOOL-01..02`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation`, `design-core` | 涉及工具接口、注册表、延迟发现加载、内置目录与终端工具、主子协作工具或超长输出转存时 |
 | `design-approval` | `design/approval/design.md` | `REQ-TOOL-03` | `contract-error-protocol`, `contract-events`, `contract-validation`, `design-provider`, `design-modelcall` | 涉及主代理分级审批、冻结参数人工确认、单次裁决、`OnWaitingChanged` 回调或 `auto` 非流式风险审核降级时 |
 | `design-toolexecution` | `design/toolexecution/design.md` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `contract-validation`, `design-tools`, `design-approval`, `design-hook` | 涉及单轮工具批次授权检查、两步参数准备、只读并发/写串行调度、`Authorizer` 或结构化错误回执时 |
 | `design-context` | `design/context/design.md` | `REQ-EXEC-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation`, `design-platform`, `design-provider`, `design-hook` | 涉及活跃窗口构建、实测锚点与协议对齐估算、90% 触发压缩至 10%-20% 目标水位或超限保护时 |

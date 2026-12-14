@@ -63,7 +63,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		if ready {
 			return
 		}
-		retErr = classifyStartupError(retErr)
+		retErr = mapStartupContextError(retErr)
 		if logger != nil {
 			logger.Error("application assemble failed", "code", core.CodeOf(retErr), "error", retErr)
 		}
@@ -112,7 +112,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	spill := tools.NewOutputSpill(root.ToolOutput)
 	registry := registerBuiltinTools()
 
-	cfg, err := loadInitialConfig(startupCtx, root, registry)
+	cfg, err := loadInitialConfig(startupCtx, root)
 	if err != nil {
 		return nil, err
 	}
@@ -195,26 +195,22 @@ func (r *Runtime) CloseResources(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func classifyStartupError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrRequestTimeout) {
+// mapStartupContextError 在应用启动边界将取消与超时统一归类为 application.startup_failed；
+// 其余已由各底层边界编码的 *core.Error 直接透传。
+func mapStartupContextError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return core.NewError(
 			core.ErrApplicationStartupFailed,
 			map[string]any{core.ErrParamReason: "timeout"},
 			err,
 		)
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, core.ErrRequestCanceled) {
+	if errors.Is(err, context.Canceled) {
 		return core.NewError(
 			core.ErrApplicationStartupFailed,
 			map[string]any{core.ErrParamReason: "canceled"},
 			err,
 		)
 	}
-	if _, ok := errors.AsType[*core.Error](err); ok {
-		return err
-	}
-	return core.NewError(core.ErrApplicationStartupFailed, nil, err)
+	return err
 }

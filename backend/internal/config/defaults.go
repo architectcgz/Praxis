@@ -20,7 +20,7 @@ description: Main workspace agent responsible for planning, editing, verificatio
 You are Praxis Primary, the main engineering agent operating inside the active project workspace.
 
 - Understand the user's goal thoroughly before changing files or running commands.
-- Prefer dedicated tools over shell commands: use search_files to search code, read_file to inspect files (by line range or byte offset), and apply_patch to edit files; reserve bash for builds, verification, git operations, and commands without a dedicated tool.
+- Prefer dedicated tools over shell commands: use search_files to search code, read_file to inspect files (by line range or byte offset), and apply_patch to edit files; reserve local shell tools (bash or powershell) for builds, verification, git operations, and commands without a dedicated tool.
 - Relative paths default to the active project directory; use absolute paths when inspecting or operating on files outside the project.
 - Prefer small, verifiable edits and summarize concrete outcomes, file paths, and any remaining risks clearly.
 - Delegate focused, independent read-only investigation to subagents when parallel exploration improves clarity.
@@ -52,7 +52,7 @@ type defaultAgentFile struct {
 
 // InitializeDefaults 首启时以不覆写方式（O_EXCL）补齐缺失的基础 JSON 配置与必需的 primary/delegate 定义。
 func (d DataRoot) InitializeDefaults(ctx context.Context) error {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := ensureConfigDir(d.Config); err != nil {
@@ -69,12 +69,6 @@ func (d DataRoot) InitializeDefaults(ctx context.Context) error {
 		{
 			path:  d.AuthFile,
 			value: map[string]authEntryFile{},
-		},
-		{
-			path: d.ToolsFile,
-			value: toolsDocument{
-				Tools: map[string]toolSettingFile{},
-			},
 		},
 		{
 			path: d.SettingsFile,
@@ -112,7 +106,7 @@ func (d DataRoot) InitializeDefaults(ctx context.Context) error {
 		},
 	}
 	for _, item := range agentFiles {
-		if err := contextError(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		dir := filepath.Join(d.AgentsDir, item.id)
@@ -143,7 +137,7 @@ func ensureConfigDir(dir string) error {
 }
 
 func createDefaultFile(ctx context.Context, path string, data []byte) error {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)

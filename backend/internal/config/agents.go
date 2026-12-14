@@ -29,7 +29,7 @@ type agentFrontmatter struct {
 
 // LoadAgents 解析 agents/<id>/AGENT.md，并核验必需存在非符号链接的 primary 与 delegate 角色定义。
 func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return core.AgentDefinitions{}, err
 	}
 	if err := checkConfigDir(root.AgentsDir); err != nil {
@@ -43,7 +43,7 @@ func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, erro
 
 	definitions := make([]core.AgentDefinition, 0, len(entries))
 	for _, entry := range entries {
-		if err := contextError(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return core.AgentDefinitions{}, err
 		}
 		entryPath := filepath.Join(root.AgentsDir, entry.Name())

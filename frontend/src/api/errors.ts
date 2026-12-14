@@ -99,7 +99,6 @@ const reasonLabels: Record<string, string> = {
     title_conflict: '会话标题已更新，请关闭改名窗口，核对新标题后再试',
     approval_updating: '会话审批模式正在更新，请稍后重试',
     already_resolved: '该审批单已处理或已失效',
-    disabled: '工具已在配置中禁用',
     not_loaded: '延迟工具尚未加载',
     unauthorized: '超出当前代理的授权范围',
     out_of_range: '超出有效范围',
@@ -257,7 +256,7 @@ export const TOOL_ERROR_FORMATTERS: Record<ToolErrorCode, FailureFormatter> = {
     },
     tool_not_available: (params) => {
         const reason = formatReason(strParam(params, 'reason'))
-        return reason ? `工具不可用：${reason}。` : '该工具未注册、已禁用、尚未加载或超出代理权限。'
+        return reason ? `工具不可用：${reason}。` : '该工具未注册、不可用、尚未加载或超出代理权限。'
     },
     tool_execution_failed: (params) => {
         const reason = formatReason(strParam(params, 'reason'))

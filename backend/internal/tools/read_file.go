@@ -70,7 +70,7 @@ type readFileArguments struct {
 func NewReadFile() Tool {
 	return Function[readFileArguments]{
 		Name: ToolNameReadFile,
-		Description: "Preferred tool for reading local UTF-8 regular files (use instead of bash cat/head/tail/sed); " +
+		Description: "Preferred tool for reading local UTF-8 regular files (use instead of shell commands like cat/head/tail/sed or Get-Content); " +
 			"do not use it to list directories. Supports two mutually exclusive modes: " +
 			"1) Line mode: pass startLine/endLine (1-based inclusive) to inspect exact line ranges; " +
 			"2) Byte mode: pass offset (0-based UTF-8 bytes) to continue very long lines or spilled logs. " +

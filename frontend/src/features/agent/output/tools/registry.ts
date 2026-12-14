@@ -1,5 +1,5 @@
 import { applyPatchTool } from './applyPatch'
-import { bashTool } from './bash'
+import { terminalTool } from './terminal'
 import {
     buildToolBaseState,
     type RegisteredTool,
@@ -15,7 +15,7 @@ import { readFileTool } from './readFile'
 import { subagentTools } from './subagent'
 
 const REGISTERED_TOOLS: readonly RegisteredTool[] = [
-    bashTool,
+    terminalTool,
     readFileTool,
     applyPatchTool,
     ...discoveryTools,

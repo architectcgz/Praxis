@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-
-	"praxis/core"
 )
 
 // ToolDescriptor 描述无需运行态执行句柄的只读工具元信息（定义与首轮可见性），供装配保留与预算估算共用。
@@ -78,7 +76,7 @@ func buildToolCatalog(sorted []ToolDescriptor) ToolCatalog {
 		deferredSet[descriptor.Definition.Name] = struct{}{}
 	}
 	if len(deferred) > 0 {
-		immediate = append(immediate, ListToolsDefinition(), LoadToolsDefinition())
+		immediate = append(immediate, listToolsDefinition(), loadToolsDefinition())
 		slices.SortFunc(immediate, func(left, right ToolDefinition) int {
 			return cmp.Compare(left.Name, right.Name)
 		})
@@ -263,24 +261,4 @@ func (s *ToolSet) loadDeferred(names []string) ([]Tool, *CallError) {
 		return cmp.Compare(left.Definition().Name, right.Definition().Name)
 	})
 	return result, nil
-}
-
-// EnabledBusinessTools 按启用配置与 Agent 角色从注册表筛选授权业务工具列表。
-func EnabledBusinessTools(
-	registry *ToolRegistry,
-	enabled map[string]bool,
-	role core.AgentRole,
-) []Tool {
-	selected := make([]Tool, 0)
-	for _, name := range registry.ConfigurableToolNames() {
-		if !enabled[name] {
-			continue
-		}
-		item := registry.tools[name].tool
-		if !AppliesToRole(item, role) {
-			continue
-		}
-		selected = append(selected, item)
-	}
-	return selected
 }

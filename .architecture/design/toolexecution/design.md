@@ -14,7 +14,7 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
 - **负责**：
   - 承接单轮模型产出的工具调用列表，按顺序完成“可用性与授权解析 -> B5 参数严格解码与冻结准备 -> 审批门控（仅主代理且工具需审批） -> 前置 Hook 拦截 -> 并发/串行执行 -> 超长输出截断转存 -> 后置 Hook 观察”的完整闭环。
   - 执行“不可用项即时回执、只读免审批项有界并发（受最大并发度上限约束）、写入或需审批项等待在途并行收尾后串行”的确定性调度策略，并按原始调用顺序归还整组执行结果。
-  - 将工具层面的各类可恢复失败（未加载、被禁用、越权、参数非法、用户/风险拒绝、前置 Hook 拦截、执行报错、输出转存失败、超时、被中止）统一封装为符合 `contract-error-protocol` 的结构化 `core.Failure`，交由上层打包为单条 `role: tool` 历史消息原子落盘。
+  - 将工具层面的各类可恢复失败（未加载、不可用、越权、参数非法、用户/风险拒绝、前置 Hook 拦截、执行报错、输出转存失败、超时、被中止）统一封装为符合 `contract-error-protocol` 的结构化 `core.Failure`，交由上层打包为单条 `role: tool` 历史消息原子落盘。
   - 在单个工具开始执行与产出回执时，经构造期注入的进程级 `Emitter` 配合单批 `BatchRequest.Source` 直接发射 `core.ToolStarted` 与 `core.ToolResult` 实时事件。
 - **不负责**：
   - 不提供单工具独立停止接口（无 `StopCall`）；工具取消统一跟随所属 Run 的 `context.Context`。
@@ -47,7 +47,7 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
   - 批次级共享上下文归属私有值载体 `toolBatch`（持有 `*Executor`、`Source`、`ProjectPath`、`outputDir`、`Authorizer`），每批构造一次；
   - 单次调用仅传递本次独有的已解析非空 `tool` 与 `call`，解析失败在遍历入口即刻收口。
 - **严格安全门控顺序不变量**：每个工具调用不可跳步地遵循以下顺序：
-  1. **授权与加载可见性解析**：调用 `ResolveTool(name)`；返回 `*tools.CallError`（未注册、被禁用、越权或未加载延迟工具，含精准 `params.reason` 与提示文案）时直接产出 `CallResult` 并发射 `core.ToolResult`，绝不进入准备、审批或执行。
+  1. **授权与加载可见性解析**：调用 `ResolveTool(name)`；返回 `*tools.CallError`（未注册、在当前宿主不可用、越权或未加载延迟工具，含精准 `params.reason` 与提示文案）时直接产出 `CallResult` 并发射 `core.ToolResult`，绝不进入准备、审批或执行。
   2. **B5 严格参数解码与准备**：从 `tool.NewArguments()` 严格解码单个 JSON 对象（`DisallowUnknownFields`、拒绝尾随脏字节），交由 `tool.Prepare` 完成路径规范化、业务校验并产出冻结 `PreparedCall`；返回 `*tools.CallError` 时直接产出回执并发射 `core.ToolResult`。
   3. **审批门控（仅主代理且 `tools.RequiresApproval(tool)`）**：调用 `Authorizer.Authorize`；按 `approval.Outcome` 显式分支——`OutcomeApproved` 放行，`OutcomeRiskDenied` / `OutcomeApprovalDenied` 分别产出 `tool_risk_denied` / `tool_approval_denied` 回执并发射 `core.ToolResult`（子代理工具由上游 `ToolSet` 与系统工具注册保证全为免审批，不会进入本步）。
   4. **前置扩展钩子**：位于审批之后，调用 `Hooks.BeforeToolExecution(ctx, hook.ToolCall{ ... })`；首先核对外层 `ctx.Err()`，外层已取消时优先按 `tool_interrupted{reason:"canceled"}` 终止批；外层有效时的非取消错误仅阻断当前单个工具调用（记 `praxis.log`、产出 `tool_execution_failed` 并发射 `core.ToolResult`，不进入执行与后置钩子），不影响同批其他工具调用。
@@ -77,4 +77,4 @@ read_when: 开发或修改单轮工具批次的授权解析、两步参数准备
 
 - **取舍 1（只读免审批连续段并行、写或需审批工具严格串行）**：在保证多个只读工具并发低延迟的同时，确保连续写入、工具加载或人工审批按模型声明顺序确定性逐个处理，避免同时弹出多个互相干扰的审批弹窗与文件写竞争。
 - **取舍 2（按生命周期隔离依赖：应用级 `Emitter` 构造注入、批次级 `Source` 值传递、单次调用只传 `tool`/`call`）**：稳定依赖一次注入且无可变状态，批次级载体 `toolBatch` 消除跨层参数搬运，同时入口解析收口使 `executeCall` 维持非空 `tool` 不变量。
-- **取舍 3（工具失败全量收敛进 `ToolResult`，仅外层取消与审批系统故障中止批次）**：保持工具执行单通道返回契约，消除下游并发致命错归约与类型断言；同时保留未加载、禁用、越权与参数错的结构化回流，让模型在同一任务内自愈。
+- **取舍 3（工具失败全量收敛进 `ToolResult`，仅外层取消与审批系统故障中止批次）**：保持工具执行单通道返回契约，消除下游并发致命错归约与类型断言；同时保留未加载、不可用、越权与参数错的结构化回流，让模型在同一任务内自愈。

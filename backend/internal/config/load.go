@@ -20,17 +20,16 @@ const maxConfigFileBytes = 4 << 20
 
 // Config 保存启动期一次性只读加载并校验完成的不可变全局配置快照，运行期间无锁共享。
 type Config struct {
-	TitleModel   *core.ModelConfig
-	Catalog      *core.ModelCatalog
-	Credentials  Credentials
-	Agents       core.AgentDefinitions
-	EnabledTools map[string]bool
-	Settings     Settings
+	TitleModel  *core.ModelConfig
+	Catalog     *core.ModelCatalog
+	Credentials Credentials
+	Agents      core.AgentDefinitions
+	Settings    Settings
 }
 
-// Load 聚合只读加载并交叉校验全部配置文件，产出全进程不可变 *Config；registry 必须非 nil。
-func Load(ctx context.Context, root DataRoot, registry ToolRegistryView) (*Config, error) {
-	if err := contextError(ctx); err != nil {
+// Load 聚合只读加载并交叉校验全部配置文件，产出全进程不可变 *Config。
+func Load(ctx context.Context, root DataRoot) (*Config, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	catalog, credentials, err := LoadModels(ctx, root)
@@ -38,10 +37,6 @@ func Load(ctx context.Context, root DataRoot, registry ToolRegistryView) (*Confi
 		return nil, err
 	}
 	agents, err := LoadAgents(ctx, root)
-	if err != nil {
-		return nil, err
-	}
-	enabledTools, err := LoadTools(ctx, root, registry)
 	if err != nil {
 		return nil, err
 	}
@@ -58,12 +53,11 @@ func Load(ctx context.Context, root DataRoot, registry ToolRegistryView) (*Confi
 		titleModel = &model
 	}
 	return &Config{
-		TitleModel:   titleModel,
-		Catalog:      catalog,
-		Credentials:  credentials,
-		Agents:       agents,
-		EnabledTools: enabledTools,
-		Settings:     settings,
+		TitleModel:  titleModel,
+		Catalog:     catalog,
+		Credentials: credentials,
+		Agents:      agents,
+		Settings:    settings,
 	}, nil
 }
 
@@ -274,17 +268,6 @@ func invalidConfigError(path, field, reason string, offset int64, cause error) *
 		params[core.ErrParamOffset] = offset
 	}
 	return core.NewError(core.ErrConfigurationInvalid, params, cause)
-}
-
-func contextError(ctx context.Context) error {
-	err := ctx.Err()
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return core.NewError(core.ErrRequestTimeout, nil, err)
-	}
-	return core.NewError(core.ErrRequestCanceled, nil, err)
 }
 
 func noSurroundingWhitespace(value string) bool {

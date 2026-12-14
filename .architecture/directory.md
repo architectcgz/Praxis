@@ -18,7 +18,7 @@ read_when: 从目标代码路径反查所属设计与需求，或从需求/设�
 | `backend/wails/`, `backend/wails/bindings/` | `design-wails` | `REQ-WS-01..03`, `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-01`, `REQ-UI-03`, `NFR-01..02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 极薄 Wails 3 桌面宿主壳（仅消费 `backend/sdk/` 与 `backend/core/`）、原生 `SingleInstance`、启动容错、系统目录/文件定位、`ServiceOptions.MarshalError` 错误编码与静态注册事件投影（不重复校验入参） |
 | `backend/internal/bootstrap/` | `design-bootstrap` | `REQ-WS-03`, `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-COLLAB-03`, `REQ-HIST-02` | `contract-error-protocol` | 内部依赖装配、首启初始化、内置工具注册、失败逆序清理与资源收尾关闭 |
 | `backend/internal/platform/` | `design-platform` | `REQ-WS-01`, `REQ-EXEC-02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-validation` | 内部 ID 生成（UUIDv7/前缀/资源名校验）、跨平台路径规范化与内部目录隔离（B6）、`praxis.log` 脱敏诊断日志与通用单调秒表 `Span` |
-| `backend/internal/config/` | `design-config` | `REQ-WS-02`, `REQ-MODEL-01..02`, `REQ-TOOL-02` | `contract-error-protocol`, `contract-validation` | `.praxis/config/` 定位、首启默认配置与 `primary`/`delegate` 补齐、启动一次性按需字段校验与加载不可变 `*Config` |
+| `backend/internal/config/` | `design-config` | `REQ-WS-02`, `REQ-MODEL-01..02` | `contract-error-protocol`, `contract-validation` | `.praxis/config/` 定位、首启默认配置与 `primary`/`delegate` 补齐、启动一次性按需字段校验与加载不可变 `*Config` |
 | `backend/internal/storage/sqlite/`, `backend/internal/storage/history/` | `design-storage` | `REQ-WS-01..02`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 统一项目和会话元数据、独立 Agent 历史的延迟创建、分页与物理恢复 |
 | `backend/internal/core/project/` | `design-project` | `REQ-WS-01..03`, `REQ-EXEC-01` | `contract-validation`, `contract-error-protocol` | 共享项目状态、归属会话注册及按实例注销 |
 | `backend/internal/core/session/` | `design-session` | `REQ-WS-02..03`, `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events`, `contract-validation` | 打开、关闭与删除排空、Agent 名册与审批、冷恢复及历史读写 |
@@ -30,7 +30,7 @@ read_when: 从目标代码路径反查所属设计与需求，或从需求/设�
 | `backend/internal/context/` | `design-context` | `REQ-EXEC-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 活跃窗口模型上下文构建、实测锚点与协议对齐预算估算及 90%->10%-20% 基于 `offset` 的摘要压缩 |
 | `backend/internal/modelcall/` | `design-modelcall` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 纯净抽象模型请求接口 `Client`（非流式 `Complete` / 流式 `Stream`、保序组装）、非侵入计时装饰器 `WithTiming` 与通用阶梯退避重试函数 `Retry`（零 `Emitter`/Hook/存储依赖，供 `run` 及任意未来模块共用） |
 | `backend/internal/provider/`, `backend/internal/provider/router/`, `backend/internal/provider/httpclient/`, `backend/internal/provider/streaming/`, `backend/internal/provider/openai_chat/`, `backend/internal/provider/openai_responses/`, `backend/internal/provider/anthropic/` | `design-provider` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 三大协议路由、非流式 `Complete` 与流式 `Stream`、代理 HTTP 客户端与严格上游脱敏、SSE 流解析、协议编解码与可重试标注 |
-| `backend/internal/tools/` | `design-tools` | `REQ-TOOL-01..02`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation` | 工具注册表、授权工具集与延迟发现加载（`list_tools`/`load_tools`）、内置目录工具（`read_file`/`search_files`/`apply_patch`/`bash`）、动词开头主子协作工具与长输出转存 |
+| `backend/internal/tools/` | `design-tools` | `REQ-TOOL-01..02`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation` | 工具注册表、授权工具集与延迟发现加载（`list_tools`/`load_tools`）、内置目录与终端工具（`read_file`/`search_files`/`apply_patch`/`bash`/`powershell`）、动词开头主子协作工具与长输出转存 |
 | `frontend/src/app/` | `design-frontend-foundation` | `REQ-UI-01..03`, `NFR-05` | - | 前端根应用组合外壳与顶层渲染错误边界 |
 | `frontend/src/api/` | `design-frontend-foundation` | `REQ-EXEC-02`, `REQ-MODEL-01..02`, `REQ-TOOL-01`, `REQ-UI-03`, `NFR-03` | `contract-error-protocol`, `contract-events`, `contract-history-jsonl`, `contract-validation` | 复用生成绑定、保留取消链、受控错误渲染、会话分派及独立目录标题订阅 |
 | `frontend/src/shared/` | `design-frontend-foundation` | `REQ-UI-03` | `contract-error-protocol` | 跨特性共享结构化错误辅助函数 |
@@ -119,19 +119,18 @@ backend/
     │   ├── application.go               # 运行依赖装配、首启初始化与失败逆序清理
     │   ├── configuration.go             # 启动期配置加载与校验接入
     │   ├── coordinator.go               # Naming、Hook 分发器、Coordinator 及会话构造依赖装配
-    │   └── tools.go                     # 内置工具与主子协作工具注册装配
+    │   └── tools.go                     # 内置工具按宿主环境自动探测与注册装配
     ├── platform/                        # 内部基础设施原语（不对外暴露）[design-platform | REQ-WS-01, REQ-EXEC-02, REQ-TOOL-01, REQ-UI-03, NFR-03]
     │   ├── id.go                        # UUIDv7、前缀 ID 生成、主代理 ID 派生与资源名安全校验
     │   ├── path.go                      # 跨平台路径等价键、通用路径规范化、内部目录防逃逸解析与目录元数据刷盘 SyncDir
     │   ├── logging.go                   # praxis.log 结构化运行诊断日志（含风险审核明细）
     │   └── timing.go                    # 跨模块共用的单调时钟秒表 Span（产出只读 *core.Timing 快照）
-    ├── config/                          # [design-config | REQ-WS-02, REQ-MODEL-01..02, REQ-TOOL-02]
+    ├── config/                          # [design-config | REQ-WS-02, REQ-MODEL-01..02]
     │   ├── dataroot.go                  # 固定 .praxis 数据根目录与子路径解析
     │   ├── defaults.go                  # 首启空目录自动补齐基础 JSON 与默认 primary/delegate 定义
     │   ├── load.go                      # Config 聚合加载入口、JSON/YAML 基础解码与结构化错误构造
     │   ├── models.go                    # models.json 与 auth.json 加载及消费字段校验
     │   ├── agents.go                    # agents/<id>/AGENT.md 解析与必需角色校验
-    │   ├── tools.go                     # tools.json 启停配置与工具注册表校验
     │   └── settings.go                  # 全局审批默认、网络代理及可选标题模型
     ├── storage/                         # [design-storage | contract-history-jsonl | REQ-WS-01..02, REQ-HIST-01..03]
     │   ├── sqlite/
@@ -211,14 +210,16 @@ backend/
     │       └── protocol_events.go       # Anthropic SSE 事件结构
     └── tools/                           # [design-tools | REQ-TOOL-01..02, REQ-COLLAB-01..02]
         ├── tool.go                      # 工具接口、两步 PreparedCall、能力声明与结构化 ToolResult
-        ├── registry.go                  # 全局工具注册表（BusinessTool/SystemTool）与配置校验视图
+        ├── registry.go                  # 全局已注册内置业务工具表与按角色筛选视图
         ├── toolset.go                   # Agent 冻结授权工具集（初始/延迟目录、FilterLoaded、Resolve 与最小只读委派校验）
         ├── discovery.go                 # list_tools / load_tools 延迟发现与原子加载实现
         ├── read_file.go                 # 本地 UTF-8 文件读取工具（支持按 1 基行号区间或 UTF-8 字节偏移分段读取）
         ├── search_files.go              # 基于随包 ripgrep (rg) 的本地只读搜索工具（免审批、可委派、支持跨目录与非 Git .gitignore）
         ├── apply_patch.go               # 本地代码补丁写入工具（支持相对项目与绝对目标路径）
         ├── apply_patch_parse.go         # 跨平台补丁语法解析与目标路径规范化校验
-        ├── bash.go                      # 本地命令执行工具（支持任意工作目录，非进程沙箱）
+        ├── shell.go                     # 本地终端命令工具（bash 与 Windows 专属 powershell，支持任意工作目录，非进程沙箱）
+        ├── shell_encoding_windows.go    # Windows 终端输出按行 UTF-8 兜底解码（合法 UTF-8 直通，非法按控制台/OEM 代码页转换）
+        ├── shell_encoding_other.go      # 非 Windows 平台终端输出零开销透传
         ├── subagent.go                  # 主子协作工具（list_subagents/start_subagent/wait_subagent 直出，模板查询/取消延迟加载，report_to_main）
         └── spill.go                     # 超长工具输出流式截断与当前会话私有转存路径管理
 ```
@@ -346,7 +347,7 @@ frontend/
     │   │           ├── ToolPanel.tsx    # 通用工具面板外壳（折叠账本行 + 仪器域展开体）与分组分派容器
     │   │           ├── shared.tsx       # 跨工具复用的转存路径横幅、结构化参数与自适应回执正文原语
     │   │           ├── registry.ts      # 工具注册表与按名分派入口（未注册工具回退 generic）
-    │   │           ├── bash.tsx         # bash 终端工具逻辑、UI 与冻结审批预览实现
+    │   │           ├── terminal.tsx     # bash 与 powershell 统一终端工具逻辑、UI 与冻结审批预览实现
     │   │           ├── readFile.tsx     # read_file UTF-8 字节文件读取工具逻辑、UI 与审批详情实现
     │   │           ├── applyPatch.tsx   # apply_patch 跨平台补丁差异工具逻辑、UI 与冻结审批预览实现
     │   │           ├── discovery.tsx    # list_tools / load_tools 工具目录精简清册逻辑与 UI 实现

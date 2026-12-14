@@ -18,7 +18,8 @@ import { SpillPathBanner } from './shared'
 const INLINE_COMMAND_LIMIT = 64
 const PREVIEW_LINE_LIMIT = 16
 
-type BashToolModel = ToolPanelModel & {
+type TerminalToolModel = ToolPanelModel & {
+    prompt: string
     command: string
     workdir: string
     output: string
@@ -29,8 +30,10 @@ type BashToolModel = ToolPanelModel & {
     truncated: boolean
 }
 
-function parseBashTool(base: ToolBaseState): BashToolModel {
+function parseTerminalTool(base: ToolBaseState): TerminalToolModel {
     const label = '终端'
+    const name = base.name || 'bash'
+    const prompt = name === 'powershell' ? 'PS>' : '$'
     const result = base.resultObj ?? {}
     const command = readString(base.inputObj, 'command')
     const rawWorkdir = readString(base.inputObj, 'path')
@@ -45,7 +48,7 @@ function parseBashTool(base: ToolBaseState): BashToolModel {
     let statusLabel = base.statusLabel
     let notice = base.notice
     if (!base.error && base.hasResult && exitCode !== undefined && exitCode !== 0) {
-        // 契约明确约定：bash 非零退出码不是工具系统错误，工具已正常执行完毕并交付输出与退出码。
+        // 契约明确约定：终端命令非零退出码不是工具系统错误，工具已正常执行完毕并交付输出与退出码。
         status = 'completed'
         statusLabel = `退出码 ${exitCode}`
         notice = `命令已执行完成，进程返回非零退出码 ${exitCode}。`
@@ -54,8 +57,9 @@ function parseBashTool(base: ToolBaseState): BashToolModel {
     const commandPreview = (command || label).split(/\r?\n/)[0]
 
     return {
-        name: base.name || 'bash',
+        name,
         label,
+        prompt,
         summary: commandPreview,
         status,
         statusLabel,
@@ -90,7 +94,7 @@ function PatchCommand({ content }: { content: string }) {
     })
 }
 
-function BashToolBody({ model, sessionId }: { model: BashToolModel; sessionId?: string }) {
+function TerminalToolBody({ model, sessionId }: { model: TerminalToolModel; sessionId?: string }) {
     const [expanded, setExpanded] = useState(false)
     const lines = model.lines
     const shown = expanded ? lines : lines.slice(0, PREVIEW_LINE_LIMIT)
@@ -106,7 +110,7 @@ function BashToolBody({ model, sessionId }: { model: BashToolModel; sessionId?: 
             {showCommand && (
                 <div className="output-command-bar">
                     <pre className="output-command" tabIndex={0} aria-label={awaitingApproval ? '待执行命令' : '完整命令'}>
-                        <span className="output-command-prompt" aria-hidden="true">$</span>
+                        <span className="output-command-prompt" aria-hidden="true">{model.prompt}</span>
                         {isDiffContent(commandText) ? <PatchCommand content={commandText} /> : commandText}
                     </pre>
                     <div className="output-command-bar-right">
@@ -162,12 +166,12 @@ function BashToolBody({ model, sessionId }: { model: BashToolModel; sessionId?: 
     )
 }
 
-/** bash 工具：严格区分非零退出码（正常完成）与组 D 工具系统故障，并提供完整冻结命令审批预览。 */
-export const bashTool = defineLedgerTool<BashToolModel>({
-    names: ['bash'],
+/** 终端工具（bash / powershell）：严格区分非零退出码（正常完成）与组 D 工具系统故障，并提供完整冻结命令审批预览。 */
+export const terminalTool = defineLedgerTool<TerminalToolModel>({
+    names: ['bash', 'powershell'],
     label: '终端',
     icon: Terminal,
-    parse: parseBashTool,
+    parse: parseTerminalTool,
     shouldOpenByDefault: (model) => isOpenByDefault(model.status) || (model.exitCode !== undefined && model.exitCode !== 0),
     renderMetrics: (model) => {
         const hasNonZeroExit = model.exitCode !== undefined && model.exitCode !== 0
@@ -186,7 +190,7 @@ export const bashTool = defineLedgerTool<BashToolModel>({
             </>
         )
     },
-    renderBody: (model, ctx) => <BashToolBody model={model} sessionId={ctx.sessionId} />,
+    renderBody: (model, ctx) => <TerminalToolBody model={model} sessionId={ctx.sessionId} />,
     renderFooter: (model) => {
         if (model.lines.length === 0 && model.exitCode === undefined && !model.workdir && !model.spillPath && !model.notice) {
             return null
@@ -214,7 +218,7 @@ export const bashTool = defineLedgerTool<BashToolModel>({
         renderPreview: (model, rawInput) => (
             <>
                 <pre className="instrument approval-gate-preview" aria-label="待执行完整冻结命令">
-                    <span className="output-command-prompt" aria-hidden="true">$</span>
+                    <span className="output-command-prompt" aria-hidden="true">{model.prompt}</span>
                     {model.command || rawInput}
                 </pre>
                 <p className="approval-gate-sandbox-note">
