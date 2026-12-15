@@ -43,7 +43,7 @@ func (s OutputSpill) BoundResult(sessionID string, result ToolResult) ToolResult
 	}
 	file, err := saveSpillFile(s.SessionDir(sessionID), result.Text)
 	if err != nil {
-		return newOutputSaveFailedResult(errors.Join(result.Cause, err))
+		return newOutputSaveFailedResult(preserveSpillCause(err, result.Cause))
 	}
 	encoded, err := json.Marshal(struct {
 		OutputFile string `json:"outputFile"`
@@ -56,10 +56,17 @@ func (s OutputSpill) BoundResult(sessionID string, result ToolResult) ToolResult
 	})
 	if err != nil {
 		_ = os.Remove(file.Path)
-		return newOutputSaveFailedResult(errors.Join(result.Cause, err))
+		return newOutputSaveFailedResult(preserveSpillCause(err, result.Cause))
 	}
 	result.Text = string(encoded)
 	return result
+}
+
+func preserveSpillCause(saveErr, toolCause error) error {
+	if toolCause == nil {
+		return saveErr
+	}
+	return fmt.Errorf("%w (tool cause: %v)", saveErr, toolCause)
 }
 
 // newOutputSaveFailedResult 统一构造临时输出转存失败回执，保留勿重跑提示与内部诊断根因。
@@ -83,10 +90,10 @@ func saveSpillFile(directory, content string) (spillFile, error) {
 		return spillFile{}, err
 	}
 	size, writeErr := io.WriteString(file, content)
-	err = errors.Join(writeErr, file.Close())
-	if err != nil {
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
 		_ = os.Remove(file.Name())
-		return spillFile{}, err
+		return spillFile{}, combineFileCloseError(writeErr, closeErr)
 	}
 	return spillFile{Path: file.Name(), Size: int64(size)}, nil
 }
@@ -160,10 +167,20 @@ func (w *spillWriter) Finish() (string, spillFile, error) {
 	if w.file == nil {
 		return w.buffer.String(), spillFile{}, w.err
 	}
-	err := errors.Join(w.err, w.file.Close())
-	if err != nil {
+	closeErr := w.file.Close()
+	if w.err != nil || closeErr != nil {
 		_ = os.Remove(w.file.Name())
-		return "", spillFile{}, err
+		return "", spillFile{}, combineFileCloseError(w.err, closeErr)
 	}
 	return "", spillFile{Path: w.file.Name(), Size: w.size}, nil
+}
+
+func combineFileCloseError(primaryErr, closeErr error) error {
+	if primaryErr != nil && closeErr != nil {
+		return fmt.Errorf("%w (close failed: %v)", primaryErr, closeErr)
+	}
+	if primaryErr != nil {
+		return primaryErr
+	}
+	return closeErr
 }

@@ -21,35 +21,168 @@ const (
 	maxSafeJSONInt           int64 = (1 << 53) - 1
 )
 
-// 以下 5 种条目结构直接嵌入 core 领域载荷，使 JSONL 磁盘格式零平行 DTO 且严格对齐契约。
+var (
+	prefixKindMessage     = []byte(`{"kind":"message",`)
+	prefixKindError       = []byte(`{"kind":"error",`)
+	prefixKindInterrupted = []byte(`{"kind":"interrupted",`)
+	prefixKindRunSummary  = []byte(`{"kind":"run_summary",`)
+	prefixKindSummary     = []byte(`{"kind":"summary",`)
+)
+
+// 以下持久化线缆结构严格对齐 contract-history-jsonl：
+// 1. Timing 仅保留 durationMs 与可选 firstResponseMs（不落盘冗余 startedAt/finishedAt）；
+// 2. UsageTotals 零值与全量上报计数按紧凑规则省略，解码时 100% 无损还原；
+// 3. run_summary 与独立 summary 仅落盘本次增量，不重复存储全历史累计前缀和。
+type persistedTiming struct {
+	DurationMS      *int64 `json:"durationMs"`
+	FirstResponseMS int64  `json:"firstResponseMs,omitempty"`
+}
+
+type persistedUsageTotals struct {
+	InputTokens              *int64  `json:"inputTokens,omitempty"`
+	OutputTokens             *int64  `json:"outputTokens,omitempty"`
+	CacheReadInputTokens     *int64  `json:"cacheReadInputTokens,omitempty"`
+	CacheCreationInputTokens *int64  `json:"cacheCreationInputTokens,omitempty"`
+	ReportedRequests         uint64  `json:"reportedRequests,omitempty"`
+	InputReports             *uint64 `json:"inputReports,omitempty"`
+	OutputReports            *uint64 `json:"outputReports,omitempty"`
+	CacheReadReports         *uint64 `json:"cacheReadReports,omitempty"`
+	CacheCreationReports     *uint64 `json:"cacheCreationReports,omitempty"`
+}
+
+type persistedRunStats struct {
+	Turns         uint64                `json:"turns,omitempty"`
+	ModelRequests uint64                `json:"modelRequests,omitempty"`
+	ToolCalls     uint64                `json:"toolCalls,omitempty"`
+	Usage         *persistedUsageTotals `json:"usage,omitempty"`
+}
+
+type persistedCompactionStats struct {
+	ModelRequests uint64                `json:"modelRequests"`
+	Usage         *persistedUsageTotals `json:"usage,omitempty"`
+}
+
+type persistedContentBlock struct {
+	Kind        core.ContentBlockKind `json:"kind"`
+	Text        string                `json:"text,omitempty"`
+	State       *core.ReasoningState  `json:"state,omitempty"`
+	CallID      string                `json:"callId,omitempty"`
+	Name        string                `json:"name,omitempty"`
+	Input       string                `json:"input,omitempty"`
+	Error       *core.Failure         `json:"error,omitempty"`
+	Timing      *persistedTiming      `json:"timing,omitempty"`
+	LoadedTools []string              `json:"loadedTools,omitempty"`
+}
+
+// MarshalJSON 按内容块 Kind 输出严格对齐 contract-history-jsonl 的扁平 JSON 形状。
+func (b persistedContentBlock) MarshalJSON() ([]byte, error) {
+	switch b.Kind {
+	case core.ContentBlockText, core.ContentBlockThinking:
+		return json.Marshal(struct {
+			Kind core.ContentBlockKind `json:"kind"`
+			Text string                `json:"text"`
+		}{
+			Kind: b.Kind,
+			Text: b.Text,
+		})
+	case core.ContentBlockReasoningState:
+		return json.Marshal(struct {
+			Kind  core.ContentBlockKind `json:"kind"`
+			State *core.ReasoningState  `json:"state"`
+		}{
+			Kind:  b.Kind,
+			State: b.State,
+		})
+	case core.ContentBlockToolCall:
+		return json.Marshal(struct {
+			Kind   core.ContentBlockKind `json:"kind"`
+			CallID string                `json:"callId"`
+			Name   string                `json:"name"`
+			Input  string                `json:"input"`
+		}{
+			Kind:   b.Kind,
+			CallID: b.CallID,
+			Name:   b.Name,
+			Input:  b.Input,
+		})
+	case core.ContentBlockToolResult:
+		return json.Marshal(struct {
+			Kind        core.ContentBlockKind `json:"kind"`
+			CallID      string                `json:"callId"`
+			Name        string                `json:"name"`
+			Text        string                `json:"text"`
+			Error       *core.Failure         `json:"error,omitempty"`
+			Timing      *persistedTiming      `json:"timing,omitempty"`
+			LoadedTools []string              `json:"loadedTools,omitempty"`
+		}{
+			Kind:        b.Kind,
+			CallID:      b.CallID,
+			Name:        b.Name,
+			Text:        b.Text,
+			Error:       b.Error,
+			Timing:      b.Timing,
+			LoadedTools: b.LoadedTools,
+		})
+	default:
+		return nil, core.NewError(
+			core.ErrInvalidValue,
+			map[string]any{
+				core.ErrParamField:  "contentBlock.kind",
+				core.ErrParamReason: "invalid",
+			},
+			fmt.Errorf("unknown content block kind %q", b.Kind),
+		)
+	}
+}
+
 type messageEntry struct {
-	Kind core.HistoryKind `json:"kind"`
-	At   time.Time        `json:"at"`
-	core.Message
+	Kind       core.HistoryKind        `json:"kind"`
+	At         time.Time               `json:"at"`
+	Role       core.MessageRole        `json:"role"`
+	Origin     core.MessageOrigin      `json:"origin,omitempty"`
+	Content    []persistedContentBlock `json:"content"`
+	Model      *core.ModelChoice       `json:"model,omitempty"`
+	StopReason core.StopReason         `json:"stopReason,omitempty"`
+	Timing     *persistedTiming        `json:"timing,omitempty"`
+	Usage      *core.Usage             `json:"usage,omitempty"`
 }
 
 type summaryEntry struct {
-	Kind core.HistoryKind `json:"kind"`
-	At   time.Time        `json:"at"`
-	core.Summary
+	Kind            core.HistoryKind          `json:"kind"`
+	At              time.Time                 `json:"at"`
+	Text            string                    `json:"text"`
+	RetainedOffsets []int64                   `json:"retainedOffsets,omitempty"`
+	LoadedTools     []string                  `json:"loadedTools,omitempty"`
+	Model           *core.ModelChoice         `json:"model,omitempty"`
+	Timing          *persistedTiming          `json:"timing,omitempty"`
+	Usage           *core.Usage               `json:"usage,omitempty"`
+	Compaction      *persistedCompactionStats `json:"compaction,omitempty"`
 }
 
 type modelRequestErrorEntry struct {
-	Kind core.HistoryKind `json:"kind"`
-	At   time.Time        `json:"at"`
-	core.ModelRequestError
+	Kind    core.HistoryKind        `json:"kind"`
+	At      time.Time               `json:"at"`
+	Stage   core.ModelRequestStage  `json:"stage"`
+	Error   core.Failure            `json:"error"`
+	Partial []persistedContentBlock `json:"partial,omitempty"`
+	Timing  *persistedTiming        `json:"timing,omitempty"`
 }
 
 type modelRequestInterruptedEntry struct {
-	Kind core.HistoryKind `json:"kind"`
-	At   time.Time        `json:"at"`
-	core.ModelRequestInterrupted
+	Kind    core.HistoryKind        `json:"kind"`
+	At      time.Time               `json:"at"`
+	Stage   core.ModelRequestStage  `json:"stage"`
+	Partial []persistedContentBlock `json:"partial,omitempty"`
+	Timing  *persistedTiming        `json:"timing,omitempty"`
 }
 
 type runSummaryEntry struct {
-	Kind core.HistoryKind `json:"kind"`
-	At   time.Time        `json:"at"`
-	core.RunSummary
+	Kind       core.HistoryKind  `json:"kind"`
+	At         time.Time         `json:"at"`
+	Outcome    core.RunOutcome   `json:"outcome"`
+	DurationMS int64             `json:"durationMs"`
+	Error      *core.Failure     `json:"error,omitempty"`
+	Run        persistedRunStats `json:"run"`
 }
 
 // encodeHeader 将 Agent 静态身份文件头编码为单行 JSON（含末尾 '\n'）。
@@ -162,42 +295,67 @@ func decodeHeaderV1(path string, line []byte, expectedRole core.AgentRole) (core
 	return header, nil
 }
 
-// encodeEntry 将 5 类业务历史条目之一编码为单行 JSON（含末尾 '\n'）。
+// encodeEntry 将 5 类业务历史条目之一编码为单行紧凑 JSON（含末尾 '\n'）。
 func encodeEntry(entry core.HistoryEntry) ([]byte, error) {
 	switch entry.Kind {
 	case core.HistoryKindMessage:
+		msg := entry.Message
 		return encodeJSONLine(messageEntry{
-			Kind:    core.HistoryKindMessage,
-			At:      entry.At,
-			Message: *entry.Message,
+			Kind:       core.HistoryKindMessage,
+			At:         entry.At,
+			Role:       msg.Role,
+			Origin:     msg.Origin,
+			Content:    encodeContentBlocks(msg.Content),
+			Model:      msg.Model,
+			StopReason: msg.StopReason,
+			Timing:     encodeTiming(msg.Timing),
+			Usage:      msg.Usage,
 		})
 
 	case core.HistoryKindSummary:
+		sum := entry.Summary
 		return encodeJSONLine(summaryEntry{
-			Kind:    core.HistoryKindSummary,
-			At:      entry.At,
-			Summary: *entry.Summary,
+			Kind:            core.HistoryKindSummary,
+			At:              entry.At,
+			Text:            sum.Text,
+			RetainedOffsets: sum.RetainedOffsets,
+			LoadedTools:     sum.LoadedTools,
+			Model:           sum.Model,
+			Timing:          encodeTiming(sum.Timing),
+			Usage:           sum.Usage,
+			Compaction:      encodeCompactionStats(sum.Compaction),
 		})
 
 	case core.HistoryKindError:
+		modelErr := entry.ModelRequestError
 		return encodeJSONLine(modelRequestErrorEntry{
-			Kind:              core.HistoryKindError,
-			At:                entry.At,
-			ModelRequestError: *entry.ModelRequestError,
+			Kind:    core.HistoryKindError,
+			At:      entry.At,
+			Stage:   modelErr.Stage,
+			Error:   modelErr.Error,
+			Partial: encodeContentBlocks(modelErr.Partial),
+			Timing:  encodeTiming(modelErr.Timing),
 		})
 
 	case core.HistoryKindInterrupted:
+		interrupted := entry.ModelRequestInterrupted
 		return encodeJSONLine(modelRequestInterruptedEntry{
-			Kind:                    core.HistoryKindInterrupted,
-			At:                      entry.At,
-			ModelRequestInterrupted: *entry.ModelRequestInterrupted,
+			Kind:    core.HistoryKindInterrupted,
+			At:      entry.At,
+			Stage:   interrupted.Stage,
+			Partial: encodeContentBlocks(interrupted.Partial),
+			Timing:  encodeTiming(interrupted.Timing),
 		})
 
 	case core.HistoryKindRunSummary:
+		rs := entry.RunSummary
 		return encodeJSONLine(runSummaryEntry{
 			Kind:       core.HistoryKindRunSummary,
 			At:         entry.At,
-			RunSummary: *entry.RunSummary,
+			Outcome:    rs.Outcome,
+			DurationMS: rs.DurationMS,
+			Error:      rs.Error,
+			Run:        encodeRunStats(rs.Run),
 		})
 
 	default:
@@ -208,6 +366,47 @@ func encodeEntry(entry core.HistoryEntry) ([]byte, error) {
 				core.ErrParamReason: "invalid",
 			},
 			fmt.Errorf("unknown history entry kind %q", entry.Kind),
+		)
+	}
+}
+
+// isStatEntryLine 快速识别单行是否属于可能影响累计统计的记录类型（run_summary / summary）。
+// 对标准编码产出的 message / error / interrupted 走零分配前缀跳过；其余行回退至流式 JSON 顶层 kind 定位，
+// 既不被消息正文内的同名文本误导，也能捕获未知 kind 或非 JSON 损坏行。
+func isStatEntryLine(path string, offset int64, line []byte) (bool, error) {
+	trimmed := bytes.TrimLeft(line, " \t")
+	switch {
+	case bytes.HasPrefix(trimmed, prefixKindMessage),
+		bytes.HasPrefix(trimmed, prefixKindError),
+		bytes.HasPrefix(trimmed, prefixKindInterrupted):
+		return false, nil
+	case bytes.HasPrefix(trimmed, prefixKindRunSummary),
+		bytes.HasPrefix(trimmed, prefixKindSummary):
+		return true, nil
+	}
+
+	if !utf8.Valid(line) {
+		return false, corruptedHistoryError(
+			path,
+			fmt.Errorf("history entry at offset %d is not valid UTF-8", offset),
+		)
+	}
+	kind, err := readEntryKind(line)
+	if err != nil {
+		return false, corruptedHistoryError(
+			path,
+			fmt.Errorf("read history entry kind at offset %d: %w", offset, err),
+		)
+	}
+	switch kind {
+	case core.HistoryKindRunSummary, core.HistoryKindSummary:
+		return true, nil
+	case core.HistoryKindMessage, core.HistoryKindError, core.HistoryKindInterrupted:
+		return false, nil
+	default:
+		return false, corruptedHistoryError(
+			path,
+			fmt.Errorf("unexpected history entry kind %q at offset %d", kind, offset),
 		)
 	}
 }
@@ -244,8 +443,8 @@ func decodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, err
 				fmt.Errorf("mismatched message entry kind %q at offset %d", decoded.Kind, offset),
 			)
 		}
-		msg := decoded.Message
-		if err := validateDecodedMessage(decoded.At, &msg); err != nil {
+		msg, err := decodeMessageEntry(&decoded)
+		if err != nil {
 			return core.HistoryEntry{}, corruptedHistoryError(
 				path,
 				fmt.Errorf("invalid message entry at offset %d: %w", offset, err),
@@ -272,8 +471,8 @@ func decodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, err
 				fmt.Errorf("mismatched summary entry kind %q at offset %d", decoded.Kind, offset),
 			)
 		}
-		sum := decoded.Summary
-		if err := validateDecodedSummary(decoded.At, &sum); err != nil {
+		sum, err := decodeSummaryEntry(&decoded)
+		if err != nil {
 			return core.HistoryEntry{}, corruptedHistoryError(
 				path,
 				fmt.Errorf("invalid summary entry at offset %d: %w", offset, err),
@@ -300,8 +499,8 @@ func decodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, err
 				fmt.Errorf("mismatched error entry kind %q at offset %d", decoded.Kind, offset),
 			)
 		}
-		modelErr := decoded.ModelRequestError
-		if err := validateDecodedModelRequestError(decoded.At, &modelErr); err != nil {
+		modelErr, err := decodeModelRequestErrorEntry(&decoded)
+		if err != nil {
 			return core.HistoryEntry{}, corruptedHistoryError(
 				path,
 				fmt.Errorf("invalid error entry at offset %d: %w", offset, err),
@@ -328,8 +527,8 @@ func decodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, err
 				fmt.Errorf("mismatched interrupted entry kind %q at offset %d", decoded.Kind, offset),
 			)
 		}
-		interrupted := decoded.ModelRequestInterrupted
-		if err := validateDecodedModelRequestInterrupted(decoded.At, &interrupted); err != nil {
+		interrupted, err := decodeModelRequestInterruptedEntry(&decoded)
+		if err != nil {
 			return core.HistoryEntry{}, corruptedHistoryError(
 				path,
 				fmt.Errorf("invalid interrupted entry at offset %d: %w", offset, err),
@@ -356,8 +555,8 @@ func decodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, err
 				fmt.Errorf("mismatched run_summary entry kind %q at offset %d", decoded.Kind, offset),
 			)
 		}
-		runSummary := decoded.RunSummary
-		if err := validateDecodedRunSummary(decoded.At, &runSummary); err != nil {
+		runSummary, err := decodeRunSummaryEntry(&decoded)
+		if err != nil {
 			return core.HistoryEntry{}, corruptedHistoryError(
 				path,
 				fmt.Errorf("invalid run_summary entry at offset %d: %w", offset, err),
@@ -378,174 +577,227 @@ func decodeEntry(path string, offset int64, line []byte) (core.HistoryEntry, err
 	}
 }
 
-func validateDecodedMessage(at time.Time, msg *core.Message) error {
-	if at.IsZero() {
-		return errors.New("history entry timestamp is required")
+func decodeMessageEntry(raw *messageEntry) (core.Message, error) {
+	if raw.At.IsZero() {
+		return core.Message{}, errors.New("history entry timestamp is required")
 	}
-	if !msg.Role.Valid() {
-		return fmt.Errorf("invalid message role %q", msg.Role)
+	if !raw.Role.Valid() {
+		return core.Message{}, fmt.Errorf("invalid message role %q", raw.Role)
 	}
-	if len(msg.Content) == 0 {
-		return errors.New("message content must contain at least one block")
+	if len(raw.Content) == 0 {
+		return core.Message{}, errors.New("message content must contain at least one block")
 	}
-	if msg.Origin != core.MessageOriginUser && msg.Origin != core.MessageOriginDirective {
-		return fmt.Errorf("invalid message origin %q", msg.Origin)
+	if raw.Origin != core.MessageOriginUser && raw.Origin != core.MessageOriginDirective {
+		return core.Message{}, fmt.Errorf("invalid message origin %q", raw.Origin)
 	}
-	if msg.Origin == core.MessageOriginDirective && msg.Role != core.MessageRoleUser {
-		return errors.New("directive origin is only valid for user messages")
+	if raw.Origin == core.MessageOriginDirective && raw.Role != core.MessageRoleUser {
+		return core.Message{}, errors.New("directive origin is only valid for user messages")
 	}
-	if msg.Role == core.MessageRoleAssistant {
-		if err := validateModelChoice(msg.Model); err != nil {
-			return err
+	var timing *core.Timing
+	if raw.Role == core.MessageRoleAssistant {
+		if err := validateModelChoice(raw.Model); err != nil {
+			return core.Message{}, err
 		}
-		if msg.StopReason != "" && !validStopReason(msg.StopReason) {
-			return fmt.Errorf("invalid assistant stopReason %q", msg.StopReason)
+		if raw.StopReason != "" && !validStopReason(raw.StopReason) {
+			return core.Message{}, fmt.Errorf("invalid assistant stopReason %q", raw.StopReason)
 		}
-		if err := validateTiming(msg.Timing); err != nil {
-			return err
+		decodedTiming, err := decodeTiming(raw.Timing)
+		if err != nil {
+			return core.Message{}, err
 		}
-		if err := validateUsage(msg.Usage); err != nil {
-			return err
+		timing = decodedTiming
+		if err := validateUsage(raw.Usage); err != nil {
+			return core.Message{}, err
 		}
-	} else if msg.Model != nil || msg.StopReason != "" || msg.Timing != nil || msg.Usage != nil {
-		return fmt.Errorf("%s message must not carry assistant metadata", msg.Role)
+	} else if raw.Model != nil || raw.StopReason != "" || raw.Timing != nil || raw.Usage != nil {
+		return core.Message{}, fmt.Errorf("%s message must not carry assistant metadata", raw.Role)
 	}
-	for i := range msg.Content {
-		block := &msg.Content[i]
-		switch msg.Role {
+	blocks := make([]core.ContentBlock, len(raw.Content))
+	for i := range raw.Content {
+		block := &raw.Content[i]
+		switch raw.Role {
 		case core.MessageRoleUser:
 			if block.Kind != core.ContentBlockText {
-				return fmt.Errorf("user message cannot contain %q block", block.Kind)
+				return core.Message{}, fmt.Errorf("user message cannot contain %q block", block.Kind)
 			}
 		case core.MessageRoleAssistant:
 			if block.Kind == core.ContentBlockToolResult {
-				return errors.New("assistant message cannot contain tool_result block")
+				return core.Message{}, errors.New("assistant message cannot contain tool_result block")
 			}
 		case core.MessageRoleTool:
 			if block.Kind != core.ContentBlockToolResult {
-				return errors.New("tool message may only contain tool_result blocks")
+				return core.Message{}, errors.New("tool message may only contain tool_result blocks")
 			}
 		}
-		if err := validateContentBlock(block); err != nil {
-			return err
+		decodedBlock, err := decodeContentBlock(block)
+		if err != nil {
+			return core.Message{}, err
 		}
+		blocks[i] = decodedBlock
 	}
-	return nil
+	return core.Message{
+		Role:       raw.Role,
+		Origin:     raw.Origin,
+		Content:    blocks,
+		Model:      raw.Model,
+		StopReason: raw.StopReason,
+		Timing:     timing,
+		Usage:      raw.Usage,
+	}, nil
 }
 
-func validateDecodedSummary(at time.Time, sum *core.Summary) error {
-	if at.IsZero() {
-		return errors.New("history entry timestamp is required")
+func decodeSummaryEntry(raw *summaryEntry) (core.Summary, error) {
+	if raw.At.IsZero() {
+		return core.Summary{}, errors.New("history entry timestamp is required")
 	}
-	if sum.Text == "" {
-		return errors.New("summary text is required")
+	if raw.Text == "" {
+		return core.Summary{}, errors.New("summary text is required")
 	}
-	for _, off := range sum.RetainedOffsets {
+	for _, off := range raw.RetainedOffsets {
 		if off < 0 {
-			return fmt.Errorf("negative retained offset %d", off)
+			return core.Summary{}, fmt.Errorf("negative retained offset %d", off)
 		}
 	}
-	for _, toolName := range sum.LoadedTools {
+	for _, toolName := range raw.LoadedTools {
 		if toolName == "" {
-			return errors.New("summary loadedTools must not contain empty tool name")
+			return core.Summary{}, errors.New("summary loadedTools must not contain empty tool name")
 		}
 	}
-	if err := validateModelChoice(sum.Model); err != nil {
-		return err
+	if err := validateModelChoice(raw.Model); err != nil {
+		return core.Summary{}, err
 	}
-	if err := validateTiming(sum.Timing); err != nil {
-		return err
+	timing, err := decodeTiming(raw.Timing)
+	if err != nil {
+		return core.Summary{}, err
 	}
-	if err := validateUsage(sum.Usage); err != nil {
-		return err
+	if err := validateUsage(raw.Usage); err != nil {
+		return core.Summary{}, err
 	}
-	if sum.Total != nil {
-		if err := validateUsageTotals(sum.Total.Usage); err != nil {
-			return err
+	var compaction *core.CompactionStats
+	if raw.Compaction != nil {
+		if raw.Usage != nil {
+			return core.Summary{}, errors.New("standalone summary must not carry both usage and compaction")
+		}
+		if len(raw.RetainedOffsets) > 0 {
+			return core.Summary{}, errors.New("standalone summary must not carry retainedOffsets")
+		}
+		decodedCompaction, err := decodeCompactionStats(raw.Compaction)
+		if err != nil {
+			return core.Summary{}, err
+		}
+		compaction = &decodedCompaction
+	}
+	return core.Summary{
+		Text:            raw.Text,
+		RetainedOffsets: raw.RetainedOffsets,
+		LoadedTools:     raw.LoadedTools,
+		Model:           raw.Model,
+		Timing:          timing,
+		Usage:           raw.Usage,
+		Compaction:      compaction,
+	}, nil
+}
+
+func decodeModelRequestErrorEntry(raw *modelRequestErrorEntry) (core.ModelRequestError, error) {
+	if raw.At.IsZero() {
+		return core.ModelRequestError{}, errors.New("history entry timestamp is required")
+	}
+	if !raw.Stage.Valid() {
+		return core.ModelRequestError{}, fmt.Errorf("invalid model request stage %q", raw.Stage)
+	}
+	if err := validateRunFailure(raw.Error); err != nil {
+		return core.ModelRequestError{}, fmt.Errorf("invalid model request error: %w", err)
+	}
+	partial, err := decodePartialBlocks(raw.Partial)
+	if err != nil {
+		return core.ModelRequestError{}, err
+	}
+	timing, err := decodeTiming(raw.Timing)
+	if err != nil {
+		return core.ModelRequestError{}, err
+	}
+	return core.ModelRequestError{
+		Stage:   raw.Stage,
+		Error:   raw.Error,
+		Partial: partial,
+		Timing:  timing,
+	}, nil
+}
+
+func decodeModelRequestInterruptedEntry(
+	raw *modelRequestInterruptedEntry,
+) (core.ModelRequestInterrupted, error) {
+	if raw.At.IsZero() {
+		return core.ModelRequestInterrupted{}, errors.New("history entry timestamp is required")
+	}
+	if !raw.Stage.Valid() {
+		return core.ModelRequestInterrupted{}, fmt.Errorf("invalid model request stage %q", raw.Stage)
+	}
+	partial, err := decodePartialBlocks(raw.Partial)
+	if err != nil {
+		return core.ModelRequestInterrupted{}, err
+	}
+	timing, err := decodeTiming(raw.Timing)
+	if err != nil {
+		return core.ModelRequestInterrupted{}, err
+	}
+	return core.ModelRequestInterrupted{
+		Stage:   raw.Stage,
+		Partial: partial,
+		Timing:  timing,
+	}, nil
+}
+
+func decodeRunSummaryEntry(raw *runSummaryEntry) (core.RunSummary, error) {
+	if raw.At.IsZero() {
+		return core.RunSummary{}, errors.New("history entry timestamp is required")
+	}
+	if !raw.Outcome.Valid() {
+		return core.RunSummary{}, fmt.Errorf("invalid run_summary outcome %q", raw.Outcome)
+	}
+	if raw.DurationMS < 0 {
+		return core.RunSummary{}, fmt.Errorf("negative run_summary durationMs %d", raw.DurationMS)
+	}
+	if raw.Outcome == core.RunOutcomeCompleted && raw.Error != nil {
+		return core.RunSummary{}, errors.New("completed run_summary must not carry error")
+	}
+	if raw.Error != nil {
+		if err := validateRunFailure(*raw.Error); err != nil {
+			return core.RunSummary{}, fmt.Errorf("invalid run_summary error: %w", err)
 		}
 	}
-	return nil
+	runStats, err := decodeRunStats(raw.Run)
+	if err != nil {
+		return core.RunSummary{}, err
+	}
+	return core.RunSummary{
+		Outcome:    raw.Outcome,
+		DurationMS: raw.DurationMS,
+		Error:      raw.Error,
+		Run:        runStats,
+	}, nil
 }
 
-func validateDecodedModelRequestError(at time.Time, modelErr *core.ModelRequestError) error {
-	if at.IsZero() {
-		return errors.New("history entry timestamp is required")
+func decodePartialBlocks(blocks []persistedContentBlock) ([]core.ContentBlock, error) {
+	if len(blocks) == 0 {
+		return nil, nil
 	}
-	if !modelErr.Stage.Valid() {
-		return fmt.Errorf("invalid model request stage %q", modelErr.Stage)
-	}
-	if err := validateRunFailure(modelErr.Error); err != nil {
-		return fmt.Errorf("invalid model request error: %w", err)
-	}
-	if err := validatePartialBlocks(modelErr.Partial); err != nil {
-		return err
-	}
-	if err := validateTiming(modelErr.Timing); err != nil {
-		return err
-	}
-	return nil
-}
-
-func validateDecodedModelRequestInterrupted(
-	at time.Time,
-	interrupted *core.ModelRequestInterrupted,
-) error {
-	if at.IsZero() {
-		return errors.New("history entry timestamp is required")
-	}
-	if !interrupted.Stage.Valid() {
-		return fmt.Errorf("invalid model request stage %q", interrupted.Stage)
-	}
-	if err := validatePartialBlocks(interrupted.Partial); err != nil {
-		return err
-	}
-	if err := validateTiming(interrupted.Timing); err != nil {
-		return err
-	}
-	return nil
-}
-
-func validateDecodedRunSummary(at time.Time, runSummary *core.RunSummary) error {
-	if at.IsZero() {
-		return errors.New("history entry timestamp is required")
-	}
-	if !runSummary.Outcome.Valid() {
-		return fmt.Errorf("invalid run_summary outcome %q", runSummary.Outcome)
-	}
-	if runSummary.DurationMS < 0 {
-		return fmt.Errorf("negative run_summary durationMs %d", runSummary.DurationMS)
-	}
-	if runSummary.Outcome == core.RunOutcomeCompleted && runSummary.Error != nil {
-		return errors.New("completed run_summary must not carry error")
-	}
-	if runSummary.Error != nil {
-		if err := validateRunFailure(*runSummary.Error); err != nil {
-			return fmt.Errorf("invalid run_summary error: %w", err)
-		}
-	}
-	if err := validateUsageTotals(runSummary.Run.Usage); err != nil {
-		return err
-	}
-	if err := validateUsageTotals(runSummary.Total.Usage); err != nil {
-		return err
-	}
-	return nil
-}
-
-func validatePartialBlocks(blocks []core.ContentBlock) error {
+	decoded := make([]core.ContentBlock, len(blocks))
 	for i := range blocks {
 		block := &blocks[i]
 		if block.Kind == core.ContentBlockToolResult {
-			return errors.New("partial content cannot contain tool_result block")
+			return nil, errors.New("partial content cannot contain tool_result block")
 		}
-		if err := validateContentBlock(block); err != nil {
-			return err
+		item, err := decodeContentBlock(block)
+		if err != nil {
+			return nil, err
 		}
+		decoded[i] = item
 	}
-	return nil
+	return decoded, nil
 }
 
-func validateContentBlock(block *core.ContentBlock) error {
+func decodeContentBlock(block *persistedContentBlock) (core.ContentBlock, error) {
 	switch block.Kind {
 	case core.ContentBlockText, core.ContentBlockThinking:
 		if block.State != nil ||
@@ -555,9 +807,12 @@ func validateContentBlock(block *core.ContentBlock) error {
 			block.Error != nil ||
 			block.Timing != nil ||
 			len(block.LoadedTools) > 0 {
-			return fmt.Errorf("%s block carries unexpected fields", block.Kind)
+			return core.ContentBlock{}, fmt.Errorf("%s block carries unexpected fields", block.Kind)
 		}
-		return nil
+		return core.ContentBlock{
+			Kind: block.Kind,
+			Text: block.Text,
+		}, nil
 
 	case core.ContentBlockReasoningState:
 		if block.Text != "" ||
@@ -567,12 +822,18 @@ func validateContentBlock(block *core.ContentBlock) error {
 			block.Error != nil ||
 			block.Timing != nil ||
 			len(block.LoadedTools) > 0 {
-			return errors.New("reasoning_state block carries unexpected fields")
+			return core.ContentBlock{}, errors.New("reasoning_state block carries unexpected fields")
 		}
 		if block.State == nil {
-			return errors.New("reasoning_state block requires state")
+			return core.ContentBlock{}, errors.New("reasoning_state block requires state")
 		}
-		return block.State.Validate()
+		if err := block.State.Validate(); err != nil {
+			return core.ContentBlock{}, err
+		}
+		return core.ContentBlock{
+			Kind:  block.Kind,
+			State: block.State,
+		}, nil
 
 	case core.ContentBlockToolCall:
 		if block.Text != "" ||
@@ -580,46 +841,60 @@ func validateContentBlock(block *core.ContentBlock) error {
 			block.Error != nil ||
 			block.Timing != nil ||
 			len(block.LoadedTools) > 0 {
-			return errors.New("tool_call block carries unexpected fields")
+			return core.ContentBlock{}, errors.New("tool_call block carries unexpected fields")
 		}
 		if block.CallID == "" {
-			return errors.New("tool_call block requires callId")
+			return core.ContentBlock{}, errors.New("tool_call block requires callId")
 		}
 		if block.Name == "" {
-			return errors.New("tool_call block requires name")
+			return core.ContentBlock{}, errors.New("tool_call block requires name")
 		}
-		return nil
+		return core.ContentBlock{
+			Kind:   block.Kind,
+			CallID: block.CallID,
+			Name:   block.Name,
+			Input:  block.Input,
+		}, nil
 
 	case core.ContentBlockToolResult:
 		if block.State != nil || block.Input != "" {
-			return errors.New("tool_result block carries unexpected fields")
+			return core.ContentBlock{}, errors.New("tool_result block carries unexpected fields")
 		}
 		if block.CallID == "" {
-			return errors.New("tool_result block requires callId")
+			return core.ContentBlock{}, errors.New("tool_result block requires callId")
 		}
 		if block.Name == "" {
-			return errors.New("tool_result block requires name")
+			return core.ContentBlock{}, errors.New("tool_result block requires name")
 		}
 		if block.Error != nil {
 			if err := validateToolFailure(*block.Error); err != nil {
-				return fmt.Errorf("invalid tool_result error: %w", err)
+				return core.ContentBlock{}, fmt.Errorf("invalid tool_result error: %w", err)
 			}
 			if len(block.LoadedTools) > 0 {
-				return errors.New("failed tool_result block must not carry loadedTools")
+				return core.ContentBlock{}, errors.New("failed tool_result block must not carry loadedTools")
 			}
 		}
-		if err := validateTiming(block.Timing); err != nil {
-			return err
+		timing, err := decodeTiming(block.Timing)
+		if err != nil {
+			return core.ContentBlock{}, err
 		}
 		for _, toolName := range block.LoadedTools {
 			if toolName == "" {
-				return errors.New("tool_result loadedTools must not contain empty tool name")
+				return core.ContentBlock{}, errors.New("tool_result loadedTools must not contain empty tool name")
 			}
 		}
-		return nil
+		return core.ContentBlock{
+			Kind:        block.Kind,
+			CallID:      block.CallID,
+			Name:        block.Name,
+			Text:        block.Text,
+			Error:       block.Error,
+			Timing:      timing,
+			LoadedTools: block.LoadedTools,
+		}, nil
 
 	default:
-		return fmt.Errorf("invalid content block kind %q", block.Kind)
+		return core.ContentBlock{}, fmt.Errorf("invalid content block kind %q", block.Kind)
 	}
 }
 
@@ -802,21 +1077,215 @@ func validateModelChoice(choice *core.ModelChoice) error {
 	return nil
 }
 
-func validateTiming(timing *core.Timing) error {
-	if timing == nil {
+func encodeTiming(t *core.Timing) *persistedTiming {
+	if t == nil {
 		return nil
 	}
-	if timing.StartedAt.IsZero() {
-		return errors.New("timing startedAt is required")
+	duration := t.DurationMS
+	return &persistedTiming{
+		DurationMS:      &duration,
+		FirstResponseMS: t.FirstResponseMS,
 	}
-	if timing.DurationMS < 0 || timing.FirstResponseMS < 0 {
-		return errors.New("timing durations must not be negative")
+}
+
+func decodeTiming(t *persistedTiming) (*core.Timing, error) {
+	if t == nil {
+		return nil, nil
 	}
-	timing.StartedAt = timing.StartedAt.UTC()
-	if !timing.FinishedAt.IsZero() {
-		timing.FinishedAt = timing.FinishedAt.UTC()
+	if t.DurationMS == nil {
+		return nil, errors.New("timing durationMs is required")
 	}
-	return nil
+	if *t.DurationMS < 0 || t.FirstResponseMS < 0 {
+		return nil, errors.New("timing durations must not be negative")
+	}
+	return &core.Timing{
+		DurationMS:      *t.DurationMS,
+		FirstResponseMS: t.FirstResponseMS,
+	}, nil
+}
+
+func encodeContentBlocks(blocks []core.ContentBlock) []persistedContentBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]persistedContentBlock, len(blocks))
+	for i, block := range blocks {
+		out[i] = persistedContentBlock{
+			Kind:        block.Kind,
+			Text:        block.Text,
+			State:       block.State,
+			CallID:      block.CallID,
+			Name:        block.Name,
+			Input:       block.Input,
+			Error:       block.Error,
+			Timing:      encodeTiming(block.Timing),
+			LoadedTools: block.LoadedTools,
+		}
+	}
+	return out
+}
+
+func encodeRunStats(stats core.RunStats) persistedRunStats {
+	return persistedRunStats{
+		Turns:         stats.Turns,
+		ModelRequests: stats.ModelRequests,
+		ToolCalls:     stats.ToolCalls,
+		Usage:         encodeUsageTotals(stats.Usage),
+	}
+}
+
+func decodeRunStats(raw persistedRunStats) (core.RunStats, error) {
+	usage, err := decodeUsageTotals(raw.Usage)
+	if err != nil {
+		return core.RunStats{}, err
+	}
+	return core.RunStats{
+		Turns:         raw.Turns,
+		ModelRequests: raw.ModelRequests,
+		ToolCalls:     raw.ToolCalls,
+		Usage:         usage,
+	}, nil
+}
+
+func encodeCompactionStats(stats *core.CompactionStats) *persistedCompactionStats {
+	if stats == nil {
+		return nil
+	}
+	return &persistedCompactionStats{
+		ModelRequests: stats.ModelRequests,
+		Usage:         encodeUsageTotals(stats.Usage),
+	}
+}
+
+func decodeCompactionStats(raw *persistedCompactionStats) (core.CompactionStats, error) {
+	if raw.ModelRequests == 0 {
+		return core.CompactionStats{}, errors.New("standalone summary compaction requires positive modelRequests")
+	}
+	usage, err := decodeUsageTotals(raw.Usage)
+	if err != nil {
+		return core.CompactionStats{}, err
+	}
+	return core.CompactionStats{
+		ModelRequests: raw.ModelRequests,
+		Usage:         usage,
+	}, nil
+}
+
+func encodeUsageTotals(u core.UsageTotals) *persistedUsageTotals {
+	if u.ReportedRequests == 0 {
+		return nil
+	}
+	out := &persistedUsageTotals{
+		ReportedRequests: u.ReportedRequests,
+	}
+	out.InputTokens, out.InputReports = encodeUsageMetric(u.InputTokens, u.InputReports, u.ReportedRequests)
+	out.OutputTokens, out.OutputReports = encodeUsageMetric(u.OutputTokens, u.OutputReports, u.ReportedRequests)
+	out.CacheReadInputTokens, out.CacheReadReports = encodeUsageMetric(
+		u.CacheReadInputTokens,
+		u.CacheReadReports,
+		u.ReportedRequests,
+	)
+	out.CacheCreationInputTokens, out.CacheCreationReports = encodeUsageMetric(
+		u.CacheCreationInputTokens,
+		u.CacheCreationReports,
+		u.ReportedRequests,
+	)
+	return out
+}
+
+func encodeUsageMetric(tokens int64, reports, reportedRequests uint64) (*int64, *uint64) {
+	if reports == 0 {
+		return nil, nil
+	}
+	value := tokens
+	if reports < reportedRequests {
+		count := reports
+		return &value, &count
+	}
+	return &value, nil
+}
+
+func decodeUsageTotals(raw *persistedUsageTotals) (core.UsageTotals, error) {
+	if raw == nil {
+		return core.UsageTotals{}, nil
+	}
+	if raw.ReportedRequests == 0 {
+		return core.UsageTotals{}, errors.New("usage totals reportedRequests must be positive")
+	}
+	inputTokens, inputReports, hasInput, err := decodeUsageMetric(
+		raw.InputTokens,
+		raw.InputReports,
+		raw.ReportedRequests,
+		"inputTokens",
+	)
+	if err != nil {
+		return core.UsageTotals{}, err
+	}
+	outputTokens, outputReports, hasOutput, err := decodeUsageMetric(
+		raw.OutputTokens,
+		raw.OutputReports,
+		raw.ReportedRequests,
+		"outputTokens",
+	)
+	if err != nil {
+		return core.UsageTotals{}, err
+	}
+	cacheReadTokens, cacheReadReports, hasCacheRead, err := decodeUsageMetric(
+		raw.CacheReadInputTokens,
+		raw.CacheReadReports,
+		raw.ReportedRequests,
+		"cacheReadInputTokens",
+	)
+	if err != nil {
+		return core.UsageTotals{}, err
+	}
+	cacheCreationTokens, cacheCreationReports, hasCacheCreation, err := decodeUsageMetric(
+		raw.CacheCreationInputTokens,
+		raw.CacheCreationReports,
+		raw.ReportedRequests,
+		"cacheCreationInputTokens",
+	)
+	if err != nil {
+		return core.UsageTotals{}, err
+	}
+	if !hasInput && !hasOutput && !hasCacheRead && !hasCacheCreation {
+		return core.UsageTotals{}, errors.New("usage totals requires at least one reported metric")
+	}
+	return core.UsageTotals{
+		InputTokens:              inputTokens,
+		OutputTokens:             outputTokens,
+		CacheReadInputTokens:     cacheReadTokens,
+		CacheCreationInputTokens: cacheCreationTokens,
+		ReportedRequests:         raw.ReportedRequests,
+		InputReports:             inputReports,
+		OutputReports:            outputReports,
+		CacheReadReports:         cacheReadReports,
+		CacheCreationReports:     cacheCreationReports,
+	}, nil
+}
+
+func decodeUsageMetric(
+	tokens *int64,
+	reports *uint64,
+	reportedRequests uint64,
+	name string,
+) (int64, uint64, bool, error) {
+	if tokens == nil {
+		if reports != nil {
+			return 0, 0, false, fmt.Errorf("usage totals %s reports without token count", name)
+		}
+		return 0, 0, false, nil
+	}
+	if *tokens < 0 {
+		return 0, 0, false, fmt.Errorf("usage totals %s must not be negative", name)
+	}
+	if reports == nil {
+		return *tokens, reportedRequests, true, nil
+	}
+	if *reports == 0 || *reports > reportedRequests {
+		return 0, 0, false, fmt.Errorf("usage totals %s reports out of range", name)
+	}
+	return *tokens, *reports, true, nil
 }
 
 func validateUsage(usage *core.Usage) error {
@@ -828,16 +1297,6 @@ func validateUsage(usage *core.Usage) error {
 		(usage.CacheReadInputTokens != nil && *usage.CacheReadInputTokens < 0) ||
 		(usage.CacheCreationInputTokens != nil && *usage.CacheCreationInputTokens < 0) {
 		return errors.New("usage token counts must not be negative")
-	}
-	return nil
-}
-
-func validateUsageTotals(totals core.UsageTotals) error {
-	if totals.InputTokens < 0 ||
-		totals.OutputTokens < 0 ||
-		totals.CacheReadInputTokens < 0 ||
-		totals.CacheCreationInputTokens < 0 {
-		return errors.New("usage totals must not be negative")
 	}
 	return nil
 }

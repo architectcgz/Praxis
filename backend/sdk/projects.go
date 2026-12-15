@@ -108,7 +108,7 @@ func (a *App) CreateProject(ctx context.Context, req CreateProjectRequest) (core
 	}
 	value := core.NewProject(platform.NewProjectID(), name, path, time.Now())
 	if err := a.rt.Database.CreateProject(ctx, value); err != nil {
-		return core.Project{}, err
+		return core.Project{}, requestError(err)
 	}
 	return value, nil
 }
@@ -121,7 +121,11 @@ func (a *App) ListProjects(ctx context.Context, page core.PageRequest) (core.Pro
 	if err := validatePage(page); err != nil {
 		return core.ProjectList{}, err
 	}
-	return a.rt.Database.ListProjects(ctx, page)
+	list, err := a.rt.Database.ListProjects(ctx, page)
+	if err != nil {
+		return core.ProjectList{}, requestError(err)
+	}
+	return list, nil
 }
 
 func (a *App) GetProject(ctx context.Context, pid string) (core.Project, error) {
@@ -132,7 +136,11 @@ func (a *App) GetProject(ctx context.Context, pid string) (core.Project, error) 
 	if !platform.ValidResourceID(pid) {
 		return core.Project{}, invalid("projectId")
 	}
-	return a.rt.Database.GetProject(ctx, pid)
+	meta, err := a.rt.Database.GetProject(ctx, pid)
+	if err != nil {
+		return core.Project{}, requestError(err)
+	}
+	return meta, nil
 }
 
 func (a *App) UpdateProject(ctx context.Context, pid string, req UpdateProjectRequest) (core.Project, error) {
@@ -161,7 +169,11 @@ func (a *App) UpdateProject(ctx context.Context, pid string, req UpdateProjectRe
 		return core.Project{}, err
 	}
 	defer release()
-	return a.updateProject(ctx, pid, req)
+	updated, err := a.updateProject(ctx, pid, req)
+	if err != nil {
+		return core.Project{}, requestError(err)
+	}
+	return updated, nil
 }
 
 func (a *App) updateProject(ctx context.Context, pid string, req UpdateProjectRequest) (core.Project, error) {
@@ -204,7 +216,7 @@ func (a *App) DeleteProject(ctx context.Context, pid string) error {
 	})
 	select {
 	case err := <-done:
-		return err
+		return requestError(err)
 	case <-ctx.Done():
 		return requestError(ctx.Err())
 	}

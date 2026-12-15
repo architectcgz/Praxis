@@ -4,6 +4,7 @@ package sdk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -114,15 +115,15 @@ func (a *App) Close(ctx context.Context) error {
 
 func (a *App) shutdown(ctx context.Context) error {
 	if err := a.rt.Coordinator.Shutdown(ctx); err != nil {
-		return shutdownError("runs", err)
+		return shutdownError("runs", err, nil)
 	}
 	select {
 	case <-a.drained:
 	case <-ctx.Done():
-		return shutdownError("requests", ctx.Err())
+		return shutdownError("requests", ctx.Err(), nil)
 	}
 	if err := a.rt.Naming.Shutdown(ctx); err != nil {
-		return shutdownError("naming", err)
+		return shutdownError("naming", err, nil)
 	}
 	a.cancel()
 	// 外部调用和独立执行者均已退出，注册表和创建集合不再有并发写者。
@@ -130,31 +131,50 @@ func (a *App) shutdown(ctx context.Context) error {
 	for _, p := range a.projects {
 		for _, s := range p.Sessions() {
 			if ctx.Err() != nil {
-				return shutdownError("sessions", ctx.Err())
+				return shutdownError("sessions", ctx.Err(), errs)
 			}
 			if err := s.Close(ctx, nil); err != nil {
 				delete(a.createdSessions, s.ID())
+				if ctx.Err() != nil {
+					return shutdownContextError("sessions", ctx.Err(), err, errs)
+				}
 				errs = append(errs, err)
 			}
 		}
 	}
 	for id, pid := range a.createdSessions {
 		if ctx.Err() != nil {
-			return shutdownError("empty_sessions", ctx.Err())
+			return shutdownError("empty_sessions", ctx.Err(), errs)
 		}
 		if err := a.cleanEmpty(ctx, pid, id); err != nil {
+			if ctx.Err() != nil {
+				return shutdownContextError("empty_sessions", ctx.Err(), err, errs)
+			}
 			errs = append(errs, err)
 		}
 	}
 	if ctx.Err() != nil {
-		return shutdownError("resources", ctx.Err())
+		return shutdownError("resources", ctx.Err(), errs)
+	}
+	// CloseResources 将关闭 praxis.log 并恢复默认日志器；在此之前将已累计的会话关闭/清理错误落盘一次。
+	if len(errs) > 0 {
+		slog.Error("shutdown encountered errors before closing resources", "error", errors.Join(errs...))
 	}
 	a.events.close()
-	errs = append(errs, a.rt.CloseResources(ctx))
-	if ctx.Err() != nil {
-		return shutdownError("resources", ctx.Err())
+	if err := a.rt.CloseResources(ctx); err != nil {
+		if ctx.Err() != nil {
+			return shutdownContextError("resources", ctx.Err(), err, errs)
+		}
+		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return requestError(errors.Join(errs...))
+}
+
+func shutdownContextError(stage string, ctxErr, stepErr error, prior []error) error {
+	if errors.Is(stepErr, ctxErr) && core.CodeOf(stepErr) == "" {
+		return shutdownError(stage, stepErr, prior)
+	}
+	return shutdownError(stage, ctxErr, append(prior, stepErr))
 }
 
 func (a *App) cleanEmpty(ctx context.Context, pid, id string) error {
@@ -175,7 +195,15 @@ func (a *App) cleanEmpty(ctx context.Context, pid, id string) error {
 	return a.rt.Database.DeleteUntitledSession(ctx, pid, id)
 }
 
-func shutdownError(stage string, cause error) error {
-	slog.Error("shutdown incomplete", "stage", stage, "error", cause)
-	return requestError(cause)
+func shutdownError(stage string, cause error, prior []error) error {
+	primary := requestError(cause)
+	if joined := errors.Join(prior...); joined != nil {
+		return fmt.Errorf(
+			"shutdown incomplete at stage %s: %w (prior shutdown errors: %v)",
+			stage,
+			primary,
+			joined,
+		)
+	}
+	return fmt.Errorf("shutdown incomplete at stage %s: %w", stage, primary)
 }

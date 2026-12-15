@@ -108,12 +108,12 @@ func visiblePage(page core.HistoryPage) core.HistoryPage {
 // 补写结果仅通过冷开快照交付，不重放运行期实时事件。
 func recoverUnfinished(ctx context.Context, mainID string, loaded *history.LoadedSession) error {
 	if loaded.MainUnfinished != nil {
-		summary, err := settleInterrupted(ctx, loaded.Log, mainID, loaded.MainUnfinished)
+		summary, totals, err := settleInterrupted(ctx, loaded.Log, mainID, loaded.MainUnfinished)
 		if err != nil {
 			return err
 		}
 		loaded.MainLastOutcome = summary.Outcome
-		loaded.MainTotals = summary.Total
+		loaded.MainTotals = totals
 		// 补写后的首屏边界可能跨过工具对，交由存储层重新对齐分页游标。
 		loaded.MainFirstPage, err = loaded.Log.ReadBackward(ctx, mainID, nil, history.DefaultFirstPageLimit)
 		if err != nil {
@@ -125,13 +125,13 @@ func recoverUnfinished(ctx context.Context, mainID string, loaded *history.Loade
 		if probe.Unfinished == nil {
 			continue
 		}
-		summary, err := settleInterrupted(ctx, loaded.Log, probe.AgentID, probe.Unfinished)
+		summary, totals, err := settleInterrupted(ctx, loaded.Log, probe.AgentID, probe.Unfinished)
 		if err != nil {
 			return err
 		}
 		probe.HasHistory = true
 		probe.LastOutcome = summary.Outcome
-		probe.Totals = summary.Total
+		probe.Totals = totals
 	}
 	return nil
 }
@@ -141,7 +141,7 @@ func settleInterrupted(
 	log *history.SessionLog,
 	agentID string,
 	unfinished *history.UnfinishedRun,
-) (core.RunSummary, error) {
+) (core.RunSummary, core.AgentTotals, error) {
 	stats, lastMessage := unfinishedStats(unfinished.Entries)
 	total := unfinished.PrevTotal
 	total.AddRun(stats)
@@ -150,7 +150,6 @@ func settleInterrupted(
 		Outcome: core.RunOutcomeInterrupted,
 		Error:   new(core.Failure{Code: string(core.ErrExecutionInterrupted)}),
 		Run:     stats,
-		Total:   total,
 	}
 	at := time.Now().UTC()
 	batch := make([]core.HistoryEntry, 0, 2)
@@ -162,10 +161,10 @@ func settleInterrupted(
 	}
 	batch = append(batch, core.NewRunSummaryEntry(at, summary))
 	if _, err := log.AppendBatchAndSync(ctx, agentID, batch); err != nil {
-		return core.RunSummary{}, err
+		return core.RunSummary{}, core.AgentTotals{}, err
 	}
 	slog.Info("recovered interrupted run", "agentId", agentID, "appended", len(batch))
-	return summary, nil
+	return summary, total, nil
 }
 
 // unfinishedStats 统计未闭合片段中可确认的轮次、模型请求数、工具步数与已上报用量；

@@ -40,7 +40,7 @@ func (c *Coordinator) ResolveApproval(ctx context.Context, projectID string, dec
 	c.mu.Lock()
 	slot := c.slots[decision.SessionID]
 	valid := slot != nil && slot.kind == slotRun && slot.projectID == projectID &&
-		slot.run != nil && !slot.stopping &&
+		slot.run != nil && slot.stopCause == nil &&
 		slot.agentID == decision.AgentID && slot.runID == decision.RunID
 	c.mu.Unlock()
 	if !valid {
@@ -61,9 +61,14 @@ func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
 	}
 	if slot.agentID == agentID && slot.runID == runID {
-		slot.stopping = true
+		cause := errMainUserStopped
+		if slot.stopCause == nil {
+			slot.stopCause = cause
+		} else {
+			cause = slot.stopCause
+		}
 		c.mu.Unlock()
-		slot.cancel(errMainUserStopped)
+		slot.cancel(cause)
 		return nil
 	}
 	r := slot.run
@@ -82,16 +87,26 @@ func (c *Coordinator) StopSession(ctx context.Context, projectID, sessionID stri
 		c.mu.Unlock()
 		return nil
 	}
-	slot.stopping = true
+	cause := errExecutionCancelled
+	if slot.stopCause == nil {
+		slot.stopCause = cause
+	} else {
+		cause = slot.stopCause
+	}
 	cancel := slot.kind == slotCompaction || slot.committing
 	c.mu.Unlock()
 	if cancel {
-		slot.cancel(errExecutionCancelled)
+		slot.cancel(cause)
 	}
 	return slot.wait(ctx)
 }
 
 func (s *mainSlot) wait(ctx context.Context) error {
+	select {
+	case <-s.done:
+		return nil
+	default:
+	}
 	select {
 	case <-s.done:
 		return nil
@@ -102,19 +117,28 @@ func (s *mainSlot) wait(ctx context.Context) error {
 
 // Shutdown 先封闭准入并对所有主槽发出取消，再共享调用方的退出预算等待结算。
 func (c *Coordinator) Shutdown(ctx context.Context) error {
+	type cancelTarget struct {
+		slot  *mainSlot
+		cause error
+	}
 	c.mu.Lock()
 	c.closed = true
-	slots := make([]*mainSlot, 0, len(c.slots))
+	targets := make([]cancelTarget, 0, len(c.slots))
 	for _, slot := range c.slots {
-		slot.stopping = true
-		slots = append(slots, slot)
+		if slot.stopCause == nil {
+			slot.stopCause = errExecutionCancelled
+		}
+		targets = append(targets, cancelTarget{
+			slot:  slot,
+			cause: slot.stopCause,
+		})
 	}
 	c.mu.Unlock()
-	for _, slot := range slots {
-		slot.cancel(errExecutionCancelled)
+	for _, target := range targets {
+		target.slot.cancel(target.cause)
 	}
-	for _, slot := range slots {
-		if err := slot.wait(ctx); err != nil {
+	for _, target := range targets {
+		if err := target.slot.wait(ctx); err != nil {
 			return err
 		}
 	}

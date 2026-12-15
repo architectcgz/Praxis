@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"fmt"
 
 	"praxis/core"
 	modelctx "praxis/internal/context"
@@ -73,5 +74,9 @@ func (l loop) execute(
 			return nil
 		}
 	}
-	return core.NewError(core.ErrExecutionResourceLimit, nil, nil)
+	return core.NewError(
+		core.ErrExecutionResourceLimit,
+		nil,
+		fmt.Errorf("run exceeded max turns (%d)", maxTurns),
+	)
 }

@@ -75,7 +75,7 @@ read_when: 开发或修改 Wails 3 桌面宿主壳、原生 SingleInstance、窗
   - 启动错误在 `bindings.New` 构造 `runtimeAccess` 时一次性预收敛为不可变 `*bindingError`；所有绑定入口先检查该预收敛错误与 `sdk.App == nil`，启动失败时直接返回已收敛的不可变安全错误（不重复转换或刷日志），不触发空指针 panic，同时前端可在界面上清晰看到具体启动错误。
 - **静态注册事件信封不变量（`events.go`）**：
   - 在 `init()` 中复用同包常量 `SessionEventName`（`"praxis:session_event"`）调用 `application.RegisterEvent[SessionEventEnvelope](SessionEventName)` 注册唯一业务事件名，使 `wails3 generate bindings -ts -i -d ../frontend/bindings` 自动生成前端强类型事件定义；
-  - 事件按 `contract-events` 投影两级身份并直接复用只读不可变快照指针与切片，历史事件、子代理初始历史及打开、分页快照只使用已过滤 `reasoning_state` 的展示值；扁平投影 `HistoryEntry.Total` 同时承载 `run_summary` 与空闲主动压缩独立 `summary` 的 `AgentTotals` 累计快照。
+  - 事件按 `contract-events` 投影两级身份并直接复用只读不可变快照指针与切片，历史事件、子代理初始历史及打开、分页快照只使用已过滤 `reasoning_state` 与去冗余 `startedAt`/`finishedAt` 的展示值；扁平投影 `HistoryEntry.Compaction` 承载空闲主动压缩独立 `summary` 的 `CompactionStats` 增量统计。
 - **单次请求上下文透传不变量**：
   - 绑定首参为 Wails 注入的请求级 `ctx context.Context`。保留 `CancellablePromise`；取消已接纳的关闭或删除只停止等待，已接纳任务由 StopRun 控制。
 - **跨平台原生调用安全不变量**：

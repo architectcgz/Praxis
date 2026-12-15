@@ -314,7 +314,16 @@ func runShellCommand(
 		}
 		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
 	}
-	if ioErr := errors.Join(flushErr, saveErr); ioErr != nil {
+	var ioErr error
+	switch {
+	case flushErr != nil && saveErr != nil && flushErr != saveErr:
+		ioErr = fmt.Errorf("%w (finish failed: %v)", flushErr, saveErr)
+	case flushErr != nil:
+		ioErr = flushErr
+	default:
+		ioErr = saveErr
+	}
+	if ioErr != nil {
 		if file.Path != "" {
 			_ = os.Remove(file.Path)
 		}

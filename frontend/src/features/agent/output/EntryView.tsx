@@ -107,7 +107,8 @@ export const EntryView = memo(function EntryView({
                                 input: toolBlock.input,
                                 resultText: liveTool?.result ? liveTool.result.text : pairedResult?.text,
                                 resultError: liveTool?.result ? liveTool.result.error : pairedResult?.error,
-                                timing: liveTool?.result?.timing ?? liveTool?.startedTiming ?? pairedResult?.timing,
+                                timing: liveTool?.result?.timing ?? pairedResult?.timing,
+                                startedAt: liveTool?.startedTiming?.startedAt,
                                 pendingStatus: liveTool?.awaitingApproval
                                     ? 'awaiting_approval'
                                     : liveTool?.startedTiming
@@ -197,7 +198,7 @@ function SummaryEntryCard({ entry, sessionId }: { entry: SummaryHistoryEntry; se
                     <strong>上下文摘要</strong>
                     <span className="entry-system-badge">已压缩早期历史</span>
                     <DateTime value={entry.at} fallback="未知时间" />
-                    <MessageTiming record={entry.timing} usage={entry.usage} />
+                    <MessageTiming record={entry.timing} usage={entry.usage} compaction={entry.compaction} />
                     <ChevronDown className="entry-summary-chevron" size={14} aria-hidden="true" />
                 </summary>
                 <div className="entry-summary-body">

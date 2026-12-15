@@ -1,5 +1,5 @@
 import { queryOptions, skipToken, useQuery, type InfiniteData, type QueryClient } from '@tanstack/react-query'
-import type { AgentTotals, HistoryEntry, HistoryPage, OpenedSession, SessionEvent } from '../../api'
+import type { AgentTotals, CompactionStats, HistoryEntry, HistoryPage, OpenedSession, SessionEvent } from '../../api'
 import { markAssistantSaved, type AgentStreamingOutput } from '../run/streaming'
 import { applySessionEvent, initialSnapshot, type SessionData } from './applySessionEvent'
 
@@ -54,19 +54,25 @@ export function receiveSessionEvent(client: QueryClient, event: SessionEvent, se
             client.setQueryData<HistoryEntry[]>(sessionKeys.appended(event, id), (previous = []) =>
                 previous.concat(event.data.entries))
         }
-        let summaryTotal: AgentTotals | undefined
-        for (const entry of event.data.entries) {
-            if (entry.kind === 'summary' && entry.total) summaryTotal = entry.total
-        }
-        const target = summaryTotal ? data.agentsById[id] : undefined
-        if (summaryTotal && target) {
-            client.setQueryData<SessionData>(key, {
-                ...data,
-                agentsById: {
-                    ...data.agentsById,
-                    [id]: { ...target, stats: { ...target.stats, baseTotal: summaryTotal } },
-                },
-            })
+        const target = data.agentsById[id]
+        if (target) {
+            let nextBaseTotal = target.stats.baseTotal
+            let totalChanged = false
+            for (const entry of event.data.entries) {
+                if (entry.kind === 'summary' && entry.compaction) {
+                    nextBaseTotal = addCompactionStats(nextBaseTotal, entry.compaction)
+                    totalChanged = true
+                }
+            }
+            if (totalChanged) {
+                client.setQueryData<SessionData>(key, {
+                    ...data,
+                    agentsById: {
+                        ...data.agentsById,
+                        [id]: { ...target, stats: { ...target.stats, baseTotal: nextBaseTotal } },
+                    },
+                })
+            }
         }
         if (event.runId && event.data.entries.some((entry) => entry.kind === 'message' && entry.role === 'assistant')) {
             // 同一代理串行执行回合。正文定稿后由历史接管，审批和工具进度仍更新同一张历史卡片。
@@ -87,4 +93,22 @@ export function receiveSessionEvent(client: QueryClient, event: SessionEvent, se
     const next = applySessionEvent(data, output, event)
     if (next.data !== data) client.setQueryData(key, next.data)
     if (next.output !== output) client.setQueryData(outputKey, next.output)
+}
+
+function addCompactionStats(base: AgentTotals, compaction: CompactionStats): AgentTotals {
+    return {
+        ...base,
+        modelRequests: base.modelRequests + compaction.modelRequests,
+        usage: {
+            inputTokens: base.usage.inputTokens + compaction.usage.inputTokens,
+            outputTokens: base.usage.outputTokens + compaction.usage.outputTokens,
+            cacheReadInputTokens: base.usage.cacheReadInputTokens + compaction.usage.cacheReadInputTokens,
+            cacheCreationInputTokens: base.usage.cacheCreationInputTokens + compaction.usage.cacheCreationInputTokens,
+            reportedRequests: base.usage.reportedRequests + compaction.usage.reportedRequests,
+            inputReports: base.usage.inputReports + compaction.usage.inputReports,
+            outputReports: base.usage.outputReports + compaction.usage.outputReports,
+            cacheReadReports: base.usage.cacheReadReports + compaction.usage.cacheReadReports,
+            cacheCreationReports: base.usage.cacheCreationReports + compaction.usage.cacheCreationReports,
+        },
+    }
 }

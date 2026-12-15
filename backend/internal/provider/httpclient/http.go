@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,8 +19,8 @@ import (
 	"praxis/core"
 )
 
-// ErrStreamIdleTimeout 表示流式响应在相邻字节间超过允许的最大空闲等待时间。
-var ErrStreamIdleTimeout = errors.New("provider response stream idle timeout")
+// errStreamIdleTimeout 表示流式响应在相邻字节间超过允许的最大空闲等待时间。
+var errStreamIdleTimeout = errors.New("provider response stream idle timeout")
 
 // ProxyMode 标识模型请求的网络代理策略。
 type ProxyMode string
@@ -176,17 +175,12 @@ func (b *idleBody) Read(p []byte) (int, error) {
 	})
 	n, err := b.ReadCloser.Read(p)
 	timer.Stop()
-	// HTTP/2 被取消时可能只返回响应体已关闭；补回外层取消原因并保留底层错误。
+	// HTTP/2 被取消时可能只返回响应体已关闭；补回外层取消原因并用 %v 保留底层诊断文本，避免污染哨兵链。
 	if parentErr := b.parent.Err(); err != nil && parentErr != nil && !errors.Is(err, parentErr) {
-		return n, fmt.Errorf("provider response read interrupted: %w: %w", parentErr, err)
+		return n, fmt.Errorf("provider response read interrupted: %w (cause: %v)", parentErr, err)
 	}
 	if err != nil && !errors.Is(err, io.EOF) && b.timedOut.Load() && b.parent.Err() == nil {
-		return n, fmt.Errorf(
-			"provider response stream idle for %s: %w: %w",
-			b.timeout,
-			ErrStreamIdleTimeout,
-			os.ErrDeadlineExceeded,
-		)
+		return n, fmt.Errorf("provider response stream idle for %s: %w", b.timeout, errStreamIdleTimeout)
 	}
 	return n, err
 }
@@ -239,15 +233,16 @@ func ProviderError(params map[string]any, retryable bool, cause error) error {
 
 // ClassifyTransportError 将网络、EOF 与流空闲超时归一为可重试 provider 错误；外层 ctx 中止原样返回。
 func ClassifyTransportError(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	var params map[string]any
-	if errors.Is(err, ErrStreamIdleTimeout) {
+	if errors.Is(err, errStreamIdleTimeout) {
 		params = map[string]any{core.ErrParamReason: "timeout"}
+	}
+	// 外层 ctx 仍有效时隔离底层传输偶发的内部取消/超时哨兵，防止被上层误判为调用方中止或阻断重试。
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("provider transport interrupted: %v", err)
 	}
 	return ProviderError(params, true, err)
 }

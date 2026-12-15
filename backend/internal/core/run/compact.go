@@ -13,12 +13,8 @@ import (
 	"praxis/internal/tools"
 )
 
-var (
-	// 区分调用方主动取消等待与会话关闭/应用退出取消，防止后台结果误把生命周期取消归类为 request_canceled。
-	errCompactionCallerCanceled = errors.New("compaction canceled by caller")
-	// 隔离内部摘要阶段超时与调用方请求超时，避免外层 errors.Is(err, context.DeadlineExceeded) 误判为 request_timeout。
-	errSummaryTimeout = errors.New("summary model request exceeded timeout")
-)
+// 区分调用方主动取消等待与会话关闭/应用退出取消，防止后台结果误把生命周期取消归类为 request_canceled。
+var errCompactionCallerCanceled = errors.New("compaction canceled by caller")
 
 // CompactSessionRequest 描述在空闲会话上主动压缩主代理上下文的参数。
 type CompactSessionRequest struct {
@@ -78,15 +74,19 @@ func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction
 		close(op.done)
 	}()
 
+	result, err := c.executeCompaction(slot, focus)
+	if err != nil {
+		op.err = compactionError(slot.ctx, err)
+		return
+	}
+	op.result = result
+}
+
+func (c *Coordinator) executeCompaction(slot *mainSlot, focus string) (CompactResult, error) {
 	primary := slot.sess.Primary()
 	entries, err := slot.sess.ReadContextHistory(slot.ctx, primary.ID())
 	if err != nil {
-		if slot.ctx.Err() != nil {
-			op.err = compactionCancelError(slot.ctx)
-			return
-		}
-		op.err = storageError(err)
-		return
+		return CompactResult{}, fmt.Errorf("read context history: %w", err)
 	}
 
 	instructions := c.deps.Config.Agents.Primary().Instructions
@@ -108,8 +108,8 @@ func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction
 		compactAttempts uint64
 		compactUsage    core.UsageTotals
 	)
-	summarize := func(ctx context.Context, summaryReq provider.Request) (modelctx.SummaryResponse, error) {
-		summaryCtx, cancel := context.WithTimeout(ctx, summaryTimeout)
+	summarize := func(parentCtx context.Context, summaryReq provider.Request) (modelctx.SummaryResponse, error) {
+		summaryCtx, cancel := context.WithTimeoutCause(parentCtx, summaryTimeout, errStageTimeout)
 		defer cancel()
 		resp, callErr := modelcall.Retry(
 			summaryCtx,
@@ -120,14 +120,8 @@ func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction
 		)
 		compactAttempts += uint64(resp.Attempts)
 		compactUsage.AddTotals(resp.TotalUsage)
-		if callErr != nil && slot.ctx.Err() == nil &&
-			(core.CodeOf(callErr) == core.ErrExecutionTimeout ||
-				errors.Is(summaryCtx.Err(), context.DeadlineExceeded)) {
-			callErr = core.NewError(
-				core.ErrExecutionTimeout,
-				map[string]any{core.ErrParamStage: string(core.ModelStageSummary)},
-				fmt.Errorf("%w: %v", errSummaryTimeout, callErr),
-			)
+		if callErr != nil {
+			callErr = normalizeStageTimeout(parentCtx, summaryCtx, core.ModelStageSummary, callErr)
 		}
 		return modelctx.SummaryResponse{
 			Text:       resp.Text,
@@ -148,46 +142,54 @@ func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction
 		summarize,
 	)
 	if err != nil {
-		if slot.ctx.Err() != nil {
-			op.err = compactionCancelError(slot.ctx)
-			return
-		}
-		op.err = err
-		return
+		return CompactResult{}, err
 	}
 	if !res.Changed {
-		op.result = CompactResult{
+		return CompactResult{
 			Changed:      false,
 			BeforeTokens: res.BeforeTokens,
 			AfterTokens:  res.AfterTokens,
-		}
-		return
+		}, nil
 	}
-	if slot.ctx.Err() != nil {
-		op.err = compactionCancelError(slot.ctx)
-		return
+	if err := slot.ctx.Err(); err != nil {
+		return CompactResult{}, err
 	}
 
 	nextTotal := primary.Totals()
 	nextTotal.AddModelUsage(compactAttempts, compactUsage)
 	summaryEntry := res.Summary
 	summaryPayload := *summaryEntry.Summary
-	summaryPayload.Total = &nextTotal
+	summaryPayload.Usage = nil
+	summaryPayload.Compaction = &core.CompactionStats{
+		ModelRequests: compactAttempts,
+		Usage:         compactUsage,
+	}
 	summaryEntry.Summary = &summaryPayload
 
 	commitCtx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	_, err = slot.sess.AppendHistoryAndSync(commitCtx, primary, "", summaryEntry)
 	cancel()
 	if err != nil {
-		op.err = storageError(err)
-		return
+		return CompactResult{}, wrapCommitStorageError("append compaction summary", commitCtx, err)
 	}
 	primary.RecordTotals(nextTotal)
-	op.result = CompactResult{
+	return CompactResult{
 		Changed:      true,
 		BeforeTokens: res.BeforeTokens,
 		AfterTokens:  res.AfterTokens,
+	}, nil
+}
+
+// compactionError 是主动压缩的唯一错误收口：存储族错误映射为 execution_storage_error，
+// 槽位取消按原因区分调用方取消与生命周期取消，其余结构化错原样透传。
+func compactionError(slotCtx context.Context, err error) error {
+	if isStorageError(err) {
+		return projectExecutionStorageError(err)
 	}
+	if slotCtx.Err() != nil {
+		return compactionCancelError(slotCtx)
+	}
+	return err
 }
 
 func compactionCancelError(ctx context.Context) error {

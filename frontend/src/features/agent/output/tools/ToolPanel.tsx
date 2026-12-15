@@ -104,6 +104,7 @@ export type ToolPanelItem = {
     resultText?: string
     resultError?: Failure
     timing?: Timing
+    startedAt?: string
     pendingStatus?: ToolStatus
 }
 
@@ -193,8 +194,15 @@ function ToolPanelEntry({
     const hasResult = item.resultText !== undefined || item.resultError !== undefined
     const approval = useToolApproval(runId || '', item.callId)
     const pendingApproval = !hasResult ? approval?.pendingApproval : undefined
-    const duration = item.timing
-        ? <DurationLabel record={item.timing} running={!hasResult && !pendingApproval && pendingStatus === 'running'} label="" />
+    const duration = item.timing || item.startedAt
+        ? (
+            <DurationLabel
+                record={item.timing}
+                startedAt={item.startedAt}
+                running={!hasResult && !pendingApproval && pendingStatus === 'running'}
+                label=""
+            />
+        )
         : undefined
     // 审批期间展示后端冻结原文参数，避免与原始模型参数不一致。
     const toolInput = pendingApproval ? pendingApproval.input : item.input

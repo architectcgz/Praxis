@@ -46,6 +46,9 @@ const (
 	reviewMaxReasonBytes    = 1000 // 接纳理由时按 UTF-8 字节数执行的硬上限。
 )
 
+// 隔离风险审核局部超时与外层任务上下文超时，避免子 context.DeadlineExceeded 混入外层取消/超时语义。
+var errReviewTimeout = errors.New("risk review exceeded timeout")
+
 type reviewFormat struct {
 	prompt string
 	schema provider.OutputSchema
@@ -76,7 +79,7 @@ func newReviewFormat() reviewFormat {
 func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, error) {
 	reviewReq := r.buildReviewRequest(req)
 
-	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
+	reviewCtx, cancel := context.WithTimeoutCause(ctx, reviewTimeout, errReviewTimeout)
 	defer cancel()
 
 	resp, err := r.run.CompleteReview(reviewCtx, req.Source.TurnID, reviewReq)
@@ -91,6 +94,13 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return result, ctxErr
+		}
+		if errors.Is(context.Cause(reviewCtx), errReviewTimeout) && core.CodeOf(err) != core.ErrExecutionTimeout {
+			err = core.NewError(
+				core.ErrExecutionTimeout,
+				map[string]any{core.ErrParamStage: string(core.ModelStageRiskReview)},
+				fmt.Errorf("%w: %v", errReviewTimeout, err),
+			)
 		}
 		r.logReviewFallback(req, result.attempts, "model review request failed", err)
 		return result, nil

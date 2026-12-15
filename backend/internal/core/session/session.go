@@ -3,7 +3,6 @@ package session
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -102,7 +101,7 @@ func (o *LifecycleOp) Wait(ctx context.Context) error {
 	case <-o.res.done:
 		return o.res.err
 	case <-ctx.Done():
-		return contextError(ctx)
+		return ctx.Err()
 	}
 }
 
@@ -181,34 +180,18 @@ func (s *Session) ConflictReason() string {
 // 若装载期间已有 Close 接管，无论装载成败均由 Close 统一完成释放与注销，本方法不提前移除占位。
 func (s *Session) Open(ctx context.Context, meta core.Session) (Snapshot, error) {
 	mainID := platform.PrimaryAgentID(s.id)
-	loaded, loadErr := s.history.OpenSession(ctx, s.id, mainID)
-	var openCloseErr error
-	if loadErr == nil {
-		if recErr := recoverUnfinished(ctx, mainID, loaded); recErr != nil {
-			openCloseErr = loaded.Log.Close(context.Background())
-			loadErr = attachSecondaryError(recErr, "close session log", openCloseErr)
-			loaded = nil
-		}
+	loaded, err := s.history.OpenSession(ctx, s.id, mainID)
+	if err != nil {
+		s.abortOpen(nil)
+		return Snapshot{}, err
 	}
-
-	if loadErr != nil {
-		s.mu.Lock()
-		if s.state == stateClosing {
-			// 关闭方已接管：资源已释放，仅传递可能的关闭错误并唤醒关闭方，由关闭方统一注销占位。
-			s.openCloseErr = openCloseErr
-			close(s.openDone)
-			s.mu.Unlock()
-			return Snapshot{}, loadErr
+	if err := recoverUnfinished(ctx, mainID, loaded); err != nil {
+		closeErr := loaded.Log.Close(context.Background())
+		s.abortOpen(closeErr)
+		if closeErr != nil {
+			return Snapshot{}, fmt.Errorf("%w (close session log failed: %v)", err, closeErr)
 		}
-		deregRes := &lifecycleResult{done: make(chan struct{})}
-		s.state = stateClosed
-		s.closedRes = deregRes
-		close(s.openDone)
-		s.mu.Unlock()
-
-		s.onDeregister(s)
-		close(deregRes.done)
-		return Snapshot{}, loadErr
+		return Snapshot{}, err
 	}
 
 	var mainHeader core.HistoryHeader
@@ -675,25 +658,23 @@ func sessionConflictError(reason string, cause error) *core.Error {
 	)
 }
 
-func contextError(ctx context.Context) error {
-	err := ctx.Err()
-	if err == nil {
-		return nil
+func (s *Session) abortOpen(openCloseErr error) {
+	s.mu.Lock()
+	if s.state == stateClosing {
+		// 关闭方已接管：资源已释放，仅传递可能的关闭错误并唤醒关闭方，由关闭方统一注销占位。
+		s.openCloseErr = openCloseErr
+		close(s.openDone)
+		s.mu.Unlock()
+		return
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return core.NewError(core.ErrRequestTimeout, nil, err)
-	}
-	return core.NewError(core.ErrRequestCanceled, nil, err)
-}
+	deregRes := &lifecycleResult{done: make(chan struct{})}
+	s.state = stateClosed
+	s.closedRes = deregRes
+	close(s.openDone)
+	s.mu.Unlock()
 
-func attachSecondaryError(primary error, action string, secondary error) error {
-	if secondary == nil {
-		return primary
-	}
-	if primary != nil {
-		return fmt.Errorf("%w (%s failed: %v)", primary, action, secondary)
-	}
-	return secondary
+	s.onDeregister(s)
+	close(deregRes.done)
 }
 
 var closedChan = func() chan struct{} {

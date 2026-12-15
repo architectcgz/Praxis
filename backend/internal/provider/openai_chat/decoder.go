@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strings"
 
 	"praxis/core"
 	"praxis/internal/provider"
+	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
 )
 
@@ -20,17 +20,29 @@ type decoder struct {
 }
 
 // decodeResponse 解码非流式 Chat Completions JSON 响应并校验 B4 契约与工具声明边界；
-// 协议违背返回原生 error，由 Complete 出口统一收口为 ContractError。
+// 统一返回结构化 *core.Error（内嵌上游错归为 ProviderError，其余协议违背归为 ContractError）。
 func decodeResponse(data []byte, allowTools bool) (provider.Response, error) {
 	fields, err := provider.ParseJSONObject(protocolName, data)
 	if err != nil {
-		return provider.Response{}, fmt.Errorf("decode openai chat response: %w", err)
+		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai chat response: %w", err))
 	}
 	if detail, err := decodeChatErrorEnvelope(fields); err != nil {
-		return provider.Response{}, fmt.Errorf("decode openai chat response: %w", err)
+		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai chat response: %w", err))
 	} else if detail != nil {
 		return provider.Response{}, classifyChatError(*detail)
 	}
+	resp, err := decodeCompletionResponse(data, fields, allowTools)
+	if err != nil {
+		return provider.Response{}, httpclient.ContractError(err)
+	}
+	return resp, nil
+}
+
+func decodeCompletionResponse(
+	data []byte,
+	fields map[string]json.RawMessage,
+	allowTools bool,
+) (provider.Response, error) {
 	if err := provider.ValidateRequiredFields(
 		protocolName,
 		fields,
@@ -122,130 +134,147 @@ func decodeResponse(data []byte, allowTools bool) (provider.Response, error) {
 	}, nil
 }
 
+type chatStreamState struct {
+	allowTools bool
+	calls      map[int]*provider.ToolCall
+	stopReason string
+	refused    bool
+	usageSeen  bool
+	identity   *chatCompletionChunk
+}
+
 // Decode 只支持 choice 0；finish_reason 后继续读取 Usage，收到 [DONE] 后按契约释放工具调用。
+// 所有非 nil 错误统一返回外层 ctx.Err() 或结构化 *core.Error。
 func (d decoder) Decode(
 	ctx context.Context,
 	reader *streaming.SSEReader,
 	emit streaming.EmitFunc,
 ) (provider.StopReason, error) {
-	calls := map[int]*provider.ToolCall{}
-	stopReason, refused, usageSeen := "", false, false
-	var identity *chatCompletionChunk
+	state := chatStreamState{
+		allowTools: d.allowTools,
+		calls:      map[int]*provider.ToolCall{},
+	}
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
 		event, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			return "", streaming.ErrUnexpectedEOF
-		}
 		if err != nil {
 			return "", err
 		}
 		data := strings.TrimSpace(event.Data)
 		if event.Type != "" && event.Type != sseEventMessage {
-			return "", errors.New("openai chat unexpected SSE event type")
+			return "", httpclient.ContractError(errors.New("openai chat unexpected SSE event type"))
 		}
 		if data == sseDoneMarker {
-			return d.finishStream(stopReason, refused, calls, emit)
+			reason, err := state.finishStream(emit)
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return "", ctxErr
+				}
+				return "", httpclient.ContractError(err)
+			}
+			return reason, nil
 		}
 		chunk, errDetail, err := decodeChunk([]byte(data))
 		if err != nil {
-			return "", fmt.Errorf("decode openai chat stream event: %w", err)
+			return "", httpclient.ContractError(fmt.Errorf("decode openai chat stream event: %w", err))
 		}
 		if errDetail != nil {
 			return "", classifyChatError(*errDetail)
 		}
-		if identity == nil {
-			identity = &chunk
-		} else if identity.ID != chunk.ID {
-			return "", errors.New("openai chat conflicting chunk identity")
-		}
-		if usageSeen {
-			return "", errors.New("openai chat chunk after final usage")
-		}
-		if len(chunk.Choices) == 0 {
-			if chunk.Usage == nil || stopReason == "" {
-				return "", errors.New("openai chat invalid usage chunk order")
+		if err := state.applyChunk(chunk, emit); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
 			}
-			usageSeen = true
-		} else if chunk.Usage != nil {
-			return "", errors.New("openai chat usage requires empty choices")
-		}
-		if err := d.emitChatUsage(chunk.Usage, emit); err != nil {
-			return "", err
-		}
-		if len(chunk.Choices) == 0 {
-			continue
-		}
-		choice := chunk.Choices[0]
-		if stopReason != "" {
-			return "", errors.New("openai chat received choice after finish_reason")
-		}
-		for _, text := range []*string{choice.Delta.Content, choice.Delta.Refusal} {
-			if text != nil && *text != "" {
-				if err := emit(provider.StreamEvent{Kind: provider.StreamTextDelta, Text: *text}); err != nil {
-					return "", err
-				}
-			}
-		}
-		refused = refused || (choice.Delta.Refusal != nil && *choice.Delta.Refusal != "")
-		for _, delta := range choice.Delta.ToolCalls {
-			if !d.allowTools {
-				return "", errors.New("openai chat returned tool delta when no tools were declared")
-			}
-			call := calls[*delta.Index]
-			if call == nil {
-				call = &provider.ToolCall{}
-				calls[*delta.Index] = call
-			}
-			if delta.ID != nil {
-				if call.ID != "" && call.ID != *delta.ID {
-					return "", errors.New("openai chat conflicting tool ID")
-				}
-				call.ID = *delta.ID
-			}
-			if delta.Function != nil {
-				if delta.Function.Name != nil {
-					call.Name += *delta.Function.Name
-				}
-				if delta.Function.Arguments != nil {
-					call.Arguments += *delta.Function.Arguments
-				}
-			}
-		}
-		if choice.FinishReason != nil {
-			stopReason = *choice.FinishReason
+			return "", httpclient.ContractError(err)
 		}
 	}
 }
 
-func (d decoder) finishStream(
-	stopReason string,
-	refused bool,
-	calls map[int]*provider.ToolCall,
-	emit streaming.EmitFunc,
-) (provider.StopReason, error) {
-	reason := mapStopReason(stopReason)
-	if reason == provider.StopUnknown {
-		return "", fmt.Errorf("openai chat invalid finish_reason %q", stopReason)
+func (s *chatStreamState) applyChunk(chunk chatCompletionChunk, emit streaming.EmitFunc) error {
+	if s.identity == nil {
+		s.identity = &chunk
+	} else if s.identity.ID != chunk.ID {
+		return errors.New("openai chat conflicting chunk identity")
 	}
-	if !d.allowTools && (len(calls) > 0 || reason == provider.StopToolCalls) {
+	if s.usageSeen {
+		return errors.New("openai chat chunk after final usage")
+	}
+	if len(chunk.Choices) == 0 {
+		if chunk.Usage == nil || s.stopReason == "" {
+			return errors.New("openai chat invalid usage chunk order")
+		}
+		s.usageSeen = true
+	} else if chunk.Usage != nil {
+		return errors.New("openai chat usage requires empty choices")
+	}
+	if err := emitChatUsage(chunk.Usage, emit); err != nil {
+		return err
+	}
+	if len(chunk.Choices) == 0 {
+		return nil
+	}
+	choice := chunk.Choices[0]
+	if s.stopReason != "" {
+		return errors.New("openai chat received choice after finish_reason")
+	}
+	for _, text := range []*string{choice.Delta.Content, choice.Delta.Refusal} {
+		if text != nil && *text != "" {
+			if err := emit(provider.StreamEvent{Kind: provider.StreamTextDelta, Text: *text}); err != nil {
+				return err
+			}
+		}
+	}
+	s.refused = s.refused || (choice.Delta.Refusal != nil && *choice.Delta.Refusal != "")
+	for _, delta := range choice.Delta.ToolCalls {
+		if !s.allowTools {
+			return errors.New("openai chat returned tool delta when no tools were declared")
+		}
+		call := s.calls[*delta.Index]
+		if call == nil {
+			call = &provider.ToolCall{}
+			s.calls[*delta.Index] = call
+		}
+		if delta.ID != nil {
+			if call.ID != "" && call.ID != *delta.ID {
+				return errors.New("openai chat conflicting tool ID")
+			}
+			call.ID = *delta.ID
+		}
+		if delta.Function != nil {
+			if delta.Function.Name != nil {
+				call.Name += *delta.Function.Name
+			}
+			if delta.Function.Arguments != nil {
+				call.Arguments += *delta.Function.Arguments
+			}
+		}
+	}
+	if choice.FinishReason != nil {
+		s.stopReason = *choice.FinishReason
+	}
+	return nil
+}
+
+func (s *chatStreamState) finishStream(emit streaming.EmitFunc) (provider.StopReason, error) {
+	reason := mapStopReason(s.stopReason)
+	if reason == provider.StopUnknown {
+		return "", fmt.Errorf("openai chat invalid finish_reason %q", s.stopReason)
+	}
+	if !s.allowTools && (len(s.calls) > 0 || reason == provider.StopToolCalls) {
 		return "", errors.New("openai chat returned tool calls when no tools were declared")
 	}
-	if refused && (reason == provider.StopCompleted || reason == provider.StopToolCalls) {
+	if s.refused && (reason == provider.StopCompleted || reason == provider.StopToolCalls) {
 		return provider.StopRefused, nil
 	}
 	if reason == provider.StopToolCalls {
-		if len(calls) == 0 {
+		if len(s.calls) == 0 {
 			return "", errors.New("openai chat tool_calls finish without calls")
 		}
-		seen := make(map[string]bool, len(calls))
-		indices := slices.Sorted(maps.Keys(calls))
+		seen := make(map[string]bool, len(s.calls))
+		indices := slices.Sorted(maps.Keys(s.calls))
 		// 全部校验通过后再发送任何调用，避免部分调用提前生效。
 		for position, index := range indices {
-			call := calls[index]
+			call := s.calls[index]
 			if position != index || call.ID == "" || call.Name == "" || seen[call.ID] {
 				return "", errors.New("openai chat invalid tool index, identity, or duplicate ID")
 			}
@@ -254,18 +283,18 @@ func (d decoder) finishStream(
 		for _, index := range indices {
 			if err := emit(provider.StreamEvent{
 				Kind:     provider.StreamToolCall,
-				ToolCall: *calls[index],
+				ToolCall: *s.calls[index],
 			}); err != nil {
 				return "", err
 			}
 		}
-	} else if reason == provider.StopCompleted && len(calls) > 0 {
+	} else if reason == provider.StopCompleted && len(s.calls) > 0 {
 		return "", errors.New("openai chat tool calls conflict with finish_reason")
 	}
 	return reason, nil
 }
 
-func (d decoder) emitChatUsage(raw *json.RawMessage, emit streaming.EmitFunc) error {
+func emitChatUsage(raw *json.RawMessage, emit streaming.EmitFunc) error {
 	usage := decodeChatUsage(raw)
 	if !usage.Reported() {
 		return nil

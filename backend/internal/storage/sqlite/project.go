@@ -49,9 +49,6 @@ func (d *Database) CreateProject(ctx context.Context, value core.Project) error 
 		value.UpdatedAt.UTC().UnixNano(),
 	)
 	if err != nil {
-		if ctxErr := classifyContextError(ctx, err); ctxErr != nil {
-			return ctxErr
-		}
 		if isSQLiteCode(err, sqlite3.SQLITE_CONSTRAINT_UNIQUE) {
 			return projectConflictError("path_conflict", err)
 		}
@@ -203,9 +200,6 @@ func (d *Database) UpdateProject(
 func (d *Database) DeleteProject(ctx context.Context, projectID string) error {
 	result, err := d.db.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, projectID)
 	if err != nil {
-		if ctxErr := classifyContextError(ctx, err); ctxErr != nil {
-			return ctxErr
-		}
 		if isSQLiteCode(err, sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY) {
 			return projectConflictError("has_sessions", err)
 		}

@@ -47,14 +47,14 @@ func (a *App) CreateSession(ctx context.Context, pid, title string) (core.Sessio
 	defer release()
 	meta, err := a.rt.Database.GetProject(ctx, pid)
 	if err != nil {
-		return core.Session{}, err
+		return core.Session{}, requestError(err)
 	}
 	if meta.State != core.ProjectActive {
 		return core.Session{}, archivedProject()
 	}
 	s := core.NewSession(platform.NewSessionID(), pid, title, time.Now())
 	if err := a.rt.Database.CreateSession(ctx, s); err != nil {
-		return core.Session{}, err
+		return core.Session{}, requestError(err)
 	}
 	a.mu.Lock()
 	a.createdSessions[s.ID] = pid
@@ -73,7 +73,11 @@ func (a *App) ListSessions(ctx context.Context, pid string, page core.PageReques
 	if err := validatePage(page); err != nil {
 		return core.SessionList{}, err
 	}
-	return a.rt.Database.ListSessions(ctx, pid, page)
+	list, err := a.rt.Database.ListSessions(ctx, pid, page)
+	if err != nil {
+		return core.SessionList{}, requestError(err)
+	}
+	return list, nil
 }
 
 func (a *App) SearchSessions(ctx context.Context, query string, page core.PageRequest) (core.SessionList, error) {
@@ -88,7 +92,11 @@ func (a *App) SearchSessions(ctx context.Context, query string, page core.PageRe
 	if err := validatePage(page); err != nil {
 		return core.SessionList{}, err
 	}
-	return a.rt.Database.SearchSessions(ctx, query, page)
+	list, err := a.rt.Database.SearchSessions(ctx, query, page)
+	if err != nil {
+		return core.SessionList{}, requestError(err)
+	}
+	return list, nil
 }
 
 func (a *App) RenameSession(ctx context.Context, pid, id, expected, title string) error {
@@ -113,7 +121,7 @@ func (a *App) RenameSession(ctx context.Context, pid, id, expected, title string
 	defer release()
 	at := time.Now().UTC()
 	if err := a.rt.Database.UpdateTitle(ctx, pid, id, expected, title, at); err != nil {
-		return err
+		return requestError(err)
 	}
 	a.events.emit(core.Event{
 		Source:  core.EventSource{ProjectID: pid, SessionID: id},
@@ -138,9 +146,9 @@ func (a *App) SetSessionApprovalMode(ctx context.Context, pid, id string, mode *
 		return err
 	}
 	defer release()
-	return s.SetApprovalMode(ctx, mode, func(ctx context.Context) error {
+	return requestError(s.SetApprovalMode(ctx, mode, func(ctx context.Context) error {
 		return a.rt.Database.SetApprovalMode(ctx, id, mode, time.Now().UTC())
-	})
+	}))
 }
 
 func (a *App) OpenSession(ctx context.Context, pid, id string) (OpenedSession, error) {
@@ -153,11 +161,11 @@ func (a *App) OpenSession(ctx context.Context, pid, id string) (OpenedSession, e
 	}
 	s, meta, err := a.registerOpening(ctx, pid, id)
 	if err != nil {
-		return OpenedSession{}, err
+		return OpenedSession{}, requestError(err)
 	}
 	snap, err := s.Open(ctx, meta)
 	if err != nil {
-		return OpenedSession{}, err
+		return OpenedSession{}, requestError(err)
 	}
 	return OpenedSession{
 		Session:   snap.Session,
@@ -250,7 +258,11 @@ func (a *App) ReadHistoryPage(
 		return core.HistoryPage{}, err
 	}
 	defer release()
-	return s.ReadHistoryPage(ctx, agentID, before, limit)
+	page, err := s.ReadHistoryPage(ctx, agentID, before, limit)
+	if err != nil {
+		return core.HistoryPage{}, requestError(err)
+	}
+	return page, nil
 }
 
 func (a *App) CloseSession(ctx context.Context, pid, id string) error {
@@ -299,7 +311,7 @@ func (a *App) await(ctx context.Context, op *session.LifecycleOp) error {
 	if op.IsLeader() {
 		a.launch(func(work context.Context) { op.Run(work) })
 	}
-	return op.Wait(ctx)
+	return requestError(op.Wait(ctx))
 }
 
 func (a *App) DeleteSession(ctx context.Context, pid, id string) error {
@@ -397,18 +409,24 @@ func (a *App) MainLogPath(ctx context.Context, pid, id string) (string, error) {
 		return "", err
 	}
 	if _, err := a.rt.Database.GetSession(ctx, pid, id); err != nil {
-		return "", err
+		return "", requestError(err)
 	}
 	path := a.rt.History.MainLogPath(id)
 	info, err := platform.LstatFile(path)
-	if errors.Is(err, platform.ErrPathNotFound) || (err == nil && info.Size() == 0) {
+	if errors.Is(err, platform.ErrPathNotFound) || errors.Is(err, os.ErrNotExist) {
 		return "", core.NewError(core.ErrNotFound, nil, err)
 	}
 	if err != nil {
 		return "", core.NewError(core.ErrStorageError, nil, err)
 	}
+	if info.Size() == 0 {
+		return "", core.NewError(core.ErrNotFound, nil, errors.New("session main log is empty"))
+	}
 	resolved, err := platform.ResolveInRoot(a.rt.Root.Root, path)
 	if err != nil {
+		if errors.Is(err, platform.ErrPathNotFound) || errors.Is(err, os.ErrNotExist) {
+			return "", core.NewError(core.ErrNotFound, nil, err)
+		}
 		return "", core.NewError(core.ErrStorageError, nil, err)
 	}
 	return resolved, nil
@@ -426,11 +444,11 @@ func (a *App) ResolveRevealPath(ctx context.Context, pid, id, raw string) (strin
 		return "", invalid("path")
 	}
 	if _, err := a.rt.Database.GetSession(ctx, pid, id); err != nil {
-		return "", err
+		return "", requestError(err)
 	}
 	meta, err := a.rt.Database.GetProject(ctx, pid)
 	if err != nil {
-		return "", err
+		return "", requestError(err)
 	}
 	candidate, err := platform.NormalizePath(meta.Path, raw)
 	if err != nil {
@@ -484,9 +502,11 @@ func revealError(err error) error {
 	if errors.Is(err, platform.ErrPathNotFound) || errors.Is(err, os.ErrNotExist) {
 		return core.NewError(core.ErrNotFound, nil, err)
 	}
-	if errors.Is(err, platform.ErrInvalidPath) || errors.Is(err, platform.ErrPathOutsideRoot) ||
-		errors.Is(err, platform.ErrSymlinkNotAllowed) {
-		return invalid("path")
+	if errors.Is(err, platform.ErrInvalidPath) ||
+		errors.Is(err, platform.ErrPathOutsideRoot) ||
+		errors.Is(err, platform.ErrSymlinkNotAllowed) ||
+		errors.Is(err, platform.ErrNotDirectory) {
+		return core.NewError(core.ErrInvalidRequest, map[string]any{core.ErrParamField: "path"}, err)
 	}
-	return core.NewError(core.ErrInternal, nil, err)
+	return core.NewError(core.ErrStorageError, nil, err)
 }

@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 
 	"praxis/core"
 	"praxis/internal/provider"
+	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
 	"praxis/internal/tools"
 )
@@ -54,7 +54,7 @@ type responseDecoderState struct {
 }
 
 // decodeResponse 解码非流式 Responses JSON 响应并校验 B4 契约与工具声明边界；
-// 协议违背返回原生 error，由 Complete 出口统一收口为 ContractError。
+// 统一返回结构化 *core.Error（status=failed 归为 ProviderError，其余协议违背归为 ContractError）。
 func decodeResponse(
 	data []byte,
 	target core.ModelConfig,
@@ -63,18 +63,32 @@ func decodeResponse(
 ) (provider.Response, error) {
 	var snapshot responseSnapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
-		return provider.Response{}, fmt.Errorf("decode openai responses body: %w", err)
+		return provider.Response{}, httpclient.ContractError(fmt.Errorf("decode openai responses body: %w", err))
 	}
-	status := snapshot.Status
 	usage := decodeResponseUsage(snapshot.Usage)
-
-	switch status {
-	case statusFailed:
+	if snapshot.Status == statusFailed {
 		var failed provider.Response
 		if usage.Reported() {
 			failed.Usage = usage
 		}
 		return failed, classifyFailedResponse(snapshot.Error)
+	}
+	resp, err := decodeResponseSnapshot(snapshot, usage, target, allowTools, allowToolSearch)
+	if err != nil {
+		return provider.Response{}, httpclient.ContractError(err)
+	}
+	return resp, nil
+}
+
+func decodeResponseSnapshot(
+	snapshot responseSnapshot,
+	usage core.Usage,
+	target core.ModelConfig,
+	allowTools bool,
+	allowToolSearch bool,
+) (provider.Response, error) {
+	status := snapshot.Status
+	switch status {
 	case statusCompleted:
 		if snapshot.Error != nil || snapshot.IncompleteDetails != nil {
 			return provider.Response{}, errors.New("responses completed with error or incomplete details")
@@ -231,6 +245,7 @@ func decodeResponse(
 }
 
 // Decode 按官方具体事件分派，流式状态与最终快照一致后才释放推理状态与工具调用。
+// 所有非 nil 错误统一返回外层 ctx.Err() 或结构化 *core.Error。
 func (d decoder) Decode(
 	ctx context.Context,
 	reader *streaming.SSEReader,
@@ -246,26 +261,20 @@ func (d decoder) Decode(
 	lastSequence := int64(-1)
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
 		sse, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			return "", streaming.ErrUnexpectedEOF
-		}
 		if err != nil {
 			return "", err
 		}
 		event, err := decodeResponseEvent([]byte(sse.Data))
 		if err != nil {
-			return "", fmt.Errorf("decode responses event: %w", err)
+			return "", httpclient.ContractError(fmt.Errorf("decode responses event: %w", err))
 		}
 		header := event.eventHeader()
 		if sse.Type != "" && sse.Type != header.Type {
-			return "", errors.New("responses event type mismatch")
+			return "", httpclient.ContractError(errors.New("responses event type mismatch"))
 		}
 		if header.SequenceNumber <= lastSequence {
-			return "", errors.New("responses event sequence is not increasing")
+			return "", httpclient.ContractError(errors.New("responses event sequence is not increasing"))
 		}
 		lastSequence = header.SequenceNumber
 		if e, ok := event.(*responseErrorEvent); ok {
@@ -276,127 +285,155 @@ func (d decoder) Decode(
 		}
 		if e, ok := event.(*responseCreatedEvent); ok {
 			if state.Identity != nil || e.Response.Status != statusInProgress || len(e.Response.Output) != 0 {
-				return "", errors.New("responses invalid or duplicate response.created")
+				return "", httpclient.ContractError(errors.New("responses invalid or duplicate response.created"))
 			}
 			state.Identity = e.Response
 			continue
 		}
 		if state.Identity == nil {
-			return "", errors.New("responses event before response.created")
+			return "", httpclient.ContractError(errors.New("responses event before response.created"))
+		}
+		if e, ok := event.(*responseFailedEvent); ok {
+			if err := state.checkIdentity(e.Response); err != nil {
+				return "", httpclient.ContractError(err)
+			}
+			if e.Response.Status != statusFailed {
+				return "", httpclient.ContractError(errors.New("responses inconsistent terminal status"))
+			}
+			// 失败终态优先保留合法用量并按上游错误码分类，跳过失败快照上的输出项完整性比对。
+			if err := state.emitResponseUsage(e.Response.Usage, emit); err != nil {
+				return "", err
+			}
+			return "", classifyFailedResponse(e.Response.Error)
 		}
 
-		switch e := event.(type) {
-		case *responseInProgressEvent:
-			if state.InProgress || state.checkIdentity(e.Response) != nil || e.Response.Status != statusInProgress {
-				return "", errors.New("responses invalid response.in_progress")
-			}
-			state.InProgress = true
-		case *responseOutputItemAddedEvent:
-			_, err = state.addItem(*e.OutputIndex, e.Item)
-		case *responseOutputItemDoneEvent:
-			item := state.Items[*e.OutputIndex]
-			if item == nil || item.Completed {
-				return "", errors.New("responses done for missing or completed item")
-			}
-			err = state.finishItem(*e.OutputIndex, e.Item, emit)
-		case *responseContentPartAddedEvent:
-			kind, text := e.Part.Value.partText()
-			err = state.addPart(e.responseItemReference, responsePartKey{kind, *e.ContentIndex}, text, emit)
-		case *responseContentPartDoneEvent:
-			kind, text := e.Part.Value.partText()
-			err = state.closePart(e.responseItemReference, responsePartKey{kind, *e.ContentIndex}, text, emit)
-		case *responseReasoningSummaryPartAddedEvent:
-			err = state.addPart(
-				e.responseItemReference,
-				responsePartKey{partTypeSummaryText, *e.SummaryIndex},
-				e.Part.Text,
-				emit,
-			)
-		case *responseReasoningSummaryPartDoneEvent:
-			key := responsePartKey{partTypeSummaryText, *e.SummaryIndex}
-			err = state.closePart(e.responseItemReference, key, e.Part.Text, emit)
-			if err == nil && e.Status != nil {
-				state.Items[*e.OutputIndex].Parts[key].Incomplete = true
-			}
-		case *responseOutputTextDeltaEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeOutputText, *e.ContentIndex},
-				e.Delta,
-				false,
-				emit,
-			)
-		case *responseOutputTextDoneEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeOutputText, *e.ContentIndex},
-				e.Text,
-				true,
-				emit,
-			)
-		case *responseRefusalDeltaEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeRefusal, *e.ContentIndex},
-				e.Delta,
-				false,
-				emit,
-			)
-		case *responseRefusalDoneEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeRefusal, *e.ContentIndex},
-				e.Refusal,
-				true,
-				emit,
-			)
-		case *responseReasoningSummaryTextDeltaEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeSummaryText, *e.SummaryIndex},
-				e.Delta,
-				false,
-				emit,
-			)
-		case *responseReasoningSummaryTextDoneEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeSummaryText, *e.SummaryIndex},
-				e.Text,
-				true,
-				emit,
-			)
-		case *responseReasoningTextDeltaEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeReasoningText, *e.ContentIndex},
-				e.Delta,
-				false,
-				emit,
-			)
-		case *responseReasoningTextDoneEvent:
-			err = state.textPart(
-				e.responseItemReference,
-				responsePartKey{partTypeReasoningText, *e.ContentIndex},
-				e.Text,
-				true,
-				emit,
-			)
-		case *responseFunctionCallArgumentsDeltaEvent:
-			err = state.arguments(e.responseItemReference, e.Delta, false)
-		case *responseFunctionCallArgumentsDoneEvent:
-			err = state.arguments(e.responseItemReference, e.Arguments, true)
-		case *responseCompletedEvent:
-			return state.terminal(e.Response, statusCompleted, emit)
-		case *responseFailedEvent:
-			return state.terminal(e.Response, statusFailed, emit)
-		case *responseIncompleteEvent:
-			return state.terminal(e.Response, statusIncomplete, emit)
-		}
+		reason, done, err := state.applyEvent(event, emit)
 		if err != nil {
-			return "", err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+			return "", httpclient.ContractError(err)
+		}
+		if done {
+			return reason, nil
 		}
 	}
+}
+
+func (s *responseDecoderState) applyEvent(
+	event responseEvent,
+	emit streaming.EmitFunc,
+) (provider.StopReason, bool, error) {
+	var err error
+	switch e := event.(type) {
+	case *responseInProgressEvent:
+		if s.InProgress || s.checkIdentity(e.Response) != nil || e.Response.Status != statusInProgress {
+			return "", false, errors.New("responses invalid response.in_progress")
+		}
+		s.InProgress = true
+	case *responseOutputItemAddedEvent:
+		_, err = s.addItem(*e.OutputIndex, e.Item)
+	case *responseOutputItemDoneEvent:
+		item := s.Items[*e.OutputIndex]
+		if item == nil || item.Completed {
+			return "", false, errors.New("responses done for missing or completed item")
+		}
+		err = s.finishItem(*e.OutputIndex, e.Item, emit)
+	case *responseContentPartAddedEvent:
+		kind, text := e.Part.Value.partText()
+		err = s.addPart(e.responseItemReference, responsePartKey{kind, *e.ContentIndex}, text, emit)
+	case *responseContentPartDoneEvent:
+		kind, text := e.Part.Value.partText()
+		err = s.closePart(e.responseItemReference, responsePartKey{kind, *e.ContentIndex}, text, emit)
+	case *responseReasoningSummaryPartAddedEvent:
+		err = s.addPart(
+			e.responseItemReference,
+			responsePartKey{partTypeSummaryText, *e.SummaryIndex},
+			e.Part.Text,
+			emit,
+		)
+	case *responseReasoningSummaryPartDoneEvent:
+		key := responsePartKey{partTypeSummaryText, *e.SummaryIndex}
+		err = s.closePart(e.responseItemReference, key, e.Part.Text, emit)
+		if err == nil && e.Status != nil {
+			s.Items[*e.OutputIndex].Parts[key].Incomplete = true
+		}
+	case *responseOutputTextDeltaEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeOutputText, *e.ContentIndex},
+			e.Delta,
+			false,
+			emit,
+		)
+	case *responseOutputTextDoneEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeOutputText, *e.ContentIndex},
+			e.Text,
+			true,
+			emit,
+		)
+	case *responseRefusalDeltaEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeRefusal, *e.ContentIndex},
+			e.Delta,
+			false,
+			emit,
+		)
+	case *responseRefusalDoneEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeRefusal, *e.ContentIndex},
+			e.Refusal,
+			true,
+			emit,
+		)
+	case *responseReasoningSummaryTextDeltaEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeSummaryText, *e.SummaryIndex},
+			e.Delta,
+			false,
+			emit,
+		)
+	case *responseReasoningSummaryTextDoneEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeSummaryText, *e.SummaryIndex},
+			e.Text,
+			true,
+			emit,
+		)
+	case *responseReasoningTextDeltaEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeReasoningText, *e.ContentIndex},
+			e.Delta,
+			false,
+			emit,
+		)
+	case *responseReasoningTextDoneEvent:
+		err = s.textPart(
+			e.responseItemReference,
+			responsePartKey{partTypeReasoningText, *e.ContentIndex},
+			e.Text,
+			true,
+			emit,
+		)
+	case *responseFunctionCallArgumentsDeltaEvent:
+		err = s.arguments(e.responseItemReference, e.Delta, false)
+	case *responseFunctionCallArgumentsDoneEvent:
+		err = s.arguments(e.responseItemReference, e.Arguments, true)
+	case *responseCompletedEvent:
+		reason, termErr := s.terminal(e.Response, statusCompleted, emit)
+		return reason, termErr == nil, termErr
+	case *responseIncompleteEvent:
+		reason, termErr := s.terminal(e.Response, statusIncomplete, emit)
+		return reason, termErr == nil, termErr
+	}
+	return "", false, err
 }
 
 func compactJSONObject(raw json.RawMessage) (string, error) {
@@ -753,13 +790,6 @@ func (s *responseDecoderState) terminal(
 	}
 	if response.Status != status {
 		return "", errors.New("responses inconsistent terminal status")
-	}
-	// 失败终态优先保留合法用量并按上游错误码分类，跳过失败快照上的输出项完整性比对。
-	if status == statusFailed {
-		if err := s.emitResponseUsage(response.Usage, emit); err != nil {
-			return "", err
-		}
-		return "", classifyFailedResponse(response.Error)
 	}
 	for index := range s.Items {
 		if index >= len(response.Output) {

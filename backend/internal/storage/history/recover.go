@@ -15,18 +15,6 @@ import (
 // errIncompleteTail 标识非空日志文件尾部缺少换行符（存在未闭合半行）。
 var errIncompleteTail = errors.New("history file has an incomplete trailing line")
 
-// checkRegularFile 通过 platform.LstatFile 核验路径为普通文件，拒绝符号链接与目录。
-func checkRegularFile(path string) error {
-	if _, err := platform.LstatFile(path); err != nil {
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("inspect history file %s: %w", path, err),
-		)
-	}
-	return nil
-}
-
 // recoverTailFile 执行 O(1) 物理尾部换行检测；存在半行时先备份刷盘再截断原文件。
 func recoverTailFile(
 	ctx context.Context,
@@ -61,7 +49,7 @@ func findLastLineStart(ctx context.Context, file *os.File, size int64) (int64, e
 	buf := make([]byte, readBlockSize)
 	searchEnd := size - 1
 	for searchEnd > 0 {
-		if err := contextError(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		chunkStart := max(int64(0), searchEnd-readBlockSize)
@@ -90,7 +78,7 @@ func backupAndTruncateTail(
 	offset int64,
 	size int64,
 ) error {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	backup, err := os.CreateTemp(backupDir, "incomplete-tail-*")

@@ -35,20 +35,20 @@ type HistoryEntry struct {
 	Usage      *core.Usage        `json:"usage,omitempty"`
 
 	// summary 扁平字段。
-	Text            string   `json:"text,omitempty"`
-	RetainedOffsets []int64  `json:"retainedOffsets,omitempty"`
-	LoadedTools     []string `json:"loadedTools,omitempty"`
+	Text            string                `json:"text,omitempty"`
+	RetainedOffsets []int64               `json:"retainedOffsets,omitempty"`
+	LoadedTools     []string              `json:"loadedTools,omitempty"`
+	Compaction      *core.CompactionStats `json:"compaction,omitempty"`
 
 	// error / interrupted 扁平字段。
 	Stage   core.ModelRequestStage `json:"stage,omitempty"`
 	Error   *core.Failure          `json:"error,omitempty"`
 	Partial []ContentBlock         `json:"partial,omitempty"`
 
-	// run_summary 扁平字段（DurationMS 用指针区分 0ms 结算与非 run_summary 省略；Total 亦供独立 summary 共用）。
-	Outcome    core.RunOutcome   `json:"outcome,omitempty"`
-	DurationMS *int64            `json:"durationMs,omitempty"`
-	Run        *core.RunStats    `json:"run,omitempty"`
-	Total      *core.AgentTotals `json:"total,omitempty"`
+	// run_summary 扁平字段（DurationMS 用指针区分 0ms 结算与非 run_summary 省略）。
+	Outcome    core.RunOutcome `json:"outcome,omitempty"`
+	DurationMS *int64          `json:"durationMs,omitempty"`
+	Run        *core.RunStats  `json:"run,omitempty"`
 }
 
 // HistoryPage 是面向桌面前端的历史反向分页响应。
@@ -89,7 +89,7 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			out.Content = projectContentBlocks(msg.Content)
 			out.Model = msg.Model
 			out.StopReason = msg.StopReason
-			out.Timing = msg.Timing
+			out.Timing = projectTiming(msg.Timing)
 			out.Usage = msg.Usage
 		}
 
@@ -100,9 +100,9 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			out.RetainedOffsets = sum.RetainedOffsets
 			out.LoadedTools = sum.LoadedTools
 			out.Model = sum.Model
-			out.Timing = sum.Timing
+			out.Timing = projectTiming(sum.Timing)
 			out.Usage = sum.Usage
-			out.Total = sum.Total
+			out.Compaction = sum.Compaction
 		}
 
 	case core.HistoryKindError:
@@ -111,7 +111,7 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			out.Stage = modelErr.Stage
 			out.Error = &modelErr.Error
 			out.Partial = projectContentBlocks(modelErr.Partial)
-			out.Timing = modelErr.Timing
+			out.Timing = projectTiming(modelErr.Timing)
 		}
 
 	case core.HistoryKindInterrupted:
@@ -119,7 +119,7 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			interrupted := entry.ModelRequestInterrupted
 			out.Stage = interrupted.Stage
 			out.Partial = projectContentBlocks(interrupted.Partial)
-			out.Timing = interrupted.Timing
+			out.Timing = projectTiming(interrupted.Timing)
 		}
 
 	case core.HistoryKindRunSummary:
@@ -129,10 +129,19 @@ func projectHistoryEntry(entry core.HistoryEntry) HistoryEntry {
 			out.DurationMS = &rs.DurationMS
 			out.Error = rs.Error
 			out.Run = &rs.Run
-			out.Total = &rs.Total
 		}
 	}
 	return out
+}
+
+func projectTiming(timing *core.Timing) *core.Timing {
+	if timing == nil {
+		return nil
+	}
+	return &core.Timing{
+		DurationMS:      timing.DurationMS,
+		FirstResponseMS: timing.FirstResponseMS,
+	}
 }
 
 func projectContentBlocks(blocks []core.ContentBlock) []ContentBlock {
@@ -151,7 +160,7 @@ func projectContentBlocks(blocks []core.ContentBlock) []ContentBlock {
 			Name:        block.Name,
 			Input:       block.Input,
 			Error:       block.Error,
-			Timing:      block.Timing,
+			Timing:      projectTiming(block.Timing),
 			LoadedTools: block.LoadedTools,
 		})
 	}

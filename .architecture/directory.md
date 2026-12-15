@@ -88,7 +88,7 @@ backend/
 │   ├── session.go                       # Session 元数据、状态与 ApprovalMode
 │   ├── agent.go                         # AgentState、AgentRole、AgentDefinition 与定义集合
 │   ├── model.go                         # ProviderProtocol、ModelChoice、Usage 与 Timing 快照
-│   ├── history.go                       # HistoryHeader、HistoryEntry（Message/Summary含RetainedOffsets/ModelRequestError/ModelRequestInterrupted/RunSummary）、UsageTotals、RunStats、AgentTotals 与 Failure
+│   ├── history.go                       # HistoryHeader、HistoryEntry（Message/Summary含RetainedOffsets与CompactionStats/ModelRequestError/ModelRequestInterrupted/RunSummary）、UsageTotals、RunStats、CompactionStats、AgentTotals 与 Failure
 │   ├── history_content.go               # 5 类 ContentBlock（text/thinking/reasoning_state/tool_call/tool_result）
 │   ├── event.go                         # 项目与会话双坐标事件、RunNotStarted 与两种正式运行终态
 │   └── error.go                         # 稳定 ErrorCode、结构化 Error（Code/Params/Cause）与 errors.Is/AsType 原语
@@ -139,9 +139,9 @@ backend/
     │   │   └── session.go               # 会话归属、目录查询、条件改名、审批与删除
     │   └── history/
     │       ├── agent_log.go             # 日志持有者、首次写入、按 Agent 读写、刷盘与关闭
-    │       ├── loader.go                # 主首屏、历史子代理首尾探针与未闭合片段
-    │       ├── codec.go                 # 历史行严格编解码与版本门禁
-    │       ├── file.go                  # 私有物理行追加与回退、偏移校验、反向块扫描
+    │       ├── loader.go                # 跨 Agent 有界并行冷开、主首屏、轻量统计扫描与未闭合片段
+    │       ├── codec.go                 # 历史行严格紧凑编解码（去冗余时间戳与全上报计数）与版本门禁
+    │       ├── file.go                  # 私有物理行追加与回退、偏移校验、顺向与反向块扫描
     │       └── recover.go               # 物理尾部检测、半行备份与截断
     ├── core/                            # 项目、会话、命名与主子任务
     │   ├── project/                     # [design-project | REQ-WS-01..03, REQ-EXEC-01]

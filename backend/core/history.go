@@ -186,7 +186,13 @@ func (s *RunStats) Add(other RunStats) {
 	s.Usage.AddTotals(other.Usage)
 }
 
-// AgentTotals 记录截至某次 Run 结算或独立摘要该 Agent 的全历史累计前缀和。
+// CompactionStats 记录空闲期主动压缩落盘的独立摘要自身消耗（不含 Run 统计）。
+type CompactionStats struct {
+	ModelRequests uint64      `json:"modelRequests"`
+	Usage         UsageTotals `json:"usage"`
+}
+
+// AgentTotals 记录单个 Agent 的全历史累计统计（纯内存及对外快照/事件聚合值，不写入 JSONL）。
 type AgentTotals struct {
 	Runs          uint64      `json:"runs"`
 	Turns         uint64      `json:"turns"`
@@ -222,15 +228,15 @@ type Message struct {
 }
 
 // Summary 记录上下文压缩检查点，同时保留原样续接的历史偏移与已加载延迟工具清单。
-// 仅空闲期主动压缩落盘的独立摘要携带 Total，Run 内自动压缩摘要保持 nil。
+// Run 内自动压缩摘要携带 Usage 且 Compaction 为 nil；空闲期主动压缩落盘的独立摘要携带 Compaction 且 Usage 为 nil。
 type Summary struct {
-	Text            string       `json:"text"`
-	RetainedOffsets []int64      `json:"retainedOffsets,omitempty"`
-	LoadedTools     []string     `json:"loadedTools,omitempty"`
-	Model           *ModelChoice `json:"model,omitempty"`
-	Timing          *Timing      `json:"timing,omitempty"`
-	Usage           *Usage       `json:"usage,omitempty"`
-	Total           *AgentTotals `json:"total,omitempty"`
+	Text            string           `json:"text"`
+	RetainedOffsets []int64          `json:"retainedOffsets,omitempty"`
+	LoadedTools     []string         `json:"loadedTools,omitempty"`
+	Model           *ModelChoice     `json:"model,omitempty"`
+	Timing          *Timing          `json:"timing,omitempty"`
+	Usage           *Usage           `json:"usage,omitempty"`
+	Compaction      *CompactionStats `json:"compaction,omitempty"`
 }
 
 // ModelRequestError 记录执行失败的单次实际模型请求事实（含失败原因与部分流式输出）。
@@ -248,13 +254,12 @@ type ModelRequestInterrupted struct {
 	Timing  *Timing           `json:"timing,omitempty"`
 }
 
-// RunSummary 记录单次 Run 结束时的本次统计与截至本次结束的全历史累计前缀和。
+// RunSummary 记录单次 Run 结束时的终态结果与本次统计（不落盘全历史累计前缀和）。
 type RunSummary struct {
-	Outcome    RunOutcome  `json:"outcome"`
-	DurationMS int64       `json:"durationMs"`
-	Error      *Failure    `json:"error,omitempty"`
-	Run        RunStats    `json:"run"`
-	Total      AgentTotals `json:"total"`
+	Outcome    RunOutcome `json:"outcome"`
+	DurationMS int64      `json:"durationMs"`
+	Error      *Failure   `json:"error,omitempty"`
+	Run        RunStats   `json:"run"`
 }
 
 // HistoryEntry 是单条带物理字节偏移的业务历史项，Offset 由存储层赋予且不落盘。

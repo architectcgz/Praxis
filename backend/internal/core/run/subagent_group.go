@@ -2,6 +2,8 @@ package run
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -83,17 +85,39 @@ func (g *SubagentGroup) StartSubagent(
 		var ok bool
 		definition, ok = parent.deps.Config.Agents.DelegatableByID(a.DefinitionID)
 		if !ok {
-			return tools.SubagentStartedResult{}, core.NewError(core.ErrInvalidToolCall, nil, nil)
+			return tools.SubagentStartedResult{}, core.NewError(
+				core.ErrInvalidToolCall,
+				map[string]any{
+					core.ErrParamField:  "definitionId",
+					core.ErrParamReason: "invalid",
+				},
+				fmt.Errorf("subagent definition %q is not delegatable", a.DefinitionID),
+			)
 		}
 	}
 	authorized, callErr := parent.tools.ValidateDelegation(a.AllowedTools)
 	if callErr != nil {
 		return tools.SubagentStartedResult{}, callErr
 	}
+	if err := ctx.Err(); err != nil {
+		return tools.SubagentStartedResult{}, err
+	}
 	g.mu.Lock()
-	if g.closed || g.active >= maxActiveSubagents {
+	if g.closed {
 		g.mu.Unlock()
-		return tools.SubagentStartedResult{}, core.NewError(core.ErrToolNotAvailable, nil, nil)
+		return tools.SubagentStartedResult{}, core.NewError(
+			core.ErrToolNotAvailable,
+			nil,
+			errors.New("subagent group is closed"),
+		)
+	}
+	if g.active >= maxActiveSubagents {
+		g.mu.Unlock()
+		return tools.SubagentStartedResult{}, core.NewError(
+			core.ErrToolNotAvailable,
+			nil,
+			fmt.Errorf("active subagent limit %d reached", maxActiveSubagents),
+		)
 	}
 	g.active++
 	g.mu.Unlock()
@@ -201,7 +225,11 @@ func (g *SubagentGroup) CancelSubagent(agentID string) bool {
 
 func (g *SubagentGroup) stop(id, runID string, cause error) error {
 	if !g.cancel(id, runID, cause) {
-		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
+		return core.NewError(
+			core.ErrNotFound,
+			map[string]any{core.ErrParamResource: "agent"},
+			fmt.Errorf("active subagent %q run %q not found", id, runID),
+		)
 	}
 	return nil
 }
@@ -226,7 +254,11 @@ func (g *SubagentGroup) ReportToMain(ctx context.Context, agentID, runID, text s
 	defer g.mu.Unlock()
 	slot := g.slots[agentID]
 	if g.closed || slot == nil || !slot.info.Active || slot.info.RunID != runID {
-		return core.NewError(core.ErrToolNotAvailable, nil, nil)
+		return core.NewError(
+			core.ErrToolNotAvailable,
+			nil,
+			fmt.Errorf("subagent %q run %q cannot report to main", agentID, runID),
+		)
 	}
 	g.reportLocked(tools.SubagentReport{AgentID: agentID, Text: text})
 	return nil
@@ -271,7 +303,14 @@ func (g *SubagentGroup) takeReportsLocked(wanted map[string]bool, all bool) ([]t
 	for id := range wanted {
 		slot := g.slots[id]
 		if slot == nil {
-			return nil, false, core.NewError(core.ErrInvalidToolCall, nil, nil)
+			return nil, false, core.NewError(
+				core.ErrInvalidToolCall,
+				map[string]any{
+					core.ErrParamField:  "agentIds",
+					core.ErrParamReason: "invalid",
+				},
+				fmt.Errorf("subagent %q not found in current run", id),
+			)
 		}
 		if slot.info.Active {
 			hasActive = true

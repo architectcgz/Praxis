@@ -211,6 +211,9 @@ func (c client) Stream(
 			return assembleStreamResponse(parts, usage, event.StopReason), nil
 
 		case provider.StreamError:
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return assembleStreamResponse(parts, usage, ""), ctxErr
+			}
 			return assembleStreamResponse(parts, usage, ""), event.Err
 		}
 	}

@@ -245,7 +245,8 @@ func classifyResponsesError(code, message string) error {
 func isRetryableResponsesError(code string) bool {
 	switch strings.ToLower(code) {
 	case "server_error", "rate_limit_exceeded", "too_many_requests", "service_unavailable",
-		"timeout", "overloaded", "internal_error":
+		"timeout", "overloaded", "internal_error",
+		"rate_limit_error", "overloaded_error", "timeout_error":
 		return true
 	default:
 		return false

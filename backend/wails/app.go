@@ -10,6 +10,7 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"praxis/core"
 	"praxis/sdk"
 	"praxis/wails/bindings"
 )
@@ -56,7 +57,9 @@ func (a *App) Run() error {
 
 	sdkApp, startupErr := sdk.Open(desktop.Context(), sdk.Options{})
 	if startupErr != nil {
-		slog.Error("desktop sdk open failed", "error", startupErr)
+		// 若启动失败在 OpenLogger 之后发生，bootstrap 已向 praxis.log 写入一次并恢复默认日志器；
+		// 此处向默认日志器（stderr）输出，兜底 OpenLogger 自身失败场景且不重复写入 praxis.log。
+		slog.Error("desktop sdk open failed", "code", core.CodeOf(startupErr), "error", startupErr)
 	}
 
 	bundle := bindings.New(desktop, sdkApp, startupErr)
@@ -74,7 +77,7 @@ func (a *App) Run() error {
 		closeCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := sdkApp.Close(closeCtx); err != nil {
-			slog.Error("desktop sdk close failed", "error", err)
+			slog.Error("desktop sdk close failed", "code", core.CodeOf(err), "error", err)
 		}
 	})
 	desktop.OnShutdown(shutdown)

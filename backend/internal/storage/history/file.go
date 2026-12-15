@@ -57,7 +57,7 @@ func createAndOpenLogFile(
 	path string,
 	syncDir bool,
 ) (*logFile, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	dirs := []string{sessionsDir, sessionDir, agentsDir}
@@ -66,6 +66,12 @@ func createAndOpenLogFile(
 	}
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, agentConflictError(
+				"already_exists",
+				fmt.Errorf("create history file %s: %w", path, err),
+			)
+		}
 		return nil, core.NewError(
 			core.ErrStorageError,
 			nil,
@@ -97,16 +103,12 @@ func createAndOpenLogFile(
 // ensureHistoryDirs 按层级逐级核验或创建普通目录，禁止通过已存在的中间符号链接向外建目录。
 func ensureHistoryDirs(dirs ...string) error {
 	for _, dir := range dirs {
-		_, err := platform.LstatDir(dir)
-		if err == nil {
-			continue
+		exists, err := inspectHistoryDirIfExists(dir)
+		if err != nil {
+			return err
 		}
-		if !errors.Is(err, platform.ErrPathNotFound) {
-			return core.NewError(
-				core.ErrStorageError,
-				nil,
-				fmt.Errorf("verify history directory %s: %w", dir, err),
-			)
+		if exists {
+			continue
 		}
 		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 			return core.NewError(
@@ -115,15 +117,38 @@ func ensureHistoryDirs(dirs ...string) error {
 				fmt.Errorf("create history directory %s: %w", dir, err),
 			)
 		}
-		if _, err := platform.LstatDir(dir); err != nil {
+		exists, err = inspectHistoryDirIfExists(dir)
+		if err != nil {
+			return err
+		}
+		if !exists {
 			return core.NewError(
 				core.ErrStorageError,
 				nil,
-				fmt.Errorf("verify created history directory %s: %w", dir, err),
+				fmt.Errorf("verify created history directory %s: %w", dir, os.ErrNotExist),
 			)
 		}
 	}
 	return nil
+}
+
+// inspectHistoryDirIfExists 经 platform.LstatDir 核验路径为普通目录；
+// 目录缺失返回 (false, nil)，符号链接或非目录返回 storage.corrupted，其余系统错误返回 execution.storage_error。
+func inspectHistoryDirIfExists(dir string) (bool, error) {
+	if _, err := platform.LstatDir(dir); err != nil {
+		if errors.Is(err, platform.ErrPathNotFound) {
+			return false, nil
+		}
+		if errors.Is(err, platform.ErrSymlinkNotAllowed) || errors.Is(err, platform.ErrNotDirectory) {
+			return false, corruptedHistoryError(dir, fmt.Errorf("inspect history directory %s: %w", dir, err))
+		}
+		return false, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("inspect history directory %s: %w", dir, err),
+		)
+	}
+	return true, nil
 }
 
 func cleanupNewLogFile(lf *logFile) error {
@@ -135,21 +160,22 @@ func cleanupNewLogFile(lf *logFile) error {
 	return errors.Join(closeErr, removeErr)
 }
 
-// openLogFile 核验普通文件后以指定模式打开已存在日志文件，绝不隐式建文件或修改内容。
-func openLogFile(ctx context.Context, path string, flag int) (*logFile, error) {
-	file, size, err := openRegularFile(ctx, path, flag)
-	if err != nil {
-		return nil, err
+// openLogFileIfExists 核验普通文件后以指定模式打开已存在日志文件，绝不隐式建文件或修改内容；
+// 文件缺失时返回 (nil, false, nil)。
+func openLogFileIfExists(ctx context.Context, path string, flag int) (*logFile, bool, error) {
+	file, size, exists, err := openRegularFileIfExists(ctx, path, flag)
+	if err != nil || !exists {
+		return nil, false, err
 	}
 	return &logFile{
 		path: path,
 		file: file,
 		size: size,
-	}, nil
+	}, true, nil
 }
 
 func (f *logFile) appendSingle(ctx context.Context, line []byte, syncDisk bool) (logLine, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return logLine{}, err
 	}
 	if err := f.usable(); err != nil {
@@ -168,7 +194,7 @@ func (f *logFile) appendSingle(ctx context.Context, line []byte, syncDisk bool) 
 
 // appendBatch 将多条完整行合批写入并在失败时回滚至写前偏移；调用方须保证 len(lines) > 0。
 func (f *logFile) appendBatch(ctx context.Context, lines [][]byte, syncDisk bool) ([]logLine, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := f.usable(); err != nil {
@@ -276,7 +302,7 @@ func (f *logFile) probeLastLine(ctx context.Context, minOffset int64) (tailLineP
 }
 
 func (f *logFile) isLineBoundary(ctx context.Context, offset int64) (bool, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	if err := f.usable(); err != nil {
@@ -292,6 +318,18 @@ func (f *logFile) readAtOffset(ctx context.Context, offset int64) (logLine, erro
 	return readAtOffsetFile(ctx, f.file, f.path, f.size, offset)
 }
 
+func (f *logFile) scanForward(
+	ctx context.Context,
+	startOffset int64,
+	endOffset int64,
+	visit func(logLine) (bool, error),
+) error {
+	if err := f.usable(); err != nil {
+		return err
+	}
+	return scanForwardFile(ctx, f.file, f.path, startOffset, endOffset, visit)
+}
+
 func (f *logFile) scanBackward(
 	ctx context.Context,
 	minOffset int64,
@@ -305,7 +343,7 @@ func (f *logFile) scanBackward(
 }
 
 func (f *logFile) recoverTail(ctx context.Context, backupDir string) error {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := f.usable(); err != nil {
@@ -328,7 +366,7 @@ func (f *logFile) close(ctx context.Context) error {
 	file := f.file
 	f.file = nil
 
-	ctxErr := contextError(ctx)
+	ctxErr := ctx.Err()
 	var primary error
 	if ctxErr == nil && f.broken == nil {
 		if err := file.Sync(); err != nil {
@@ -375,24 +413,56 @@ func (f *logFile) usable() error {
 }
 
 func recoverTailPath(ctx context.Context, path, backupDir string) error {
-	file, size, err := openRegularFile(ctx, path, os.O_RDWR)
+	file, size, exists, err := openRegularFileIfExists(ctx, path, os.O_RDWR)
 	if err != nil {
 		return err
+	}
+	if !exists {
+		return core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("open history file %s for tail recovery: %w", path, os.ErrNotExist),
+		)
 	}
 	_, recErr := recoverTailFile(ctx, file, path, backupDir, size)
 	return attachCloseError(recErr, file.Close(), path)
 }
 
-func openRegularFile(ctx context.Context, path string, flag int) (*os.File, int64, error) {
-	if err := contextError(ctx); err != nil {
-		return nil, 0, err
+// inspectRegularFileIfExists 经 platform.LstatFile 核验路径为普通文件；
+// 缺失返回 (false, nil)，符号链接或非普通文件返回 storage.corrupted，其余系统错误返回 execution.storage_error。
+func inspectRegularFileIfExists(path string) (bool, error) {
+	if _, err := platform.LstatFile(path); err != nil {
+		if errors.Is(err, platform.ErrPathNotFound) {
+			return false, nil
+		}
+		if errors.Is(err, platform.ErrSymlinkNotAllowed) || errors.Is(err, platform.ErrNotRegularFile) {
+			return false, corruptedHistoryError(path, fmt.Errorf("inspect history file %s: %w", path, err))
+		}
+		return false, core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("inspect history file %s: %w", path, err),
+		)
 	}
-	if err := checkRegularFile(path); err != nil {
-		return nil, 0, err
+	return true, nil
+}
+
+// openRegularFileIfExists 核验普通文件后打开已存在的历史文件；
+// 文件缺失返回 (nil, 0, false, nil)，符号链接或非普通文件返回 storage.corrupted，其余 I/O 故障返回 execution.storage_error。
+func openRegularFileIfExists(ctx context.Context, path string, flag int) (*os.File, int64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	exists, err := inspectRegularFileIfExists(path)
+	if err != nil || !exists {
+		return nil, 0, false, err
 	}
 	file, err := os.OpenFile(path, flag, 0o600)
 	if err != nil {
-		return nil, 0, core.NewError(
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, core.NewError(
 			core.ErrStorageError,
 			nil,
 			fmt.Errorf("open history file %s: %w", path, err),
@@ -405,21 +475,20 @@ func openRegularFile(ctx context.Context, path string, flag int) (*os.File, int6
 			nil,
 			fmt.Errorf("stat history file %s: %w", path, err),
 		)
-		return nil, 0, attachCloseError(primary, file.Close(), path)
+		return nil, 0, false, attachCloseError(primary, file.Close(), path)
 	}
 	if !info.Mode().IsRegular() {
-		primary := core.NewError(
-			core.ErrStorageError,
-			nil,
+		primary := corruptedHistoryError(
+			path,
 			fmt.Errorf("history path %s is not a regular file", path),
 		)
-		return nil, 0, attachCloseError(primary, file.Close(), path)
+		return nil, 0, false, attachCloseError(primary, file.Close(), path)
 	}
-	return file, info.Size(), nil
+	return file, info.Size(), true, nil
 }
 
 func readFirstLineFile(ctx context.Context, file *os.File, path string, size int64) (logLine, bool, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return logLine{}, false, err
 	}
 	if size == 0 {
@@ -465,7 +534,7 @@ func probeLastLineFile(
 	minOffset int64,
 	size int64,
 ) (tailLineProbe, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return tailLineProbe{}, err
 	}
 	if size <= minOffset {
@@ -517,7 +586,7 @@ func readAtOffsetFile(
 	size int64,
 	offset int64,
 ) (logLine, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return logLine{}, err
 	}
 	isBoundary, err := isLineBoundaryFile(file, path, offset)
@@ -553,6 +622,56 @@ func readAtOffsetFile(
 	}, nil
 }
 
+// scanForwardFile 以 64 KiB 缓冲顺序扫描 [startOffset, endOffset) 区间内的完整物理行，按旧到新回调 visit。
+// 不依赖也不修改底层文件偏移，可安全用于只读顺扫统计。
+func scanForwardFile(
+	ctx context.Context,
+	file *os.File,
+	path string,
+	startOffset int64,
+	endOffset int64,
+	visit func(logLine) (bool, error),
+) error {
+	if endOffset <= startOffset {
+		return nil
+	}
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, startOffset, endOffset-startOffset), readBlockSize)
+	offset := startOffset
+	for offset < endOffset {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, err := reader.ReadBytes('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(data) == 0 {
+					return nil
+				}
+				return corruptedHistoryError(
+					path,
+					fmt.Errorf("line at offset %d of %s: %w", offset, path, errIncompleteTail),
+				)
+			}
+			return core.NewError(
+				core.ErrStorageError,
+				nil,
+				fmt.Errorf("scan history file %s at offset %d: %w", path, offset, err),
+			)
+		}
+		line := logLine{
+			offset: offset,
+			length: int64(len(data)),
+			data:   data,
+		}
+		cont, visitErr := visit(line)
+		if visitErr != nil || !cont {
+			return visitErr
+		}
+		offset += line.length
+	}
+	return nil
+}
+
 // scanBackwardFile 以 64 KiB 块缓冲向左连续切分完整行（支持单行跨块），按新到旧回调 visit。
 func scanBackwardFile(
 	ctx context.Context,
@@ -578,7 +697,7 @@ func scanBackwardFile(
 	tailLen := 0
 
 	for readEnd > minOffset {
-		if err := contextError(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		chunkStart := max(minOffset, readEnd-readBlockSize)
@@ -676,17 +795,6 @@ func readFullAt(file *os.File, buf []byte, offset int64) error {
 		}
 	}
 	return nil
-}
-
-func contextError(ctx context.Context) error {
-	err := ctx.Err()
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return core.NewError(core.ErrRequestTimeout, nil, err)
-	}
-	return core.NewError(core.ErrRequestCanceled, nil, err)
 }
 
 func attachCloseError(primary, closeErr error, path string) error {

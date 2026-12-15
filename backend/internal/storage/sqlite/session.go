@@ -59,9 +59,6 @@ func (d *Database) CreateSession(ctx context.Context, value core.Session) (retEr
 		updatedNano,
 	)
 	if err != nil {
-		if ctxErr := classifyContextError(ctx, err); ctxErr != nil {
-			return ctxErr
-		}
 		if isSQLiteCode(err, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_UNIQUE) {
 			return sessionConflictError("already_exists", err)
 		}

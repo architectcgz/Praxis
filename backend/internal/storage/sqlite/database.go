@@ -38,7 +38,7 @@ type rowScanner interface {
 // 目标文件已存在（含 0 字节、损坏或版本不兼容）时绝不覆盖或修改，直接交由 Open 核验拒绝。
 // 调用方须先确保 root 目录已就绪。
 func Initialize(ctx context.Context, root string) error {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	cleanRoot := filepath.Clean(root)
@@ -57,7 +57,7 @@ func Initialize(ctx context.Context, root string) error {
 // Open 以 mode=rw 打开已存在的 praxis.db，只读核验版本、表与必需列后启用 WAL；
 // 不创建数据库、不建表、不修复或重建异常库文件。
 func Open(ctx context.Context, root string) (*Database, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	cleanRoot := filepath.Clean(root)
@@ -185,7 +185,7 @@ func createAndInstallDB(ctx context.Context, root, dbPath string) (retErr error)
 		)
 	}
 
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -329,9 +329,6 @@ func verifyAndConfigureDB(ctx context.Context, db *sql.DB, dbPath string) error 
 	for _, check := range columnChecks {
 		rows, err := db.QueryContext(ctx, check.query)
 		if err != nil {
-			if ctxErr := classifyContextError(ctx, err); ctxErr != nil {
-				return ctxErr
-			}
 			if isSQLitePrimaryCode(err, sqlite3.SQLITE_ERROR) {
 				return corruptedDBError(
 					dbPath,
@@ -450,7 +447,7 @@ func (d *Database) mapDBError(ctx context.Context, action string, err error) err
 }
 
 func mapDBError(ctx context.Context, dbPath, action string, err error) error {
-	if ctxErr := classifyContextError(ctx, err); ctxErr != nil {
+	if ctxErr := contextCause(ctx, action, err); ctxErr != nil {
 		return ctxErr
 	}
 	if isSQLitePrimaryCode(err, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB) {
@@ -481,29 +478,19 @@ func isSQLitePrimaryCode(err error, codes ...int) bool {
 	return slices.Contains(codes, sqliteErr.Code()&0xff)
 }
 
-// classifyContextError 优先按外层 ctx 状态分类取消与超时，其次检查底层错误链中的标准上下文错误。
-func classifyContextError(ctx context.Context, err error) error {
-	if ctxErr := contextError(ctx); ctxErr != nil {
-		return ctxErr
+// contextCause 在调用方 ctx 已结束或底层驱动返回标准上下文错误时原样透传取消/超时语义，
+// 不提前转换为业务错误码；驱动错误未包含 ctx.Err() 时以 %v 保留驱动诊断文本而不污染主错链。
+func contextCause(ctx context.Context, action string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return fmt.Errorf("%s: %w", action, err)
+		}
+		return fmt.Errorf("%s: %w (driver: %v)", action, ctxErr, err)
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return core.NewError(core.ErrRequestTimeout, nil, err)
-	}
-	if errors.Is(err, context.Canceled) {
-		return core.NewError(core.ErrRequestCanceled, nil, err)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s: %w", action, err)
 	}
 	return nil
-}
-
-func contextError(ctx context.Context) error {
-	err := ctx.Err()
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return core.NewError(core.ErrRequestTimeout, nil, err)
-	}
-	return core.NewError(core.ErrRequestCanceled, nil, err)
 }
 
 func corruptedDBError(path string, cause error) *core.Error {

@@ -113,7 +113,8 @@ export function StreamingTurnView({
             input: item.input,
             resultText: item.result?.text,
             resultError: item.result?.error,
-            timing: item.result?.timing ?? item.startedTiming,
+            timing: item.result?.timing,
+            startedAt: item.startedTiming?.startedAt,
             pendingStatus: item.awaitingApproval
                 ? 'awaiting_approval'
                 : item.startedTiming
@@ -185,7 +186,8 @@ export function StreamingTurnView({
                 <div className="agent-activity turn-foot">
                     <MessageTiming
                         usage={currentReq.usage}
-                        record={currentReq.timing ?? { startedAt: currentReq.startedAt }}
+                        record={currentReq.timing}
+                        startedAt={currentReq.startedAt}
                         running={active && currentReq.status === 'running'}
                         durationOnly
                     />

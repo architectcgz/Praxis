@@ -21,14 +21,15 @@ type RetryPolicy struct {
 }
 
 // Retry 按策略驱动单次模型尝试闭包，仅对可重试瞬态故障按阶梯退避重试，并跨全部尝试累加用量与次数。
-// 任何路径返回时，Response 均保真末次尝试的部分产出与跨尝试累计的 Attempts 和 TotalUsage。
+// 外层调用方 ctx.Err() 原样透传交由生命周期边界转码；仅当本层派生的 RequestTimeout 超时时就地收敛为
+// ErrExecutionTimeout 并隔离内部 DeadlineExceeded。任何路径返回时，Response 均保真末次尝试的部分产出与累计统计。
 func Retry(
 	ctx context.Context,
 	policy RetryPolicy,
 	attempt func(ctx context.Context, retryCount int) (Response, error),
 ) (Response, error) {
 	if err := ctx.Err(); err != nil {
-		return Response{}, classifyContextError(err)
+		return Response{}, err
 	}
 
 	timeoutCtx := ctx
@@ -40,7 +41,6 @@ func Retry(
 
 	var (
 		lastResp      Response
-		lastErr       error
 		totalAttempts int
 		totalUsage    core.UsageTotals
 	)
@@ -52,16 +52,8 @@ func Retry(
 	}
 
 	for retryCount := 0; ; retryCount++ {
-		if ctx.Err() != nil {
-			return finalize(classifyContextError(ctx.Err()))
-		}
-		if errors.Is(context.Cause(timeoutCtx), errRequestTimeout) {
-			return finalize(requestTimeoutError(policy.RequestTimeout, lastErr))
-		}
-
 		resp, err := attempt(timeoutCtx, retryCount)
 		lastResp = resp
-		lastErr = err
 		totalAttempts += resp.Attempts
 		totalUsage.AddTotals(resp.TotalUsage)
 
@@ -72,35 +64,37 @@ func Retry(
 		if core.CodeOf(err) == core.ErrExecutionStorageError {
 			return finalize(err)
 		}
-		if ctx.Err() != nil {
-			return finalize(classifyContextError(ctx.Err()))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return finalize(ctxErr)
 		}
 		if errors.Is(context.Cause(timeoutCtx), errRequestTimeout) {
 			return finalize(requestTimeoutError(policy.RequestTimeout, err))
 		}
 		if !provider.IsRetryable(err) || retryCount >= policy.MaxAttempts-1 {
-			return finalize(normalizeProviderError(err))
+			return finalize(err)
 		}
 
-		delay := policy.Backoffs[min(retryCount, len(policy.Backoffs)-1)]
+		var delay time.Duration
+		if len(policy.Backoffs) > 0 {
+			delay = policy.Backoffs[min(retryCount, len(policy.Backoffs)-1)]
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-timeoutCtx.Done():
 			timer.Stop()
-			if ctx.Err() != nil {
-				return finalize(classifyContextError(ctx.Err()))
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return finalize(ctxErr)
 			}
 			return finalize(requestTimeoutError(policy.RequestTimeout, err))
 		case <-timer.C:
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return finalize(ctxErr)
+			}
+			if errors.Is(context.Cause(timeoutCtx), errRequestTimeout) {
+				return finalize(requestTimeoutError(policy.RequestTimeout, err))
+			}
 		}
 	}
-}
-
-func classifyContextError(err error) error {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return core.NewError(core.ErrExecutionTimeout, nil, err)
-	}
-	return err
 }
 
 func requestTimeoutError(limit time.Duration, lastErr error) error {
@@ -111,17 +105,4 @@ func requestTimeoutError(limit time.Duration, lastErr error) error {
 		wrapped = fmt.Errorf("model request exceeded %s: %w (last error: %v)", limit, errRequestTimeout, lastErr)
 	}
 	return core.NewError(core.ErrExecutionTimeout, nil, wrapped)
-}
-
-func normalizeProviderError(err error) error {
-	if core.CodeOf(err) != "" {
-		return err
-	}
-	if errors.Is(err, context.Canceled) {
-		return err
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return core.NewError(core.ErrExecutionTimeout, nil, err)
-	}
-	return core.NewError(core.ErrExecutionProviderError, nil, err)
 }

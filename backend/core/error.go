@@ -82,7 +82,6 @@ const (
 	ErrParamPath       = "path"
 	ErrParamOffset     = "offset"
 	ErrParamProviderID = "providerId"
-	ErrParamModelID    = "modelId"
 	ErrParamVersion    = "version"
 	ErrParamStage      = "stage"
 	ErrParamLimit      = "limit"

@@ -241,32 +241,23 @@ func (b *toolBatch) executeCall(
 		Input:     string(prepared.Input),
 	}
 	if hookErr := b.executor.hooks.BeforeToolExecution(ctx, hookCall); hookErr != nil {
-		// 遵守 hook 取消契约：外层任务 Context 已取消时优先按取消中止，不依赖处理器是否 %w 包装 ctxErr。
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		// Dispatcher 保证外层取消优先直接返回原生 ctx.Err()，仅真实钩子拦截返回 *hook.Error。
+		if _, isHookErr := errors.AsType[*hook.Error](hookErr); !isHookErr {
 			callResult.Result = tools.NewToolInterrupted(
 				core.ToolInterruptCanceled,
 				"Tool execution was canceled before starting.",
-				ctxErr,
+				hookErr,
 			)
-			return callResult, stats, ctxErr
+			return callResult, stats, hookErr
 		}
 		b.logWarn("before tool execution hook blocked tool call", call.ID, call.Name, slog.Any("error", hookErr))
 		callResult.Result = tools.NewToolFailure(
 			core.Failure{Code: string(core.ErrToolExecutionFailed)},
 			toolBlockedByHookMessage,
 		)
+		callResult.Result.Cause = hookErr
 		b.emitToolResult(callResult)
 		return callResult, stats, nil
-	}
-
-	// 进入真实执行与投递 ToolStarted 之前核对一次取消信号，避免对已取消 Run 产生多余事件与副作用。
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		callResult.Result = tools.NewToolInterrupted(
-			core.ToolInterruptCanceled,
-			"Tool execution was canceled before starting.",
-			ctxErr,
-		)
-		return callResult, stats, ctxErr
 	}
 
 	// 第 5、6 步：执行、输出限长转存、推送回执并触发后置观察钩子。

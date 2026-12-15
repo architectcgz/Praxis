@@ -4,6 +4,7 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -79,7 +80,7 @@ type mainSlot struct {
 	sess       *session.Session
 	model      core.ModelConfig
 	committing bool
-	stopping   bool
+	stopCause  error
 	run        *Run
 }
 
@@ -133,7 +134,11 @@ func (c *Coordinator) acquireMainSlot(
 	}
 	if c.closed {
 		c.mu.Unlock()
-		return nil, core.NewError(core.ErrConflict, nil, nil)
+		return nil, core.NewError(
+			core.ErrConflict,
+			map[string]any{core.ErrParamReason: "application_closing"},
+			nil,
+		)
 	}
 	if c.slots[sessionID] != nil {
 		c.mu.Unlock()
@@ -193,8 +198,8 @@ func (c *Coordinator) submit(slot *mainSlot, prompt string) {
 
 func (c *Coordinator) commitInput(slot *mainSlot, input hook.UserInput) error {
 	err := c.deps.Hooks.BeforeUserInput(slot.ctx, input)
-	if cause := slot.ctx.Err(); cause != nil {
-		return cause
+	if slot.ctx.Err() != nil {
+		return context.Cause(slot.ctx)
 	}
 	if err != nil {
 		return inputError(err, input.Prompt)
@@ -204,9 +209,10 @@ func (c *Coordinator) commitInput(slot *mainSlot, input hook.UserInput) error {
 	}
 	// 会话关门与任务取消是两个独立判定点，不能持会话锁再进入调度器。
 	c.mu.Lock()
-	if slot.stopping {
+	if slot.stopCause != nil {
+		cause := slot.stopCause
 		c.mu.Unlock()
-		return context.Canceled
+		return cause
 	}
 	slot.committing = true
 	c.mu.Unlock()
@@ -218,6 +224,15 @@ func (c *Coordinator) commitInput(slot *mainSlot, input hook.UserInput) error {
 	})
 	_, err = slot.sess.AppendHistoryAndSync(ctx, slot.sess.Primary(), input.RunID, entry)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return fmt.Errorf("append user input: %w", err)
+			}
+			return fmt.Errorf("append user input: %w (cause: %v)", ctxErr, err)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || core.CodeOf(err) != "" {
+			return fmt.Errorf("append user input: %w", err)
+		}
 		return core.NewError(core.ErrStorageError, nil, err)
 	}
 	return nil
@@ -229,6 +244,8 @@ func inputError(err error, prompt string) error {
 		message = rejected.Message
 	} else if rejected, ok := errors.AsType[*hook.InputRejection](err); ok && rejected != nil {
 		message = rejected.Message
+	} else if core.CodeOf(err) != "" {
+		return fmt.Errorf("before user input: %w", err)
 	} else {
 		return core.NewError(core.ErrInternal, nil, err)
 	}

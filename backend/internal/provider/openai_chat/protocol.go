@@ -176,15 +176,17 @@ func classifyChatError(detail chatError) error {
 }
 
 func isRetryableChatError(errType string, code *string) bool {
-	kind := strings.ToLower(errType)
-	if kind == "server_error" || kind == "rate_limit_error" || kind == "overloaded_error" || kind == "api_error" {
+	switch strings.ToLower(errType) {
+	case "server_error", "rate_limit_error", "overloaded_error", "api_error", "timeout_error",
+		"service_unavailable", "internal_error", "overloaded":
 		return true
 	}
 	if code == nil {
 		return false
 	}
 	switch strings.ToLower(*code) {
-	case "rate_limit_exceeded", "server_error", "service_unavailable", "timeout", "too_many_requests":
+	case "server_error", "rate_limit_exceeded", "too_many_requests", "service_unavailable",
+		"timeout", "overloaded", "internal_error":
 		return true
 	default:
 		return false

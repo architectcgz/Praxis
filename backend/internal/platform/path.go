@@ -152,7 +152,7 @@ func ResolveInRoot(root, targetPath string) (string, error) {
 	info, err := os.Lstat(candidate)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", ErrPathNotFound
+			return "", fmt.Errorf("%w: %w", ErrPathNotFound, err)
 		}
 		return "", fmt.Errorf("inspect target path: %w", err)
 	}

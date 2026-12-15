@@ -3,11 +3,9 @@ package anthropicmessages
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 
-	"praxis/core"
 	"praxis/internal/provider"
 	"praxis/internal/provider/httpclient"
 	"praxis/internal/provider/streaming"
@@ -54,14 +52,7 @@ func (p *Provider) Complete(
 	if err != nil {
 		return provider.Response{}, err
 	}
-	resp, err := decodeResponse(body, request.Model, allowTools)
-	if err != nil {
-		if _, already := errors.AsType[*core.Error](err); already {
-			return resp, err
-		}
-		return provider.Response{}, httpclient.ContractError(err)
-	}
-	return resp, nil
+	return decodeResponse(body, request.Model, allowTools)
 }
 
 // Stream 发起单次流式 SSE 请求（stream: true）并返回协议中立事件通道。

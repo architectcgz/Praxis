@@ -1,4 +1,4 @@
-import type { AgentTotals, RunStats, UsageTotals } from '../../bindings/praxis/core'
+import type { AgentTotals, CompactionStats, RunStats, UsageTotals } from '../../bindings/praxis/core'
 import type { ApprovalDecision, CompactSessionRequest, SubmitUserInputRequest } from '../../bindings/praxis/sdk'
 import { RunBindings, SessionBindings } from '../../bindings/praxis/wails/bindings'
 import type { HistoryEntry as WireEntry } from '../../bindings/praxis/wails/bindings'
@@ -9,6 +9,7 @@ export type {
     AgentRole,
     AgentState,
     AgentTotals,
+    CompactionStats,
     ModelChoice,
     ModelRequestStage,
     RunOutcome,
@@ -32,9 +33,9 @@ type Entry<K extends string, Fields extends keyof WireEntry> = Omit<WireEntry, '
 } & { [P in Fields]-?: NonNullable<WireEntry[P]> }
 
 export type MessageHistoryEntry = Entry<'message', 'role' | 'content'>
-export type SummaryHistoryEntry = Omit<Entry<'summary', 'text'>, 'total'> & { total?: AgentTotals }
+export type SummaryHistoryEntry = Omit<Entry<'summary', 'text'>, 'compaction'> & { compaction?: CompactionStats }
 export type ModelErrorHistoryEntry = Entry<'error', 'stage' | 'error'> | Entry<'interrupted', 'stage'>
-export type RunSummaryHistoryEntry = Entry<'run_summary', 'outcome' | 'run' | 'total' | 'durationMs'>
+export type RunSummaryHistoryEntry = Entry<'run_summary', 'outcome' | 'run' | 'durationMs'>
 export type HistoryEntry = MessageHistoryEntry | SummaryHistoryEntry | ModelErrorHistoryEntry
     | RunSummaryHistoryEntry
 
@@ -44,7 +45,7 @@ export function decodeEntry(entry: WireEntry): HistoryEntry {
             if (entry.role) return { ...entry, kind: entry.kind, role: entry.role, content: entry.content ?? [] }
             break
         case 'summary':
-            return { ...entry, kind: entry.kind, text: entry.text ?? '', total: entry.total ?? undefined }
+            return { ...entry, kind: entry.kind, text: entry.text ?? '', compaction: entry.compaction ?? undefined }
         case 'error':
             if (entry.stage && entry.error) {
                 return { ...entry, kind: entry.kind, stage: entry.stage, error: entry.error }
@@ -54,9 +55,9 @@ export function decodeEntry(entry: WireEntry): HistoryEntry {
             if (entry.stage) return { ...entry, kind: entry.kind, stage: entry.stage }
             break
         case 'run_summary':
-            if (entry.outcome && entry.run && entry.total && entry.durationMs != null) {
+            if (entry.outcome && entry.run && entry.durationMs != null) {
                 return { ...entry, kind: entry.kind, outcome: entry.outcome, run: entry.run,
-                    total: entry.total, durationMs: entry.durationMs }
+                    durationMs: entry.durationMs }
             }
     }
     throw new AppError('execution_contract_error')

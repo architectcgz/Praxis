@@ -392,7 +392,7 @@ func prepareSummaryBaseline(
 }
 
 // beginCompression 执行 BeforeCompression 前置拦截（外层 ctx.Err() 优先），
-// 并返回与本次压缩对称配对的 AfterCompression 收尾回调。
+// 保留钩子已携带的结构化错误码，未分类错误归一为 ErrInternal，并返回对称配对的 AfterCompression 收尾回调。
 func (c *Compressor) beginCompression(
 	ctx context.Context,
 	info hook.Compression,
@@ -400,6 +400,9 @@ func (c *Compressor) beginCompression(
 	if err := c.hooks.BeforeCompression(ctx, info); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if core.CodeOf(err) != "" {
+			return nil, fmt.Errorf("before compression hook: %w", err)
 		}
 		return nil, core.NewError(core.ErrInternal, nil, err)
 	}

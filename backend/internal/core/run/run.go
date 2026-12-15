@@ -136,17 +136,11 @@ func (r *Run) iterate() error {
 		Model:     r.model.Choice(),
 	}
 	if err := r.deps.Hooks.BeforeRun(r.ctx, start); err != nil {
-		if r.ctx.Err() != nil {
-			return r.ctx.Err()
-		}
-		return core.NewError(core.ErrInternal, nil, err)
+		return wrapHookError(err)
 	}
 	entries, err := r.sess.ReadContextHistory(r.ctx, r.agent.ID())
 	if err != nil {
-		if r.ctx.Err() != nil {
-			return r.ctx.Err()
-		}
-		return storageError(err)
+		return fmt.Errorf("read context history: %w", err)
 	}
 	params := loopParams{
 		source:          r.eventSource(""),
@@ -213,10 +207,7 @@ func (r *Run) request(
 			Model:      req.Model.Choice(),
 		}
 		if err := r.deps.Hooks.BeforeModelRequest(attempt, call); err != nil {
-			if attempt.Err() != nil {
-				return modelcall.Response{}, attempt.Err()
-			}
-			return modelcall.Response{}, core.NewError(core.ErrInternal, nil, err)
+			return modelcall.Response{}, wrapHookError(err)
 		}
 		r.emit(turnID, core.ModelRequestStarted{
 			RequestID:  call.RequestID,
@@ -235,12 +226,8 @@ func (r *Run) request(
 		return resp, r.finishAttempt(attempt, call, resp, err)
 	}
 	resp, err := modelcall.Retry(ctx, defaultRetryPolicy, attemptOnce)
-	if err != nil && !errors.Is(r.ctx.Err(), context.Canceled) && isTimeoutError(err) {
-		err = core.NewError(
-			core.ErrExecutionTimeout,
-			map[string]any{core.ErrParamStage: string(stage)},
-			err,
-		)
+	if err != nil {
+		err = normalizeStageTimeout(r.ctx, ctx, stage, err)
 	}
 	return resp, err
 }
@@ -258,7 +245,7 @@ func (r *Run) finishAttempt(ctx context.Context, call hook.ModelCall, resp model
 	}
 	if err != nil {
 		if writeErr := r.recordAttemptFailure(ctx, &end, resp.Blocks, err); writeErr != nil {
-			err = fmt.Errorf("%w (model attempt failed: %v)", storageError(writeErr), err)
+			err = escalateAttemptStorageError(writeErr, err)
 			end.Status = core.ModelRequestStatusFailed
 			end.Error = &core.Failure{Code: string(core.ErrExecutionStorageError)}
 		}
@@ -293,8 +280,12 @@ func (r *Run) recordAttemptFailure(
 			Timing:  end.Timing,
 		})
 	} else {
+		attemptErr := err
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && core.CodeOf(err) == "" {
+			attemptErr = ctx.Err()
+		}
 		end.Status = core.ModelRequestStatusFailed
-		end.Error = new(runFailure(err, end.Stage, core.ErrExecutionProviderError))
+		end.Error = new(runFailure(attemptErr, end.Stage, r.cancelCode(), core.ErrExecutionProviderError))
 		entry = core.NewModelRequestErrorEntry(now, core.ModelRequestError{
 			Stage:   end.Stage,
 			Error:   *end.Error,
@@ -305,5 +296,8 @@ func (r *Run) recordAttemptFailure(
 	commit, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
 	_, writeErr := r.sess.AppendHistory(commit, r.agent, r.id, entry)
+	if writeErr != nil && commit.Err() != nil {
+		return fmt.Errorf("record model attempt failure timed out: %v", writeErr)
+	}
 	return writeErr
 }

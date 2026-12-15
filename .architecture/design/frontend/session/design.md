@@ -60,12 +60,12 @@ read_when: 多页签隔离、提交回执与终态乱序、草稿确认、历史
 - **单 Agent 本体与历史容器分离不变量（`SessionAgent` & `AgentHistory`）**：
   - `agentsById: Record<string, SessionAgent>` 持有名册身份、`run: AgentRunState`（`status`/`activeRunId`/`startedAt`/`lastOutcome`/`lastError`/`uncommittedExit`）与 `stats: AgentStats`（`baseTotal`/`activeRunProgress`），生命周期与整个已打开会话一致；
   - 历史分页和 `history_appended` 增量使用不同的缓存键，展示时按物理偏移去重升序归并。主代理首屏由打开响应填入；活动子代理由 `initialHistory` 初始化；切离已结束子代理或未选中时收到释放事件即移除该代理历史前缀，名册与统计保留。
-  - `stats.baseTotal: AgentTotals` 保存截至最近一次已结算 `run_summary` 或带 `total` 的独立 `summary`（或冷加载探针结果）的全历史累计前缀和，`stats.activeRunProgress: RunStats` 仅在活动 Run 期间按 `model_request_ended`、`turn_ended`、`tool_result` 实时增量累加（完整保留各分项 `*Reports` 计数以区分未知与零值）；
-  - 当前任务的 `run_ended` 到达后直接以权威 `data.total` 整体替换 `stats.baseTotal` 并清零 `stats.activeRunProgress`；空闲主动压缩推送无 `runId` 且携带 `summary.total` 的 `history_appended` 时，同步以最新的 `summary.total` 刷新对应 Agent 的 `stats.baseTotal`（保持原 `lastOutcome` 不变），彻底消除翻页未完或未点开子代理导致的统计失真；
+  - `stats.baseTotal: AgentTotals` 保存截至最近一次已结算 `run_ended` 或带 `compaction` 的独立 `summary`（或冷加载全量扫描结果）的全历史累计，`stats.activeRunProgress: RunStats` 仅在活动 Run 期间按 `model_request_ended`、`turn_ended`、`tool_result` 实时增量累加（完整保留各分项 `*Reports` 计数以区分未知与零值）；
+  - 当前任务的 `run_ended` 到达后直接以权威 `data.total` 整体替换 `stats.baseTotal` 并清零 `stats.activeRunProgress`；空闲主动压缩推送无 `runId` 且携带 `summary.compaction` 的 `history_appended` 时，按该增量累加推进对应 Agent 的 `stats.baseTotal`（保持原 `lastOutcome` 不变），彻底消除翻页未完或未点开子代理导致的统计失真；
   - `run.uncommittedExit: Failure | null` 记录 `run_exited_uncommitted` 携带的 `execution_storage_error`，仅在新的有效 Run 启动时清除。
 - **全部 21 种事件纯归约矩阵（`applySessionEvent`）**：
   - **分组 A 会话元数据（2 种，无 `runId` 过滤）**：`session_title_changed` 更新标题与时间；`session_approval_updated` 同步 `globalMode`、`sessionMode?` 与 `effectiveMode`。
-  - **分组 B 持久化交付（1 种）**：`history_appended` 校验归属后按 Agent 和 `offset` 去重合并，允许无 `runId` 的非 Run 历史追加（如空闲主动压缩独立 `summary`），不能要求先收到 `run_started`。只对主代理、当前选中或活跃子代理加入正文；仅在事件携带非空 `runId` 且匹配当前流式输出容器 `output.runId` 时，收到定稿 `assistant` 消息才经 `markAssistantSaved` 将正文/思考段交由历史列表接管，同时保留工具段并投影至 `liveToolsByCallId` 供历史卡片续接审批与执行进度（无 `runId` 的非 Run 追加不触碰流式输出容器）；收到携带 `summary.total` 的独立摘要时，依据其 `total` 实时更新对应 Agent 的累计统计 `stats.baseTotal`（不改动 `lastOutcome`）；`run_summary` 仅在对应非过期结算时校准 `baseTotal` 与 `lastOutcome`，旧任务迟到记录不能回退累计或覆盖新状态。
+  - **分组 B 持久化交付（1 种）**：`history_appended` 校验归属后按 Agent 和 `offset` 去重合并，允许无 `runId` 的非 Run 历史追加（如空闲主动压缩独立 `summary`），不能要求先收到 `run_started`。只对主代理、当前选中或活跃子代理加入正文；仅在事件携带非空 `runId` 且匹配当前流式输出容器 `output.runId` 时，收到定稿 `assistant` 消息才经 `markAssistantSaved` 将正文/思考段交由历史列表接管，同时保留工具段并投影至 `liveToolsByCallId` 供历史卡片续接审批与执行进度（无 `runId` 的非 Run 追加不触碰流式输出容器）；收到携带 `summary.compaction` 的独立摘要时，依据其 `compaction` 增量推进对应 Agent 的累计统计 `stats.baseTotal`（不改动 `lastOutcome`）；`run_summary` 仅作为历史对话流内的单次执行汇总卡片，全历史 `baseTotal` 与 `lastOutcome` 统一由 `run_ended` 权威刷新。
     - 仅携带匹配本次主任务 `runId` 的用户消息确认后清除对应版本的草稿并递增 `submissionRevision`。保留此后新输入，模型失败或中断也不撤回已保存的消息。
   - **分组 C Run 生命周期与状态（5 种）**：
     - `run_not_started`：记录结束 ID，解除该次提交或停止状态，保留草稿，不产生历史、结算或次数；拒绝提示按专用白名单展示，取消与故障分别处理。

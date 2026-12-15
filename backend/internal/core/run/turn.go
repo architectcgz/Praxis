@@ -104,11 +104,14 @@ func (l loop) prepareRequest(
 		Request:   req,
 		Budget:    check,
 	}
-	summarize := func(ctx context.Context, req provider.Request) (modelctx.SummaryResponse, error) {
-		ctx, cancel := context.WithTimeout(ctx, summaryTimeout)
+	summarize := func(parentCtx context.Context, req provider.Request) (modelctx.SummaryResponse, error) {
+		summaryCtx, cancel := context.WithTimeoutCause(parentCtx, summaryTimeout, errStageTimeout)
 		defer cancel()
-		resp, err := p.completeSummary(ctx, p.source.TurnID, req)
+		resp, err := p.completeSummary(summaryCtx, p.source.TurnID, req)
 		t.recordUsage(resp)
+		if err != nil {
+			err = normalizeStageTimeout(parentCtx, summaryCtx, core.ModelStageSummary, err)
+		}
 		return modelctx.SummaryResponse{
 			Text:       resp.Text,
 			StopReason: resp.StopReason,
@@ -124,7 +127,7 @@ func (l loop) prepareRequest(
 		entry, err := p.sess.AppendHistory(commit, p.agent, p.source.RunID, result.Summary)
 		cancel()
 		if err != nil {
-			return req, shape, storageError(err)
+			return req, shape, wrapCommitStorageError("append summary", commit, err)
 		}
 		*value = result.CommitSummaryOffset(entry.Offset)
 		budget.Reset()
@@ -170,7 +173,7 @@ func (l loop) appendMessage(t *turn, value *modelctx.ModelContext, message core.
 	defer cancel()
 	entry, err := p.sess.AppendHistory(ctx, p.agent, p.source.RunID, core.NewMessageEntry(time.Now().UTC(), message))
 	if err != nil {
-		return storageError(err)
+		return wrapCommitStorageError("append message", ctx, err)
 	}
 	value.Append(entry)
 	return nil

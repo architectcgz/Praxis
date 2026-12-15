@@ -45,7 +45,7 @@ func (s *Store) MainLogPath(sessionID string) string {
 // IsEmptySession 谨慎确认会话是否存在任何历史事实：仅在明确无历史事实时返回 true；
 // 遇权限错误、符号链接、异常项、损坏或版本不兼容文件等无法确认的情况均返回错误，避免误删数据。
 func (s *Store) IsEmptySession(ctx context.Context, sessionID string) (bool, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
@@ -71,12 +71,18 @@ func (s *Store) IsEmptySession(ctx context.Context, sessionID string) (bool, err
 
 	mainFileName := platform.PrimaryAgentID(sessionID) + ".jsonl"
 	for _, entry := range entries {
-		if err := contextError(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		name := entry.Name()
 		path := filepath.Join(agentsDir, name)
-		if platform.IsLinkMode(entry.Type()) || entry.IsDir() || !strings.HasSuffix(name, ".jsonl") {
+		if platform.IsLinkMode(entry.Type()) {
+			return false, corruptedHistoryError(
+				path,
+				fmt.Errorf("history path %s must not be a symlink", path),
+			)
+		}
+		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") {
 			return false, core.NewError(
 				core.ErrStorageError,
 				nil,
@@ -102,11 +108,8 @@ func (s *Store) IsEmptySession(ctx context.Context, sessionID string) (bool, err
 // fileHasHistoryFacts 单次只读打开单个日志文件，基于同一次 Stat 长度判断是否含有效头之后的业务记录；
 // 空文件或仅含完整有效头返回 false，不可读、半行、损坏或版本不兼容返回错误。
 func fileHasHistoryFacts(ctx context.Context, path string, expectedRole core.AgentRole) (bool, error) {
-	file, size, err := openRegularFile(ctx, path, os.O_RDONLY)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
+	file, size, exists, err := openRegularFileIfExists(ctx, path, os.O_RDONLY)
+	if err != nil || !exists {
 		return false, err
 	}
 	if size == 0 {
@@ -131,31 +134,25 @@ func fileHasHistoryFacts(ctx context.Context, path string, expectedRole core.Age
 
 // Delete 删除应用数据目录内指定会话的历史目录；目录缺失即成功，拒绝符号链接越界。
 func (s *Store) Delete(ctx context.Context, sessionID string) error {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	if _, err := platform.LstatDir(s.sessionsDir); err != nil {
-		if errors.Is(err, platform.ErrPathNotFound) {
-			return nil
-		}
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("inspect sessions root %s for delete: %w", s.sessionsDir, err),
-		)
+	exists, err := inspectHistoryDirIfExists(s.sessionsDir)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
 	}
 
 	dir := s.sessionDir(sessionID)
-	if _, err := platform.LstatDir(dir); err != nil {
-		if errors.Is(err, platform.ErrPathNotFound) {
-			return nil
-		}
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("inspect session directory %s for delete: %w", dir, err),
-		)
+	exists, err = inspectHistoryDirIfExists(dir)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
 	}
 
 	if err := os.RemoveAll(dir); err != nil {
@@ -184,19 +181,16 @@ func (s *Store) agentsDir(sessionID string) string {
 }
 
 // inspectAgentsDir 逐级校验 sessions/<sessionID>/agents 目录存在性且不含符号链接；
-// 任意一级缺失返回 exists=false, err=nil，非缺失异常一律返回 storage 错误。
+// 任意一级缺失返回 exists=false, err=nil，符号链接或非目录返回 storage.corrupted，其余异常返回 storage 错误。
 func (s *Store) inspectAgentsDir(sessionID string) (string, bool, error) {
 	agentsDir := s.agentsDir(sessionID)
 	for _, dir := range []string{s.sessionsDir, s.sessionDir(sessionID), agentsDir} {
-		if _, err := platform.LstatDir(dir); err != nil {
-			if errors.Is(err, platform.ErrPathNotFound) {
-				return agentsDir, false, nil
-			}
-			return "", false, core.NewError(
-				core.ErrStorageError,
-				nil,
-				fmt.Errorf("inspect history directory %s: %w", dir, err),
-			)
+		exists, err := inspectHistoryDirIfExists(dir)
+		if err != nil {
+			return "", false, err
+		}
+		if !exists {
+			return agentsDir, false, nil
 		}
 	}
 	return agentsDir, true, nil
@@ -265,7 +259,7 @@ func (l *SessionLog) AppendBatchAndSync(
 	agentID string,
 	entries []core.HistoryEntry,
 ) ([]int64, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	lines := make([][]byte, len(entries))
@@ -309,12 +303,12 @@ func (l *SessionLog) AppendBatchAndSync(
 	}
 
 	path := filepath.Join(l.agentsDir, agentID+".jsonl")
-	file, err := openLogFile(ctx, path, os.O_RDWR)
+	file, exists, err := openLogFileIfExists(ctx, path, os.O_RDWR)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, agentNotFoundError(err)
-		}
 		return nil, err
+	}
+	if !exists {
+		return nil, agentNotFoundError(fmt.Errorf("agent log %s does not exist: %w", path, os.ErrNotExist))
 	}
 	if file.size == 0 {
 		primary := corruptedHistoryError(
@@ -334,7 +328,7 @@ func (l *SessionLog) AppendBatchAndSync(
 // ReadContextHistory 从文件尾倒扫至最近 summary 并按 retainedOffsets 补齐保留项，按旧到新返回。
 // 已知空成员直接返回空切片且不创建文件；未知成员返回 generic.not_found。
 func (l *SessionLog) ReadContextHistory(ctx context.Context, agentID string) ([]core.HistoryEntry, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	al, err := l.acquireExistingAgent(agentID)
@@ -410,7 +404,7 @@ func (l *SessionLog) ReadBackward(
 	before *int64,
 	limit int,
 ) (core.HistoryPage, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return core.HistoryPage{}, err
 	}
 	al, err := l.acquireExistingAgent(agentID)
@@ -459,25 +453,38 @@ func (l *SessionLog) ReadBackward(
 		return core.HistoryPage{Entries: []core.HistoryEntry{}}, nil
 	}
 
+	return readBackwardFilePage(ctx, al.file, al.headerEnd, before, limit)
+}
+
+func readBackwardFilePage(
+	ctx context.Context,
+	file *logFile,
+	headerEnd int64,
+	before *int64,
+	limit int,
+) (core.HistoryPage, error) {
+	if file == nil || headerEnd == 0 || file.size <= headerEnd {
+		return core.HistoryPage{Entries: []core.HistoryEntry{}}, nil
+	}
 	entriesRev := make([]core.HistoryEntry, 0, min(limit+1, 64))
-	err = al.file.scanBackward(ctx, al.headerEnd, before, func(line logLine) (bool, error) {
-		entry, decodeErr := decodeEntry(al.path, line.offset, line.data)
+	err := file.scanBackward(ctx, headerEnd, before, func(line logLine) (bool, error) {
+		entry, decodeErr := decodeEntry(file.path, line.offset, line.data)
 		if decodeErr != nil {
 			return false, decodeErr
 		}
 		entriesRev = append(entriesRev, entry)
-		return needMoreForPage(entriesRev, limit, al.headerEnd), nil
+		return needMoreForPage(entriesRev, limit, headerEnd), nil
 	})
 	if err != nil {
 		return core.HistoryPage{}, err
 	}
-	return buildPageFromRev(entriesRev, al.headerEnd), nil
+	return buildPageFromRev(entriesRev, headerEnd), nil
 }
 
 // OpenAgentLogFile 懒打开已发现的历史成员日志（已打开或已知空主代理幂等返回 nil），读操作绝不创建文件。
 // 同一 Agent 并发懒开由槽位锁串行化，关闭后不泄露句柄也不注册。
 func (l *SessionLog) OpenAgentLogFile(ctx context.Context, agentID string) error {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -511,15 +518,18 @@ func (l *SessionLog) OpenAgentLogFile(ctx context.Context, agentID string) error
 		if agentID == l.mainAgentID {
 			expectedRole = core.AgentRolePrimary
 		}
-		file, headerEnd, _, err := openExistingAgentLog(ctx, al.path, l.backupDir, expectedRole)
+		file, headerEnd, _, exists, err := openExistingAgentLog(ctx, al.path, l.backupDir, expectedRole)
 		if err != nil {
 			al.evicted = true
 			al.mu.Unlock()
 			l.evictAgent(agentID, al)
-			if errors.Is(err, os.ErrNotExist) {
-				return agentNotFoundError(err)
-			}
 			return err
+		}
+		if !exists {
+			al.evicted = true
+			al.mu.Unlock()
+			l.evictAgent(agentID, al)
+			return agentNotFoundError(fmt.Errorf("agent log %s does not exist: %w", al.path, os.ErrNotExist))
 		}
 
 		al.file = file
@@ -569,7 +579,7 @@ func (l *SessionLog) appendEntry(
 	entry core.HistoryEntry,
 	syncDisk bool,
 ) (int64, error) {
-	if err := contextError(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	entryLine, err := encodeEntry(entry)
@@ -599,9 +609,6 @@ func (l *SessionLog) appendEntry(
 		}
 		file, err := createAndOpenLogFile(ctx, l.sessionsDir, l.sessionDir, l.agentsDir, al.path, syncDisk)
 		if err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return 0, agentConflictError("already_exists", err)
-			}
 			return 0, err
 		}
 		written, err := file.appendBatch(ctx, [][]byte{headerLine, entryLine}, syncDisk)
@@ -695,44 +702,44 @@ func (l *SessionLog) evictAgent(agentID string, target *agentLog) {
 	l.mu.Unlock()
 }
 
-// openExistingAgentLog 打开已存在日志文件；有完整首行时先核验头、版本与角色位置再修复尾部半行，
-// 整文件仅含未换行残片时按契约备份截断至 0 字节。
+// openExistingAgentLog 打开已存在日志文件；文件缺失返回 exists=false, err=nil；
+// 有完整首行时先核验头、版本与角色位置再修复尾部半行，整文件仅含未换行残片时按契约备份截断至 0 字节。
 func openExistingAgentLog(
 	ctx context.Context,
 	path string,
 	backupDir string,
 	expectedRole core.AgentRole,
-) (*logFile, int64, *core.HistoryHeader, error) {
-	file, err := openLogFile(ctx, path, os.O_RDWR)
-	if err != nil {
-		return nil, 0, nil, err
+) (*logFile, int64, *core.HistoryHeader, bool, error) {
+	file, exists, err := openLogFileIfExists(ctx, path, os.O_RDWR)
+	if err != nil || !exists {
+		return nil, 0, nil, false, err
 	}
 
 	firstLine, hasLine, err := file.readFirstLine(ctx)
 	if err != nil {
-		return nil, 0, nil, attachSecondaryError(err, "close", file.closeNoSync())
+		return nil, 0, nil, false, attachSecondaryError(err, "close", file.closeNoSync())
 	}
 	if !hasLine {
-		return file, 0, nil, nil
+		return file, 0, nil, true, nil
 	}
 	if !firstLine.hasTrailingNewline() {
 		if err := file.recoverTail(ctx, backupDir); err != nil {
-			return nil, 0, nil, attachSecondaryError(err, "close", file.closeNoSync())
+			return nil, 0, nil, false, attachSecondaryError(err, "close", file.closeNoSync())
 		}
-		return file, 0, nil, nil
+		return file, 0, nil, true, nil
 	}
 
 	header, err := decodeHeader(path, firstLine.data, expectedRole)
 	if err != nil {
-		return nil, 0, nil, attachSecondaryError(err, "close", file.closeNoSync())
+		return nil, 0, nil, false, attachSecondaryError(err, "close", file.closeNoSync())
 	}
 	headerEnd := firstLine.offset + firstLine.length
 	if file.size > headerEnd {
 		if err := file.recoverTail(ctx, backupDir); err != nil {
-			return nil, 0, nil, attachSecondaryError(err, "close", file.closeNoSync())
+			return nil, 0, nil, false, attachSecondaryError(err, "close", file.closeNoSync())
 		}
 	}
-	return file, headerEnd, &header, nil
+	return file, headerEnd, &header, true, nil
 }
 
 func lineOffsets(lines []logLine) []int64 {

@@ -4,20 +4,20 @@ package streaming
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+
+	"praxis/internal/provider/httpclient"
 )
 
-// ErrUnexpectedEOF 表示远程 SSE 流在协议终态事件到达前意外结束。
-var ErrUnexpectedEOF = errors.New("provider stream ended before a terminal event")
+// errUnexpectedEOF 表示远程 SSE 流在协议终态事件到达前意外结束。
+var errUnexpectedEOF = errors.New("provider stream ended before a terminal event")
 
-// ErrStreamRead 表示读取远程 SSE 响应体时发生底层网络或传输中断。
-var ErrStreamRead = errors.New("provider stream read failed")
-
-// ErrFrameTooLarge 表示单条 SSE 帧字节数超过配置上限。
-var ErrFrameTooLarge = errors.New("SSE frame exceeds size limit")
+// errFrameTooLarge 表示单条 SSE 帧字节数超过配置上限。
+var errFrameTooLarge = errors.New("SSE frame exceeds size limit")
 
 const initialScanBufferBytes = 1 << 10
 
@@ -27,27 +27,32 @@ type SSEEvent struct {
 	Data string
 }
 
-// SSEReader 逐帧解析 text/event-stream 并严格执行单帧字节上限。
+// SSEReader 逐帧解析 text/event-stream 并严格执行单帧字节上限，在流读取边界直接归类取消、传输与超限错。
 type SSEReader struct {
+	ctx           context.Context
 	scanner       *bufio.Scanner
 	maxFrameBytes int
 	firstLine     bool
 }
 
 // newSSEReader 按上限构造 SSE 帧解析器，同时约束单行长度与整帧累计字节数。
-func newSSEReader(reader io.Reader, maxFrameBytes int) *SSEReader {
+func newSSEReader(ctx context.Context, reader io.Reader, maxFrameBytes int) *SSEReader {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, min(initialScanBufferBytes, maxFrameBytes)), maxFrameBytes+2)
 	scanner.Split(splitSSELine)
 	return &SSEReader{
+		ctx:           ctx,
 		scanner:       scanner,
 		maxFrameBytes: maxFrameBytes,
 		firstLine:     true,
 	}
 }
 
-// Next 按 SSE 规范拼接 data；仅遇到空行才提交事件，EOF 不提交未闭合帧。
+// Next 按 SSE 规范拼接 data；仅遇到空行才提交事件，EOF、传输读取异常与超限帧直接返回外层 ctx.Err() 或结构化错误。
 func (r *SSEReader) Next() (SSEEvent, error) {
+	if err := r.ctx.Err(); err != nil {
+		return SSEEvent{}, err
+	}
 	var event SSEEvent
 	var data strings.Builder
 	hasData, frameBytes := false, 0
@@ -59,7 +64,7 @@ func (r *SSEReader) Next() (SSEEvent, error) {
 		}
 		frameBytes += len(line) + 1
 		if frameBytes > r.maxFrameBytes {
-			return SSEEvent{}, ErrFrameTooLarge
+			return SSEEvent{}, httpclient.ContractError(errFrameTooLarge)
 		}
 		if line == "" {
 			if hasData && data.Len() > 0 {
@@ -89,11 +94,17 @@ func (r *SSEReader) Next() (SSEEvent, error) {
 	}
 	if err := r.scanner.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			return SSEEvent{}, ErrFrameTooLarge
+			if ctxErr := r.ctx.Err(); ctxErr != nil {
+				return SSEEvent{}, ctxErr
+			}
+			return SSEEvent{}, httpclient.ContractError(errFrameTooLarge)
 		}
-		return SSEEvent{}, fmt.Errorf("%w: %w", ErrStreamRead, err)
+		return SSEEvent{}, httpclient.ClassifyTransportError(
+			r.ctx,
+			fmt.Errorf("provider stream read failed: %w", err),
+		)
 	}
-	return SSEEvent{}, io.EOF
+	return SSEEvent{}, httpclient.ClassifyTransportError(r.ctx, errUnexpectedEOF)
 }
 
 func splitSSELine(data []byte, atEOF bool) (int, []byte, error) {

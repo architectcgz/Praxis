@@ -344,7 +344,11 @@ func commitChanges(changes []fileChange) (retErr error) {
 			return
 		}
 		if rollbackErr := rollback(); rollbackErr != nil {
-			retErr = errors.Join(retErr, rollbackErr)
+			if retErr == nil {
+				retErr = rollbackErr
+			} else {
+				retErr = fmt.Errorf("%w (rollback failed: %v)", retErr, rollbackErr)
+			}
 		}
 	}()
 
@@ -414,17 +418,23 @@ func commitChanges(changes []fileChange) (retErr error) {
 	return nil
 }
 
-func stageTemporaryFile(temporary *os.File, content []byte, mode fs.FileMode) error {
+func stageTemporaryFile(temporary *os.File, content []byte, mode fs.FileMode) (err error) {
+	defer func() {
+		if closeErr := temporary.Close(); closeErr != nil {
+			if err == nil {
+				err = closeErr
+			} else {
+				err = fmt.Errorf("%w (close failed: %v)", err, closeErr)
+			}
+		}
+	}()
 	if err := temporary.Chmod(mode); err != nil {
-		return errors.Join(err, temporary.Close())
+		return err
 	}
 	if _, err := temporary.Write(content); err != nil {
-		return errors.Join(err, temporary.Close())
+		return err
 	}
-	if err := temporary.Sync(); err != nil {
-		return errors.Join(err, temporary.Close())
-	}
-	return temporary.Close()
+	return temporary.Sync()
 }
 
 // ensureParentDirs 逐级创建缺失的父目录并仅返回本次新建的目录，供失败回滚清理。

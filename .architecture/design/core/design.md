@@ -51,10 +51,10 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
   - `ModelChoice`（`ProviderID`, `ModelID`, `ReasoningLevel`）、`ModelCatalog`（值语义不可变模型分组目录，全部只读查询方法使用值接收者）、`Usage`（4 个 `*int64` 指针分项）、`Timing`（`StartedAt`, `FinishedAt`, `DurationMS`, `FirstResponseMS`）。
 - **历史模型（严格对齐 `contract-history-jsonl`）**：
   - `HistoryHeader`：历史文件第 1 行静态身份头（`Version`, `At`, `Role`, `Name`, `DefinitionID`, `ParentAgentID`），不混入历史分页列表。
-  - `HistoryEntry`：单条带物理偏移的业务历史项（`Offset int64` 不落盘、`Kind HistoryKind`、`At time.Time` 及对应负载 `Message` / `Summary`（含可选 `RetainedOffsets []int64` 及仅空闲主动压缩携带的 `Total *AgentTotals`） / `ModelRequestError` / `ModelRequestInterrupted` / `RunSummary`）。
+  - `HistoryEntry`：单条带物理偏移的业务历史项（`Offset int64` 不落盘、`Kind HistoryKind`、`At time.Time` 及对应负载 `Message` / `Summary`（含可选 `RetainedOffsets []int64` 及仅空闲主动压缩携带的 `Compaction *CompactionStats`） / `ModelRequestError` / `ModelRequestInterrupted` / `RunSummary`）。
   - `HistoryPage`：反向分页读取 Agent 历史返回的只读页面切片（`Entries []HistoryEntry`、下一页物理游标 `NextCursor *int64` 与 `HasMore bool`）。
   - `ContentBlock`：`kind` 判别 5 类内容块（`text`、`thinking`、`reasoning_state`、`tool_call`、`tool_result`）。
-  - `UsageTotals`、`RunStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 同时携带本次 `Run RunStats` 与累计前缀和 `Total AgentTotals`，空闲主动压缩落盘的独立 `Summary` 亦通过可选 `Total *AgentTotals` 记录截至本次压缩的累计前缀和。
+  - `UsageTotals`、`RunStats`、`CompactionStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 仅携带单次执行统计 `Run RunStats`，空闲主动压缩落盘的独立 `Summary` 仅携带增量 `Compaction *CompactionStats`；`AgentTotals` 仅用于内存与对外快照/事件聚合，不落盘。
 - **事件与错误原语**：
   - `Event` 使用 `EventSource` 和封闭的 `EventPayload`，始终包含 `ProjectID`、`SessionID`，按层级追加 Agent、Run、Turn 身份。`RunNotStarted` 与两个正式运行终态不同，见 `contract-events`。
   - `ErrorCode`、`Error`（承载 `Code string`、受控白名单 `Params map[string]any`、`Cause error`），支持 `errors.Is` / `errors.AsType`、`CodeOf(err)` 与 `ParamsOf(err)`；不携带自由文案 `PublicMessage`。
@@ -85,4 +85,4 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 
 - **取舍 1（共享值与字符串 ID）**：公开层只表达跨模块的数据和纯计算。运行实体、协调端口和资源所有权留在内部，宿主不依赖运行实现。
 - **取舍 2（`HistoryHeader` 与 `HistoryEntry` 分离）**：文件头不进入 `HistoryEntry` 联合体，防止 `agent_meta` 意外混入历史分页列表、模型上下文或前端消息流。
-- **取舍 3（`RunSummary` 保留对称 `Run` 与 `Total` 字段）**：在 `core/history.go` 内同时保留单次 `RunStats` 与累计 `AgentTotals`（不单独拆文件），满足分页单页展示本次任务汇总与冷加载 O(1) 获取全历史总量两项互补需求。
+- **取舍 3（历史条目只落单次增量，全历史累计 `AgentTotals` 纯内存聚合）**：`RunSummary` 只记录单次 `RunStats`，独立 `Summary` 只记录 `CompactionStats`，避免每行落盘重复前缀和与串账风险；冷开时由存储层按行前缀过滤并跨 Agent 并行累加出 `AgentTotals`。

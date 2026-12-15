@@ -231,9 +231,10 @@ func (u Usage) Reported() bool {
 }
 
 // Timing 是一次模型请求或工具执行的只读耗时快照；发布后严禁原地修改。
+// 持久化历史仅落盘 DurationMS 与可选 FirstResponseMS，StartedAt/FinishedAt 仅用于运行期秒表与 Hook。
 type Timing struct {
-	StartedAt       time.Time `json:"startedAt"`
+	StartedAt       time.Time `json:"startedAt,omitzero"`
 	FinishedAt      time.Time `json:"finishedAt,omitzero"`
-	DurationMS      int64     `json:"durationMs,omitempty"`
+	DurationMS      int64     `json:"durationMs"`
 	FirstResponseMS int64     `json:"firstResponseMs,omitempty"`
 }

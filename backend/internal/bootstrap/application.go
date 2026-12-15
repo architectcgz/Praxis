@@ -64,7 +64,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 			return
 		}
 		retErr = mapStartupContextError(retErr)
-		if logger != nil {
+		if retErr != nil && logger != nil {
 			logger.Error("application assemble failed", "code", core.CodeOf(retErr), "error", retErr)
 		}
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -76,7 +76,11 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 				continue
 			}
 			if i == 0 {
-				retErr = fmt.Errorf("%w (close logger failed: %v)", retErr, cleanupErr)
+				if retErr != nil {
+					retErr = fmt.Errorf("%w (close logger failed: %v)", retErr, cleanupErr)
+				} else {
+					retErr = cleanupErr
+				}
 				continue
 			}
 			if logger != nil {
@@ -195,9 +199,12 @@ func (r *Runtime) CloseResources(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// mapStartupContextError 在应用启动边界将取消与超时统一归类为 application.startup_failed；
-// 其余已由各底层边界编码的 *core.Error 直接透传。
+// mapStartupContextError 在应用启动边界将未编码的取消与超时统一归类为 application.startup_failed；
+// 已由各底层边界编码的 *core.Error 直接透传，避免覆盖原有精准错误码。
 func mapStartupContextError(err error) error {
+	if err == nil || core.CodeOf(err) != "" {
+		return err
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return core.NewError(
 			core.ErrApplicationStartupFailed,

@@ -4,12 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
-	"net"
 	"net/http"
 
-	"praxis/core"
 	"praxis/internal/provider"
 	"praxis/internal/provider/httpclient"
 )
@@ -76,15 +73,18 @@ func Start(
 				return nil
 			}
 		}
-		stopReason, err := decoder.Decode(ctx, newSSEReader(response.Body, maxFrameBytes), emit)
+		stopReason, err := decoder.Decode(ctx, newSSEReader(ctx, response.Body, maxFrameBytes), emit)
 		_ = response.Body.Close()
 		if err == nil && !hasContent {
-			err = errors.New("provider stream completed without content")
+			err = httpclient.ContractError(errors.New("provider stream completed without content"))
 		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
 			events <- provider.StreamEvent{
 				Kind: provider.StreamError,
-				Err:  classifyStreamError(ctx, err),
+				Err:  err,
 			}
 			return
 		}
@@ -94,27 +94,4 @@ func Start(
 		}
 	}()
 	return events
-}
-
-// classifyStreamError 将流解码期间的异常按来源归类为外层取消、可重试网络/断流错或不可重试契约错。
-func classifyStreamError(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	if _, already := errors.AsType[*core.Error](err); already {
-		return err
-	}
-	if errors.Is(err, ErrUnexpectedEOF) ||
-		errors.Is(err, ErrStreamRead) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, httpclient.ErrStreamIdleTimeout) {
-		return httpclient.ClassifyTransportError(ctx, err)
-	}
-	if _, isNetErr := errors.AsType[net.Error](err); isNetErr {
-		return httpclient.ClassifyTransportError(ctx, err)
-	}
-	return httpclient.ContractError(err)
 }

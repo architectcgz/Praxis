@@ -57,12 +57,15 @@ func projectPath(path string) (string, error) {
 	if !singleLine(path) || !filepath.IsAbs(path) {
 		return "", invalid("path")
 	}
-	real, err := filepath.EvalSymlinks(filepath.Clean(path))
-	if err == nil {
-		_, err = platform.LstatDir(real)
+	invalidProjectPath := func(err error) error {
+		return core.NewError(core.ErrProjectInvalid, map[string]any{core.ErrParamField: "path"}, err)
 	}
+	real, err := filepath.EvalSymlinks(filepath.Clean(path))
 	if err != nil {
-		return "", core.NewError(core.ErrProjectInvalid, map[string]any{core.ErrParamField: "path"}, err)
+		return "", invalidProjectPath(err)
+	}
+	if _, err := platform.LstatDir(real); err != nil {
+		return "", invalidProjectPath(err)
 	}
 	return real, nil
 }

@@ -122,18 +122,21 @@ func (d DataRoot) InitializeDefaults(ctx context.Context) error {
 }
 
 func ensureConfigDir(dir string) error {
-	err := checkConfigDir(dir)
-	if err != nil && errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-			return core.NewError(
-				core.ErrStorageError,
-				nil,
-				fmt.Errorf("create default config directory %q: %w", dir, mkErr),
-			)
-		}
+	exists, err := inspectConfigDirIfExists(dir)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return nil
 	}
-	return err
+	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+		return core.NewError(
+			core.ErrStorageError,
+			nil,
+			fmt.Errorf("create default config directory %q: %w", dir, mkErr),
+		)
+	}
+	return nil
 }
 
 func createDefaultFile(ctx context.Context, path string, data []byte) error {
@@ -151,23 +154,27 @@ func createDefaultFile(ctx context.Context, path string, data []byte) error {
 			fmt.Errorf("create default config %q: %w", path, err),
 		)
 	}
-	_, writeErr := file.Write(data)
-	var syncErr error
-	if writeErr == nil {
-		syncErr = file.Sync()
+	cleanupOnError := func(primary error, needClose bool) error {
+		cause := fmt.Errorf("write default config %q: %w", path, primary)
+		if needClose {
+			if closeErr := file.Close(); closeErr != nil {
+				cause = fmt.Errorf("%w (close failed: %v)", cause, closeErr)
+			}
+		}
+		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			cause = fmt.Errorf("%w (cleanup failed: %v)", cause, removeErr)
+		}
+		return core.NewError(core.ErrStorageError, nil, cause)
 	}
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		removeErr := os.Remove(path)
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf(
-				"write default config %q: %w",
-				path,
-				errors.Join(writeErr, syncErr, closeErr, removeErr),
-			),
-		)
+
+	if _, err := file.Write(data); err != nil {
+		return cleanupOnError(err, true)
+	}
+	if err := file.Sync(); err != nil {
+		return cleanupOnError(err, true)
+	}
+	if err := file.Close(); err != nil {
+		return cleanupOnError(err, false)
 	}
 	return nil
 }

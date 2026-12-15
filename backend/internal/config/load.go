@@ -61,12 +61,29 @@ func Load(ctx context.Context, root DataRoot) (*Config, error) {
 	}, nil
 }
 
-// checkConfigDir 经 platform.LstatDir 核验路径为普通目录，并将哨兵错误映射为配置边界错误码。
+// checkConfigDir 经 platform.LstatDir 核验配置目录已存在且为普通目录，并将哨兵错误映射为配置边界错误码。
 func checkConfigDir(path string) error {
 	_, err := platform.LstatDir(path)
 	if err == nil {
 		return nil
 	}
+	return classifyConfigDirError(path, err)
+}
+
+// inspectConfigDirIfExists 经 platform.LstatDir 核验已存在路径为普通目录；
+// 目录缺失返回 (false, nil)，其余错误按配置边界规则分类。
+func inspectConfigDirIfExists(path string) (bool, error) {
+	_, err := platform.LstatDir(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, platform.ErrPathNotFound) {
+		return false, nil
+	}
+	return false, classifyConfigDirError(path, err)
+}
+
+func classifyConfigDirError(path string, err error) error {
 	if errors.Is(err, platform.ErrSymlinkNotAllowed) {
 		return invalidConfigError(
 			path,
@@ -116,10 +133,16 @@ func readConfigFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, readConfigFailedError(path, err)
 	}
+	failRead := func(primary error) error {
+		if closeErr := file.Close(); closeErr != nil {
+			return readConfigFailedError(path, fmt.Errorf("%w (close failed: %v)", primary, closeErr))
+		}
+		return readConfigFailedError(path, primary)
+	}
+
 	openedInfo, err := file.Stat()
 	if err != nil {
-		closeErr := file.Close()
-		return nil, readConfigFailedError(path, errors.Join(err, closeErr))
+		return nil, failRead(err)
 	}
 	if !openedInfo.Mode().IsRegular() {
 		_ = file.Close()
@@ -132,13 +155,12 @@ func readConfigFile(path string) ([]byte, error) {
 		)
 	}
 
-	data, readErr := io.ReadAll(io.LimitReader(file, maxConfigFileBytes+1))
-	closeErr := file.Close()
-	if readErr != nil {
-		return nil, readConfigFailedError(path, errors.Join(readErr, closeErr))
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigFileBytes+1))
+	if err != nil {
+		return nil, failRead(err)
 	}
-	if closeErr != nil {
-		return nil, readConfigFailedError(path, closeErr)
+	if err := file.Close(); err != nil {
+		return nil, readConfigFailedError(path, err)
 	}
 	if len(data) > maxConfigFileBytes {
 		return nil, invalidConfigError(
