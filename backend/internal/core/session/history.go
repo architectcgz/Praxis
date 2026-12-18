@@ -81,10 +81,63 @@ func (s *Session) AppendHistoryAndSync(
 	return entry, nil
 }
 
+// AppendProactiveExchangeAndSync 将主动关怀产生的消息与完整结算边界写入主对话历史，
+// 确保后续对话上下文连贯、满足各模型首条 user 消息约束且重启恢复不误判为异常中断。
+func (s *Session) AppendProactiveExchangeAndSync(
+	ctx context.Context,
+	prompt string,
+	reply string,
+	model core.ModelChoice,
+	usage core.Usage,
+	durationMS int64,
+) error {
+	now := time.Now().UTC()
+	userEntry := core.NewMessageEntry(now, core.Message{
+		Role:    core.MessageRoleUser,
+		Content: []core.ContentBlock{core.NewTextBlock(prompt)},
+	})
+	assistantMsg := core.Message{
+		Role:       core.MessageRoleAssistant,
+		Content:    []core.ContentBlock{core.NewTextBlock(reply)},
+		Model:      &model,
+		StopReason: core.StopReasonCompleted,
+	}
+	if usage.Reported() {
+		assistantMsg.Usage = &usage
+	}
+	assistantEntry := core.NewMessageEntry(now, assistantMsg)
+
+	var runStats core.RunStats
+	runStats.Turns = 1
+	runStats.ModelRequests = 1
+	if usage.Reported() {
+		runStats.Usage.Add(usage)
+	}
+	summary := core.RunSummary{
+		Outcome:    core.RunOutcomeCompleted,
+		DurationMS: durationMS,
+		Run:        runStats,
+	}
+	summaryEntry := core.NewRunSummaryEntry(now, summary)
+
+	if _, err := s.AppendHistory(ctx, s.primary, "", userEntry); err != nil {
+		return err
+	}
+	if _, err := s.AppendHistory(ctx, s.primary, "", assistantEntry); err != nil {
+		return err
+	}
+	if _, err := s.AppendHistoryAndSync(ctx, s.primary, "", summaryEntry); err != nil {
+		return err
+	}
+	totals := s.primary.Totals()
+	totals.AddRun(runStats)
+	s.primary.RecordSettlement(core.RunOutcomeCompleted, totals)
+	return nil
+}
+
 func (s *Session) emitHistory(agentID, runID string, entry core.HistoryEntry) {
 	s.emit(core.Event{
 		Source: core.EventSource{
-			ProjectID: s.ProjectID(),
 			SessionID: s.id,
 			AgentID:   agentID,
 			RunID:     runID,

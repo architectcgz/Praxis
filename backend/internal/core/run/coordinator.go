@@ -43,14 +43,15 @@ var defaultRetryPolicy = modelcall.RetryPolicy{
 }
 
 type CoordinatorDependencies struct {
-	Config       *config.Config
-	Registry     *tools.ToolRegistry
-	ModelClient  modelcall.Client
-	Compressor   *modelctx.Compressor
-	Executor     *toolexecution.Executor
-	ApprovalGate *approval.Gate
-	Hooks        *hook.Dispatcher
-	Emitter      func(core.Event)
+	Config            *config.Config
+	Registry          *tools.ToolRegistry
+	ModelClient       modelcall.Client
+	Compressor        *modelctx.Compressor
+	Executor          *toolexecution.Executor
+	ApprovalGate      *approval.Gate
+	Hooks             *hook.Dispatcher
+	Emitter           func(core.Event)
+	BuildSystemPrompt func(workDir string) string
 }
 
 type Coordinator struct {
@@ -73,7 +74,6 @@ type mainSlot struct {
 	cancel     context.CancelCauseFunc
 	done       chan struct{}
 	kind       slotKind
-	projectID  string
 	sessionID  string
 	agentID    string
 	runID      string
@@ -85,8 +85,9 @@ type mainSlot struct {
 }
 
 type StartMainRunRequest struct {
-	Prompt string
-	Model  core.ModelChoice
+	Prompt            string
+	Model             core.ModelChoice
+	ExtraSystemPrompt string
 }
 
 type SubmitResult struct {
@@ -97,7 +98,7 @@ func NewCoordinator(deps CoordinatorDependencies) *Coordinator {
 	return &Coordinator{deps: deps, slots: make(map[string]*mainSlot)}
 }
 
-// StartMainRun 由 SDK 持会话短操作资格调用，接纳后请求取消不再影响任务。
+// StartMainRun 持会话短操作资格调用，接纳后请求取消不再影响任务。
 func (c *Coordinator) StartMainRun(
 	ctx context.Context, sess *session.Session, req StartMainRunRequest,
 ) (SubmitResult, error) {
@@ -105,8 +106,22 @@ func (c *Coordinator) StartMainRun(
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	go c.submit(slot, req.Prompt)
+	go c.submit(slot, req.Prompt, req.ExtraSystemPrompt)
 	return SubmitResult{RunID: slot.runID}, nil
+}
+
+func (c *Coordinator) systemPrompt(workDir, extra string) string {
+	var base string
+	if c.deps.BuildSystemPrompt != nil {
+		base = c.deps.BuildSystemPrompt(workDir)
+	} else {
+		base = c.deps.Config.Agents.Primary().Instructions
+	}
+	extra = strings.TrimSpace(extra)
+	if extra == "" {
+		return base
+	}
+	return base + "\n\n" + extra
 }
 
 func (c *Coordinator) acquireMainSlot(
@@ -119,7 +134,6 @@ func (c *Coordinator) acquireMainSlot(
 	if err != nil {
 		return nil, err
 	}
-	projectID := sess.ProjectID()
 	sessionID := sess.ID()
 	agentID := sess.Primary().ID()
 	var runID string
@@ -150,7 +164,6 @@ func (c *Coordinator) acquireMainSlot(
 		cancel:    cancel,
 		done:      make(chan struct{}),
 		kind:      kind,
-		projectID: projectID,
 		sessionID: sessionID,
 		agentID:   agentID,
 		runID:     runID,
@@ -162,10 +175,9 @@ func (c *Coordinator) acquireMainSlot(
 	return slot, nil
 }
 
-func (c *Coordinator) submit(slot *mainSlot, prompt string) {
+func (c *Coordinator) submit(slot *mainSlot, prompt, extraSystemPrompt string) {
 	defer c.release(slot)
 	input := hook.UserInput{
-		ProjectID: slot.projectID,
 		SessionID: slot.sessionID,
 		AgentID:   slot.agentID,
 		RunID:     slot.runID,
@@ -175,7 +187,6 @@ func (c *Coordinator) submit(slot *mainSlot, prompt string) {
 	if err := c.commitInput(slot, input); err != nil {
 		c.deps.Emitter(core.Event{
 			Source: core.EventSource{
-				ProjectID: input.ProjectID,
 				SessionID: input.SessionID,
 				AgentID:   input.AgentID,
 				RunID:     input.RunID,
@@ -184,12 +195,11 @@ func (c *Coordinator) submit(slot *mainSlot, prompt string) {
 		})
 		return
 	}
-	r := c.newMainRun(slot, prompt)
+	r := c.newMainRun(slot, prompt, extraSystemPrompt)
 	c.mu.Lock()
 	slot.run = r
 	c.mu.Unlock()
 	r.emit("", core.RunStarted{StartedAt: r.startedAt})
-	// 写入中收到停止也必须观察本次成功提交，普通命名不受该停止信号撤销。
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	c.deps.Hooks.AfterUserInput(ctx, input)
 	cancel()

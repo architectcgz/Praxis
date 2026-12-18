@@ -12,13 +12,7 @@ import (
 	"praxis/internal/storage/history"
 )
 
-// Project 是会话读取所属项目身份与规范化工作目录的最小只读接口，避免反向依赖 project 包。
-type Project interface {
-	ID() string
-	Path() string
-}
-
-// Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）、历史存储、事件出口与按实例注销回调。
+// Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）、历史存储、事件出口与可选按实例注销回调。
 type Dependencies struct {
 	History             *history.Store
 	PrimaryName         string
@@ -109,7 +103,6 @@ func (o *LifecycleOp) Wait(ctx context.Context) error {
 // mu 仅保护内存状态切换与名册切片，严禁在持锁期间执行 I/O、停运回调、事件投递或等待。
 type Session struct {
 	id                  string
-	project             Project
 	history             *history.Store
 	primaryName         string
 	defaultApprovalMode core.ApprovalMode
@@ -118,6 +111,7 @@ type Session struct {
 
 	mu               sync.Mutex
 	state            lifecycleState
+	workDir          string
 	openDone         chan struct{}
 	inFlight         int
 	drainCh          chan struct{}
@@ -134,11 +128,11 @@ type Session struct {
 	approvalMode atomic.Uint32
 }
 
-// New 构造处于 opening 态的冷开会话实例；调用方须先向所属 Project 排他登记后再调用 Open。
-func New(project Project, id string, deps Dependencies) *Session {
+// New 构造处于 opening 态的冷开会话实例。
+func New(id, workDir string, deps Dependencies) *Session {
 	return &Session{
 		id:                  id,
-		project:             project,
+		workDir:             workDir,
 		history:             deps.History,
 		primaryName:         deps.PrimaryName,
 		defaultApprovalMode: deps.DefaultApprovalMode,
@@ -149,23 +143,44 @@ func New(project Project, id string, deps Dependencies) *Session {
 	}
 }
 
-// NewDeleting 构造未打开会话的删除占位实例（无日志与 Agent），供 SDK 先登记再调用 StartDelete。
-func NewDeleting(id string, onDeregister func(*Session)) *Session {
-	return &Session{
-		id:           id,
-		onDeregister: onDeregister,
-		state:        stateDeleting,
-	}
-}
-
 // ID 返回会话标识。
 func (s *Session) ID() string { return s.id }
 
-// ProjectID 返回所属项目标识（仅适用于已打开会话实例）。
-func (s *Session) ProjectID() string { return s.project.ID() }
+// WorkDir 返回会话当前生效的工作目录。
+func (s *Session) WorkDir() string {
+	s.mu.Lock()
+	dir := s.workDir
+	s.mu.Unlock()
+	return dir
+}
 
-// ProjectPath 返回所属项目的规范化不可变目录（仅适用于已打开会话实例）。
-func (s *Session) ProjectPath() string { return s.project.Path() }
+// SetWorkDir 先在锁外持久化新目录，成功后原子切换内存工作目录。
+func (s *Session) SetWorkDir(ctx context.Context, dir string, save func(context.Context) error) error {
+	s.mu.Lock()
+	if s.state != stateOpen {
+		err := s.stateConflictErrorLocked()
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+	if save != nil {
+		if err := save(ctx); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	if s.state == stateOpen {
+		s.workDir = dir
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Session) deregister() {
+	if s.onDeregister != nil {
+		s.onDeregister(s)
+	}
+}
 
 // ConflictReason 返回当前生命周期对应的结构化冲突原因码，供 Project.Register 拒绝重复登记。
 func (s *Session) ConflictReason() string {
@@ -432,7 +447,7 @@ func (s *Session) executeClose(
 	}
 
 	// 保持 closing 态直至按实例身份注销完成，确保并发关闭共享同一结果且注销先于完成通知。
-	s.onDeregister(s)
+	s.deregister()
 
 	s.mu.Lock()
 	s.state = stateClosed
@@ -462,7 +477,7 @@ func (s *Session) executeDelete(
 
 		if closeErr := s.log.Close(ctx); closeErr != nil {
 			// 日志关闭失败：句柄不可复用，注销实例但不执行持久化数据删除。
-			s.onDeregister(s)
+			s.deregister()
 			s.mu.Lock()
 			s.state = stateClosed
 			s.op = nil
@@ -475,7 +490,7 @@ func (s *Session) executeDelete(
 	removeErr := remove(ctx)
 
 	// 保持 deleting 态直至注销完成，确保并发删除共享同一结果且注销先于完成通知。
-	s.onDeregister(s)
+	s.deregister()
 
 	s.mu.Lock()
 	s.state = stateClosed
@@ -600,7 +615,6 @@ func (s *Session) SetApprovalMode(
 	}
 	s.emit(core.Event{
 		Source: core.EventSource{
-			ProjectID: s.ProjectID(),
 			SessionID: s.id,
 		},
 		Payload: core.SessionApprovalUpdated{
@@ -673,7 +687,7 @@ func (s *Session) abortOpen(openCloseErr error) {
 	close(s.openDone)
 	s.mu.Unlock()
 
-	s.onDeregister(s)
+	s.deregister()
 	close(deregRes.done)
 }
 

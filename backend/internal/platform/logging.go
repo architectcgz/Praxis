@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -28,8 +29,9 @@ type Logger struct {
 	sink *rotatingFile
 }
 
-// OpenLogger 打开或创建 praxis.log，启用敏感字段脱敏、单条长度限制与按体积轮转。
-func OpenLogger(path string) (*Logger, error) {
+// OpenLogger 打开或创建 praxis.log，启用敏感字段脱敏、单条长度限制与按体积轮转；
+// mirrorStderr 为 true 时同时向标准错误输出人类可读的本地时间脱敏日志，便于常驻控制台调试。
+func OpenLogger(path string, mirrorStderr bool) (*Logger, error) {
 	file, size, err := openLogFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY)
 	if err != nil {
 		return nil, core.NewError(core.ErrStorageError, nil, err)
@@ -44,16 +46,70 @@ func OpenLogger(path string) (*Logger, error) {
 		size:          size,
 	}
 	maxFieldBytes := logMaxEntryBytes / 2
-	handler := slog.NewJSONHandler(sink, &slog.HandlerOptions{
+	fileHandler := slog.NewJSONHandler(sink, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
 			return sanitizeAttr(groups, attr, maxFieldBytes)
 		},
 	})
+	var rootHandler slog.Handler = fileHandler
+	if mirrorStderr {
+		consoleHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+			Level: slog.LevelInfo,
+			ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+				if len(groups) == 0 && attr.Key == slog.TimeKey && attr.Value.Kind() == slog.KindTime {
+					return slog.String(slog.TimeKey, attr.Value.Time().Local().Format("15:04:05"))
+				}
+				return sanitizeAttr(groups, attr, 512)
+			},
+		})
+		rootHandler = multiHandler{handlers: []slog.Handler{fileHandler, consoleHandler}}
+	}
 	return &Logger{
-		slog: slog.New(handler),
+		slog: slog.New(rootHandler),
 		sink: sink,
 	}, nil
+}
+
+type multiHandler struct {
+	handlers []slog.Handler
+}
+
+func (m multiHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	for _, h := range m.handlers {
+		if h.Enabled(ctx, level) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m multiHandler) Handle(ctx context.Context, r slog.Record) error {
+	var errs []error
+	for _, h := range m.handlers {
+		if h.Enabled(ctx, r.Level) {
+			if err := h.Handle(ctx, r.Clone()); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m multiHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	next := make([]slog.Handler, len(m.handlers))
+	for i, h := range m.handlers {
+		next[i] = h.WithAttrs(attrs)
+	}
+	return multiHandler{handlers: next}
+}
+
+func (m multiHandler) WithGroup(name string) slog.Handler {
+	next := make([]slog.Handler, len(m.handlers))
+	for i, h := range m.handlers {
+		next[i] = h.WithGroup(name)
+	}
+	return multiHandler{handlers: next}
 }
 
 // Slog 返回底层带脱敏与轮转能力的 *slog.Logger，供启动装配期注册为进程默认日志器。

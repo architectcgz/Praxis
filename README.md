@@ -1,180 +1,80 @@
 # Praxis
 
-**Praxis**：面向学习者本人的多 Agent 编排桌面应用。用户以 Main Agent 推进任务，通过明确的委派输入与能力授权让上下文隔离的 Subagent 分工协作。
+**Praxis** 是面向个人的 **7x24 长驻在线 AI 伴侣与工作助手**。纯 Go 无 CGO 单文件常驻服务，可部署在个人电脑、NAS 或云服务器上，通过 **QQ 官方机器人**（WebSocket 长连接，无需公网 IP/域名）与你随时自然对话、长期记忆偏好与近况、按约定或适时主动发消息，并可受控操作宿主机文件、终端、联网抓取与只读子代理。
 
-- 技术形态：Go + Wails 3（桌面壳）+ React（前端），本机运行，无远程服务端
-- 架构模型：一个 Project 对应一个执行目录，可拥有多个 Session；会话通过 ProjectID 关联项目，工具执行以项目目录为工作范围
-- 会话、执行与历史设计：[架构总览索引](.architecture/INDEX.md)
+- 架构索引：[`.architecture/INDEX.md`](.architecture/INDEX.md)
+- 目录映射：[`.architecture/directory.md`](.architecture/directory.md)
 
-## 构建与验证
-
-### 环境要求
-
-- Go 1.26 或更高版本、Node.js 24 和 npm。
-- Wails CLI 与前端 `@wailsio/runtime` 均固定为 `v3.0.0-beta.34`，该版本仍处于 Beta 阶段。
-- Windows 需要 WebView2 Runtime；其他平台需安装 [Wails 3 对应的原生构建依赖](https://v3.wails.io/getting-started/installation/)。
-
-安装匹配的 CLI，在仓库根目录执行：
-
-```sh
-go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.34
-```
-
-确保 Go 的 `bin` 目录已加入 `PATH`，然后构建：
+## 构建与检查
 
 ```sh
 cd backend
-wails3 build
+go build -trimpath -ldflags="-s -w" -o bin/praxis.exe .
+go vet ./...
 ```
 
-`backend/Taskfile.yml` 依次完成依赖安装、绑定生成、前端构建、资源同步及 Go 生产构建，不启动开发服务。当前平台产物输出至 `backend/bin/`，Windows 为 `praxis.exe`。前端产物由 `frontend/scripts/sync-assets.mjs` 同步至 `backend/frontend/dist/`，再嵌入二进制。Windows 的图标、版本信息和 DPI manifest 一并编入产物；版本信息变更时需同步 `backend/build/config.yml`、`backend/build/windows/info.json` 和 manifest。
-
-### 绑定与静态检查
-
-修改桌面服务签名后，在 `backend/` 重新生成 TypeScript 接口和绑定，不手工修改 `frontend/bindings/`：
+交叉编译 Linux 服务器单文件（无 CGO）：
 
 ```sh
-wails3 task bindings
-go build ./...
-go vet ./...
-go list ./...
-cd ../frontend
-npm run check
+cd backend
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/praxis-linux-amd64 .
 ```
 
-前端 API 从生成的服务模块调用 Go；事件通过 `@wailsio/runtime` 的 `Events.On` 订阅，从事件的 `data` 读取业务载荷。桌面宿主负责系统目录对话框、业务服务就绪与退出时的资源释放。开发环境配置位于 `backend/build/config.yml`，仅在明确需要启动开发服务时使用 `wails3 task dev`。
+## 快速上手
 
-### 人工验收与回滚
+1. **首次启动生成默认配置目录**（默认 `~/.praxis`，可用 `--data-dir` 覆写）：
+   - 本地终端调试模式：`./bin/praxis chat`（或 `--console`）
+   - 常驻服务模式：`./bin/praxis`（开启 QQ 通道后自动连接 QQ 官方网关）
+2. **配置模型与密钥**：编辑 `~/.praxis/config/models.json` 与 `~/.praxis/config/auth.json`（支持 OpenAI Chat、OpenAI Responses 与 Anthropic 协议）。
+3. **配置 QQ 官方机器人**：
+   - 在 QQ 开放平台注册个人机器人，开通单聊权限，获取 `appId` 与 `clientSecret`；
+   - 编辑 `~/.praxis/config/channels.json`（首次启动会自动生成模板）：
+     ```json
+     {
+       "qq": {
+         "enabled": true,
+         "appId": "你的AppID",
+         "clientSecret": "你的ClientSecret",
+         "ownerOpenId": "",
+         "stream": true,
+         "markdown": true,
+         "streamIntervalMs": 400,
+         "debounceMs": 1200
+       }
+     }
+     ```
+   - 主动关怀、免打扰时段、默认工作目录与审批模式位于 `~/.praxis/config/settings.json`：
+     ```json
+     {
+       "approvalMode": "ask",
+       "workDir": "",
+       "proxyMode": "environment",
+       "proactive": {
+         "timezone": "Asia/Shanghai",
+         "heartbeat": {
+           "enabled": true,
+           "intervalMinutes": 60,
+           "minIdleMinutes": 180,
+           "quietHours": "23:00-08:30",
+           "maxPerDay": 3
+         }
+       }
+     }
+     ```
+   - 首次启动若未填 `ownerOpenId`，终端日志会打印 6 位一次性配对码；在 QQ 单聊中向机器人发送 `/bind <配对码>` 即可永久绑定你为唯一主人。
+4. **自定义人设与长期记忆**：
+   - 人设提示词：`~/.praxis/config/agents/primary/AGENT.md`
+   - 核心个人档案：`~/.praxis/memory/profile.md`（人类可读、可随时手改，助手也会主动更新）
+   - 专题笔记：`~/.praxis/memory/notes/*.md`
 
-启动桌面应用后的人工验收应覆盖目录选择、项目和会话查询、模型配置保存、执行准入、审批、停止、流式输出、错误提示及退出重启恢复。构建与静态检查不能代替这些桌面交互核验；验证恢复行为时使用独立的操作系统用户或虚拟机，不要覆盖真实用户数据。发布前保留匹配的程序与数据备份，出现异常时一并恢复。
+## 常用聊天指令
 
-会话加载验收：列表查询不读取日志；打开会话时加载主历史最新一页，选择子代理后再分页读取其正文。分别验证分页、未加载、成功为空和读取失败。打开 A、B 两个会话页后，确认草稿、模型选择和错误相互独立，切换标签或进入设置仍持续接纳后台事件。
-
-应用配置与模型选择验收：打开 A、B 两个会话，分别选择模型并确认执行使用提交时的模型参数。修改全局配置，执行 `/reload` 后确认模型目录和继承的审批模式同步更新。任一会话有主、子 Run 时重载应被拒绝；配置损坏时保留当前配置。A 已有活动 Main Run 时再次提交应被拒绝，不改变本次执行。单独切换 A 的审批覆盖无需重载，A 的后续工具调用使用新模式，已发起的审批和 B 不受影响。
-
-执行通知验收：检查开始、结束、取消和子执行通知，以及会话初始化快照中的当前与最近执行信息，确认只包含声明的展示字段，不包含 `ExecutionRecord`、`SystemPrompt`、完整模型配置或内部进度。前端收到生命周期通知后直接更新状态、失败原因和历史，不额外查询 Agent 或重载整个会话；较早执行的结束通知不能清除较新执行的运行状态。主、子执行的完整事实仍写入所属日志，释放 Run 或重新打开会话后可以查询历史，未结束执行按中断收尾且不重新运行。
-
-子代理报告验收：让 Main Run 委派后先结束，确认子任务正常结束或被单独停止后，系统自动启动 Main Run 接收真实报告，不生成伪造用户消息。Main 正在执行时，报告在后续回合接纳；已接纳报告不得再次触发空的通知 Run。关闭会话或应用时不唤醒。停止报告应包含中断原因，不要求已停止的子代理继续调用工具，也不应自动重试被停止的任务。
-
-## 本地数据目录
-
-数据根目录固定为当前用户主目录下的 `.praxis`，不提供环境变量或应用配置覆盖入口：
-
-```text
-.praxis/
-├── config/                         配置与 Agent 定义
-├── projects/
-│   └── <projectID>/
-│       ├── project.json            项目身份、名称与目录配置
-│       └── sessions/
-│           └── <sessionID>/
-│               ├── main.jsonl      主代理的条目、执行与模型请求
-│               └── subagents/
-│                   └── <agentID>.jsonl  子代理的条目、执行与模型请求
-├── sessions.db                     SQLite 会话元数据
-├── praxis.log                      应用运行日志
-└── incomplete-tail-*               恢复时备份的不完整日志尾行（按需生成）
-```
-
-同一用户只允许运行一个 Praxis 实例。应用入口在启动 Wails、初始化数据目录和恢复业务之前获取独占运行权，获取失败直接退出。锁文件位于 `os.UserCacheDir()/praxis/instance.lock`；应用关闭后释放锁，但不删除锁文件。
-
-项目配置以 `projects/<projectID>/project.json` 为唯一来源，直接保存项目身份、名称、目录、状态和时间戳。查询直接读取文件，不维护长期内存副本，不加应用层锁，也不依赖数据库关闭状态；项目列表扫描配置目录，按更新时间倒序、项目 ID 升序排列。保存时通过同目录临时文件写入、同步并完整替换目标文件，失败时返回错误，不发布部分内容。配置缺失的目录不列入项目列表，查询遇到损坏配置明确报错。项目创建由项目服务串行处理，检查项目身份与目录冲突。
-
-例如，Windows 上的 `projects/demo/project.json` 可以保存为以下结构；`Path` 必须是当前平台规范化后的绝对路径，项目 `ID` 必须与目录名一致：
-
-```json
-{
-  "ID": "demo",
-  "Name": "示例项目",
-  "Path": "E:\\projects\\demo",
-  "State": "active",
-  "CreatedAt": "2026-01-01T00:00:00Z",
-  "UpdatedAt": "2026-01-01T00:00:00Z"
-}
-```
-
-SQLite 保存会话身份、所属项目、标题、状态、审批覆盖和时间信息。ProjectID、SessionID 与 AgentID 确定日志路径。主代理的 AgentID 由 SessionID 派生，定义固定为 `primary`。
-
-应用在启动时统一加载模型目录、Provider 凭据、Agent 定义、工具启停和全局审批默认值，所有会话共用当前配置与模型路由。Session 持有审批覆盖与历史，打开会话时不重新加载配置。模型能力及推理等级在配置加载边界校验并展开；Run 开始时按当前 `providerId`、`modelId` 和推理等级查询模型参数，等级为空时使用该模型的默认等级。本次 Run 的各轮请求、摘要和模型审核使用相同模型参数，不新增整套执行配置快照。切换页面和提交执行不隐式重载配置。
-
-Provider、模型与推理等级的选择由前端会话页持有，随 `StartRun` 请求传入，不写入 SQLite。没有手动选择时使用应用默认模型；未指定全局默认时，按 `config/models.json` 的文件顺序取第一个模型。空目录时不预选。在 `config/models.json` 顶层可加入 `defaultModel`，其中 `providerId` 和 `modelId` 必须匹配同一文件已有的模型，例如：
-
-```json
-{
-  "defaultModel": { "providerId": "my-provider", "modelId": "my-model" }
-}
-```
-
-输入 `/reload` 调用独立的 `ConfigurationBindings.Reload()`，统一重载应用配置，不需要 SessionID。任一会话仍有主、子 Run（包含准备、审核、等待和收尾）时返回 `agent.executing`；重载期间拒绝新 Run。成功后发布 `configuration_updated` 同步全局模型目录和默认模型，为已打开会话发布 `session_approval_updated` 同步有效审批模式；失败时保留当前配置。模型被移除后，使用该模型提交会明确报错。
-
-审批模式只分全局与会话两级：全局模式保存在 `config/settings.json`，会话覆盖保存在 SQLite 的 `sessions.approval_mode`。输入区可选 `ask`（询问）、`auto`（模型审核）、`yolo`（跳过审核）或继承全局（`NULL`，采用应用当前全局默认值）。保存成功即更新会话内存态，不需要 `/reload`。同一会话每次发起工具授权时读取当前有效模式，已开始的模型审核或人工审批不受切换影响。禁用的工具始终禁止执行，`yolo` 也不例外。
-
-工具启停保存在 `config/tools.json`，顶层只接受 `tools` 字段。未配置的已注册工具默认启用；禁用的工具不暴露给模型，也不能通过执行入口调用。加载时根据实际注册表校验工具名，配置引用未注册工具时加载失败。例如，禁用 Bash 工具：
-
-```json
-{
-  "tools": {
-    "bash": { "enabled": false }
-  }
-}
-```
-
-启动只初始化配置与数据库，不预加载会话。`CreateSession` 建立主代理空日志并保存元数据；`SelectSession` 完成必要的中断恢复，返回会话信息、Agent 展示和主代理最新历史页。后续查询使用已加载实例，较早正文按日志游标分页。
-
-工作区按 SessionID 去重维护已打开会话，同一会话页持有 Agent 状态、历史、模型选择、输入草稿、错误和事件订阅。切换显示或进入设置不销毁会话页，也不忽略后台会话的事件。关闭需要明确确认，前端先等待打开请求结束，再按 SessionID 请求关闭。后端等待该会话的全部执行收尾并释放内存，成功后前端才移除会话页和订阅。关闭一个会话不停止其他会话的执行，不删除已保存的历史；关闭失败时保留会话页并展示错误。工具栏刷新只刷新目录和模型配置，初始化失败可以重试加载，不为已加载会话重读历史或计时。
-
-会话与执行入口：
-
-- `SelectSession(sessionID)`：加载或查询会话快照。
-- `CloseSession(sessionID)`：停止该会话的全部执行，等待收尾后释放实例，不删除历史。
-- `ListAgentHistory`：按 Agent 和日志游标向前分页。
-- `StartRun({ submissionId, sessionId, prompt, providerId, modelId, reasoningLevel })`：以显式指定的 Provider 和模型启动一次执行，推理等级省略时使用模型默认值。已有活动 Main Run 时返回 `agent.executing`。
-- `StopRun({ sessionId, runId })`：只停止指定执行，不取消其他主、子 Run。
-
-主会话 AgentID 由 SessionID 确定，子代理使用独立身份，其上下文与主会话隔离。角色、名称、状态及最近执行统计由配置与 Run 展示投影提供，不为列出 Agent 展开正文。主、子 Run 的事实各自写入所属 Agent 日志。活跃子代理持续接收实时输出，结束后未选中的正文释放；选择已结束子代理才加载历史。Run 释放后仍可按位置查询历史，再次打开会话不重建旧 Run 或继续执行。
-
-执行服务负责准入、按当前模型标识查询应用配置、接纳输入，并调用 `engine/run` 构造执行记录与 Run。Run 的记录、进度和执行证据只由所属执行路径串行访问，Loop 按轮从 Session 读取历史并构建模型上下文；运行期间通过已绑定的 Session 接纳和提交事实。Agent 展示查询读取会话已接纳的执行记录，不取得可变 Run 的引用。Coordinator 持有活跃 Run，负责执行准入、启动、取消、结算与报告续跑；控制接口只修改取消或审批控制状态，不直接修改 RunRecord。
-
-进程内通知表达执行过程中已经确定的事实，前端按展示契约直接更新状态；通知不表示日志已经成功写入。事件信封统一携带 适用的 SessionID、AgentID、RunID 和 TurnID，载荷只包含该事件所需的数据，身份字段从信封读取。生命周期通知及对应前端 DTO 不携带完整 `RunRecord`、可变 Run、冻结系统提示词、完整模型配置或内部进度；这些执行事实由 Session 持有并按业务提交协议持久化。
-
-| 通知 | 载荷与消费语义 |
-| --- | --- |
-| `run_started` | `startedAt` 表示开始时间；前端按信封中的 AgentID 和 RunID 设置当前执行。 |
-| `agent_state_changed` | `state` 表示 Agent 进入执行或等待状态。 |
-| `run_ended` | `state`、`outcome`、起止时间、轮次、工具调用数及适用的失败信息；前端按 RunID 确认结束的目标。 |
-| `subagent_started` | 子 Agent 的名称、创建时间、父 Agent 和父 Run 的标识、工具调用 ID 及初始消息；在子 Run 登记后、输出前发送。 |
-| `subagent_released` | 通过信封定位释放的子运行实例，清理其临时展示；持久化历史保留在 Session 中。 |
-
-`subagent_start` 成功后只返回子执行身份，例如 `{"agentId":"agent-1","runId":"run-1"}`。子 Run 由会话持有，不设整体时限，也不继承创建者 Main Run 的取消信号。Main Run 结束后，子 Run 继续运行，不阻塞后续主任务调度；只有子任务自行结束、显式停止该子 Run，或关闭会话、应用时才收尾。活跃子代理上限按会话统计，包含准备阶段。前端按生命周期事件更新 Agent 状态，清理临时输出前核对 RunID。
-
-主 Run 可以通过 `subagent_wait` 等待会话内的子任务报告或结束，但等待不是维持子代理运行的前提。每次最多等待 30 秒；结果包含 `status`、`mode`、`agentIds` 和 `reports`。达到等待条件时返回 `ready` 和报告引用，到期时返回 `timed_out` 和空报告数组，尚未结束的子 Run 继续运行。
-
-`report_to_parent` 交付子代理主动提交的进展，子 Run 的正常结束、失败或中断则由系统自动交付终态报告；停止后的模型不再调用工具。会话暂存报告，活动 Main Run 在后续回合接纳；会话空闲且可启动执行时，待接纳的终态报告可触发新的 Main Run。报告续跑使用真实报告作为输入，不伪造用户消息或触发用户输入 Hook。已接纳的报告不再触发额外 Run，纯进展报告不单独唤醒主代理。中断报告保留已取得的部分正文并明确任务已停止，未经用户重新要求不得自动重试。
-
-关闭会话时先禁止新增执行，再取消并等待主、子执行及结果交付完成，最后释放会话历史文件和运行资源；关闭过程中的终态报告不唤醒主代理。报告待接纳状态只驻留会话内存，不在应用重启后自动触发执行。任一会话仍有活跃主、子执行时，不允许重载应用配置。
-
-初始化后，页面按 SessionID 消费会话事件。模型请求、工具事件和历史 Entry 携带对应计时。Wails 接入按展示契约映射载荷，不直接序列化执行记录，也不重新校验本应用生成的数据结构。
-
-执行流程在各自的明确边界主动调用 event 和 hook：event 同步通知启动时绑定的接收方，hook 提供扩展分发和只读观察。通知元数据和载荷由触发流程组装，Emitter 不读取 Run、不定位 Session，也不推进执行状态或承担业务提交。Run 负责自身状态行为；Loop 负责模型与工具边界，Session 业务服务负责准入与会话收尾边界，Coordinator 负责运行生命周期边界。必要的核心数据类型引用遵循其语义归属，不为改变依赖箭头复制同形业务模型。
-
-Loop 直接编排模型回合和工具执行，提供上下文构建、模型请求、流式响应处理与摘要生成能力。模型响应中的文本、思考、推理状态和工具调用等内容块随 Assistant Entry 完整记录。正常执行先根据响应准备工具调用，再通过核心 Session 同步记录 Assistant Entry，并将同一引用交给 `Run.Accept`，之后才执行工具；主、子执行通过各自绑定的历史提交入口追加条目。主、子执行均在条目接纳后通知界面。不带工具调用的正常回答同样记录 Assistant Entry，随后结束模型循环。
-
-Loop 在每个工具返回后立即记录其真实回执，再通过 `AfterToolExecution` 发送只读通知。回执正文及身份记录后不再覆盖；通知按注册顺序执行，单个处理器失败不阻断其他处理器，汇总错误只记录日志并继续后续流程，不重试工具。历史保存失败会终止当前执行，已取得真实回执的调用不改写为中断回执，只为尚未取得回执的调用补齐中断结果。工具输出的格式化、截断及必要安全处理应在保存和对外暴露之前完成；Session 回执不承担外部原始响应的完整审计存储。
-
-每次模型请求前，Loop 从所属 Agent 的历史读取已接纳的条目；系统提示词属于本次执行的冻结参数。`BuildContext` 只选择最近摘要、保留原文及后续历史中的模型可见条目，`ModelContext.Entries` 与 Session 共享只读 Entry 指针，不批量复制条目，不进行工具配对重排，也不设置请求态保护字段。`AfterContextBuild` 只读观察构建结果，观察失败只记录日志，不改写正文或阻断模型请求；上下文不提供返回替代正文的 Hook。展示性思考块保存在历史中，由 Provider 编码时跳过，不通过改写 Entry 删除。
-
-上下文构建不执行容量检查或压缩；构建完成后，Loop 单独评估历史正文、系统提示词、工具定义和输出预留的预算，达到窗口九成时按需压缩较早历史。压缩按稳定消息标识定位当前用户输入，工具声明及全部回执作为完整交互选择或摘要。摘要预算先扣除必留原文和请求开销，保留部分已超限时明确返回资源上限错误，不通过压缩必留原文规避限制。摘要通过统一历史入口提交，同时保存活跃上下文中的已加载工具名称。后续轮次从摘要及后续回执恢复加载事实。摘要生成或提交失败会阻止本次常规模型请求，不重新执行已有副作用的工具。Provider 在完整请求编码后执行最终本地容量检查；预算仍接近上限时仅在待发送请求中注入收尾提醒。已有最终回答的执行直接结算，不再发起模型或摘要请求。
-
-会话创建与工具执行根据所属 ProjectID 取得项目记录，只有 active 项目可创建新会话或执行目录操作。工具相对路径按 `Project.Path` 解析，文件读取与补丁写入继续校验项目目录边界和符号链接，Bash 的工作目录必须位于项目内，但不提供进程级沙箱隔离。
-
-`storage` 管理项目配置文件、SQLite 会话元数据及历史日志加载和恢复；`storage/jsonl` 负责追加日志文件读写。`Store` 在关闭时释放数据库连接；会话元数据仓储通过原子 SQL 更新，不额外加仓储锁。手动改名和自动命名由业务层发起，统一携带读取到的原标题进行原子条件更新；原标题不匹配时返回冲突，不自动重试，且不修改标题或时间戳。自动标题在业务层生成，仅在读取到空标题时尝试写入，已有标题时直接跳过。`engine/session.Session` 使用数据锁取得快照或接纳 Entry、执行记录、用量和耗时，使用独立的同步提交锁保证接纳与日志追加顺序，不在持有数据锁时等待存储；Run 自身不设置更新锁，展示查询只读取 Session 发布的记录值。历史写入失败保留内存更新，重复 Entry 不重复写入。`service/configuration` 原子发布应用配置；Coordinator 控制重载与执行准入，配置 I/O 不持有索引锁。Coordinator 按 SessionID 串行化会话生命周期和执行准入，命令锁不覆盖模型和工具执行；锁登记包含持有者和等待者，全部退出后回收。数据锁只保护修改和快照，排序及展示计算在锁外。不同会话独立加载、执行和释放。
-
-运行期在首次接纳 Entry 和模型请求收尾时增量更新统计，普通 Run 更新不扫描已有 Entry；只在执行准入或必要恢复时重建条目统计。Run 完成本次模型和工具执行后，将终态、展示统计、累计用量及稳定身份的 Run Entry 放入同一次历史提交，不等待或取消会话内的独立子执行。结束节点不进入模型上下文，同一 Run 重复结算不创建第二个节点；主、子 Run 各自保存累计值，不将子 Run 再次计入父 Run。模型上下文从日志中的活跃历史构建，不受界面页大小限制。普通回答、摘要和风险审核分别记录模型请求与用量，失败或取消时仍保存已取得用量，未上报分项保持未知。
-
-完整业务记录生成后先更新内存，再立即追加一行 JSONL；不逐 token 写日志，不在每条记录、执行结束或退出时额外 fsync，磁盘刷写交给操作系统，不承诺断电持久化。编码、取消和写入错误均向调用方返回，不回滚内存，也不封锁会话；关闭会话时释放内存实例，未成功写入的内存记录可能随实例释放或进程退出而丢失。同一 Entry 的重复提交不会自动补写日志。追加 I/O 失败可能已经产生部分写入，不能据此认定操作可安全重试。执行终态已在内存接纳时，保存失败只报告错误并正常释放执行占用，不反复重试结算。不支持运行期间从外部修改文件。日志层读取时只交付完整行，不完整尾行先备份再截断；业务重放遇到完整坏行明确报错。
-
-创建会话先建立主日志，再写入 SQLite 元数据；写入失败时清理本次建立的日志目录。应用退出先拒绝新操作，停止并等待活动执行，随后释放会话实例、清理本次新建的空会话并关闭存储。
-
-会话加载时从 Agent 日志恢复运行展示与活跃上下文，并为未完成执行补齐必要回执和中断终态。恢复不请求模型、不执行工具，也不恢复审批。
-
-会话历史只接受匹配版本的单 Event 结构，无法识别的完整日志行明确报错，不自动迁移真实历史。会话元数据以 SQLite 为准，不能从历史日志重建整个数据库。运行前备份数据库与对应日志，回滚时一并恢复匹配的程序、数据库和日志。
+- `/stop`：中止当前正在执行的任务
+- `/new`：开启新对话段（长期记忆保持不变）
+- `/cd [路径]`：查看或切换当前工作目录
+- `/model [provider/model [推理档位]]`：查看或切换模型
+- `/mode [ask|auto|bypass]`：查看或切换高危工具审批模式（待审批时直接回 `同意` / `拒绝`）
+- `/compact [关注点]`：手动压缩上下文
+- `/schedules`：查看所有定时提醒与周期任务
+- `/status`：查看在线状态、模型、目录与统计
+- `/help`：显示全部指令

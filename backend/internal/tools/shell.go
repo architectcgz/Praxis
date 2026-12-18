@@ -29,7 +29,7 @@ const shellInputSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "Working directory (absolute or project-relative); defaults to the project root"
+      "description": "Working directory (absolute or relative to the active working directory); defaults to the current working directory"
     },
     "timeout": {
       "type": "number",
@@ -101,7 +101,7 @@ func NewBash(shell string) Tool {
 		description: "Run local Bash commands or scripts only for builds, checks, git, or tasks without a " +
 			"dedicated tool; returns combined stdout and stderr. Prefer search_files for searching code, " +
 			"read_file for inspecting files, and apply_patch for editing files. Accepts command plus optional " +
-			"path (project-relative or absolute) and timeout (seconds). Paths are unrestricted and no OS-level " +
+			"path (relative to the working directory or absolute) and timeout (seconds). Paths are unrestricted and no OS-level " +
 			"process sandbox is provided; execution requires authorization or approval. " +
 			fmt.Sprintf(
 				"If output or encoded result exceeds %d bytes, full output is saved to a session temp file "+
@@ -169,7 +169,7 @@ func powerShellDescription(edition PowerShellEdition, exposeInitially bool) stri
 	}
 	builder.WriteString(
 		"Prefer search_files for searching code, read_file for inspecting files, and apply_patch for editing " +
-			"files. Accepts command plus optional path (project-relative or absolute) and timeout (seconds). " +
+			"files. Accepts command plus optional path (relative to the working directory or absolute) and timeout (seconds). " +
 			"Paths are unrestricted and no OS-level process sandbox is provided; execution requires authorization " +
 			"or approval. ",
 	)
@@ -236,7 +236,7 @@ func newShellTool(spec shellRunnerSpec) Tool {
 				)
 			}
 			// 可选起始工作目录：省略时默认当前项目根目录，纯词法规范化为绝对路径并冻结供审批展示与执行。
-			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, true)
+			normalizedPath, pathErr := preparePath(env.WorkDir, args.Path, true)
 			if pathErr != nil {
 				return args, pathErr
 			}

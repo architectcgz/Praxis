@@ -6,14 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"praxis/core"
 	"praxis/internal/config"
-	"praxis/internal/core/naming"
 	"praxis/internal/core/run"
 	"praxis/internal/core/session"
+	"praxis/internal/memory"
+	"praxis/internal/modelcall"
 	"praxis/internal/platform"
+	"praxis/internal/proactive"
 	"praxis/internal/provider/httpclient"
 	"praxis/internal/storage/history"
 	"praxis/internal/storage/sqlite"
@@ -25,31 +28,37 @@ const (
 	cleanupTimeout     = 30 * time.Second
 )
 
-// Options 定义启动装配阶段由 SDK 注入的事件出口、受信内部 Hook 与后台任务父上下文。
-// Emitter 与 Parent 由调用方保证非空。
+// Options 定义启动装配阶段由守护层注入的目录覆盖、事件出口、系统提示词构造器与主动触达回调。
 type Options struct {
-	Emitter func(core.Event)
-	Hooks   []any
-	Parent  context.Context
+	DataDir           string
+	LogToStderr       bool
+	Emitter           func(core.Event)
+	Hooks             []any
+	BuildSystemPrompt func(workDir string) string
+	RunScheduled      func(ctx context.Context, job proactive.Schedule) error
+	RunHeartbeat      func(ctx context.Context) (bool, error)
 }
 
-// Runtime 保存启动装配完成的只读共享运行时组件与底层资源，由 sdk.App 托管生命周期与退出排空。
+// Runtime 保存启动装配完成的只读共享运行时组件与底层资源，由 daemon.Service 托管生命周期与退出排空。
 type Runtime struct {
 	Root        config.DataRoot
 	Config      *config.Config
 	Database    *sqlite.Database
 	History     *history.Store
-	Naming      *naming.Service
+	Memory      *memory.Store
+	Proactive   *proactive.Engine
 	Coordinator *run.Coordinator
+	ModelClient modelcall.Client
+	HTTPClient  *http.Client
 	Session     session.Dependencies
 
-	logger     *platform.Logger
-	httpClient *httpclient.Client
-	prevLogger *slog.Logger
+	logger        *platform.Logger
+	rawHTTPClient *httpclient.Client
+	prevLogger    *slog.Logger
 }
 
-// Assemble 按确定性依赖拓扑完成数据目录就绪、日志打开、工具注册、配置加载、元数据库初始化与打开、
-// 历史存储、模型客户端以及 Naming/Hook/Coordinator 装配；任一步失败按逆序释放已开资源并返回结构化错误。
+// Assemble 按确定性依赖拓扑完成数据目录就绪、日志、配置、数据库、历史、记忆、主动引擎、工具与 Coordinator 装配；
+// 任一步失败按逆序释放已开资源并返回结构化错误。
 func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	startupCtx, cancel := context.WithTimeout(ctx, startupWaitTimeout)
 	defer cancel()
@@ -69,7 +78,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		}
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer closeCancel()
-		// 逆序释放已打开资源，避免启动失败残留 SQLite 文件锁或日志句柄；清理次错不覆盖主错误。
 		for i := len(cleanups) - 1; i >= 0; i-- {
 			cleanupErr := cleanups[i](closeCtx)
 			if cleanupErr == nil {
@@ -93,7 +101,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		return nil, err
 	}
 
-	root, err := config.ResolveDataRoot()
+	root, err := config.ResolveDataRoot(opts.DataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +109,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		return nil, err
 	}
 
-	logger, err = platform.OpenLogger(root.ApplicationLog)
+	logger, err = platform.OpenLogger(root.ApplicationLog, opts.LogToStderr)
 	if err != nil {
 		return nil, err
 	}
@@ -112,9 +120,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		return logger.Close()
 	})
 	logger.Info("application assemble started", "root", root.Root)
-
-	spill := tools.NewOutputSpill(root.ToolOutput)
-	registry := registerBuiltinTools()
 
 	cfg, err := loadInitialConfig(startupCtx, root)
 	if err != nil {
@@ -132,26 +137,38 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 
 	historyStore := history.New(root.Root)
 
-	httpClient, modelClient := newModelClient(cfg)
+	memStore := memory.NewStore(root.MemoryDir)
+	if err := memStore.EnsureInitialized(); err != nil {
+		return nil, err
+	}
+
+	rawHTTP, modelClient := newModelClient(cfg)
 	cleanups = append(cleanups, func(context.Context) error {
-		httpClient.CloseIdleConnections()
+		rawHTTP.CloseIdleConnections()
 		return nil
 	})
 
-	namingSvc, coordinator, err := assembleCoordinator(
+	proactiveEngine := proactive.NewEngine(proactive.Dependencies{
+		Store:        db,
+		Config:       cfg.Settings.Proactive,
+		RunScheduled: opts.RunScheduled,
+		RunHeartbeat: opts.RunHeartbeat,
+	})
+
+	spill := tools.NewOutputSpill(root.ToolOutput)
+	registry := registerBuiltinTools(rawHTTP.Standard(), memStore, proactiveEngine)
+
+	coordinator, err := assembleCoordinator(
 		opts,
 		cfg,
 		registry,
 		spill,
-		db,
 		modelClient,
 	)
 	if err != nil {
 		return nil, err
 	}
-	cleanups = append(cleanups, namingSvc.Shutdown)
 
-	// OnDeregister 由 SDK 为每个 Session 按所属 Project 实例单独绑定。
 	sessionDeps := session.Dependencies{
 		History:             historyStore,
 		PrimaryName:         cfg.Agents.Primary().Name,
@@ -166,22 +183,25 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	logger.Info("application assemble completed")
 	ready = true
 	return &Runtime{
-		Root:        root,
-		Config:      cfg,
-		Database:    db,
-		History:     historyStore,
-		Naming:      namingSvc,
-		Coordinator: coordinator,
-		Session:     sessionDeps,
-		logger:      logger,
-		httpClient:  httpClient,
-		prevLogger:  prevLogger,
+		Root:          root,
+		Config:        cfg,
+		Database:      db,
+		History:       historyStore,
+		Memory:        memStore,
+		Proactive:     proactiveEngine,
+		Coordinator:   coordinator,
+		ModelClient:   modelClient,
+		HTTPClient:    rawHTTP.Standard(),
+		Session:       sessionDeps,
+		logger:        logger,
+		rawHTTPClient: rawHTTP,
+		prevLogger:    prevLogger,
 	}, nil
 }
 
-// CloseResources 仅在 SDK 完成任务停运、会话关闭与空会话清理后调用，按序关闭连接池、数据库与日志。
+// CloseResources 在守护层完成任务停运与会话关闭后调用，按序关闭连接池、数据库与日志。
 func (r *Runtime) CloseResources(ctx context.Context) error {
-	r.httpClient.CloseIdleConnections()
+	r.rawHTTPClient.CloseIdleConnections()
 
 	var errs []error
 	if err := r.Database.Close(ctx); err != nil {
@@ -199,8 +219,6 @@ func (r *Runtime) CloseResources(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// mapStartupContextError 在应用启动边界将未编码的取消与超时统一归类为 application.startup_failed；
-// 已由各底层边界编码的 *core.Error 直接透传，避免覆盖原有精准错误码。
 func mapStartupContextError(err error) error {
 	if err == nil || core.CodeOf(err) != "" {
 		return err

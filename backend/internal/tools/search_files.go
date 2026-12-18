@@ -47,7 +47,7 @@ const searchFilesInputSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "Directory or file to search (absolute or project-relative); defaults to the project root"
+      "description": "Directory or file to search (absolute or relative to the active working directory); defaults to the working directory"
     },
     "glob": {
       "type": "string",
@@ -108,8 +108,8 @@ func NewSearchFiles(rgPath string) Tool {
 		Description: "Preferred read-only code and text search tool powered by bundled ripgrep " +
 			"(faster than shell grep/find/Select-String, approval-free, and safe to run concurrently). " +
 			"Respects .gitignore (including outside git repos) and does not follow symlinks. " +
-			"Relative paths resolve from project root; absolute paths are also supported. Supports glob, " +
-			"fixedStrings, ignoreCase, and maxResults; returns JSON matches with path (relative inside project, " +
+			"Relative paths resolve from the current working directory; absolute paths are also supported. Supports glob, " +
+			"fixedStrings, ignoreCase, and maxResults; returns JSON matches with path (relative inside working directory, " +
 			"absolute outside), line, and text.",
 		InputSchema: json.RawMessage(
 			fmt.Sprintf(
@@ -155,7 +155,7 @@ func NewSearchFiles(rgPath string) Tool {
 				)
 			}
 			// 可选路径：省略时默认当前项目根目录，纯词法规范化为绝对路径并冻结。
-			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, true)
+			normalizedPath, pathErr := preparePath(env.WorkDir, args.Path, true)
 			if pathErr != nil {
 				return args, pathErr
 			}
@@ -269,7 +269,7 @@ func runSearchFiles(
 		return toolExecutionFailedResult("Failed to start ripgrep.", fmt.Errorf("start ripgrep: %w", err))
 	}
 
-	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, searchDir, env.ProjectPath)
+	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, searchDir, env.WorkDir)
 	if truncated {
 		cancelCause(errSearchLimitReached)
 	}

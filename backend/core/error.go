@@ -16,7 +16,6 @@ func (c ErrorCode) Error() string {
 // 组 A：宿主 / RPC 传输与通用业务码。
 const (
 	ErrInvalidRequest           ErrorCode = "invalid_request"
-	ErrBindingUnavailable       ErrorCode = "binding_unavailable"
 	ErrRequestCanceled          ErrorCode = "request_canceled"
 	ErrRequestTimeout           ErrorCode = "request_timeout"
 	ErrApplicationStartupFailed ErrorCode = "application.startup_failed"
@@ -32,7 +31,6 @@ const (
 const (
 	ErrConfigurationReadFailed    ErrorCode = "configuration.read_failed"
 	ErrConfigurationInvalid       ErrorCode = "configuration.invalid"
-	ErrProjectInvalid             ErrorCode = "project.invalid"
 	ErrAgentExecuting             ErrorCode = "agent.executing"
 	ErrModelNotConfigured         ErrorCode = "model.not_configured"
 	ErrStorageIncompatibleVersion ErrorCode = "storage.incompatible_version"

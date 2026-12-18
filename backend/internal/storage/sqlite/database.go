@@ -21,7 +21,7 @@ import (
 
 const (
 	dbFileName    = "praxis.db"
-	schemaVersion = 1
+	schemaVersion = 2
 )
 
 // Database 独占统一元数据库 praxis.db 的连接句柄，上层完成排空后须调用 Close 释放。
@@ -233,31 +233,41 @@ func initSchema(ctx context.Context, db *sql.DB, dbPath string) (retErr error) {
 	}()
 
 	ddl := fmt.Sprintf(`
-		CREATE TABLE projects (
-			id TEXT PRIMARY KEY NOT NULL,
-			name TEXT NOT NULL,
-			path TEXT NOT NULL,
-			path_key TEXT NOT NULL UNIQUE,
-			state TEXT NOT NULL CHECK (state IN ('active', 'archived')),
-			created_at INTEGER NOT NULL CHECK (created_at > 0),
-			updated_at INTEGER NOT NULL CHECK (updated_at > 0)
-		);
-		CREATE INDEX idx_projects_updated
-			ON projects (updated_at DESC, id ASC);
-
 		CREATE TABLE sessions (
 			id TEXT PRIMARY KEY NOT NULL,
-			project_id TEXT NOT NULL REFERENCES projects(id),
 			title TEXT NOT NULL DEFAULT '',
+			work_dir TEXT NOT NULL,
 			state TEXT NOT NULL CHECK (state IN ('active', 'archived')),
 			approval_mode TEXT CHECK (approval_mode IS NULL OR approval_mode IN ('ask', 'auto', 'bypass')),
 			created_at INTEGER NOT NULL CHECK (created_at > 0),
 			updated_at INTEGER NOT NULL CHECK (updated_at > 0)
 		);
-		CREATE INDEX idx_sessions_project_updated
-			ON sessions (project_id, updated_at DESC, id ASC);
 		CREATE INDEX idx_sessions_updated
 			ON sessions (updated_at DESC, id ASC);
+
+		CREATE TABLE schedules (
+			id TEXT PRIMARY KEY NOT NULL,
+			name TEXT NOT NULL UNIQUE,
+			kind TEXT NOT NULL CHECK (kind IN ('once', 'cron')),
+			cron_expr TEXT NOT NULL DEFAULT '',
+			run_at INTEGER NOT NULL DEFAULT 0,
+			timezone TEXT NOT NULL,
+			prompt TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+			next_run_at INTEGER NOT NULL DEFAULT 0,
+			last_run_at INTEGER NOT NULL DEFAULT 0,
+			last_status TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL CHECK (created_at > 0),
+			updated_at INTEGER NOT NULL CHECK (updated_at > 0)
+		);
+		CREATE INDEX idx_schedules_due
+			ON schedules (enabled, next_run_at ASC);
+
+		CREATE TABLE daemon_state (
+			key TEXT PRIMARY KEY NOT NULL,
+			value TEXT NOT NULL,
+			updated_at INTEGER NOT NULL CHECK (updated_at > 0)
+		);
 
 		PRAGMA user_version = %d;
 	`, schemaVersion)
@@ -302,11 +312,11 @@ func verifyAndConfigureDB(ctx context.Context, db *sql.DB, dbPath string) error 
 	var tableCount int
 	if err := db.QueryRowContext(
 		ctx,
-		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'sessions')`,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'schedules', 'daemon_state')`,
 	).Scan(&tableCount); err != nil {
 		return mapDBError(ctx, dbPath, fmt.Sprintf("inspect required tables in %s", dbPath), err)
 	}
-	if tableCount != 2 {
+	if tableCount != 3 {
 		return corruptedDBError(
 			dbPath,
 			fmt.Errorf("database %s is missing required tables", dbPath),
@@ -318,12 +328,16 @@ func verifyAndConfigureDB(ctx context.Context, db *sql.DB, dbPath string) error 
 		query string
 	}{
 		{
-			table: "projects",
-			query: `SELECT id, name, path, path_key, state, created_at, updated_at FROM projects LIMIT 0`,
+			table: "sessions",
+			query: `SELECT id, title, work_dir, state, approval_mode, created_at, updated_at FROM sessions LIMIT 0`,
 		},
 		{
-			table: "sessions",
-			query: `SELECT id, project_id, title, state, approval_mode, created_at, updated_at FROM sessions LIMIT 0`,
+			table: "schedules",
+			query: `SELECT id, name, kind, cron_expr, run_at, timezone, prompt, enabled, next_run_at, last_run_at, last_status, created_at, updated_at FROM schedules LIMIT 0`,
+		},
+		{
+			table: "daemon_state",
+			query: `SELECT key, value, updated_at FROM daemon_state LIMIT 0`,
 		},
 	}
 	for _, check := range columnChecks {

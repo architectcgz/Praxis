@@ -3,21 +3,28 @@ version: '3'
 vars:
   APP_NAME: praxis
   BIN_DIR: bin
-  VITE_PORT: '{{.WAILS_VITE_PORT | default 9245}}'
 
 tasks:
   build:
-    desc: 构建当前平台的桌面应用，不启动服务
+    desc: 构建当前平台的单文件常驻助手程序，不启动服务
     vars:
-      BUILD_FLAGS: '{{if ne .DEV "true"}}-tags production{{end}}'
-      LINK_FLAGS: '{{if ne .DEV "true"}}-s -w{{if eq OS "windows"}} -H windowsgui{{end}}{{end}}'
+      LINK_FLAGS: '-s -w'
     cmds:
-      - task: frontend
       - task: ripgrep
-      - defer: node -e "require('node:fs').rmSync('wails_windows_{{ARCH}}.syso', {force:true})"
-      - cmd: wails3 generate syso -arch {{ARCH}} -icon build/windows/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out wails_windows_{{ARCH}}.syso
-        platforms: [windows]
-      - go build {{.BUILD_FLAGS}} -trimpath -buildvcs=false -ldflags="{{.LINK_FLAGS}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}{{exeExt}}" .
+      - go build -trimpath -buildvcs=false -ldflags="{{.LINK_FLAGS}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}{{exeExt}}" .
+
+  build:linux:
+    desc: 交叉编译 Linux amd64 单文件程序（无 CGO）
+    cmds:
+      - task: ripgrep
+        vars:
+          TARGET_OS: linux
+          TARGET_ARCH: amd64
+      - cmd: go build -trimpath -buildvcs=false -ldflags="-s -w" -o "{{.BIN_DIR}}/{{.APP_NAME}}-linux-amd64" .
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
 
   ripgrep:
     desc: 按目标架构下载官方 ripgrep 并校验 SHA256，提取随包二进制至输出目录
@@ -27,43 +34,9 @@ tasks:
     cmds:
       - go run ./build/prepare_ripgrep.go -os {{.TARGET_OS}} -arch {{.TARGET_ARCH}} -out {{.BIN_DIR}} -cache .task/ripgrep
 
-  bindings:
-    desc: 生成 Wails 3 TypeScript 接口及服务绑定
-    vars:
-      BUILD_FLAGS: '{{if ne .DEV "true"}}-tags production{{end}}'
+  check:
+    desc: 执行 Go 静态检查与编译验证
     cmds:
-      - wails3 generate bindings -ts -i -f '{{.BUILD_FLAGS}}' -d ../frontend/bindings
-
-  frontend:install:
-    desc: 按锁文件安装前端依赖
-    dir: ../frontend
-    sources:
-      - package.json
-      - package-lock.json
-    generates:
-      - node_modules/.package-lock.json
-    cmds:
-      - npm ci
-
-  frontend:
-    desc: 生成绑定并构建、同步嵌入资源
-    deps: [frontend:install, bindings]
-    dir: ../frontend
-    cmds:
-      - npm run build
-
-  common:dev:frontend:
-    desc: 启动前端开发服务，仅供明确授权后的开发使用
-    dir: ../frontend
-    cmds:
-      - npm run dev -- --port {{.VITE_PORT}} --strictPort
-
-  run:
-    desc: 运行已构建的桌面应用
-    cmds:
-      - './{{.BIN_DIR}}/{{.APP_NAME}}{{exeExt}}'
-
-  dev:
-    desc: 启动桌面开发环境，仅在明确授权后使用
-    cmds:
-      - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
+      - go build ./...
+      - go vet ./...
+      - go list ./...

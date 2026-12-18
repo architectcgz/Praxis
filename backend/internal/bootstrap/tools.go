@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,14 +12,30 @@ import (
 	"praxis/internal/tools"
 )
 
-// registerBuiltinTools 构造并冻结全局内置业务工具注册表：按宿主机实际可用环境自动探测并注册命令工具，
-// 缺失任一命令解释器均仅记日志而不阻断启动。
-func registerBuiltinTools() *tools.ToolRegistry {
+// registerBuiltinTools 构造并冻结全局内置业务工具注册表：涵盖文件/搜索/补丁/联网/记忆/定时工具，
+// 并按宿主机可用环境自动探测并注册命令工具，缺失任一解释器仅记日志而不阻断启动。
+func registerBuiltinTools(
+	httpClient *http.Client,
+	memStore tools.MemoryStore,
+	schedMgr tools.ScheduleManager,
+) *tools.ToolRegistry {
 	registry := tools.NewRegistry()
 
 	registry.Register(tools.NewReadFile())
 	registry.Register(tools.NewSearchFiles(tools.ResolveRipgrepBinary()))
 	registry.Register(tools.NewApplyPatch())
+	registry.Register(tools.NewWebFetch(httpClient))
+
+	if memStore != nil {
+		for _, t := range tools.NewMemoryTools(memStore) {
+			registry.Register(t)
+		}
+	}
+	if schedMgr != nil {
+		for _, t := range tools.NewScheduleTools(schedMgr) {
+			registry.Register(t)
+		}
+	}
 
 	bashPath := findBash()
 	if bashPath != "" {

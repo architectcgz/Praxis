@@ -21,10 +21,10 @@ type RuntimeSnapshot struct {
 	Subagents []ActiveRun
 }
 
-func (c *Coordinator) ActiveSnapshot(projectID, sessionID string) RuntimeSnapshot {
+func (c *Coordinator) ActiveSnapshot(sessionID string) RuntimeSnapshot {
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.projectID != projectID || slot.kind != slotRun {
+	if slot == nil || slot.kind != slotRun {
 		c.mu.Unlock()
 		return RuntimeSnapshot{}
 	}
@@ -36,10 +36,10 @@ func (c *Coordinator) ActiveSnapshot(projectID, sessionID string) RuntimeSnapsho
 	return RuntimeSnapshot{Primary: new(r.snapshot()), Subagents: r.children.snapshots()}
 }
 
-func (c *Coordinator) ResolveApproval(ctx context.Context, projectID string, decision approval.Decision) error {
+func (c *Coordinator) ResolveApproval(ctx context.Context, decision approval.Decision) error {
 	c.mu.Lock()
 	slot := c.slots[decision.SessionID]
-	valid := slot != nil && slot.kind == slotRun && slot.projectID == projectID &&
+	valid := slot != nil && slot.kind == slotRun &&
 		slot.run != nil && slot.stopCause == nil &&
 		slot.agentID == decision.AgentID && slot.runID == decision.RunID
 	c.mu.Unlock()
@@ -50,13 +50,13 @@ func (c *Coordinator) ResolveApproval(ctx context.Context, projectID string, dec
 }
 
 // StopRun 精确绑定原任务。锁外仅调用已经捕获的取消函数，不再按会话重新查找。
-func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID, runID string) error {
+func (c *Coordinator) StopRun(ctx context.Context, sessionID, agentID, runID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.projectID != projectID || slot.kind != slotRun {
+	if slot == nil || slot.kind != slotRun {
 		c.mu.Unlock()
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
 	}
@@ -80,10 +80,10 @@ func (c *Coordinator) StopRun(ctx context.Context, projectID, sessionID, agentID
 }
 
 // StopSession 只在会话关门并排空短操作后调用。输入检查未返回时只登记停止，不打断检查。
-func (c *Coordinator) StopSession(ctx context.Context, projectID, sessionID string) error {
+func (c *Coordinator) StopSession(ctx context.Context, sessionID string) error {
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.projectID != projectID {
+	if slot == nil {
 		c.mu.Unlock()
 		return nil
 	}

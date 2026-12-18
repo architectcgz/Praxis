@@ -67,7 +67,6 @@ func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
 		r.emit("", core.RunExitedUncommitted{State: core.AgentFailed, Error: *summary.Error})
 	}
 	result := hook.RunResult{
-		ProjectID:   r.sess.ProjectID(),
 		SessionID:   r.sess.ID(),
 		AgentID:     r.agent.ID(),
 		RunID:       r.id,

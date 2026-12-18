@@ -88,6 +88,14 @@ func NewClient(proxy Proxy) *Client {
 	}
 }
 
+// Standard 返回遵循全局代理策略的标准 *http.Client，供联网工具与消息通道复用连接池。
+func (c *Client) Standard() *http.Client {
+	if c == nil {
+		return http.DefaultClient
+	}
+	return c.standard
+}
+
 // DoStream 发起流式 HTTP 请求（用于 SSE Stream），对响应体单次 Read 应用读空闲超时。
 func (c *Client) DoStream(req *http.Request) (*http.Response, error) {
 	return c.stream.Do(req)

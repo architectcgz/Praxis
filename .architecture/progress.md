@@ -7,61 +7,67 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 
 # Praxis 需求完成度
 
-- **总进度**：`0 / 21`
+- **总进度**：`20 / 22`
 - **状态说明**：`[TODO]` 未开始 | `[IN_PROGRESS]` 开发中 | `[DONE]` 全部验收达标 | `[BLOCKED]` 受阻
 
-## 工作区与会话管理（0 / 3）
+## 消息渠道与聊天交互（1 / 3）
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-WS-01` | 本地项目注册与管理 | `[IN_PROGRESS]` | `contract-validation`, `design-core`, `design-platform`, `design-project`, `design-storage`, `design-sdk`, `design-wails`, `design-frontend-workspace` | - | - |
-| `REQ-WS-02` | 任务会话的创建、检索与整理 | `[IN_PROGRESS]` | `contract-validation`, `design-core`, `design-storage`, `design-project`, `design-naming`, `design-hook`, `contract-events`, `design-config`, `design-session`, `design-sdk`, `design-wails`, `design-frontend-session`, `design-frontend-workspace` | - | - |
-| `REQ-WS-03` | 多会话页签并行与安全关闭 | `[IN_PROGRESS]` | `design-system`, `design-project`, `contract-events`, `design-session`, `design-run`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-session`, `design-frontend-workspace` | - | - |
+| `REQ-CHAN-01` | 多通道抽象与 QQ 官方单聊接入 | `[IN_PROGRESS]` | `design-channel`, `design-daemon`, `design-config` | - | 代码构建与静态检查通过，待用户填入 QQ 凭据人工实机联调 |
+| `REQ-CHAN-02` | 流式回复体验与自然消息聚合 | `[IN_PROGRESS]` | `design-channel`, `design-daemon` | - | 代码构建与静态检查通过，待 QQ 真机单聊流式与降级人工回归 |
+| `REQ-CHAN-03` | 快捷控制指令与聊天内审批交互 | `[DONE]` | `design-daemon`, `design-session`, `design-approval` | 2026-12-19 | - |
 
-## 主任务执行与长对话（0 / 4）
-
-| REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
-| --- | --- | --- | --- | --- | --- |
-| `REQ-EXEC-01` | 单会话独占主任务与忙时反馈 | `[IN_PROGRESS]` | `contract-events`, `contract-error-protocol`, `contract-validation`, `design-project`, `design-hook`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-| `REQ-EXEC-02` | 透明的实时执行过程与终态反馈 | `[IN_PROGRESS]` | `contract-error-protocol`, `contract-events`, `design-core`, `design-platform`, `design-hook`, `design-provider`, `design-modelcall`, `design-session`, `design-run`, `design-run-loop`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-session`, `design-frontend-agent` | - | - |
-| `REQ-EXEC-03` | 随时中止主任务 | `[IN_PROGRESS]` | `contract-events`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-| `REQ-EXEC-04` | 长对话自动延续与超限保护 | `[IN_PROGRESS]` | `design-context`, `design-run`, `design-run-loop`, `design-sdk`, `design-frontend-agent` | - | - |
-
-## 模型接入与配置管理（0 / 2）
+## 人设与长期记忆（2 / 2）
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-MODEL-01` | 本地文件配置与开箱引导 | `[IN_PROGRESS]` | `contract-error-protocol`, `contract-validation`, `design-config`, `design-naming`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-workspace` | - | - |
-| `REQ-MODEL-02` | 按会话独立选用模型与推理深度 | `[IN_PROGRESS]` | `design-core`, `design-config`, `design-provider`, `design-modelcall`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-agent` | - | - |
+| `REQ-MEM-01` | 可定制陪伴人设与持久核心档案 | `[DONE]` | `design-memory`, `design-config`, `design-run`, `design-tools` | 2026-12-19 | - |
+| `REQ-MEM-02` | 可检索的长期笔记与事实记忆 | `[DONE]` | `design-memory`, `design-tools` | 2026-12-19 | - |
 
-## 本地工具与安全控制（0 / 3）
-
-| REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
-| --- | --- | --- | --- | --- | --- |
-| `REQ-TOOL-01` | 本地文件读写、搜索与命令能力 | `[IN_PROGRESS]` | `contract-error-protocol`, `contract-validation`, `design-platform`, `design-hook`, `design-tools`, `design-toolexecution`, `design-bootstrap`, `design-sdk`, `design-wails`, `design-frontend-foundation`, `design-frontend-agent` | - | - |
-| `REQ-TOOL-02` | 工具按需暴露与最小权限边界 | `[IN_PROGRESS]` | `contract-validation`, `design-tools`, `design-toolexecution`, `design-bootstrap`, `design-sdk` | - | - |
-| `REQ-TOOL-03` | 分级审批策略与知情确认 | `[IN_PROGRESS]` | `contract-events`, `design-approval`, `design-toolexecution`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-
-## 主子代理协作（0 / 3）
+## 主动触达与定时任务（2 / 2）
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-COLLAB-01` | 委派最小权限的独立子代理 | `[IN_PROGRESS]` | `design-tools`, `design-run`, `design-sdk`, `design-frontend-agent` | - | - |
-| `REQ-COLLAB-02` | 子代理过程可控、可观测与结果回流 | `[IN_PROGRESS]` | `contract-events`, `design-tools`, `design-run`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-| `REQ-COLLAB-03` | 主子任务严格同生共死 | `[IN_PROGRESS]` | `design-system`, `design-run`, `design-bootstrap`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
+| `REQ-PROACT-01` | 对话式创建与持久化的定时提醒与周期任务 | `[DONE]` | `design-proactive`, `design-storage`, `design-tools`, `design-daemon` | 2026-12-19 | - |
+| `REQ-PROACT-02` | 遵守免打扰时段的适度主动关怀 | `[DONE]` | `design-proactive`, `design-daemon`, `design-memory` | 2026-12-19 | - |
 
-## 历史回顾与恢复（0 / 3）
-
-| REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
-| --- | --- | --- | --- | --- | --- |
-| `REQ-HIST-01` | 主、子代理历史完整可回溯与流畅翻阅 | `[IN_PROGRESS]` | `contract-history-jsonl`, `contract-events`, `design-core`, `design-storage`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-| `REQ-HIST-02` | 异常退出安全恢复与损坏数据保护 | `[IN_PROGRESS]` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation`, `design-core`, `design-storage`, `design-bootstrap`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-| `REQ-HIST-03` | 全量准确的消耗统计与未知值区分 | `[IN_PROGRESS]` | `contract-history-jsonl`, `design-core`, `design-storage`, `design-session`, `design-sdk`, `design-frontend-session`, `design-frontend-agent` | - | - |
-
-## 桌面交互与体验（0 / 3）
+## 主任务执行与长对话（4 / 4）
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-UI-01` | 桌面窗口适配、键盘操作与焦点隔离 | `[IN_PROGRESS]` | `design-wails`, `design-frontend-foundation`, `design-frontend-workspace`, `design-frontend-agent` | - | - |
-| `REQ-UI-02` | 主题切换、减少动效与精简界面 | `[IN_PROGRESS]` | `design-frontend-foundation`, `design-frontend-workspace` | - | - |
-| `REQ-UI-03` | 可行动的错误反馈与异步状态区分 | `[IN_PROGRESS]` | `contract-error-protocol`, `design-core`, `design-platform`, `design-wails`, `design-frontend-foundation`, `design-frontend-workspace`, `design-frontend-session`, `design-frontend-agent` | - | - |
+| `REQ-EXEC-01` | 单一连续主对话与有序执行 | `[DONE]` | `contract-events`, `design-session`, `design-run`, `design-daemon` | 2026-12-19 | - |
+| `REQ-EXEC-02` | 透明的实时执行过程与终态反馈 | `[DONE]` | `contract-events`, `design-run`, `design-daemon`, `design-channel` | 2026-12-19 | - |
+| `REQ-EXEC-03` | 随时中止主任务 | `[DONE]` | `contract-events`, `design-run`, `design-daemon` | 2026-12-19 | - |
+| `REQ-EXEC-04` | 长对话自动延续与超限保护 | `[DONE]` | `design-context`, `design-run`, `design-daemon` | 2026-12-19 | - |
+
+## 模型配置（2 / 2）
+
+| REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `REQ-MODEL-01` | 文件配置与首启引导 | `[DONE]` | `design-config`, `design-bootstrap` | 2026-12-19 | - |
+| `REQ-MODEL-02` | 运行时模型与推理选择 | `[DONE]` | `design-core`, `design-provider`, `design-modelcall`, `design-daemon` | 2026-12-19 | - |
+
+## 工具安全（3 / 3）
+
+| REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `REQ-TOOL-01` | 本地文件、命令、联网、记忆与定时工具能力 | `[DONE]` | `design-tools`, `design-toolexecution` | 2026-12-19 | - |
+| `REQ-TOOL-02` | 按需暴露与最小权限 | `[DONE]` | `design-tools`, `design-toolexecution` | 2026-12-19 | - |
+| `REQ-TOOL-03` | 分级审批与知情确认 | `[DONE]` | `design-approval`, `design-toolexecution`, `design-daemon` | 2026-12-19 | - |
+
+## 主子协作（3 / 3）
+
+| REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `REQ-COLLAB-01` | 最小权限子代理委派 | `[DONE]` | `design-run`, `design-tools` | 2026-12-19 | - |
+| `REQ-COLLAB-02` | 过程可控回流 | `[DONE]` | `design-run`, `design-tools` | 2026-12-19 | - |
+| `REQ-COLLAB-03` | 主子同生共死 | `[DONE]` | `design-run`, `design-daemon` | 2026-12-19 | - |
+
+## 历史恢复（3 / 3）
+
+| REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `REQ-HIST-01` | 主/子历史存储与访问 | `[DONE]` | `design-storage`, `design-session` | 2026-12-19 | - |
+| `REQ-HIST-02` | 异常安全恢复与损坏保护 | `[DONE]` | `design-storage`, `design-session` | 2026-12-19 | - |
+| `REQ-HIST-03` | 全量用量与耗时统计 | `[DONE]` | `design-core`, `design-storage`, `design-run` | 2026-12-19 | - |

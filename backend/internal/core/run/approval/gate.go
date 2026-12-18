@@ -18,7 +18,7 @@ const approvalResource = "approval"
 
 // RunContext 绑定单次主代理 Run 的冻结模型配置、会话实时审批模式与业务回调。
 type RunContext struct {
-	ProjectPath      string
+	WorkDir          string
 	UserInput        string
 	Model            core.ModelConfig
 	ApprovalMode     func() core.ApprovalMode

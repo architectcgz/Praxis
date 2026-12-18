@@ -43,7 +43,7 @@ type Dependencies struct {
 // Calls 非空且 ResolveTool 非 nil 由调用方保证；Authorizer 仅主代理注入。
 type BatchRequest struct {
 	Source      core.EventSource
-	ProjectPath string
+	WorkDir     string
 	Calls       []provider.ToolCall
 	ResolveTool func(name string) (tools.Tool, *tools.CallError)
 	Authorizer  Authorizer
@@ -86,11 +86,11 @@ func NewExecutor(deps Dependencies) *Executor {
 func (e *Executor) ExecuteBatch(ctx context.Context, req BatchRequest) (BatchResult, error) {
 	results := make([]CallResult, len(req.Calls))
 	batch := toolBatch{
-		executor:    e,
-		source:      req.Source,
-		projectPath: req.ProjectPath,
-		outputDir:   e.spill.SessionDir(req.Source.SessionID),
-		authorizer:  req.Authorizer,
+		executor:   e,
+		source:     req.Source,
+		workDir:    req.WorkDir,
+		outputDir:  e.spill.SessionDir(req.Source.SessionID),
+		authorizer: req.Authorizer,
 	}
 	sem := make(chan struct{}, min(len(req.Calls), maxReadOnlyConcurrency))
 
@@ -175,11 +175,11 @@ dispatch:
 
 // toolBatch 持有单轮工具批次共享的只读执行上下文，不含整批调用列表、解析器与可变调度状态。
 type toolBatch struct {
-	executor    *Executor
-	source      core.EventSource
-	projectPath string
-	outputDir   string
-	authorizer  Authorizer
+	executor   *Executor
+	source     core.EventSource
+	workDir    string
+	outputDir  string
+	authorizer Authorizer
 }
 
 type reviewStats struct {
@@ -295,7 +295,7 @@ func (b *toolBatch) prepareToolCall(tool tools.Tool, call provider.ToolCall) (to
 		SessionID:       b.source.SessionID,
 		AgentID:         b.source.AgentID,
 		RunID:           b.source.RunID,
-		ProjectPath:     b.projectPath,
+		WorkDir:         b.workDir,
 		OutputDirectory: b.outputDir,
 		CallID:          call.ID,
 	})

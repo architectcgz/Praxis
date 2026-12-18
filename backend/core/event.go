@@ -2,12 +2,11 @@ package core
 
 import "time"
 
-// EventKind 标识后端向宿主与前端推送的全部 21 种业务事件类型。
+// EventKind 标识后端向宿主推送的全部 20 种业务事件类型。
 type EventKind string
 
-// 分组 A：会话元数据事件（2 种）。
+// 分组 A：会话元数据事件（1 种）。
 const (
-	EventSessionTitleChanged    EventKind = "session_title_changed"
 	EventSessionApprovalUpdated EventKind = "session_approval_updated"
 )
 
@@ -78,16 +77,15 @@ func (v RiskVerdict) Valid() bool {
 	return v == RiskVerdictSafe || v == RiskVerdictDangerous || v == RiskVerdictUncertain
 }
 
-// EventSource 标识业务事件的项目、会话、Agent、Run 与 Turn 来源坐标；不适用的字段留空。
+// EventSource 标识业务事件的会话、Agent、Run 与 Turn 来源坐标；不适用的字段留空。
 type EventSource struct {
-	ProjectID string `json:"projectId"`
 	SessionID string `json:"sessionId"`
 	AgentID   string `json:"agentId,omitempty"`
 	RunID     string `json:"runId,omitempty"`
 	TurnID    string `json:"turnId,omitempty"`
 }
 
-// EventPayload 由本包封闭定义，全部 21 种业务事件载荷均实现该接口。
+// EventPayload 由本包封闭定义，全部业务事件载荷均实现该接口。
 type EventPayload interface {
 	eventKind() EventKind
 }
@@ -105,14 +103,6 @@ func (e Event) Kind() EventKind {
 	}
 	return e.Payload.eventKind()
 }
-
-// SessionTitleChanged 通知会话自动命名或手动改名成功。
-type SessionTitleChanged struct {
-	Title     string    `json:"title"`
-	UpdatedAt time.Time `json:"updatedAt"`
-}
-
-func (SessionTitleChanged) eventKind() EventKind { return EventSessionTitleChanged }
 
 // SessionApprovalUpdated 通知会话级审批模式覆盖或继承状态变更。
 type SessionApprovalUpdated struct {

@@ -40,7 +40,8 @@ type Run struct {
 	finalText    string
 }
 
-func (c *Coordinator) newMainRun(slot *mainSlot, prompt string) *Run {
+func (c *Coordinator) newMainRun(slot *mainSlot, prompt, extraSystemPrompt string) *Run {
+	workDir := slot.sess.WorkDir()
 	r := &Run{
 		deps:         &c.deps,
 		ctx:          slot.ctx,
@@ -48,7 +49,7 @@ func (c *Coordinator) newMainRun(slot *mainSlot, prompt string) *Run {
 		sess:         slot.sess,
 		agent:        slot.sess.Primary(),
 		model:        slot.model,
-		instructions: c.deps.Config.Agents.Primary().Instructions,
+		instructions: c.systemPrompt(workDir, extraSystemPrompt),
 		input:        prompt,
 	}
 	r.startClock()
@@ -56,7 +57,7 @@ func (c *Coordinator) newMainRun(slot *mainSlot, prompt string) *Run {
 	authorized := c.deps.Registry.ToolsForRole(core.AgentRolePrimary)
 	r.bindTools(authorized, r.children)
 	r.authorizer = c.deps.ApprovalGate.ForRun(approval.RunContext{
-		ProjectPath:      r.sess.ProjectPath(),
+		WorkDir:          workDir,
 		UserInput:        r.input,
 		Model:            r.model,
 		ApprovalMode:     r.sess.ApprovalMode,
@@ -103,7 +104,6 @@ func (r *Run) changeWaiting(waiting bool) {
 
 func (r *Run) eventSource(turnID string) core.EventSource {
 	return core.EventSource{
-		ProjectID: r.sess.ProjectID(),
 		SessionID: r.sess.ID(),
 		AgentID:   r.agent.ID(),
 		RunID:     r.id,
@@ -128,7 +128,6 @@ func (r *Run) iterate() error {
 		return err
 	}
 	start := hook.RunStart{
-		ProjectID: r.sess.ProjectID(),
 		SessionID: r.sess.ID(),
 		AgentID:   r.agent.ID(),
 		RunID:     r.id,

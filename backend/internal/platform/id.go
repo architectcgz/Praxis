@@ -9,9 +9,9 @@ func newPrefixedID(prefix string) string {
 	return prefix + "_" + uuid.Must(uuid.NewV7()).String()
 }
 
-// NewProjectID 生成带 proj_ 前缀的时间有序 UUIDv7 项目标识。
-func NewProjectID() string {
-	return newPrefixedID("proj")
+// NewScheduleID 生成带 sched_ 前缀的时间有序 UUIDv7 定时任务标识。
+func NewScheduleID() string {
+	return newPrefixedID("sched")
 }
 
 // NewSessionID 生成带 sess_ 前缀的时间有序 UUIDv7 会话标识。

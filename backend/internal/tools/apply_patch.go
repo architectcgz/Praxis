@@ -30,7 +30,7 @@ const patchInputSchema = `{
     },
     "path": {
       "type": "string",
-      "description": "Base directory for relative patch paths (absolute or project-relative); defaults to project root"
+      "description": "Base directory for relative patch paths (absolute or relative to the active working directory); defaults to the working directory"
     }
   },
   "required": ["patch"],
@@ -51,7 +51,7 @@ func NewApplyPatch() Tool {
 		InitiallyExposed: true,
 		Description: "Apply one or more patches to local files (preferred over shell redirects or sed for edits). " +
 			"The patch must use *** Begin Patch, *** Update File, *** Add File, *** Delete File, and *** End Patch. " +
-			"Optional path sets the base directory (defaults to the project root); absolute paths are also allowed. " +
+			"Optional path sets the base directory (defaults to the current working directory); absolute paths are also allowed. " +
 			"All targets are validated before writing; no file is modified if any target is invalid.",
 		InputSchema: json.RawMessage(fmt.Sprintf(patchInputSchema, applyPatchMaxBytes)),
 		DefaultArguments: func() patchArguments {
@@ -70,7 +70,7 @@ func NewApplyPatch() Tool {
 				)
 			}
 			// 基准目录可选（省略时默认当前项目根目录）；规范化后再基于该目录解析补丁内各目标文件路径并判重。
-			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, true)
+			normalizedPath, pathErr := preparePath(env.WorkDir, args.Path, true)
 			if pathErr != nil {
 				return args, pathErr
 			}

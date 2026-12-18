@@ -24,7 +24,7 @@ const readFileInputSchema = `{
   "properties": {
     "path": {
       "type": "string",
-      "description": "File path to read (absolute or relative to the active project root)"
+      "description": "File path to read (absolute or relative to the active working directory)"
     },
     "startLine": {
       "type": "integer",
@@ -74,7 +74,7 @@ func NewReadFile() Tool {
 			"do not use it to list directories. Supports two mutually exclusive modes: " +
 			"1) Line mode: pass startLine/endLine (1-based inclusive) to inspect exact line ranges; " +
 			"2) Byte mode: pass offset (0-based UTF-8 bytes) to continue very long lines or spilled logs. " +
-			"Omitting both reads complete lines from line 1 up to limit. Relative paths resolve from project root; " +
+			"Omitting both reads complete lines from line 1 up to limit. Relative paths resolve from the current working directory; " +
 			"absolute paths are also supported. Line mode returns JSON with startLine/endLine, size, content, and " +
 			"nextLine (or nextOffset if a single line exceeds limit). Byte mode returns offset, size, content, and " +
 			"nextOffset when truncated. " +
@@ -148,7 +148,7 @@ func NewReadFile() Tool {
 				)
 			}
 			// 必填路径：不接受空值，纯词法规范化为绝对路径并冻结。
-			normalizedPath, pathErr := preparePath(env.ProjectPath, args.Path, false)
+			normalizedPath, pathErr := preparePath(env.WorkDir, args.Path, false)
 			if pathErr != nil {
 				return args, pathErr
 			}

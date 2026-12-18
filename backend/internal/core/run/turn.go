@@ -142,7 +142,7 @@ func (l loop) executeTools(
 	p := t.params
 	batch, execErr := l.executor.ExecuteBatch(ctx, toolexecution.BatchRequest{
 		Source:      p.source,
-		ProjectPath: p.sess.ProjectPath(),
+		WorkDir:     p.sess.WorkDir(),
 		Calls:       calls,
 		ResolveTool: func(name string) (tools.Tool, *tools.CallError) { return p.tools.Resolve(name, loaded) },
 		Authorizer:  p.authorizer,

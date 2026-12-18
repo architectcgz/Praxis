@@ -37,30 +37,23 @@ func EffectiveApprovalMode(global ApprovalMode, session *ApprovalMode) ApprovalM
 	return global
 }
 
-// Session 保存项目下单个会话的持久化元数据（不表达是否已打开）。
+// Session 保存单个主对话段的持久化元数据与当前工作目录。
 type Session struct {
 	ID           string        `json:"id"`
-	ProjectID    string        `json:"projectId"`
 	Title        string        `json:"title"`
+	WorkDir      string        `json:"workDir"`
 	State        SessionState  `json:"state"`
 	ApprovalMode *ApprovalMode `json:"approvalMode,omitempty"`
 	CreatedAt    time.Time     `json:"createdAt"`
 	UpdatedAt    time.Time     `json:"updatedAt"`
 }
 
-// SessionList 汇总单页会话元数据列表与可选续页位置。
-type SessionList struct {
-	Sessions []Session   `json:"sessions"`
-	Next     *PageCursor `json:"next,omitempty"`
-}
-
-// NewSession 构造处于 active 状态的新会话元数据。
-func NewSession(id, projectID, title string, at time.Time) Session {
+// NewSession 构造处于 active 状态的新对话元数据。
+func NewSession(id, workDir string, at time.Time) Session {
 	now := at.UTC()
 	return Session{
 		ID:        id,
-		ProjectID: projectID,
-		Title:     title,
+		WorkDir:   workDir,
 		State:     SessionActive,
 		CreatedAt: now,
 		UpdatedAt: now,

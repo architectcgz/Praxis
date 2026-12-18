@@ -1,9 +1,0 @@
-/* 减少动效下的主题视觉过渡降级，依赖 :root 可继承动效 token。 */
-@media (prefers-reduced-motion: reduce) {
-    .is-spinning,
-    .status .dot.live,
-    .deck-dot.is-live,
-    .session-tab-dot.is-executing {
-        animation: none;
-    }
-}

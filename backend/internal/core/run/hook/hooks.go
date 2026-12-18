@@ -43,7 +43,6 @@ func (InputRejection) Error() string { return string(core.ErrInputRejected) }
 
 // UserInput 在检查与提交后观察时共享同一份原文，不允许处理器改写。
 type UserInput struct {
-	ProjectID string
 	SessionID string
 	AgentID   string
 	RunID     string
@@ -63,7 +62,6 @@ type AfterUserInputHook interface {
 
 // RunStart 描述即将启动的单次主代理或子代理 Run 只读快照。
 type RunStart struct {
-	ProjectID string
 	SessionID string
 	AgentID   string
 	RunID     string
@@ -73,7 +71,6 @@ type RunStart struct {
 
 // RunResult 描述已完成终态结算的 Run 结果与本次消耗统计。
 type RunResult struct {
-	ProjectID   string
 	Role        core.AgentRole
 	Committed   bool
 	Totals      core.AgentTotals

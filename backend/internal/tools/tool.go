@@ -25,6 +25,13 @@ const (
 	ToolNameApplyPatch              = "apply_patch"
 	ToolNameBash                    = "bash"
 	ToolNamePowerShell              = "powershell"
+	ToolNameWebFetch                = "web_fetch"
+	ToolNameMemoryRead              = "memory_read"
+	ToolNameMemoryWrite             = "memory_write"
+	ToolNameMemorySearch            = "memory_search"
+	ToolNameScheduleCreate          = "schedule_create"
+	ToolNameScheduleList            = "schedule_list"
+	ToolNameScheduleDelete          = "schedule_delete"
 	ToolNameListSubagents           = "list_subagents"
 	ToolNameStartSubagent           = "start_subagent"
 	ToolNameWaitSubagent            = "wait_subagent"
@@ -128,7 +135,7 @@ type Environment struct {
 	SessionID       string
 	AgentID         string
 	RunID           string
-	ProjectPath     string
+	WorkDir         string
 	OutputDirectory string
 	CallID          string
 }

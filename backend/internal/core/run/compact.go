@@ -89,7 +89,7 @@ func (c *Coordinator) executeCompaction(slot *mainSlot, focus string) (CompactRe
 		return CompactResult{}, fmt.Errorf("read context history: %w", err)
 	}
 
-	instructions := c.deps.Config.Agents.Primary().Instructions
+	instructions := c.systemPrompt(slot.sess.WorkDir(), "")
 	modelCtx := modelctx.Build(instructions, entries)
 	catalog := tools.DescribeToolSet(
 		c.deps.Registry.ToolsForRole(core.AgentRolePrimary),
