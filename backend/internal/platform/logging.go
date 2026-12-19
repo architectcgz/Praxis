@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -32,9 +33,16 @@ type Logger struct {
 // OpenLogger 打开或创建 praxis.log，启用敏感字段脱敏、单条长度限制与按体积轮转；
 // mirrorStderr 为 true 时同时向标准错误输出人类可读的本地时间脱敏日志，便于常驻控制台调试。
 func OpenLogger(path string, mirrorStderr bool) (*Logger, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, core.NewError(
+			core.ErrInternal,
+			"创建日志目录失败。",
+			fmt.Errorf("create log directory: %w", err),
+		)
+	}
 	file, size, err := openLogFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY)
 	if err != nil {
-		return nil, core.NewError(core.ErrStorageError, nil, err)
+		return nil, core.NewError(core.ErrInternal, "打开日志文件失败。", err)
 	}
 
 	sink := &rotatingFile{
@@ -196,7 +204,11 @@ func (w *rotatingFile) close() error {
 	file := w.file
 	w.file = nil
 	if err := errors.Join(file.Sync(), file.Close()); err != nil {
-		return core.NewError(core.ErrStorageError, nil, fmt.Errorf("close log file: %w", err))
+		return core.NewError(
+			core.ErrInternal,
+			"关闭日志文件失败。",
+			fmt.Errorf("close log file: %w", err),
+		)
 	}
 	return nil
 }

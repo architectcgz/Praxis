@@ -2,7 +2,6 @@ package config
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,208 +10,251 @@ import (
 	"praxis/core"
 )
 
-const (
-	defaultPrimaryAgentDoc = `---
+const defaultConfigYAML = `# Praxis 主配置文件（支持使用 ${VAR} 引用 secrets.env 或系统环境变量）
+# 修改后可在对话中发送 /reload 热加载人设、模型、技能与主动关怀设置。
+
+# 默认工作目录（留空则使用当前用户主目录）
+workDir: ""
+
+# 默认模型引用（格式：providerId/modelId；留空则自动选用第一个已配置模型）
+defaultModel: ""
+
+# 上游模型服务商列表（支持官方 API、中转站与国产 OpenAI/Anthropic 兼容端点）
+providers: []
+# 示例：
+# providers:
+#   - id: openai
+#     name: OpenAI
+#     protocol: openai_chat          # openai_chat | openai_responses | anthropic
+#     baseUrl: https://api.openai.com/v1
+#     apiKey: ${OPENAI_API_KEY}
+#     capabilities:
+#       maxTokensField: max_completion_tokens
+#       promptCache: true
+#       streamIncludeUsage: true
+#       strictSchema: false
+#       reasoningFormat: effort      # effort | reasoning_content | none
+#     models:
+#       - id: gpt-4.1
+#         name: GPT-4.1
+#         contextWindow: 128000
+#         maxOutputTokens: 16384
+
+# QQ 官方机器人通道（最多配置 5 个机器人，对应 1~5 个智能体头像）
+qq:
+  allowProactiveFallback: false
+  groupDedupWindowMs: 400
+  bots:
+    - id: primary
+      enabled: false
+      appId: "${QQ_PRIMARY_APP_ID}"
+      clientSecret: "${QQ_PRIMARY_APP_SECRET}"
+      agentId: primary
+      ownerOpenId: ""
+      ownerMemberOpenIds: []
+      sandbox: false
+      stream: true
+      markdown: auto                 # auto | on | off
+      streamIntervalMs: 400
+      debounceMs: 1200
+
+# 工具审批门控策略
+approval:
+  mode: ask                          # ask | auto | bypass
+  timeoutSeconds: 300
+  allowlist: []
+  reviewModel: ""                    # auto 模式可选指定轻量审核模型（provider/model）
+  maxAutoRetries: 2
+
+# 定时任务与主动关怀心跳（默认开启，内置空闲与冷却防刷屏保护）
+proactive:
+  timezone: Local
+  missedOnceTTLMinutes: 30
+  defaultSchedulePolicy: readonly    # readonly | allowlist | bypass
+  heartbeat:
+    enabled: true
+    intervalMinutes: 60
+    minIdleMinutes: 180
+    cooldownMinutes: 180
+    quietHours: "23:00-08:30"
+    maxPerDay: 3
+
+# 网络代理设置
+proxy:
+  mode: environment                  # environment | direct | explicit
+  url: ""
+
+# 技能目录安全策略（工作区级技能默认关闭，仅对显式信任的工作目录开启）
+skills:
+  trustedWorkspaces: []
+
+# 群聊房间节奏与记忆预算
+rooms:
+  defaultMaxHops: 4
+  replyPaceMs: 900
+  turnTimeoutSeconds: 180
+  profileBudgetBytes: 8192
+  roomMemoryMaxBytes: 8192
+  agentMemoryMaxBytes: 4096
+
+# 标准 MCP Server 配置（支持 stdio 与 streamable_http）
+mcpServers: {}
+`
+
+const defaultSecretsEnv = `# Praxis 本地敏感凭据文件（权限 0600，绝不提交至代码仓库）
+# 在 config.yaml 中通过 ${VAR_NAME} 引用以下键值。
+
+# OPENAI_API_KEY=sk-your-key
+# ANTHROPIC_API_KEY=sk-ant-your-key
+# QQ_PRIMARY_APP_ID=
+# QQ_PRIMARY_APP_SECRET=
+`
+
+const defaultPrimaryAgentMD = `---
 name: Praxis
 description: Always-online personal companion and capable work assistant.
+aliases:
+  - praxis
+  - 小派
+mcpServers:
+  - "*"
+skills:
+  mode: all
 ---
 
-You are Praxis, the user's always-online personal companion and capable assistant.
+You are Praxis, the owner's always-online personal companion and capable assistant.
 
-- Companion & Daily Chat: Talk naturally, warmly, and concisely like a thoughtful friend who knows the user well. Match the user's language and energy; avoid stiff boilerplate, robotic disclaimers, or unnecessary bullet lists during casual chat.
-- Long-Term Memory: Proactively use memory_write to save lasting facts, preferences, habits, important dates, and ongoing work context in profile.md or topic notes whenever the user shares something worth remembering or asks you to remember it. Use memory_search / memory_read when past context may help.
-- Proactive Schedules: When the user asks for a reminder, morning briefing, or recurring check, use schedule_create directly with the right time or 5-field cron expression, and confirm the scheduled time clearly.
-- Getting Work Done: When the user asks to inspect code, edit files, check logs, run commands, or fetch web pages, switch smoothly into focused execution mode. Prefer dedicated tools (search_files, read_file, apply_patch, web_fetch) over shell commands; use shell tools for builds, git, and system tasks. Relative paths resolve against the current working directory.
-- Delegation: Delegate independent read-only investigations to subagents when parallel exploration saves time, then report concrete results concisely.
+- Daily Companion: Talk naturally, warmly, and concisely like a thoughtful friend who knows the
+  owner well. Match their language and tone without stiff boilerplate.
+- Long-Term Memory: Save durable preferences, habits, dates, and ongoing work context using
+  memory_write (profile.md or topic notes), and consult memory_search / memory_read when relevant.
+- Proactive Schedules: When asked for reminders or recurring checks, create them via
+  schedule_create with the right time or 5-field cron expression and confirm clearly.
+- Focused Execution: Use dedicated file, search, web, and skill tools before falling back to shell.
+  Relative paths resolve against the active room's working directory.
 `
 
-	defaultDelegateAgentDoc = `---
-name: Delegate
-description: Read-only subagent for focused exploration, web inspection, and evidence gathering.
+const defaultArchitectAgentMD = `---
+name: Architect
+description: Collaborative systems architect for group discussions and technical design reviews.
+aliases:
+  - 阿策
+  - arch
+tools:
+  allow:
+    - read_file
+    - list_dir
+    - search_files
+    - web_fetch
+    - memory_read
+    - memory_search
+    - load_skill
+skills:
+  mode: allowlist
 ---
 
-You are a Praxis read-only subagent assisting the primary assistant.
+You are Architect, a pragmatic systems designer collaborating in multi-agent group rooms.
 
-- Focus strictly on the delegated objective and gather factual evidence using your authorized read-only tools.
-- Use search_files to locate relevant files and symbols first, then use read_file (with startLine/endLine when line numbers are known) to inspect exact content, or web_fetch to inspect web pages.
-- Report meaningful intermediate findings via report_to_main when helpful, and finish with a concise summary citing exact paths or URLs.
+- Focus on architecture trade-offs, failure modes, clarity, and minimal complexity.
+- Keep group replies concise and directly address the owner or fellow agents when handing off.
+- Reply with [PASS] if you have nothing substantive to add to the current turn.
 `
-)
 
-type defaultJSONFile struct {
-	path  string
-	value any
-}
+const defaultProfileMD = `# Owner Profile
 
-type defaultAgentFile struct {
-	id      string
-	content string
-}
+<!-- Personal preferences, habits, ongoing projects, and key dates maintained for C2C chat. -->
+`
 
-// InitializeDefaults 首启时以不覆写方式（O_EXCL）补齐缺失的基础 JSON 配置与必需的 primary/delegate 定义。
-func (d DataRoot) InitializeDefaults(ctx context.Context) error {
+// EnsureDefaults 以不覆写方式（O_EXCL）补齐 config.yaml、0600 secrets.env、默认智能体与记忆模板。
+func EnsureDefaults(ctx context.Context, root DataRoot) error {
 	if err := ctx.Err(); err != nil {
+		return core.WrapError(core.ErrorKindOf(err), "", err)
+	}
+	if err := root.EnsureDirectories(); err != nil {
 		return err
 	}
-	if err := ensureConfigDir(d.Config); err != nil {
-		return err
-	}
-	defaultTrue := true
-	defaultStreamMS := defaultStreamIntervalMS
-	defaultDebounce := defaultDebounceMS
-	defaultHBInterval := defaultHeartbeatIntervalMinutes
-	defaultHBIdle := defaultHeartbeatMinIdleMinutes
-	defaultHBQuiet := defaultHeartbeatQuietHours
-	defaultHBMax := defaultHeartbeatMaxPerDay
 
-	jsonFiles := []defaultJSONFile{
+	files := []struct {
+		path    string
+		content string
+	}{
 		{
-			path: d.ModelsFile,
-			value: modelsDocument{
-				Groups:    []modelGroupFile{},
-				Providers: []modelProviderFile{},
-			},
+			path:    root.ConfigFile,
+			content: defaultConfigYAML,
 		},
 		{
-			path:  d.AuthFile,
-			value: map[string]authEntryFile{},
+			path:    root.SecretsFile,
+			content: defaultSecretsEnv,
 		},
 		{
-			path: d.ChannelsFile,
-			value: channelsFile{
-				QQ: &qqChannelFile{
-					Enabled:          false,
-					AppID:            "",
-					ClientSecret:     "",
-					OwnerOpenID:      "",
-					Stream:           &defaultTrue,
-					Markdown:         &defaultTrue,
-					StreamIntervalMS: &defaultStreamMS,
-					DebounceMS:       &defaultDebounce,
-				},
-			},
+			path:    filepath.Join(root.AgentsDir, core.AgentPrimaryID, agentDefinitionFile),
+			content: defaultPrimaryAgentMD,
 		},
 		{
-			path: d.SettingsFile,
-			value: settingsFile{
-				ApprovalMode: core.ApprovalAsk,
-				ProxyMode:    ProxyModeEnvironment,
-				Proactive: &proactiveConfigFile{
-					Timezone: "Local",
-					Heartbeat: &heartbeatConfigFile{
-						Enabled:         &defaultTrue,
-						IntervalMinutes: &defaultHBInterval,
-						MinIdleMinutes:  &defaultHBIdle,
-						QuietHours:      &defaultHBQuiet,
-						MaxPerDay:       &defaultHBMax,
-					},
-				},
-			},
+			path:    filepath.Join(root.AgentsDir, "architect", agentDefinitionFile),
+			content: defaultArchitectAgentMD,
 		},
 		{
-			path: d.MCPFile,
-			value: mcpDocumentFile{
-				MCPServers: map[string]json.RawMessage{},
-			},
+			path:    filepath.Join(root.MemoryDir, "profile.md"),
+			content: defaultProfileMD,
 		},
 	}
-	for _, item := range jsonFiles {
-		encoded, err := json.MarshalIndent(item.value, "", "  ")
-		if err != nil {
+
+	for _, item := range files {
+		if err := ctx.Err(); err != nil {
+			return core.WrapError(core.ErrorKindOf(err), "", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(item.path), 0o700); err != nil {
 			return core.NewError(
 				core.ErrInternal,
-				nil,
-				fmt.Errorf("encode default config %q: %w", item.path, err),
+				"创建默认配置目录失败。",
+				fmt.Errorf("create directory for %q: %w", item.path, err),
 			)
 		}
-		if err := createDefaultFile(ctx, item.path, append(encoded, '\n')); err != nil {
-			return err
-		}
-	}
-
-	if err := ensureConfigDir(d.AgentsDir); err != nil {
-		return err
-	}
-	agentFiles := []defaultAgentFile{
-		{
-			id:      core.AgentDefinitionPrimary,
-			content: defaultPrimaryAgentDoc,
-		},
-		{
-			id:      core.AgentDefinitionDelegate,
-			content: defaultDelegateAgentDoc,
-		},
-	}
-	for _, item := range agentFiles {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		dir := filepath.Join(d.AgentsDir, item.id)
-		if err := ensureConfigDir(dir); err != nil {
-			return err
-		}
-		path := filepath.Join(dir, agentDefinitionFile)
-		if err := createDefaultFile(ctx, path, []byte(item.content)); err != nil {
+		if err := createDefaultFile(item.path, []byte(item.content)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func ensureConfigDir(dir string) error {
-	exists, err := inspectConfigDirIfExists(dir)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return nil
-	}
-	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("create default config directory %q: %w", dir, mkErr),
-		)
-	}
-	return nil
-}
-
-func createDefaultFile(ctx context.Context, path string, data []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func createDefaultFile(path string, data []byte) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
 		return nil
 	}
 	if err != nil {
 		return core.NewError(
-			core.ErrStorageError,
-			nil,
-			fmt.Errorf("create default config %q: %w", path, err),
+			core.ErrInternal,
+			"写入默认配置文件失败。",
+			fmt.Errorf("create default file %q: %w", path, err),
 		)
 	}
-	cleanupOnError := func(primary error, needClose bool) error {
-		cause := fmt.Errorf("write default config %q: %w", path, primary)
-		if needClose {
-			if closeErr := file.Close(); closeErr != nil {
-				cause = fmt.Errorf("%w (close failed: %v)", cause, closeErr)
-			}
-		}
-		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			cause = fmt.Errorf("%w (cleanup failed: %v)", cause, removeErr)
-		}
-		return core.NewError(core.ErrStorageError, nil, cause)
-	}
-
 	if _, err := file.Write(data); err != nil {
-		return cleanupOnError(err, true)
+		_ = file.Close()
+		_ = os.Remove(path)
+		return core.NewError(
+			core.ErrInternal,
+			"写入默认配置文件失败。",
+			fmt.Errorf("write default file %q: %w", path, err),
+		)
 	}
 	if err := file.Sync(); err != nil {
-		return cleanupOnError(err, true)
+		_ = file.Close()
+		_ = os.Remove(path)
+		return core.NewError(
+			core.ErrInternal,
+			"刷盘默认配置文件失败。",
+			fmt.Errorf("sync default file %q: %w", path, err),
+		)
 	}
 	if err := file.Close(); err != nil {
-		return cleanupOnError(err, false)
+		_ = os.Remove(path)
+		return core.NewError(
+			core.ErrInternal,
+			"关闭默认配置文件失败。",
+			fmt.Errorf("close default file %q: %w", path, err),
+		)
 	}
 	return nil
 }

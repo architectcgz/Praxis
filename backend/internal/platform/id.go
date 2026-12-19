@@ -1,12 +1,21 @@
-// Package platform 提供全后端共用的标识生成、跨平台目录防逃逸与结构化诊断日志原语。
+// Package platform 提供全后端共用的标识生成、跨平台目录防逃逸、单实例锁、计时与诊断日志原语。
 package platform
 
-import "github.com/google/uuid"
+import (
+	"fmt"
 
-const maxResourceIDLen = 128
+	"github.com/google/uuid"
+)
+
+const maxResourceNameLen = 128
 
 func newPrefixedID(prefix string) string {
 	return prefix + "_" + uuid.Must(uuid.NewV7()).String()
+}
+
+// NewRoomID 生成带 room_ 前缀的时间有序 UUIDv7 房间标识。
+func NewRoomID() string {
+	return newPrefixedID("room")
 }
 
 // NewScheduleID 生成带 sched_ 前缀的时间有序 UUIDv7 定时任务标识。
@@ -14,43 +23,29 @@ func NewScheduleID() string {
 	return newPrefixedID("sched")
 }
 
-// NewSessionID 生成带 sess_ 前缀的时间有序 UUIDv7 会话标识。
-func NewSessionID() string {
-	return newPrefixedID("sess")
-}
-
-// NewSubagentID 生成带 sub_ 前缀的时间有序 UUIDv7 子代理标识。
-func NewSubagentID() string {
-	return newPrefixedID("sub")
-}
-
-// NewRunID 生成带 run_ 前缀的时间有序 UUIDv7 执行标识。
+// NewRunID 生成带 run_ 前缀的时间有序 UUIDv7 运行标识。
 func NewRunID() string {
 	return newPrefixedID("run")
 }
 
-// NewTurnID 生成带 turn_ 前缀的时间有序 UUIDv7 轮次标识。
-func NewTurnID() string {
-	return newPrefixedID("turn")
+// NewCallID 生成带 call_ 前缀的时间有序 UUIDv7 工具调用标识。
+func NewCallID() string {
+	return newPrefixedID("call")
 }
 
-// NewRequestID 生成带 req_ 前缀的时间有序 UUIDv7 模型请求标识。
-func NewRequestID() string {
-	return newPrefixedID("req")
+// NewShortID 生成 4 位十六进制短标识，用于审批确认码等人工输入场景。
+func NewShortID() string {
+	raw := uuid.Must(uuid.NewV7())
+	return fmt.Sprintf("%02x%02x", raw[14], raw[15])
 }
 
-// PrimaryAgentID 由合法 sessionID 确定性派生主代理 ID，避免在 SQLite 中重复持久化。
-func PrimaryAgentID(sessionID string) string {
-	return "primary_" + sessionID
-}
-
-// ValidResourceID 按字符白名单校验可拼入磁盘路径的资源 ID，阻断路径穿越与 Windows 保留设备名。
-func ValidResourceID(id string) bool {
-	if len(id) == 0 || len(id) > maxResourceIDLen {
+// ValidResourceName 按字符白名单校验可安全拼入路径段的资源名，阻断路径穿越与 Windows 保留设备名。
+func ValidResourceName(name string) bool {
+	if len(name) == 0 || len(name) > maxResourceNameLen {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
 		if !((c >= 'a' && c <= 'z') ||
 			(c >= 'A' && c <= 'Z') ||
 			(c >= '0' && c <= '9') ||
@@ -58,7 +53,7 @@ func ValidResourceID(id string) bool {
 			return false
 		}
 	}
-	return !IsWindowsReservedName(id)
+	return !IsWindowsReservedName(name)
 }
 
 // IsWindowsReservedName 按大小写不敏感规则判断名称是否为 Windows 保留设备名（CON/PRN/AUX/NUL/COM1..9/LPT1..9）。

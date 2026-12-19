@@ -1,35 +1,241 @@
 package config
 
 import (
+	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"strings"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
+
+	"go.yaml.in/yaml/v3"
 
 	"praxis/core"
 	"praxis/internal/platform"
 )
 
-// maxConfigFileBytes 限制单个本地配置文件读取上限，防止异常大文件耗尽内存。
-const maxConfigFileBytes = 4 << 20
+const (
+	maxConfigFileBytes = 4 << 20
+	MaxQQBots          = 5
+)
 
-// Config 保存启动期一次性只读加载并校验完成的不可变全局配置快照，运行期间无锁共享。
-type Config struct {
-	Catalog     *core.ModelCatalog
-	Credentials Credentials
-	Agents      core.AgentDefinitions
-	Channels    Channels
-	Settings    Settings
-	MCP         MCPConfig
+// QQMarkdownMode 控制 QQ 通道 Markdown 发送与自动探测降级策略。
+type QQMarkdownMode string
+
+const (
+	QQMarkdownAuto QQMarkdownMode = "auto"
+	QQMarkdownOn   QQMarkdownMode = "on"
+	QQMarkdownOff  QQMarkdownMode = "off"
+)
+
+// QQBotConfig 保存单个 QQ 官方机器人的连接凭据、绑定智能体与流式/防抖参数。
+type QQBotConfig struct {
+	ID                 string
+	Enabled            bool
+	AppID              string
+	ClientSecret       string
+	AgentID            string
+	OwnerOpenID        string
+	OwnerMemberOpenIDs []string
+	Sandbox            bool
+	Stream             bool
+	Markdown           QQMarkdownMode
+	StreamIntervalMS   int
+	DebounceMS         int
 }
 
-// Load 聚合只读加载并交叉校验全部配置文件，产出全进程不可变 *Config。
-func Load(ctx context.Context, root DataRoot) (*Config, error) {
-	catalog, credentials, err := loadModels(ctx, root.ModelsFile, root.AuthFile)
+// QQConfig 汇总最多 5 个 QQ 官方机器人实例与群聊协调参数。
+type QQConfig struct {
+	Bots                   []QQBotConfig
+	AllowProactiveFallback bool
+	GroupDedupWindowMS     int
+}
+
+// EnabledBots 返回所有已启用的 QQ 机器人配置切片。
+func (c QQConfig) EnabledBots() []QQBotConfig {
+	var out []QQBotConfig
+	for _, bot := range c.Bots {
+		if bot.Enabled {
+			out = append(out, bot)
+		}
+	}
+	return out
+}
+
+// BotByID 按配置 ID 查找 QQ 机器人。
+func (c QQConfig) BotByID(id string) (QQBotConfig, bool) {
+	for _, bot := range c.Bots {
+		if bot.ID == id {
+			return bot, true
+		}
+	}
+	return QQBotConfig{}, false
+}
+
+// BotForAgent 查找绑定到指定智能体的已启用 QQ 机器人。
+func (c QQConfig) BotForAgent(agentID string) (QQBotConfig, bool) {
+	for _, bot := range c.Bots {
+		if bot.Enabled && bot.AgentID == agentID {
+			return bot, true
+		}
+	}
+	return QQBotConfig{}, false
+}
+
+// ApprovalConfig 保存交互式工具审批门控的超时、白名单与自动审核模型参数。
+type ApprovalConfig struct {
+	Mode           core.ApprovalMode
+	Timeout        time.Duration
+	Allowlist      []string
+	ReviewModel    string
+	MaxAutoRetries int
+}
+
+// HeartbeatConfig 保存主动关怀心跳开关、空闲门槛、冷却周期与免打扰时段。
+type HeartbeatConfig struct {
+	Enabled         bool
+	IntervalMinutes int
+	MinIdleMinutes  int
+	CooldownMinutes int
+	QuietHours      string
+	MaxPerDay       int
+}
+
+// ProactiveConfig 保存定时任务与主动关怀的默认时区、漏触发容忍期及心跳策略。
+type ProactiveConfig struct {
+	Timezone              string
+	Location              *time.Location
+	MissedOnceTTL         time.Duration
+	DefaultSchedulePolicy core.ScheduleApprovalPolicy
+	Heartbeat             HeartbeatConfig
+}
+
+// ProxyMode 标识上游模型与外网访问的代理策略。
+type ProxyMode string
+
+const (
+	ProxyModeEnvironment ProxyMode = "environment"
+	ProxyModeDirect      ProxyMode = "direct"
+	ProxyModeExplicit    ProxyMode = "explicit"
+)
+
+// ProxyConfig 保存加载期已校验解析的网络代理配置。
+type ProxyConfig struct {
+	Mode ProxyMode
+	URL  *url.URL
+}
+
+// SkillsConfig 保存技能发现相关的安全白名单配置。
+type SkillsConfig struct {
+	TrustedWorkspaces []string
+}
+
+// RoomsConfig 保存多智能体群聊轮次预算、回复节奏与记忆注入字节上限。
+type RoomsConfig struct {
+	DefaultMaxHops      int
+	ReplyPace           time.Duration
+	TurnTimeout         time.Duration
+	ProfileBudgetBytes  int
+	RoomMemoryMaxBytes  int
+	AgentMemoryMaxBytes int
+}
+
+// MCPTransport 表示标准 MCP Server 使用的传输方式。
+type MCPTransport string
+
+const (
+	MCPTransportStdio          MCPTransport = "stdio"
+	MCPTransportStreamableHTTP MCPTransport = "streamable_http"
+)
+
+// MCPServerConfig 保存单个 MCP Server 的传输参数、超时、工具过滤与安全注解策略。
+type MCPServerConfig struct {
+	Name          string
+	Enabled       bool
+	Transport     MCPTransport
+	Executable    string
+	Args          []string
+	Env           map[string]string
+	WorkDir       string
+	URL           string
+	Headers       map[string]string
+	Timeout       time.Duration
+	TrustReadOnly bool
+	AllowTools    []string
+	DenyTools     []string
+}
+
+// MCPConfig 保存按名称升序冻结的全部 MCP Server 配置。
+type MCPConfig struct {
+	Servers []MCPServerConfig
+}
+
+// Snapshot 是配置加载并交叉校验完成后的全进程不可变配置快照，运行期可无锁读取。
+type Snapshot struct {
+	Root      DataRoot
+	WorkDir   string
+	Catalog   *core.ModelCatalog
+	Agents    core.AgentDefinitions
+	QQ        QQConfig
+	Approval  ApprovalConfig
+	Proactive ProactiveConfig
+	Proxy     ProxyConfig
+	Skills    SkillsConfig
+	Rooms     RoomsConfig
+	MCP       MCPConfig
+}
+
+// Holder 以 atomic.Pointer 包装不可变配置快照，支持热路径无锁读取与 /reload 原子切换。
+type Holder struct {
+	current atomic.Pointer[Snapshot]
+}
+
+// NewHolder 用初始只读配置快照构造热重载容器。
+func NewHolder(initial *Snapshot) *Holder {
+	h := &Holder{}
+	h.current.Store(initial)
+	return h
+}
+
+// Get 无锁读取当前生效的只读配置快照。
+func (h *Holder) Get() *Snapshot {
+	if h == nil {
+		return nil
+	}
+	return h.current.Load()
+}
+
+// Swap 原子替换当前生效的配置快照。
+func (h *Holder) Swap(next *Snapshot) {
+	if h == nil || next == nil {
+		return
+	}
+	h.current.Store(next)
+}
+
+// Reload 从磁盘重新加载并校验全部配置，仅在完全通过后原子切换当前快照。
+func (h *Holder) Reload(ctx context.Context, root DataRoot) (*Snapshot, error) {
+	next, err := Load(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	h.Swap(next)
+	return next, nil
+}
+
+// Load 一次性读取 secrets.env、config.yaml 与 agents/*/AGENT.md，完成 ${VAR} 展开与交叉校验。
+func Load(ctx context.Context, root DataRoot) (*Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, core.WrapError(core.ErrorKindOf(err), "", err)
+	}
+
+	secrets, err := loadSecretsFile(root.SecretsFile)
 	if err != nil {
 		return nil, err
 	}
@@ -37,301 +243,250 @@ func Load(ctx context.Context, root DataRoot) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	channels, err := loadJSONFile(ctx, root.ChannelsFile, parseChannels)
+
+	rawBytes, err := readRegularFile(root.ConfigFile)
 	if err != nil {
 		return nil, err
 	}
-	settings, err := loadJSONFile(ctx, root.SettingsFile, func(raw settingsFile) (Settings, *configFieldError) {
-		return parseSettings(raw, root.HomeDir)
-	})
+	doc, err := decodeConfigYAML(root.ConfigFile, rawBytes, secrets)
 	if err != nil {
 		return nil, err
 	}
-	mcpCfg, err := loadJSONFile(ctx, root.MCPFile, parseMCPConfig)
-	if err != nil {
-		return nil, err
-	}
-	return &Config{
-		Catalog:     catalog,
-		Credentials: credentials,
-		Agents:      agents,
-		Channels:    channels,
-		Settings:    settings,
-		MCP:         mcpCfg,
-	}, nil
+	return buildSnapshot(root, doc, agents)
 }
 
-// loadJSONFile 按统一配置边界流程加载单个 JSON 配置文件：检查取消、安全读盘、解码顶层对象并执行纯字段校验，失败单点补齐路径。
-func loadJSONFile[Raw, Out any](
-	ctx context.Context,
-	path string,
-	parse func(Raw) (Out, *configFieldError),
-) (Out, error) {
-	var zero Out
-	if err := ctx.Err(); err != nil {
-		return zero, err
-	}
-	data, err := readConfigFile(path)
-	if err != nil {
-		return zero, err
-	}
-	var raw Raw
-	if err := decodeJSONObject(path, data, &raw); err != nil {
-		return zero, err
-	}
-	out, fieldErr := parse(raw)
-	if fieldErr != nil {
-		return zero, fieldErr.at(path)
-	}
-	return out, nil
-}
-
-// checkConfigDir 经 platform.LstatDir 核验配置目录已存在且为普通目录，并将哨兵错误映射为配置边界错误码。
-func checkConfigDir(path string) error {
-	_, err := platform.LstatDir(path)
-	if err == nil {
-		return nil
-	}
-	return classifyConfigDirError(path, err)
-}
-
-// inspectConfigDirIfExists 经 platform.LstatDir 核验已存在路径为普通目录；
-// 目录缺失返回 (false, nil)，其余错误按配置边界规则分类。
-func inspectConfigDirIfExists(path string) (bool, error) {
-	_, err := platform.LstatDir(path)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, platform.ErrPathNotFound) {
-		return false, nil
-	}
-	return false, classifyConfigDirError(path, err)
-}
-
-func classifyConfigDirError(path string, err error) error {
-	if errors.Is(err, platform.ErrSymlinkNotAllowed) {
-		return invalidConfigError(
-			path,
-			"",
-			"symlink_not_allowed",
-			0,
-			fmt.Errorf("configuration directory %q: %w", path, err),
-		)
-	}
-	if errors.Is(err, platform.ErrNotDirectory) {
-		return invalidConfigError(
-			path,
-			"",
-			"not_directory",
-			0,
-			fmt.Errorf("configuration path %q: %w", path, err),
-		)
-	}
-	return readConfigFailedError(path, err)
-}
-
-// readConfigFile 校验目标为非符号链接普通文件后读取字节内容，并限制单文件最大读取体积。
-func readConfigFile(path string) ([]byte, error) {
+func readRegularFile(path string) ([]byte, error) {
 	if _, err := platform.LstatFile(path); err != nil {
-		if errors.Is(err, platform.ErrSymlinkNotAllowed) {
-			return nil, invalidConfigError(
-				path,
-				"",
-				"symlink_not_allowed",
-				0,
-				fmt.Errorf("configuration file %q: %w", path, err),
+		if errors.Is(err, platform.ErrPathNotFound) {
+			return nil, core.NewError(
+				core.ErrNotFound,
+				fmt.Sprintf("配置文件不存在：%s", path),
+				fmt.Errorf("read config %q: %w", path, err),
 			)
 		}
-		if errors.Is(err, platform.ErrNotRegularFile) {
-			return nil, invalidConfigError(
-				path,
-				"",
-				"not_regular_file",
-				0,
-				fmt.Errorf("configuration path %q: %w", path, err),
+		if errors.Is(err, platform.ErrSymlinkNotAllowed) || errors.Is(err, platform.ErrNotRegularFile) {
+			return nil, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("配置文件路径不支持符号链接或非常规文件：%s", path),
+				fmt.Errorf("inspect config %q: %w", path, err),
 			)
 		}
-		return nil, readConfigFailedError(path, err)
+		return nil, core.NewError(
+			core.ErrInternal,
+			fmt.Sprintf("读取配置文件失败：%s", path),
+			fmt.Errorf("inspect config %q: %w", path, err),
+		)
 	}
-
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, readConfigFailedError(path, err)
-	}
-	failRead := func(primary error) error {
-		if closeErr := file.Close(); closeErr != nil {
-			return readConfigFailedError(path, fmt.Errorf("%w (close failed: %v)", primary, closeErr))
-		}
-		return readConfigFailedError(path, primary)
-	}
-
-	openedInfo, err := file.Stat()
-	if err != nil {
-		return nil, failRead(err)
-	}
-	if !openedInfo.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, invalidConfigError(
-			path,
-			"",
-			"not_regular_file",
-			0,
-			fmt.Errorf("configuration path %q must be a regular file", path),
+		return nil, core.NewError(
+			core.ErrInternal,
+			fmt.Sprintf("打开配置文件失败：%s", path),
+			fmt.Errorf("open config %q: %w", path, err),
 		)
 	}
+	defer func() { _ = file.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(file, maxConfigFileBytes+1))
 	if err != nil {
-		return nil, failRead(err)
-	}
-	if err := file.Close(); err != nil {
-		return nil, readConfigFailedError(path, err)
+		return nil, core.NewError(
+			core.ErrInternal,
+			fmt.Sprintf("读取配置文件失败：%s", path),
+			fmt.Errorf("read config %q: %w", path, err),
+		)
 	}
 	if len(data) > maxConfigFileBytes {
-		return nil, invalidConfigError(
-			path,
-			"",
-			"file_too_large",
-			0,
-			fmt.Errorf("configuration file %q exceeds %d bytes", path, maxConfigFileBytes),
+		return nil, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("配置文件过大（超过 4 MiB）：%s", path),
+			fmt.Errorf("config file %q exceeds %d bytes", path, maxConfigFileBytes),
 		)
 	}
 	return data, nil
 }
 
-// decodeJSONObject 解析顶层必须为 JSON 对象的配置文件并拒绝尾随脏数据。
-// 按 B2 配置边界“只校验消费字段、放行未知字段”原则，有意不启用 DisallowUnknownFields，
-// 以允许用户添加 $schema、备注字段并兼容后续字段演进。
-func decodeJSONObject(path string, data []byte, dst any) error {
-	if !utf8.Valid(data) {
-		return invalidConfigError(
-			path,
-			"",
-			"invalid_utf8",
-			0,
-			fmt.Errorf("configuration file %q must be valid UTF-8", path),
+// loadSecretsFile 解析本地 secrets.env；文件不存在时返回空映射，仅使用系统环境变量。
+func loadSecretsFile(path string) (map[string]string, error) {
+	if _, err := platform.LstatFile(path); err != nil {
+		if errors.Is(err, platform.ErrPathNotFound) {
+			return nil, nil
+		}
+		return nil, core.NewError(
+			core.ErrInvalidInput,
+			"凭据文件 secrets.env 路径异常。",
+			fmt.Errorf("inspect secrets file %q: %w", path, err),
 		)
 	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return invalidConfigError(
-			path,
-			"",
-			"invalid_json",
-			0,
-			fmt.Errorf("configuration file %q is empty", path),
+	raw, err := readRegularFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(raw) {
+		return nil, core.NewError(
+			core.ErrInvalidInput,
+			"凭据文件 secrets.env 必须是有效 UTF-8 编码。",
+			fmt.Errorf("secrets file %q is not valid UTF-8", path),
 		)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(dst); err != nil {
-		return decodeJSONError(path, err)
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		if err != nil {
-			if syntax, ok := errors.AsType[*json.SyntaxError](err); ok {
-				return invalidConfigError(
-					path,
-					"",
-					"trailing_data",
-					syntax.Offset,
-					fmt.Errorf("trailing JSON data in %q: %w", path, err),
-				)
-			}
-			return invalidConfigError(
-				path,
-				"",
-				"trailing_data",
-				decoder.InputOffset(),
-				fmt.Errorf("trailing JSON data in %q: %w", path, err),
+
+	vars := make(map[string]string)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("secrets.env 第 %d 行格式非法，应为 KEY=VALUE。", lineNum),
+				fmt.Errorf("invalid secrets.env line %d", lineNum),
 			)
 		}
-		return invalidConfigError(
-			path,
-			"",
-			"trailing_data",
-			decoder.InputOffset(),
-			fmt.Errorf("trailing JSON data in %q", path),
+		key = strings.TrimSpace(key)
+		if !validEnvKey(key) {
+			return nil, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("secrets.env 第 %d 行变量名 %q 不合法。", lineNum, key),
+				fmt.Errorf("invalid env key %q at secrets.env line %d", key, lineNum),
+			)
+		}
+		vars[key] = unquoteEnvValue(strings.TrimSpace(val))
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, core.NewError(
+			core.ErrInternal,
+			"读取 secrets.env 失败。",
+			fmt.Errorf("scan secrets file %q: %w", path, err),
 		)
 	}
-	// Go encoding/json 对顶层字面量 null 解码进结构体或 map 时不报错，此处显式要求根值为对象。
-	if trimmed[0] != '{' {
-		return invalidConfigError(
-			path,
-			"",
-			"invalid_type",
-			0,
-			fmt.Errorf("configuration file %q must contain a JSON object", path),
+	return vars, nil
+}
+
+func decodeConfigYAML(path string, raw []byte, secrets map[string]string) (configDocument, error) {
+	if !utf8.Valid(raw) {
+		return configDocument{}, core.NewError(
+			core.ErrInvalidInput,
+			"config.yaml 必须是有效 UTF-8 编码。",
+			fmt.Errorf("config %q must be valid UTF-8", path),
 		)
 	}
-	return nil
-}
-
-func decodeJSONError(path string, err error) *core.Error {
-	if syntax, ok := errors.AsType[*json.SyntaxError](err); ok {
-		return invalidConfigError(
-			path,
-			"",
-			"invalid_json",
-			syntax.Offset,
-			fmt.Errorf("invalid JSON in %q: %w", path, err),
+	var rootNode yaml.Node
+	if err := yaml.Unmarshal(raw, &rootNode); err != nil {
+		return configDocument{}, core.NewError(
+			core.ErrInvalidInput,
+			"config.yaml 语法解析失败，请检查缩进与字段格式。",
+			fmt.Errorf("parse YAML %q: %w", path, err),
 		)
 	}
-	if mismatch, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
-		// 不向 Params 暴露 mismatch.Field，避免 map 键场景泄漏未注册配置键或用户原文。
-		return invalidConfigError(
-			path,
-			"",
-			"invalid_type",
-			mismatch.Offset,
-			fmt.Errorf("unexpected JSON type in %q: %w", path, err),
+	if rootNode.Kind == 0 || len(rootNode.Content) == 0 {
+		return configDocument{}, nil
+	}
+	if rootNode.Content[0].Kind != yaml.MappingNode {
+		return configDocument{}, core.NewError(
+			core.ErrInvalidInput,
+			"config.yaml 顶层必须是键值映射对象。",
+			fmt.Errorf("config %q root node must be a YAML mapping", path),
 		)
 	}
-	return invalidConfigError(
-		path,
-		"",
-		"invalid_json",
-		0,
-		fmt.Errorf("decode JSON in %q: %w", path, err),
-	)
+
+	// 在已解析的 YAML 字符串标量节点上执行 ${VAR} 展开，杜绝密钥中的冒号/换行引发 YAML 注入。
+	expandYAMLNode(&rootNode, secrets)
+
+	var doc configDocument
+	if err := rootNode.Decode(&doc); err != nil {
+		return configDocument{}, core.NewError(
+			core.ErrInvalidInput,
+			"config.yaml 字段类型不匹配，请检查配置结构。",
+			fmt.Errorf("decode YAML %q: %w", path, err),
+		)
+	}
+	return doc, nil
 }
 
-func readConfigFailedError(path string, cause error) *core.Error {
-	return core.NewError(
-		core.ErrConfigurationReadFailed,
-		map[string]any{core.ErrParamPath: path},
-		fmt.Errorf("read configuration %q: %w", path, cause),
-	)
-}
-
-// configFieldError 承载不绑定文件路径的字段校验错误，由各 Load* 入口单点补齐 path 投影为 configuration.invalid。
-type configFieldError struct {
-	field  string
-	reason string
-	cause  error
-}
-
-func invalidField(field, reason string, cause error) *configFieldError {
-	return &configFieldError{
-		field:  field,
-		reason: reason,
-		cause:  cause,
+func expandYAMLNode(node *yaml.Node, secrets map[string]string) {
+	if node == nil {
+		return
+	}
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" {
+		node.Value = expandEnvVars(node.Value, secrets)
+		return
+	}
+	for _, child := range node.Content {
+		expandYAMLNode(child, secrets)
 	}
 }
 
-func (e *configFieldError) at(path string) *core.Error {
-	return invalidConfigError(path, e.field, e.reason, 0, e.cause)
+// expandEnvVars 展开字符串中的 ${VAR}（优先取 secrets.env 以支持 /reload 生效，其次回退系统环境变量）；
+// 支持 $${VAR} 转义为字面量 ${VAR}。
+func expandEnvVars(input string, secrets map[string]string) string {
+	if !strings.Contains(input, "${") {
+		return input
+	}
+	var out strings.Builder
+	out.Grow(len(input))
+	for i := 0; i < len(input); {
+		if i+2 < len(input) && input[i] == '$' && input[i+1] == '$' && input[i+2] == '{' {
+			out.WriteString("${")
+			i += 3
+			continue
+		}
+		if i+1 < len(input) && input[i] == '$' && input[i+1] == '{' {
+			end := strings.IndexByte(input[i+2:], '}')
+			if end > 0 {
+				key := input[i+2 : i+2+end]
+				if validEnvKey(key) {
+					if val, ok := lookupSecret(key, secrets); ok {
+						out.WriteString(val)
+					}
+					i += 2 + end + 1
+					continue
+				}
+			}
+		}
+		out.WriteByte(input[i])
+		i++
+	}
+	return out.String()
 }
 
-func invalidConfigError(path, field, reason string, offset int64, cause error) *core.Error {
-	params := map[string]any{core.ErrParamPath: path}
-	if field != "" {
-		params[core.ErrParamField] = field
+func lookupSecret(key string, secrets map[string]string) (string, bool) {
+	if val, ok := secrets[key]; ok {
+		return val, true
 	}
-	if reason != "" {
-		params[core.ErrParamReason] = reason
+	return os.LookupEnv(key)
+}
+
+func validEnvKey(key string) bool {
+	if len(key) == 0 {
+		return false
 	}
-	if offset > 0 {
-		params[core.ErrParamOffset] = offset
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
 	}
-	return core.NewError(core.ErrConfigurationInvalid, params, cause)
+	return true
+}
+
+func unquoteEnvValue(val string) string {
+	if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+		return val[1 : len(val)-1]
+	}
+	if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+		inner := val[1 : len(val)-1]
+		replacer := strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t", `\"`, `"`, `\\`, `\`)
+		return replacer.Replace(inner)
+	}
+	return val
 }

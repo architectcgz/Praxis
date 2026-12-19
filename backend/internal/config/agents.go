@@ -23,174 +23,226 @@ const (
 )
 
 type agentFrontmatter struct {
-	Name        string `yaml:"name"`
-	Description string `yaml:"description"`
+	Name           string           `yaml:"name"`
+	Description    string           `yaml:"description"`
+	Aliases        []string         `yaml:"aliases"`
+	Model          string           `yaml:"model"`
+	ReasoningLevel string           `yaml:"reasoningLevel"`
+	Tools          core.ToolFilter  `yaml:"tools"`
+	MCPServers     []string         `yaml:"mcpServers"`
+	Skills         core.SkillFilter `yaml:"skills"`
 }
 
-// loadAgents 解析 agents/<id>/AGENT.md，并核验必需存在非符号链接的 primary 与 delegate 角色定义。
+// loadAgents 扫描 agents/<id>/AGENT.md 并核验必需存在 primary 智能体定义。
 func loadAgents(ctx context.Context, agentsDir string) (core.AgentDefinitions, error) {
 	if err := ctx.Err(); err != nil {
-		return core.AgentDefinitions{}, err
+		return core.AgentDefinitions{}, core.WrapError(core.ErrorKindOf(err), "", err)
 	}
-	if err := checkConfigDir(agentsDir); err != nil {
-		return core.AgentDefinitions{}, err
+	if _, err := platform.LstatDir(agentsDir); err != nil {
+		return core.AgentDefinitions{}, core.NewError(
+			core.ErrInvalidInput,
+			"智能体配置目录缺失或不可访问。",
+			fmt.Errorf("inspect agents directory %q: %w", agentsDir, err),
+		)
 	}
 
 	entries, err := os.ReadDir(agentsDir)
 	if err != nil {
-		return core.AgentDefinitions{}, readConfigFailedError(agentsDir, err)
+		return core.AgentDefinitions{}, core.NewError(
+			core.ErrInternal,
+			"读取智能体配置目录失败。",
+			fmt.Errorf("read agents directory %q: %w", agentsDir, err),
+		)
 	}
 
 	definitions := make([]core.AgentDefinition, 0, len(entries))
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return core.AgentDefinitions{}, err
+			return core.AgentDefinitions{}, core.WrapError(core.ErrorKindOf(err), "", err)
 		}
 		entryPath := filepath.Join(agentsDir, entry.Name())
 		if platform.IsLinkMode(entry.Type()) {
-			return core.AgentDefinitions{}, invalidConfigError(
-				entryPath,
-				"",
-				"symlink_not_allowed",
-				0,
-				fmt.Errorf("agent definition %q cannot be a symbolic link or junction", entry.Name()),
+			return core.AgentDefinitions{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("智能体目录 %q 不允许为符号链接。", entry.Name()),
+				fmt.Errorf("agent directory %q cannot be a symlink", entryPath),
 			)
 		}
 		if !entry.IsDir() {
 			continue
 		}
 		id := entry.Name()
-		if !validAgentDefinitionID(id) {
-			return core.AgentDefinitions{}, invalidConfigError(
-				entryPath,
-				"id",
-				"invalid_id",
-				0,
-				fmt.Errorf("invalid agent definition id %q", id),
+		if !validAgentID(id) {
+			return core.AgentDefinitions{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("智能体标识 %q 格式非法。", id),
+				fmt.Errorf("invalid agent id %q", id),
 			)
 		}
-		agentFile := filepath.Join(entryPath, agentDefinitionFile)
-		data, err := readConfigFile(agentFile)
+		agentPath := filepath.Join(entryPath, agentDefinitionFile)
+		raw, err := readRegularFile(agentPath)
 		if err != nil {
 			return core.AgentDefinitions{}, err
 		}
-		definition, fieldErr := parseAgentDefinition(id, data)
-		if fieldErr != nil {
-			return core.AgentDefinitions{}, fieldErr.at(agentFile)
+		def, err := parseAgentMarkdown(id, agentPath, raw)
+		if err != nil {
+			return core.AgentDefinitions{}, err
 		}
-		definitions = append(definitions, definition)
+		definitions = append(definitions, def)
 	}
 
 	result := core.NewAgentDefinitions(definitions)
-	if _, ok := result.Get(core.AgentDefinitionPrimary); !ok {
-		return core.AgentDefinitions{}, invalidConfigError(
-			agentsDir,
-			core.AgentDefinitionPrimary,
-			"missing_primary",
-			0,
+	if _, ok := result.Get(core.AgentPrimaryID); !ok {
+		return core.AgentDefinitions{}, core.NewError(
+			core.ErrInvalidInput,
+			"缺少必需的 primary 主智能体定义（agents/primary/AGENT.md）。",
 			errors.New("required primary agent definition is missing"),
-		)
-	}
-	if _, ok := result.Get(core.AgentDefinitionDelegate); !ok {
-		return core.AgentDefinitions{}, invalidConfigError(
-			agentsDir,
-			core.AgentDefinitionDelegate,
-			"missing_delegate",
-			0,
-			errors.New("required delegate agent definition is missing"),
 		)
 	}
 	return result, nil
 }
 
-func parseAgentDefinition(id string, raw []byte) (core.AgentDefinition, *configFieldError) {
+func parseAgentMarkdown(id, path string, raw []byte) (core.AgentDefinition, error) {
 	if !utf8.Valid(raw) {
-		return core.AgentDefinition{}, invalidField(
-			"",
-			"invalid_utf8",
-			fmt.Errorf("agent definition %q must be valid UTF-8", id),
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体文件 %s 不是有效的 UTF-8 文本。", path),
+			fmt.Errorf("agent %q must be valid UTF-8", path),
 		)
 	}
-	// 统一换行符；YAML frontmatter 按 B2“只校验消费字段、放行未知字段”原则，有意不启用 KnownFields。
 	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	remaining, ok := strings.CutPrefix(content, "---\n")
+	rest, ok := strings.CutPrefix(content, "---\n")
 	if !ok {
-		return core.AgentDefinition{}, invalidField(
-			"",
-			"missing_frontmatter",
-			fmt.Errorf("agent definition %q must start with YAML frontmatter", id),
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 缺少 YAML frontmatter 头部。", id),
+			fmt.Errorf("agent %q missing YAML frontmatter start", path),
 		)
 	}
-	header, body, ok := strings.Cut(remaining, "\n---\n")
+	header, body, ok := strings.Cut(rest, "\n---\n")
 	if !ok {
-		return core.AgentDefinition{}, invalidField(
-			"",
-			"missing_frontmatter",
-			fmt.Errorf("agent definition %q YAML frontmatter must end with a separate --- line", id),
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 的 YAML frontmatter 缺少结束分隔线。", id),
+			fmt.Errorf("agent %q missing YAML frontmatter end", path),
 		)
 	}
 
 	decoder := yaml.NewDecoder(strings.NewReader(header))
-	var meta agentFrontmatter
-	if err := decoder.Decode(&meta); err != nil && !errors.Is(err, io.EOF) {
-		return core.AgentDefinition{}, invalidField(
-			"",
-			"invalid_yaml",
-			fmt.Errorf("decode YAML frontmatter in agent %q: %w", id, err),
+	var fm agentFrontmatter
+	if err := decoder.Decode(&fm); err != nil && !errors.Is(err, io.EOF) {
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 的 frontmatter YAML 语法错误。", id),
+			fmt.Errorf("decode agent %q frontmatter: %w", path, err),
 		)
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return core.AgentDefinition{}, invalidField(
-			"",
-			"trailing_data",
-			fmt.Errorf("agent definition %q frontmatter must contain a single YAML document", id),
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 的 frontmatter 只能包含单个 YAML 文档。", id),
+			fmt.Errorf("agent %q frontmatter has trailing YAML document", path),
 		)
 	}
 
-	name := strings.TrimSpace(meta.Name)
-	if name == "" {
-		return core.AgentDefinition{}, invalidField(
-			"name",
-			"required",
-			fmt.Errorf("agent definition %q name is required", id),
+	name := strings.TrimSpace(fm.Name)
+	if name == "" || strings.ContainsFunc(name, unicode.IsControl) {
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 缺少有效名称。", id),
+			fmt.Errorf("agent %q name is required and must not contain control chars", id),
 		)
 	}
-	if strings.ContainsFunc(name, unicode.IsControl) {
-		return core.AgentDefinition{}, invalidField(
-			"name",
-			"invalid",
-			fmt.Errorf("agent definition %q name cannot contain control characters", id),
-		)
-	}
-
-	description := strings.TrimSpace(meta.Description)
+	description := strings.TrimSpace(fm.Description)
 	if strings.ContainsFunc(description, unicode.IsControl) {
-		return core.AgentDefinition{}, invalidField(
-			"description",
-			"invalid",
-			fmt.Errorf("agent definition %q description cannot contain control characters", id),
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 的 description 包含非法控制字符。", id),
+			fmt.Errorf("agent %q description contains control chars", id),
 		)
 	}
-
 	instructions := strings.TrimSpace(body)
 	if instructions == "" {
-		return core.AgentDefinition{}, invalidField(
-			"instructions",
-			"required",
-			fmt.Errorf("agent definition %q body is required", id),
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 的人设正文不能为空。", id),
+			fmt.Errorf("agent %q body instructions are required", id),
+		)
+	}
+
+	aliases, err := cleanStringList(fm.Aliases, fmt.Sprintf("agent %q aliases", id))
+	if err != nil {
+		return core.AgentDefinition{}, err
+	}
+	allowTools, err := cleanStringList(fm.Tools.Allow, fmt.Sprintf("agent %q tools.allow", id))
+	if err != nil {
+		return core.AgentDefinition{}, err
+	}
+	denyTools, err := cleanStringList(fm.Tools.Deny, fmt.Sprintf("agent %q tools.deny", id))
+	if err != nil {
+		return core.AgentDefinition{}, err
+	}
+	mcpServers, err := cleanStringList(fm.MCPServers, fmt.Sprintf("agent %q mcpServers", id))
+	if err != nil {
+		return core.AgentDefinition{}, err
+	}
+	includeSkills, err := cleanStringList(fm.Skills.Include, fmt.Sprintf("agent %q skills.include", id))
+	if err != nil {
+		return core.AgentDefinition{}, err
+	}
+	excludeSkills, err := cleanStringList(fm.Skills.Exclude, fmt.Sprintf("agent %q skills.exclude", id))
+	if err != nil {
+		return core.AgentDefinition{}, err
+	}
+
+	skillMode := core.SkillMode(strings.TrimSpace(string(fm.Skills.Mode)))
+	if skillMode == "" {
+		if id == core.AgentPrimaryID {
+			skillMode = core.SkillModeAll
+		} else {
+			skillMode = core.SkillModeAllowlist
+		}
+	} else if !skillMode.Valid() {
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 的 skills.mode 仅支持 all、allowlist 或 none。", id),
+			fmt.Errorf("agent %q has invalid skills.mode %q", id, skillMode),
+		)
+	}
+
+	modelRef := strings.TrimSpace(fm.Model)
+	reasoningLevel := strings.TrimSpace(fm.ReasoningLevel)
+	if strings.ContainsFunc(modelRef, unicode.IsControl) || strings.ContainsFunc(reasoningLevel, unicode.IsControl) {
+		return core.AgentDefinition{}, core.NewError(
+			core.ErrInvalidInput,
+			fmt.Sprintf("智能体 %q 的模型配置包含非法字符。", id),
+			fmt.Errorf("agent %q model or reasoningLevel contains control chars", id),
 		)
 	}
 
 	return core.AgentDefinition{
-		ID:           id,
-		Name:         name,
-		Description:  description,
-		Instructions: instructions,
+		ID:             id,
+		Name:           name,
+		Description:    description,
+		Aliases:        aliases,
+		Instructions:   instructions,
+		Model:          modelRef,
+		ReasoningLevel: reasoningLevel,
+		Tools: core.ToolFilter{
+			Allow: allowTools,
+			Deny:  denyTools,
+		},
+		MCPServers: mcpServers,
+		Skills: core.SkillFilter{
+			Mode:    skillMode,
+			Include: includeSkills,
+			Exclude: excludeSkills,
+		},
 	}, nil
 }
 
-func validAgentDefinitionID(id string) bool {
+func validAgentID(id string) bool {
 	if len(id) == 0 || len(id) > maxAgentIDLen {
 		return false
 	}
@@ -205,4 +257,34 @@ func validAgentDefinitionID(id string) bool {
 		}
 	}
 	return !platform.IsWindowsReservedName(id)
+}
+
+func cleanStringList(raw []string, field string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsFunc(trimmed, unicode.IsControl) {
+			return nil, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("配置项 %s 包含非法控制字符。", field),
+				fmt.Errorf("%s contains control characters", field),
+			)
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }

@@ -1,4 +1,4 @@
-// Package config 管理本地数据目录布局、首启默认配置补齐与只读配置加载校验。
+// Package config 管理本地数据目录布局、首启默认模板初始化、config.yaml/secrets.env/AGENT.md 加载校验与原子热重载。
 package config
 
 import (
@@ -10,30 +10,30 @@ import (
 	"praxis/core"
 )
 
-// DataRoot 定义本地数据根目录、当前用户主目录及各配置、记忆、锁与日志子路径。
+// DataRoot 定义本地数据目录及所有配置、智能体、技能、记忆、转录、临时输出与数据库路径。
 type DataRoot struct {
 	HomeDir        string
 	Root           string
-	Config         string
-	MemoryDir      string
-	ApplicationLog string
-	LockFile       string
-	ToolOutput     string
-	ModelsFile     string
-	AuthFile       string
-	ChannelsFile   string
-	SettingsFile   string
-	MCPFile        string
+	ConfigFile     string
+	SecretsFile    string
 	AgentsDir      string
+	SkillsDir      string
+	MemoryDir      string
+	TranscriptsDir string
+	ToolOutputDir  string
+	CorruptLogsDir string
+	DatabaseFile   string
+	LogFile        string
+	LockFile       string
 }
 
-// ResolveDataRoot 解析当前用户主目录与本地数据根目录；override 为空时默认使用主目录下的 .praxis。
+// ResolveDataRoot 解析用户主目录与本地数据根目录；override 为空时默认使用主目录下的 .praxis。
 func ResolveDataRoot(override string) (DataRoot, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return DataRoot{}, core.NewError(
-			core.ErrApplicationStartupFailed,
-			nil,
+			core.ErrInternal,
+			"无法定位当前用户主目录。",
 			fmt.Errorf("resolve user home directory: %w", err),
 		)
 	}
@@ -44,42 +44,45 @@ func ResolveDataRoot(override string) (DataRoot, error) {
 	absRoot, err := filepath.Abs(base)
 	if err != nil {
 		return DataRoot{}, core.NewError(
-			core.ErrApplicationStartupFailed,
-			nil,
-			fmt.Errorf("resolve data root: %w", err),
+			core.ErrInvalidInput,
+			"数据目录路径不合法。",
+			fmt.Errorf("resolve data root %q: %w", base, err),
 		)
 	}
-	configDir := filepath.Join(absRoot, "config")
+	absRoot = filepath.Clean(absRoot)
 	return DataRoot{
 		HomeDir:        home,
 		Root:           absRoot,
-		Config:         configDir,
+		ConfigFile:     filepath.Join(absRoot, "config.yaml"),
+		SecretsFile:    filepath.Join(absRoot, "secrets.env"),
+		AgentsDir:      filepath.Join(absRoot, "agents"),
+		SkillsDir:      filepath.Join(absRoot, "skills"),
 		MemoryDir:      filepath.Join(absRoot, "memory"),
-		ApplicationLog: filepath.Join(absRoot, "praxis.log"),
+		TranscriptsDir: filepath.Join(absRoot, "transcripts"),
+		ToolOutputDir:  filepath.Join(absRoot, "tmp", "tool-output"),
+		CorruptLogsDir: filepath.Join(absRoot, "logs", "corrupt"),
+		DatabaseFile:   filepath.Join(absRoot, "praxis.db"),
+		LogFile:        filepath.Join(absRoot, "praxis.log"),
 		LockFile:       filepath.Join(absRoot, "praxis.lock"),
-		ToolOutput:     filepath.Join(os.TempDir(), "praxis", "tool-output"),
-		ModelsFile:     filepath.Join(configDir, "models.json"),
-		AuthFile:       filepath.Join(configDir, "auth.json"),
-		ChannelsFile:   filepath.Join(configDir, "channels.json"),
-		SettingsFile:   filepath.Join(configDir, "settings.json"),
-		MCPFile:        filepath.Join(configDir, "mcp.json"),
-		AgentsDir:      filepath.Join(configDir, "agents"),
 	}, nil
 }
 
-// EnsureDirectories 准备数据根、配置与记忆目录；历史目录由第一次实际写入创建。
+// EnsureDirectories 创建数据根目录与全部标准子目录（权限 0700）。
 func (d DataRoot) EnsureDirectories() error {
 	dirs := []string{
 		d.Root,
-		d.Config,
 		d.AgentsDir,
+		d.SkillsDir,
 		d.MemoryDir,
+		d.TranscriptsDir,
+		d.ToolOutputDir,
+		d.CorruptLogsDir,
 	}
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return core.NewError(
-				core.ErrStorageError,
-				nil,
+				core.ErrInternal,
+				"创建本地数据目录失败。",
 				fmt.Errorf("create data directory %q: %w", dir, err),
 			)
 		}
