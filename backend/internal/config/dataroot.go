@@ -10,8 +10,9 @@ import (
 	"praxis/core"
 )
 
-// DataRoot 定义本地数据根目录与各配置、记忆、锁与日志子路径。
+// DataRoot 定义本地数据根目录、当前用户主目录及各配置、记忆、锁与日志子路径。
 type DataRoot struct {
+	HomeDir        string
 	Root           string
 	Config         string
 	MemoryDir      string
@@ -22,21 +23,22 @@ type DataRoot struct {
 	AuthFile       string
 	ChannelsFile   string
 	SettingsFile   string
+	MCPFile        string
 	AgentsDir      string
 }
 
-// ResolveDataRoot 解析本地数据根目录；override 为空时默认使用当前用户主目录下的 .praxis。
+// ResolveDataRoot 解析当前用户主目录与本地数据根目录；override 为空时默认使用主目录下的 .praxis。
 func ResolveDataRoot(override string) (DataRoot, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return DataRoot{}, core.NewError(
+			core.ErrApplicationStartupFailed,
+			nil,
+			fmt.Errorf("resolve user home directory: %w", err),
+		)
+	}
 	base := strings.TrimSpace(override)
 	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return DataRoot{}, core.NewError(
-				core.ErrApplicationStartupFailed,
-				nil,
-				fmt.Errorf("resolve user home directory: %w", err),
-			)
-		}
 		base = filepath.Join(home, ".praxis")
 	}
 	absRoot, err := filepath.Abs(base)
@@ -49,6 +51,7 @@ func ResolveDataRoot(override string) (DataRoot, error) {
 	}
 	configDir := filepath.Join(absRoot, "config")
 	return DataRoot{
+		HomeDir:        home,
 		Root:           absRoot,
 		Config:         configDir,
 		MemoryDir:      filepath.Join(absRoot, "memory"),
@@ -59,6 +62,7 @@ func ResolveDataRoot(override string) (DataRoot, error) {
 		AuthFile:       filepath.Join(configDir, "auth.json"),
 		ChannelsFile:   filepath.Join(configDir, "channels.json"),
 		SettingsFile:   filepath.Join(configDir, "settings.json"),
+		MCPFile:        filepath.Join(configDir, "mcp.json"),
 		AgentsDir:      filepath.Join(configDir, "agents"),
 	}, nil
 }

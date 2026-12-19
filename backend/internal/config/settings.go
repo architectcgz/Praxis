@@ -1,11 +1,9 @@
 package config
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -81,53 +79,38 @@ type proactiveConfigFile struct {
 }
 
 type heartbeatConfigFile struct {
-	Enabled         *bool  `json:"enabled,omitempty"`
-	IntervalMinutes *int   `json:"intervalMinutes,omitempty"`
-	MinIdleMinutes  *int   `json:"minIdleMinutes,omitempty"`
+	Enabled         *bool   `json:"enabled,omitempty"`
+	IntervalMinutes *int    `json:"intervalMinutes,omitempty"`
+	MinIdleMinutes  *int    `json:"minIdleMinutes,omitempty"`
 	QuietHours      *string `json:"quietHours,omitempty"`
-	MaxPerDay       *int   `json:"maxPerDay,omitempty"`
+	MaxPerDay       *int    `json:"maxPerDay,omitempty"`
 }
 
-// LoadSettings 只读加载并校验 settings.json。
-func LoadSettings(ctx context.Context, root DataRoot) (Settings, error) {
-	if err := ctx.Err(); err != nil {
-		return Settings{}, err
-	}
-	data, err := readConfigFile(root.SettingsFile)
-	if err != nil {
-		return Settings{}, err
-	}
-	var raw settingsFile
-	if err := decodeJSONObject(root.SettingsFile, data, &raw); err != nil {
-		return Settings{}, err
-	}
-
-	approvalMode := raw.ApprovalMode
+func parseSettings(raw settingsFile, homeDir string) (Settings, *configFieldError) {
+	approvalMode := core.ApprovalMode(strings.TrimSpace(string(raw.ApprovalMode)))
 	if approvalMode == "" {
 		approvalMode = core.ApprovalAsk
 	} else if !approvalMode.Valid() {
-		return Settings{}, invalidConfigError(
-			root.SettingsFile,
+		return Settings{}, invalidField(
 			"approvalMode",
 			"invalid",
-			0,
-			fmt.Errorf("settings approvalMode %q must be ask, auto, or bypass", raw.ApprovalMode),
+			fmt.Errorf("settings approvalMode %q must be ask, auto, or bypass", approvalMode),
 		)
 	}
 
-	workDir, err := parseWorkDir(root.SettingsFile, raw.WorkDir)
-	if err != nil {
-		return Settings{}, err
+	workDir, fieldErr := parseWorkDir(homeDir, raw.WorkDir)
+	if fieldErr != nil {
+		return Settings{}, fieldErr
 	}
 
-	proxy, err := parseProxy(root.SettingsFile, raw.ProxyMode, raw.ProxyURL)
-	if err != nil {
-		return Settings{}, err
+	proxy, fieldErr := parseProxy(raw.ProxyMode, raw.ProxyURL)
+	if fieldErr != nil {
+		return Settings{}, fieldErr
 	}
 
-	proactive, err := parseProactive(root.SettingsFile, raw.Proactive)
-	if err != nil {
-		return Settings{}, err
+	proactive, fieldErr := parseProactive(raw.Proactive)
+	if fieldErr != nil {
+		return Settings{}, fieldErr
 	}
 
 	return Settings{
@@ -138,32 +121,22 @@ func LoadSettings(ctx context.Context, root DataRoot) (Settings, error) {
 	}, nil
 }
 
-func parseWorkDir(path, raw string) (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", core.NewError(
-			core.ErrApplicationStartupFailed,
-			nil,
-			fmt.Errorf("resolve default workDir: %w", err),
-		)
-	}
+func parseWorkDir(homeDir, raw string) (string, *configFieldError) {
 	if strings.TrimSpace(raw) == "" {
-		return home, nil
+		return homeDir, nil
 	}
-	normalized, err := platform.NormalizePath(home, raw)
+	normalized, err := platform.NormalizePath(homeDir, raw)
 	if err != nil {
-		return "", invalidConfigError(
-			path,
+		return "", invalidField(
 			"workDir",
 			"invalid",
-			0,
 			fmt.Errorf("settings workDir is invalid: %w", err),
 		)
 	}
 	return normalized, nil
 }
 
-func parseProactive(path string, raw *proactiveConfigFile) (ProactiveConfig, error) {
+func parseProactive(raw *proactiveConfigFile) (ProactiveConfig, *configFieldError) {
 	cfg := ProactiveConfig{
 		Timezone: "Local",
 		Location: time.Local,
@@ -181,11 +154,9 @@ func parseProactive(path string, raw *proactiveConfigFile) (ProactiveConfig, err
 	if tz := strings.TrimSpace(raw.Timezone); tz != "" {
 		loc, err := time.LoadLocation(tz)
 		if err != nil {
-			return ProactiveConfig{}, invalidConfigError(
-				path,
+			return ProactiveConfig{}, invalidField(
 				"proactive.timezone",
 				"invalid",
-				0,
 				fmt.Errorf("invalid timezone %q: %w", tz, err),
 			)
 		}
@@ -201,11 +172,9 @@ func parseProactive(path string, raw *proactiveConfigFile) (ProactiveConfig, err
 	}
 	if hb.IntervalMinutes != nil {
 		if *hb.IntervalMinutes < minHeartbeatIntervalMinutes || *hb.IntervalMinutes > maxHeartbeatIntervalMinutes {
-			return ProactiveConfig{}, invalidConfigError(
-				path,
+			return ProactiveConfig{}, invalidField(
 				"proactive.heartbeat.intervalMinutes",
 				"out_of_range",
-				0,
 				fmt.Errorf("intervalMinutes must be between %d and %d", minHeartbeatIntervalMinutes, maxHeartbeatIntervalMinutes),
 			)
 		}
@@ -213,11 +182,9 @@ func parseProactive(path string, raw *proactiveConfigFile) (ProactiveConfig, err
 	}
 	if hb.MinIdleMinutes != nil {
 		if *hb.MinIdleMinutes < minHeartbeatMinIdleMinutes || *hb.MinIdleMinutes > maxHeartbeatMinIdleMinutes {
-			return ProactiveConfig{}, invalidConfigError(
-				path,
+			return ProactiveConfig{}, invalidField(
 				"proactive.heartbeat.minIdleMinutes",
 				"out_of_range",
-				0,
 				fmt.Errorf("minIdleMinutes must be between %d and %d", minHeartbeatMinIdleMinutes, maxHeartbeatMinIdleMinutes),
 			)
 		}
@@ -226,11 +193,9 @@ func parseProactive(path string, raw *proactiveConfigFile) (ProactiveConfig, err
 	if hb.QuietHours != nil {
 		window := strings.TrimSpace(*hb.QuietHours)
 		if window != "" && !validQuietHours(window) {
-			return ProactiveConfig{}, invalidConfigError(
-				path,
+			return ProactiveConfig{}, invalidField(
 				"proactive.heartbeat.quietHours",
 				"invalid",
-				0,
 				fmt.Errorf("quietHours %q must match HH:MM-HH:MM", window),
 			)
 		}
@@ -238,11 +203,9 @@ func parseProactive(path string, raw *proactiveConfigFile) (ProactiveConfig, err
 	}
 	if hb.MaxPerDay != nil {
 		if *hb.MaxPerDay < 1 || *hb.MaxPerDay > maxHeartbeatPerDay {
-			return ProactiveConfig{}, invalidConfigError(
-				path,
+			return ProactiveConfig{}, invalidField(
 				"proactive.heartbeat.maxPerDay",
 				"out_of_range",
-				0,
 				fmt.Errorf("maxPerDay must be between 1 and %d", maxHeartbeatPerDay),
 			)
 		}
@@ -268,54 +231,34 @@ func validClockHM(value string) bool {
 	return err1 == nil && err2 == nil && h >= 0 && h <= 23 && m >= 0 && m <= 59
 }
 
-func parseProxy(path string, rawMode ProxyMode, rawURL string) (Proxy, error) {
-	mode := rawMode
+func parseProxy(rawMode ProxyMode, rawURL string) (Proxy, *configFieldError) {
+	mode := ProxyMode(strings.TrimSpace(string(rawMode)))
 	if mode == "" {
 		mode = ProxyModeEnvironment
 	}
 	switch mode {
 	case ProxyModeEnvironment, ProxyModeDirect:
-		if rawURL != "" {
-			return Proxy{}, invalidConfigError(
-				path,
-				"proxyUrl",
-				"invalid",
-				0,
-				fmt.Errorf("settings proxyUrl must be empty when proxyMode is %q", mode),
-			)
-		}
+		// 非 explicit 模式允许保留旧 proxyUrl，便于单改 proxyMode 快速切换代理策略。
 		return Proxy{Mode: mode}, nil
 	case ProxyModeExplicit:
-		if rawURL == "" {
-			return Proxy{}, invalidConfigError(
-				path,
+		proxyURL := strings.TrimSpace(rawURL)
+		if proxyURL == "" {
+			return Proxy{}, invalidField(
 				"proxyUrl",
 				"required",
-				0,
 				errors.New("settings proxyUrl is required when proxyMode is explicit"),
 			)
 		}
-		if !noSurroundingWhitespace(rawURL) {
-			return Proxy{}, invalidConfigError(
-				path,
-				"proxyUrl",
-				"invalid_url",
-				0,
-				errors.New("settings proxyUrl must not contain surrounding whitespace"),
-			)
-		}
-		parsed, err := url.Parse(rawURL)
+		parsed, err := url.Parse(proxyURL)
 		if err != nil ||
-			strings.ContainsAny(rawURL, "?#") ||
+			strings.ContainsAny(proxyURL, "?#") ||
 			parsed.Hostname() == "" ||
 			parsed.Path != "" ||
 			(parsed.Scheme != "http" && parsed.Scheme != "https") {
 			// proxyUrl 可能含代理鉴权凭据，错误根因严禁回显原始 URL。
-			return Proxy{}, invalidConfigError(
-				path,
+			return Proxy{}, invalidField(
 				"proxyUrl",
 				"invalid_url",
-				0,
 				errors.New("settings proxyUrl must be an absolute http/https URL without path, query, or fragment"),
 			)
 		}
@@ -324,12 +267,10 @@ func parseProxy(path string, rawMode ProxyMode, rawURL string) (Proxy, error) {
 			URL:  parsed,
 		}, nil
 	default:
-		return Proxy{}, invalidConfigError(
-			path,
+		return Proxy{}, invalidField(
 			"proxyMode",
 			"invalid",
-			0,
-			fmt.Errorf("settings proxyMode %q must be environment, direct, or explicit", rawMode),
+			fmt.Errorf("settings proxyMode %q must be environment, direct, or explicit", mode),
 		)
 	}
 }

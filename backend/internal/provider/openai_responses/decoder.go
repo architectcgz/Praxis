@@ -48,7 +48,7 @@ type responseDecoderState struct {
 	allowToolSearch bool
 	Items           map[int]*responseItemState
 	IDs             map[string]int
-	Identity        *responseSnapshot
+	ResponseID      string
 	InProgress      bool
 	Refused         bool
 }
@@ -284,17 +284,17 @@ func (d decoder) Decode(
 			continue
 		}
 		if e, ok := event.(*responseCreatedEvent); ok {
-			if state.Identity != nil || e.Response.Status != statusInProgress || len(e.Response.Output) != 0 {
+			if state.ResponseID != "" || e.Response.Status != statusInProgress || len(e.Response.Output) != 0 {
 				return "", httpclient.ContractError(errors.New("responses invalid or duplicate response.created"))
 			}
-			state.Identity = e.Response
+			state.ResponseID = e.Response.ID
 			continue
 		}
-		if state.Identity == nil {
+		if state.ResponseID == "" {
 			return "", httpclient.ContractError(errors.New("responses event before response.created"))
 		}
 		if e, ok := event.(*responseFailedEvent); ok {
-			if err := state.checkIdentity(e.Response); err != nil {
+			if err := state.checkIdentity(e.Response.ID); err != nil {
 				return "", httpclient.ContractError(err)
 			}
 			if e.Response.Status != statusFailed {
@@ -327,7 +327,7 @@ func (s *responseDecoderState) applyEvent(
 	var err error
 	switch e := event.(type) {
 	case *responseInProgressEvent:
-		if s.InProgress || s.checkIdentity(e.Response) != nil || e.Response.Status != statusInProgress {
+		if s.InProgress || s.checkIdentity(e.Response.ID) != nil || e.Response.Status != statusInProgress {
 			return "", false, errors.New("responses invalid response.in_progress")
 		}
 		s.InProgress = true
@@ -458,8 +458,8 @@ func stringValue(value *string) string {
 	return *value
 }
 
-func (s *responseDecoderState) checkIdentity(response *responseSnapshot) error {
-	if response.ID != s.Identity.ID {
+func (s *responseDecoderState) checkIdentity(id string) error {
+	if id != s.ResponseID {
 		return errors.New("responses conflicting response identity")
 	}
 	return nil
@@ -785,7 +785,7 @@ func (s *responseDecoderState) terminal(
 	status string,
 	emit streaming.EmitFunc,
 ) (provider.StopReason, error) {
-	if err := s.checkIdentity(response); err != nil {
+	if err := s.checkIdentity(response.ID); err != nil {
 		return "", err
 	}
 	if response.Status != status {

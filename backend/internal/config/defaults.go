@@ -109,6 +109,12 @@ func (d DataRoot) InitializeDefaults(ctx context.Context) error {
 				},
 			},
 		},
+		{
+			path: d.MCPFile,
+			value: mcpDocumentFile{
+				MCPServers: map[string]json.RawMessage{},
+			},
+		},
 	}
 	for _, item := range jsonFiles {
 		encoded, err := json.MarshalIndent(item.value, "", "  ")

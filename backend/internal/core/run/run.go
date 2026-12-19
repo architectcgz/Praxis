@@ -20,9 +20,18 @@ import (
 	"praxis/internal/tools"
 )
 
+// runDeps 持有单次主/子 Run 执行期真正消费的最小只读依赖。
+type runDeps struct {
+	ModelClient modelcall.Client
+	Compressor  *modelctx.Compressor
+	Executor    *toolexecution.Executor
+	Hooks       *hook.RunDispatcher
+	Emitter     func(core.Event)
+}
+
 // Run 的执行协程独占上下文、秒表和正文；外部查询只读不可变身份及原子发布的进度。
 type Run struct {
-	deps         *CoordinatorDependencies
+	deps         runDeps
 	ctx          context.Context
 	id           string
 	sess         *session.Session
@@ -42,8 +51,15 @@ type Run struct {
 
 func (c *Coordinator) newMainRun(slot *mainSlot, prompt, extraSystemPrompt string) *Run {
 	workDir := slot.sess.WorkDir()
+	execDeps := runDeps{
+		ModelClient: c.deps.ModelClient,
+		Compressor:  c.deps.Compressor,
+		Executor:    c.deps.Executor,
+		Hooks:       c.deps.Hooks,
+		Emitter:     c.deps.Emitter,
+	}
 	r := &Run{
-		deps:         &c.deps,
+		deps:         execDeps,
 		ctx:          slot.ctx,
 		id:           slot.runID,
 		sess:         slot.sess,
@@ -53,7 +69,18 @@ func (c *Coordinator) newMainRun(slot *mainSlot, prompt, extraSystemPrompt strin
 		input:        prompt,
 	}
 	r.startClock()
-	r.children = newSubagentGroup(r)
+	r.children = newSubagentGroup(parentRun{
+		deps:    execDeps,
+		agents:  c.deps.Agents,
+		ctx:     r.ctx,
+		id:      r.id,
+		sess:    r.sess,
+		agentID: r.agent.ID(),
+		model:   r.model,
+		validateDelegation: func(names []string) ([]tools.Tool, *tools.CallError) {
+			return r.tools.ValidateDelegation(names)
+		},
+	})
 	authorized := c.deps.Registry.ToolsForRole(core.AgentRolePrimary)
 	r.bindTools(authorized, r.children)
 	r.authorizer = c.deps.ApprovalGate.ForRun(approval.RunContext{

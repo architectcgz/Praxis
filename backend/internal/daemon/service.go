@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -57,7 +58,6 @@ type queuedWork struct {
 	replyAnchor string
 	prompt      string
 	extraSystem string
-	schedule    proactive.Schedule
 	done        chan error
 }
 
@@ -157,16 +157,10 @@ func Open(ctx context.Context, opts Options) (*Service, error) {
 	}
 	svc.rt = rt
 
-	ch, err := selectChannel(opts, rt)
-	if err != nil {
-		parentCancel()
-		_ = rt.CloseResources(context.Background())
-		_ = lock.Release()
-		return nil, err
-	}
-	svc.ch = ch
+	svc.ch = selectChannel(opts.Channel, opts.ForceConsole, rt.Config.Channels.QQ, rt.HTTPClient)
 
-	svc.currentModel = resolveInitialModel(ctx, rt)
+	savedModel, _, _ := rt.Database.GetDaemonState(ctx, stateKeyActiveModel)
+	svc.currentModel = resolveInitialModel(savedModel, rt.Config.Catalog)
 
 	if err := svc.initOwner(ctx); err != nil {
 		parentCancel()
@@ -928,14 +922,18 @@ func (s *Service) printStartupBanner() {
 	}
 }
 
-func selectChannel(opts Options, rt *bootstrap.Runtime) (channel.Channel, error) {
-	if opts.Channel != nil {
-		return opts.Channel, nil
+func selectChannel(
+	override channel.Channel,
+	forceConsole bool,
+	qqCfg config.QQChannelConfig,
+	httpClient *http.Client,
+) channel.Channel {
+	if override != nil {
+		return override
 	}
-	if opts.ForceConsole {
-		return console.New(os.Stdin, os.Stdout), nil
+	if forceConsole {
+		return console.New(os.Stdin, os.Stdout)
 	}
-	qqCfg := rt.Config.Channels.QQ
 	if qqCfg.Enabled {
 		return qq.New(qq.Config{
 			AppID:        qqCfg.AppID,
@@ -943,20 +941,20 @@ func selectChannel(opts Options, rt *bootstrap.Runtime) (channel.Channel, error)
 			Stream:       qqCfg.Stream,
 			Markdown:     qqCfg.Markdown,
 			Sandbox:      qqCfg.Sandbox,
-		}, rt.HTTPClient), nil
+		}, httpClient)
 	}
-	return console.New(os.Stdin, os.Stdout), nil
+	return console.New(os.Stdin, os.Stdout)
 }
 
-func resolveInitialModel(ctx context.Context, rt *bootstrap.Runtime) core.ModelChoice {
-	if saved, ok, err := rt.Database.GetDaemonState(ctx, stateKeyActiveModel); err == nil && ok && saved != "" {
+func resolveInitialModel(saved string, catalog *core.ModelCatalog) core.ModelChoice {
+	if saved != "" {
 		if choice, ok := parseModelSpec(saved); ok {
-			if _, err := rt.Config.Catalog.Get(choice); err == nil {
+			if _, err := catalog.Get(choice); err == nil {
 				return choice
 			}
 		}
 	}
-	def := rt.Config.Catalog.DefaultModel()
+	def := catalog.DefaultModel()
 	if def.ProviderID != "" && def.ModelID != "" {
 		return def.DefaultChoice()
 	}

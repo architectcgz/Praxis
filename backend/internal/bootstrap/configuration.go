@@ -17,10 +17,10 @@ func loadInitialConfig(ctx context.Context, root config.DataRoot) (*config.Confi
 	return config.Load(ctx, root)
 }
 
-// newModelClient 按启动期代理策略组装底层 HTTP 客户端、协议路由器与非侵入计时模型调用器。
-func newModelClient(cfg *config.Config) (*httpclient.Client, modelcall.Client) {
-	httpClient := httpclient.NewClient(mapProxy(cfg.Settings.Proxy))
-	modelRouter := router.New(cfg.Credentials, httpClient)
+// newModelClient 按启动期代理策略与凭据组装底层 HTTP 客户端、协议路由器与非侵入计时模型调用器。
+func newModelClient(proxy config.Proxy, credentials config.Credentials) (*httpclient.Client, modelcall.Client) {
+	httpClient := httpclient.NewClient(mapProxy(proxy))
+	modelRouter := router.New(credentials, httpClient)
 	return httpClient, modelcall.WithTiming(modelcall.NewClient(modelRouter))
 }
 

@@ -95,11 +95,11 @@ type CompactResult struct {
 
 // Compressor 无状态内聚压缩前后 Hook 分发器与内置水位策略，全进程并发安全复用。
 type Compressor struct {
-	hooks *hook.Dispatcher
+	hooks *hook.CompressionDispatcher
 }
 
 // NewCompressor 构造上下文自动压缩器；构造后钩子引用不可变。
-func NewCompressor(hooks *hook.Dispatcher) *Compressor {
+func NewCompressor(hooks *hook.CompressionDispatcher) *Compressor {
 	return &Compressor{hooks: hooks}
 }
 

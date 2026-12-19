@@ -132,7 +132,6 @@ func jsonResult(value any) ToolResult {
 
 // Environment 是单次工具执行的只读身份与目录边界；OutputDirectory 仅归当前会话私有。
 type Environment struct {
-	SessionID       string
 	AgentID         string
 	RunID           string
 	WorkDir         string

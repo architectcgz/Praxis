@@ -37,8 +37,7 @@ func (s *Service) ExecuteScheduled(ctx context.Context, job proactive.Schedule) 
 		prompt:   fmt.Sprintf("[Scheduled Task: %s]\n%s", job.Name, job.Prompt),
 		extraSystem: "You are executing a scheduled reminder or recurring task triggered automatically on time. " +
 			"Use tools if the task requires fetching live information or checking files, then produce a clear, friendly message ready to push directly to the user.",
-		schedule: job,
-		done:     done,
+		done: done,
 	})
 
 	select {

@@ -10,13 +10,26 @@ import (
 	"time"
 
 	"praxis/core"
+	"praxis/internal/core/session"
 	"praxis/internal/platform"
 	"praxis/internal/tools"
 )
 
+// parentRun 冻结 SubagentGroup 所需的主任务只读上下文与最小委派校验入口，避免持有可变 *Run 形成循环引用。
+type parentRun struct {
+	deps               runDeps
+	agents             core.AgentDefinitions
+	ctx                context.Context
+	id                 string
+	sess               *session.Session
+	agentID            string
+	model              core.ModelConfig
+	validateDelegation func([]string) ([]tools.Tool, *tools.CallError)
+}
+
 // SubagentGroup 只服务本次主任务；工具执行器在返回前排空全部调用，因此关组时没有在途的派发。
 type SubagentGroup struct {
-	parent  *Run
+	parent  parentRun
 	mu      sync.Mutex
 	closed  bool
 	active  int
@@ -33,7 +46,7 @@ type subagentSlot struct {
 	done   chan struct{}
 }
 
-func newSubagentGroup(parent *Run) *SubagentGroup {
+func newSubagentGroup(parent parentRun) *SubagentGroup {
 	return &SubagentGroup{
 		parent: parent,
 		slots:  make(map[string]*subagentSlot),
@@ -42,7 +55,7 @@ func newSubagentGroup(parent *Run) *SubagentGroup {
 }
 
 func (g *SubagentGroup) ListSubagentDefinitions() []tools.SubagentDefinition {
-	defs := g.parent.deps.Config.Agents.Delegatable()
+	defs := g.parent.agents.Delegatable()
 	result := make([]tools.SubagentDefinition, 0, len(defs))
 	for _, def := range defs {
 		result = append(result, tools.SubagentDefinition{
@@ -80,10 +93,10 @@ func (g *SubagentGroup) StartSubagent(
 	ctx context.Context, callID string, a tools.SubagentAssignment,
 ) (tools.SubagentStartedResult, error) {
 	parent := g.parent
-	definition := parent.deps.Config.Agents.Delegate()
+	definition := parent.agents.Delegate()
 	if a.DefinitionID != "" {
 		var ok bool
-		definition, ok = parent.deps.Config.Agents.DelegatableByID(a.DefinitionID)
+		definition, ok = parent.agents.DelegatableByID(a.DefinitionID)
 		if !ok {
 			return tools.SubagentStartedResult{}, core.NewError(
 				core.ErrInvalidToolCall,
@@ -95,7 +108,7 @@ func (g *SubagentGroup) StartSubagent(
 			)
 		}
 	}
-	authorized, callErr := parent.tools.ValidateDelegation(a.AllowedTools)
+	authorized, callErr := parent.validateDelegation(a.AllowedTools)
 	if callErr != nil {
 		return tools.SubagentStartedResult{}, callErr
 	}
@@ -127,7 +140,7 @@ func (g *SubagentGroup) StartSubagent(
 		name = definition.Name
 	}
 	now := time.Now().UTC()
-	header := core.NewHistoryHeader(core.AgentRoleSubagent, name, definition.ID, parent.agent.ID(), now)
+	header := core.NewHistoryHeader(core.AgentRoleSubagent, name, definition.ID, parent.agentID, now)
 	directive := core.NewMessageEntry(now, core.Message{
 		Role:    core.MessageRoleUser,
 		Origin:  core.MessageOriginDirective,
@@ -175,7 +188,7 @@ func (g *SubagentGroup) StartSubagent(
 		Name:           name,
 		DefinitionID:   definition.ID,
 		CreatedAt:      now,
-		ParentAgentID:  parent.agent.ID(),
+		ParentAgentID:  parent.agentID,
 		ParentRunID:    parent.id,
 		CallID:         callID,
 		InitialHistory: []core.HistoryEntry{first},

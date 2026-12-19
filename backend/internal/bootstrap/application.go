@@ -13,6 +13,7 @@ import (
 	"praxis/internal/config"
 	"praxis/internal/core/run"
 	"praxis/internal/core/session"
+	"praxis/internal/mcp"
 	"praxis/internal/memory"
 	"praxis/internal/modelcall"
 	"praxis/internal/platform"
@@ -33,7 +34,6 @@ type Options struct {
 	DataDir           string
 	LogToStderr       bool
 	Emitter           func(core.Event)
-	Hooks             []any
 	BuildSystemPrompt func(workDir string) string
 	RunScheduled      func(ctx context.Context, job proactive.Schedule) error
 	RunHeartbeat      func(ctx context.Context) (bool, error)
@@ -44,7 +44,6 @@ type Runtime struct {
 	Root        config.DataRoot
 	Config      *config.Config
 	Database    *sqlite.Database
-	History     *history.Store
 	Memory      *memory.Store
 	Proactive   *proactive.Engine
 	Coordinator *run.Coordinator
@@ -54,6 +53,7 @@ type Runtime struct {
 
 	logger        *platform.Logger
 	rawHTTPClient *httpclient.Client
+	mcpManager    *mcp.Manager
 	prevLogger    *slog.Logger
 }
 
@@ -142,7 +142,7 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		return nil, err
 	}
 
-	rawHTTP, modelClient := newModelClient(cfg)
+	rawHTTP, modelClient := newModelClient(cfg.Settings.Proxy, cfg.Credentials)
 	cleanups = append(cleanups, func(context.Context) error {
 		rawHTTP.CloseIdleConnections()
 		return nil
@@ -158,16 +158,21 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 	spill := tools.NewOutputSpill(root.ToolOutput)
 	registry := registerBuiltinTools(rawHTTP.Standard(), memStore, proactiveEngine)
 
-	coordinator, err := assembleCoordinator(
-		opts,
-		cfg,
-		registry,
-		spill,
-		modelClient,
-	)
+	mcpManager, err := mcp.Open(startupCtx, cfg.MCP, cfg.Settings.Proxy, registry.ReplaceSource)
 	if err != nil {
 		return nil, err
 	}
+	cleanups = append(cleanups, mcpManager.Close)
+
+	coordinator := assembleCoordinator(
+		cfg.Catalog,
+		cfg.Agents,
+		registry,
+		spill,
+		modelClient,
+		opts.Emitter,
+		opts.BuildSystemPrompt,
+	)
 
 	sessionDeps := session.Dependencies{
 		History:             historyStore,
@@ -186,7 +191,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		Root:          root,
 		Config:        cfg,
 		Database:      db,
-		History:       historyStore,
 		Memory:        memStore,
 		Proactive:     proactiveEngine,
 		Coordinator:   coordinator,
@@ -195,15 +199,19 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		Session:       sessionDeps,
 		logger:        logger,
 		rawHTTPClient: rawHTTP,
+		mcpManager:    mcpManager,
 		prevLogger:    prevLogger,
 	}, nil
 }
 
-// CloseResources 在守护层完成任务停运与会话关闭后调用，按序关闭连接池、数据库与日志。
+// CloseResources 在守护层完成任务停运与会话关闭后调用，按序关闭 MCP 会话、连接池、数据库与日志。
 func (r *Runtime) CloseResources(ctx context.Context) error {
+	var errs []error
+	if err := r.mcpManager.Close(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	r.rawHTTPClient.CloseIdleConnections()
 
-	var errs []error
 	if err := r.Database.Close(ctx); err != nil {
 		errs = append(errs, err)
 	}

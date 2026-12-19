@@ -27,18 +27,18 @@ type agentFrontmatter struct {
 	Description string `yaml:"description"`
 }
 
-// LoadAgents 解析 agents/<id>/AGENT.md，并核验必需存在非符号链接的 primary 与 delegate 角色定义。
-func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, error) {
+// loadAgents 解析 agents/<id>/AGENT.md，并核验必需存在非符号链接的 primary 与 delegate 角色定义。
+func loadAgents(ctx context.Context, agentsDir string) (core.AgentDefinitions, error) {
 	if err := ctx.Err(); err != nil {
 		return core.AgentDefinitions{}, err
 	}
-	if err := checkConfigDir(root.AgentsDir); err != nil {
+	if err := checkConfigDir(agentsDir); err != nil {
 		return core.AgentDefinitions{}, err
 	}
 
-	entries, err := os.ReadDir(root.AgentsDir)
+	entries, err := os.ReadDir(agentsDir)
 	if err != nil {
-		return core.AgentDefinitions{}, readConfigFailedError(root.AgentsDir, err)
+		return core.AgentDefinitions{}, readConfigFailedError(agentsDir, err)
 	}
 
 	definitions := make([]core.AgentDefinition, 0, len(entries))
@@ -46,7 +46,7 @@ func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, erro
 		if err := ctx.Err(); err != nil {
 			return core.AgentDefinitions{}, err
 		}
-		entryPath := filepath.Join(root.AgentsDir, entry.Name())
+		entryPath := filepath.Join(agentsDir, entry.Name())
 		if platform.IsLinkMode(entry.Type()) {
 			return core.AgentDefinitions{}, invalidConfigError(
 				entryPath,
@@ -74,9 +74,9 @@ func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, erro
 		if err != nil {
 			return core.AgentDefinitions{}, err
 		}
-		definition, err := parseAgentDefinition(agentFile, id, data)
-		if err != nil {
-			return core.AgentDefinitions{}, err
+		definition, fieldErr := parseAgentDefinition(id, data)
+		if fieldErr != nil {
+			return core.AgentDefinitions{}, fieldErr.at(agentFile)
 		}
 		definitions = append(definitions, definition)
 	}
@@ -84,7 +84,7 @@ func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, erro
 	result := core.NewAgentDefinitions(definitions)
 	if _, ok := result.Get(core.AgentDefinitionPrimary); !ok {
 		return core.AgentDefinitions{}, invalidConfigError(
-			root.AgentsDir,
+			agentsDir,
 			core.AgentDefinitionPrimary,
 			"missing_primary",
 			0,
@@ -93,7 +93,7 @@ func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, erro
 	}
 	if _, ok := result.Get(core.AgentDefinitionDelegate); !ok {
 		return core.AgentDefinitions{}, invalidConfigError(
-			root.AgentsDir,
+			agentsDir,
 			core.AgentDefinitionDelegate,
 			"missing_delegate",
 			0,
@@ -103,100 +103,82 @@ func LoadAgents(ctx context.Context, root DataRoot) (core.AgentDefinitions, erro
 	return result, nil
 }
 
-func parseAgentDefinition(path, id string, raw []byte) (core.AgentDefinition, error) {
+func parseAgentDefinition(id string, raw []byte) (core.AgentDefinition, *configFieldError) {
 	if !utf8.Valid(raw) {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"",
 			"invalid_utf8",
-			0,
-			fmt.Errorf("agent definition %q must be valid UTF-8", path),
+			fmt.Errorf("agent definition %q must be valid UTF-8", id),
 		)
 	}
 	// 统一换行符；YAML frontmatter 按 B2“只校验消费字段、放行未知字段”原则，有意不启用 KnownFields。
 	content := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	remaining, ok := strings.CutPrefix(content, "---\n")
 	if !ok {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"",
 			"missing_frontmatter",
-			0,
-			fmt.Errorf("agent definition %q must start with YAML frontmatter", path),
+			fmt.Errorf("agent definition %q must start with YAML frontmatter", id),
 		)
 	}
 	header, body, ok := strings.Cut(remaining, "\n---\n")
 	if !ok {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"",
 			"missing_frontmatter",
-			0,
-			fmt.Errorf("agent definition %q YAML frontmatter must end with a separate --- line", path),
+			fmt.Errorf("agent definition %q YAML frontmatter must end with a separate --- line", id),
 		)
 	}
 
 	decoder := yaml.NewDecoder(strings.NewReader(header))
 	var meta agentFrontmatter
 	if err := decoder.Decode(&meta); err != nil && !errors.Is(err, io.EOF) {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"",
 			"invalid_yaml",
-			0,
-			fmt.Errorf("decode YAML frontmatter in %q: %w", path, err),
+			fmt.Errorf("decode YAML frontmatter in agent %q: %w", id, err),
 		)
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"",
 			"trailing_data",
-			0,
-			fmt.Errorf("agent definition %q frontmatter must contain a single YAML document", path),
+			fmt.Errorf("agent definition %q frontmatter must contain a single YAML document", id),
 		)
 	}
 
 	name := strings.TrimSpace(meta.Name)
 	if name == "" {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"name",
 			"required",
-			0,
-			fmt.Errorf("agent definition %q name is required", path),
+			fmt.Errorf("agent definition %q name is required", id),
 		)
 	}
 	if strings.ContainsFunc(name, unicode.IsControl) {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"name",
 			"invalid",
-			0,
-			fmt.Errorf("agent definition %q name cannot contain control characters", path),
+			fmt.Errorf("agent definition %q name cannot contain control characters", id),
 		)
 	}
 
 	description := strings.TrimSpace(meta.Description)
 	if strings.ContainsFunc(description, unicode.IsControl) {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"description",
 			"invalid",
-			0,
-			fmt.Errorf("agent definition %q description cannot contain control characters", path),
+			fmt.Errorf("agent definition %q description cannot contain control characters", id),
 		)
 	}
 
 	instructions := strings.TrimSpace(body)
 	if instructions == "" {
-		return core.AgentDefinition{}, invalidConfigError(
-			path,
+		return core.AgentDefinition{}, invalidField(
 			"instructions",
 			"required",
-			0,
-			fmt.Errorf("agent definition %q body is required", path),
+			fmt.Errorf("agent definition %q body is required", id),
 		)
 	}
 

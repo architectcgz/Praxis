@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"unicode"
 	"unicode/utf8"
 
 	"praxis/core"
@@ -25,26 +24,30 @@ type Config struct {
 	Agents      core.AgentDefinitions
 	Channels    Channels
 	Settings    Settings
+	MCP         MCPConfig
 }
 
 // Load 聚合只读加载并交叉校验全部配置文件，产出全进程不可变 *Config。
 func Load(ctx context.Context, root DataRoot) (*Config, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	catalog, credentials, err := LoadModels(ctx, root)
+	catalog, credentials, err := loadModels(ctx, root.ModelsFile, root.AuthFile)
 	if err != nil {
 		return nil, err
 	}
-	agents, err := LoadAgents(ctx, root)
+	agents, err := loadAgents(ctx, root.AgentsDir)
 	if err != nil {
 		return nil, err
 	}
-	channels, err := LoadChannels(ctx, root)
+	channels, err := loadJSONFile(ctx, root.ChannelsFile, parseChannels)
 	if err != nil {
 		return nil, err
 	}
-	settings, err := LoadSettings(ctx, root)
+	settings, err := loadJSONFile(ctx, root.SettingsFile, func(raw settingsFile) (Settings, *configFieldError) {
+		return parseSettings(raw, root.HomeDir)
+	})
+	if err != nil {
+		return nil, err
+	}
+	mcpCfg, err := loadJSONFile(ctx, root.MCPFile, parseMCPConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +57,33 @@ func Load(ctx context.Context, root DataRoot) (*Config, error) {
 		Agents:      agents,
 		Channels:    channels,
 		Settings:    settings,
+		MCP:         mcpCfg,
 	}, nil
+}
+
+// loadJSONFile 按统一配置边界流程加载单个 JSON 配置文件：检查取消、安全读盘、解码顶层对象并执行纯字段校验，失败单点补齐路径。
+func loadJSONFile[Raw, Out any](
+	ctx context.Context,
+	path string,
+	parse func(Raw) (Out, *configFieldError),
+) (Out, error) {
+	var zero Out
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	data, err := readConfigFile(path)
+	if err != nil {
+		return zero, err
+	}
+	var raw Raw
+	if err := decodeJSONObject(path, data, &raw); err != nil {
+		return zero, err
+	}
+	out, fieldErr := parse(raw)
+	if fieldErr != nil {
+		return zero, fieldErr.at(path)
+	}
+	return out, nil
 }
 
 // checkConfigDir 经 platform.LstatDir 核验配置目录已存在且为普通目录，并将哨兵错误映射为配置边界错误码。
@@ -274,6 +303,25 @@ func readConfigFailedError(path string, cause error) *core.Error {
 	)
 }
 
+// configFieldError 承载不绑定文件路径的字段校验错误，由各 Load* 入口单点补齐 path 投影为 configuration.invalid。
+type configFieldError struct {
+	field  string
+	reason string
+	cause  error
+}
+
+func invalidField(field, reason string, cause error) *configFieldError {
+	return &configFieldError{
+		field:  field,
+		reason: reason,
+		cause:  cause,
+	}
+}
+
+func (e *configFieldError) at(path string) *core.Error {
+	return invalidConfigError(path, e.field, e.reason, 0, e.cause)
+}
+
 func invalidConfigError(path, field, reason string, offset int64, cause error) *core.Error {
 	params := map[string]any{core.ErrParamPath: path}
 	if field != "" {
@@ -286,13 +334,4 @@ func invalidConfigError(path, field, reason string, offset int64, cause error) *
 		params[core.ErrParamOffset] = offset
 	}
 	return core.NewError(core.ErrConfigurationInvalid, params, cause)
-}
-
-func noSurroundingWhitespace(value string) bool {
-	if value == "" {
-		return true
-	}
-	first, _ := utf8.DecodeRuneInString(value)
-	last, _ := utf8.DecodeLastRuneInString(value)
-	return !unicode.IsSpace(first) && !unicode.IsSpace(last)
 }

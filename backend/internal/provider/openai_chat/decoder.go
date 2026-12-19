@@ -140,7 +140,7 @@ type chatStreamState struct {
 	stopReason string
 	refused    bool
 	usageSeen  bool
-	identity   *chatCompletionChunk
+	responseID string
 }
 
 // Decode 只支持 choice 0；finish_reason 后继续读取 Usage，收到 [DONE] 后按契约释放工具调用。
@@ -191,9 +191,9 @@ func (d decoder) Decode(
 }
 
 func (s *chatStreamState) applyChunk(chunk chatCompletionChunk, emit streaming.EmitFunc) error {
-	if s.identity == nil {
-		s.identity = &chunk
-	} else if s.identity.ID != chunk.ID {
+	if s.responseID == "" {
+		s.responseID = chunk.ID
+	} else if s.responseID != chunk.ID {
 		return errors.New("openai chat conflicting chunk identity")
 	}
 	if s.usageSeen {

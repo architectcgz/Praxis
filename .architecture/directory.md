@@ -16,17 +16,18 @@ read_when: 从代码路径反查所属设计与需求，或从需求/设计精�
 | `backend/core/` | `design-core` | `REQ-EXEC-02`, `REQ-MODEL-02`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 跨层共享领域模型、历史条目、统计、事件与稳定错误码 |
 | `backend/internal/channel/` | `design-channel` | `REQ-CHAN-01..02` | `contract-error-protocol` | 跨平台通道接口、分段、流式节流降级器、QQ 官方客户端与终端通道 |
 | `backend/internal/daemon/` | `design-daemon` | `REQ-CHAN-01..03`, `REQ-EXEC-01..04`, `REQ-PROACT-01..02` | `contract-events`, `contract-error-protocol` | 常驻守护编排、主人白名单/配对、防抖队列、指令、审批与主动执行 |
+| `backend/internal/mcp/` | `design-tools`, `design-bootstrap` | `REQ-TOOL-01..02` | `contract-error-protocol`, `contract-validation` | 标准 MCP（stdio / Streamable HTTP）客户端生命周期、动态工具整槽刷新与 Tool 适配 |
 | `backend/internal/memory/` | `design-memory` | `REQ-MEM-01..02` | `contract-error-protocol`, `contract-validation` | 本地可读长期档案 `profile.md`、命名笔记原子写入与关键词检索 |
 | `backend/internal/proactive/` | `design-proactive` | `REQ-PROACT-01..02` | `contract-error-protocol`, `contract-validation` | 5 段 Cron 解析、SQLite 持久定时调度器与免打扰主动关怀心跳 |
 | `backend/internal/bootstrap/` | `design-bootstrap` | `REQ-MODEL-01`, `REQ-TOOL-01..02`, `REQ-HIST-02` | `contract-error-protocol` | 启动依赖装配、默认文件初始化、内置工具注册与逆序资源清理 |
-| `backend/internal/config/` | `design-config` | `REQ-MODEL-01..02`, `REQ-CHAN-01`, `REQ-PROACT-02` | `contract-error-protocol`, `contract-validation` | 数据目录解析、首启模板补齐与只读模型/渠道/主动配置加载校验 |
+| `backend/internal/config/` | `design-config` | `REQ-MODEL-01..02`, `REQ-CHAN-01`, `REQ-PROACT-02`, `REQ-TOOL-01` | `contract-error-protocol`, `contract-validation` | 数据目录解析、首启模板补齐与只读模型/渠道/MCP/主动配置加载校验 |
 | `backend/internal/storage/sqlite/` | `design-storage` | `REQ-HIST-01..03`, `REQ-PROACT-01` | `contract-error-protocol`, `contract-validation` | `praxis.db` 会话元数据、定时任务表与守护状态键值仓储 |
 | `backend/internal/storage/history/` | `design-storage` | `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 追加式 JSONL 历史读写、冷开探针与物理尾部恢复 |
 | `backend/internal/core/session/` | `design-session` | `REQ-EXEC-01..02`, `REQ-TOOL-03`, `REQ-HIST-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | 会话生命周期、可变工作目录、审批覆盖、主子名册与历史访问 |
 | `backend/internal/core/run/` | `design-run`, `design-run-loop` | `REQ-EXEC-01..04`, `REQ-COLLAB-01..03` | `contract-history-jsonl`, `contract-error-protocol`, `contract-events` | Coordinator、主/子 Run、ReAct 循环、主动压缩与终态结算 |
 | `backend/internal/core/run/approval/` | `design-approval` | `REQ-TOOL-03`, `REQ-CHAN-03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 主代理高风险工具人工审批门控与 `auto` 模式风险评估 |
 | `backend/internal/core/run/toolexecution/` | `design-toolexecution` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 单轮工具批授权检查、参数冻结与只读并行/写串行调度 |
-| `backend/internal/core/run/hook/` | `design-hook` | `REQ-EXEC-01..02`, `REQ-TOOL-01` | `contract-error-protocol` | 内核 5 组扩展切入点与无锁顺序分发器 |
+| `backend/internal/core/run/hook/` | `design-hook` | `REQ-EXEC-01..02`, `REQ-TOOL-01` | `contract-error-protocol` | 内核 5 组扩展切入点与按消费方隔离的强类型顺序分发器 |
 | `backend/internal/context/` | `design-context` | `REQ-EXEC-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 活跃上下文构建、预算估算与 90% 自动摘要压缩 |
 | `backend/internal/provider/` | `design-provider` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | OpenAI Chat/Responses 与 Anthropic 协议编解码、代理 HTTP 与 SSE 流 |
 | `backend/internal/modelcall/` | `design-modelcall` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events` | 纯净模型调用客户端、流保序组装、计时装饰与指数重试 |
@@ -70,6 +71,7 @@ backend/
     │   ├── dataroot.go                  # 数据根目录与配置/记忆/锁子路径解析
     │   ├── defaults.go                  # 首启默认 JSON 配置与陪伴/工作人设补齐
     │   ├── load.go                      # 全局只读配置聚合加载与 JSON 校验原语
+    │   ├── mcp.go                       # mcp.json 外部 MCP Server 传输配置加载与校验
     │   ├── models.go                    # models.json 与 auth.json 加载及交叉校验
     │   └── settings.go                  # settings.json（审批、工作目录、代理、主动策略）校验
     ├── context/                         # [design-context | REQ-EXEC-04]
@@ -90,7 +92,7 @@ backend/
     │   │   │   ├── gate.go              # 主代理高风险工具审批门控与待决表
     │   │   │   └── review.go            # auto 模式非流式结构化风险审核
     │   │   ├── hook/
-    │   │   │   ├── dispatcher.go        # 无锁顺序 Hook 分发器
+    │   │   │   ├── dispatcher.go        # 按消费方隔离的强类型无锁顺序 Hook 分发器
     │   │   │   └── hooks.go             # 5 组扩展切入点值类型与接口定义
     │   │   └── toolexecution/
     │   │       └── executor.go          # 单轮工具批 6 步安全门控与读写并发调度
@@ -102,6 +104,9 @@ backend/
     │   ├── commands.go                  # 快捷斜杠指令与待审批自然回复路由
     │   ├── proactive.go                 # 定时任务串行执行与主动关怀轻量静默判定
     │   └── service.go                   # 守护服务生命周期、主人配对、防抖队列与事件投影
+    ├── mcp/                             # [design-tools, design-bootstrap | REQ-TOOL-01..02]
+    │   ├── manager.go                   # 标准 MCP 客户端连接、list_changed 刷新与退出清理
+    │   └── tool.go                      # MCP 远程工具到两阶段 tools.Tool 协议的适配与命名归一化
     ├── memory/                          # [design-memory | REQ-MEM-01..02]
     │   └── store.go                     # profile.md 与 notes/*.md 原子读写与关键词检索
     ├── modelcall/                       # [design-modelcall | REQ-MODEL-02, REQ-EXEC-02]
@@ -145,7 +150,7 @@ backend/
         ├── discovery.go                 # 延迟工具发现与按需加载工具
         ├── memory.go                    # memory_read / memory_write / memory_search 工具
         ├── read_file.go                 # 按行号或字节读取本地文件工具
-        ├── registry.go                  # 内置业务工具注册表
+        ├── registry.go                  # 内置工具与外部工具源分槽整组替换注册表
         ├── schedule.go                  # schedule_create / schedule_list / schedule_delete 工具
         ├── search_files.go              # 基于 ripgrep 的代码与文本检索工具
         ├── shell.go                     # bash 与 powershell 终端命令工具

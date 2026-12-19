@@ -1,9 +1,7 @@
 package bootstrap
 
 import (
-	"fmt"
-
-	"praxis/internal/config"
+	"praxis/core"
 	modelctx "praxis/internal/context"
 	"praxis/internal/core/run"
 	"praxis/internal/core/run/approval"
@@ -13,36 +11,37 @@ import (
 	"praxis/internal/tools"
 )
 
-// assembleCoordinator 按单向拓扑组装 Hook 分发器、压缩器、审批门、工具批执行器与 Coordinator。
+// assembleCoordinator 按单向拓扑组装强类型 Hook 分发器、压缩器、审批门、工具批执行器与 Coordinator。
 func assembleCoordinator(
-	opts Options,
-	cfg *config.Config,
+	catalog *core.ModelCatalog,
+	agents core.AgentDefinitions,
 	registry *tools.ToolRegistry,
 	spill tools.OutputSpill,
 	modelClient modelcall.Client,
-) (*run.Coordinator, error) {
-	hooks, err := hook.NewDispatcher(opts.Hooks...)
-	if err != nil {
-		return nil, fmt.Errorf("register hooks: %w", err)
-	}
+	emitter func(core.Event),
+	buildSystemPrompt func(workDir string) string,
+) *run.Coordinator {
+	compressionHooks := hook.NewCompressionDispatcher(hook.CompressionHooks{})
+	toolHooks := hook.NewToolDispatcher(hook.ToolHooks{})
+	runHooks := hook.NewRunDispatcher(hook.RunHooks{})
 
-	compressor := modelctx.NewCompressor(hooks)
-	approvalGate := approval.NewGate(opts.Emitter)
+	compressor := modelctx.NewCompressor(compressionHooks)
+	approvalGate := approval.NewGate(emitter)
 	executor := toolexecution.NewExecutor(toolexecution.Dependencies{
-		Emitter: opts.Emitter,
-		Hooks:   hooks,
+		Emitter: emitter,
+		Hooks:   toolHooks,
 		Spill:   spill,
 	})
-	coordinator := run.NewCoordinator(run.CoordinatorDependencies{
-		Config:            cfg,
+	return run.NewCoordinator(run.CoordinatorDependencies{
+		Catalog:           catalog,
+		Agents:            agents,
 		Registry:          registry,
 		ModelClient:       modelClient,
 		Compressor:        compressor,
 		Executor:          executor,
 		ApprovalGate:      approvalGate,
-		Hooks:             hooks,
-		Emitter:           opts.Emitter,
-		BuildSystemPrompt: opts.BuildSystemPrompt,
+		Hooks:             runHooks,
+		Emitter:           emitter,
+		BuildSystemPrompt: buildSystemPrompt,
 	})
-	return coordinator, nil
 }

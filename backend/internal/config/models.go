@@ -70,46 +70,36 @@ type authEntryFile struct {
 	Key  string `json:"key"`
 }
 
-// LoadModels 只读解析并校验 models.json 与 auth.json，返回不可变模型目录与只读凭据容器。
-func LoadModels(ctx context.Context, root DataRoot) (*core.ModelCatalog, Credentials, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, Credentials{}, err
-	}
-	modelsData, err := readConfigFile(root.ModelsFile)
-	if err != nil {
-		return nil, Credentials{}, err
-	}
-	var doc modelsDocument
-	if err := decodeJSONObject(root.ModelsFile, modelsData, &doc); err != nil {
-		return nil, Credentials{}, err
-	}
-	catalog, providerIDs, err := buildModelCatalog(root.ModelsFile, doc)
-	if err != nil {
-		return nil, Credentials{}, err
-	}
-
-	if err := ctx.Err(); err != nil {
-		return nil, Credentials{}, err
-	}
-	authData, err := readConfigFile(root.AuthFile)
-	if err != nil {
-		return nil, Credentials{}, err
-	}
-	rawAuth := map[string]json.RawMessage{}
-	if err := decodeJSONObject(root.AuthFile, authData, &rawAuth); err != nil {
-		return nil, Credentials{}, err
-	}
-	credentials, err := buildCredentials(root.AuthFile, rawAuth, providerIDs)
-	if err != nil {
-		return nil, Credentials{}, err
-	}
-	return catalog, credentials, nil
+type parsedModelCatalog struct {
+	catalog     *core.ModelCatalog
+	providerIDs map[string]struct{}
 }
 
-func buildModelCatalog(path string, doc modelsDocument) (*core.ModelCatalog, map[string]struct{}, error) {
-	groups, groupOrder, err := validateModelGroups(path, doc.Groups)
+// loadModels 只读解析并校验 models.json 与 auth.json，返回不可变模型目录与只读凭据容器。
+func loadModels(ctx context.Context, modelsPath, authPath string) (*core.ModelCatalog, Credentials, error) {
+	parsed, err := loadJSONFile(ctx, modelsPath, buildModelCatalog)
 	if err != nil {
-		return nil, nil, err
+		return nil, Credentials{}, err
+	}
+	credentials, err := loadJSONFile(ctx, authPath, func(raw map[string]json.RawMessage) (Credentials, *configFieldError) {
+		return buildCredentials(raw, parsed.providerIDs)
+	})
+	if err != nil {
+		return nil, Credentials{}, err
+	}
+	return parsed.catalog, credentials, nil
+}
+
+func buildModelCatalog(doc modelsDocument) (parsedModelCatalog, *configFieldError) {
+	groups, groupOrder, fieldErr := validateModelGroups(doc.Groups)
+	if fieldErr != nil {
+		return parsedModelCatalog{}, fieldErr
+	}
+
+	var defaultProviderID, defaultModelID string
+	if doc.DefaultModel != nil {
+		defaultProviderID = strings.TrimSpace(doc.DefaultModel.ProviderID)
+		defaultModelID = strings.TrimSpace(doc.DefaultModel.ModelID)
 	}
 
 	providerIDs := make(map[string]struct{}, len(doc.Providers))
@@ -119,54 +109,50 @@ func buildModelCatalog(path string, doc modelsDocument) (*core.ModelCatalog, map
 
 	for _, provider := range doc.Providers {
 		if !validConfigID(provider.ID) {
-			return nil, nil, invalidConfigError(
-				path,
+			return parsedModelCatalog{}, invalidField(
 				"providers.id",
 				"invalid_id",
-				0,
 				fmt.Errorf("models config: invalid provider id %q", provider.ID),
 			)
 		}
 		if _, exists := providerIDs[provider.ID]; exists {
-			return nil, nil, invalidConfigError(
-				path,
+			return parsedModelCatalog{}, invalidField(
 				"providers.id",
 				"duplicate",
-				0,
 				fmt.Errorf("models config: duplicate provider id %q", provider.ID),
 			)
 		}
 		providerIDs[provider.ID] = struct{}{}
 
-		providerName, err := normalizeDisplayName(path, "providers.displayName", provider.DisplayName)
-		if err != nil {
-			return nil, nil, err
+		providerName, fieldErr := normalizeDisplayName("providers.displayName", provider.DisplayName)
+		if fieldErr != nil {
+			return parsedModelCatalog{}, fieldErr
 		}
-		if err := validateBaseURL(path, provider.ID, provider.BaseURL); err != nil {
-			return nil, nil, err
+		baseURL, fieldErr := normalizeBaseURL(provider.ID, provider.BaseURL)
+		if fieldErr != nil {
+			return parsedModelCatalog{}, fieldErr
 		}
 
 		modelsSeen := make(map[string]struct{}, len(provider.Models))
 		for _, item := range provider.Models {
-			entry, err := validateModelEntry(
-				path,
+			entry, fieldErr := validateModelEntry(
 				provider.ID,
 				providerName,
-				provider.BaseURL,
+				baseURL,
 				item,
 				groupOrder,
 				modelsSeen,
 			)
-			if err != nil {
-				return nil, nil, err
+			if fieldErr != nil {
+				return parsedModelCatalog{}, fieldErr
 			}
 			// 未指定 defaultModel 时按文件顺序取首个可用模型，不受分组排序影响。
 			if doc.DefaultModel == nil && len(entries) == 0 {
 				defaultOption = entry.Option
 			}
 			if doc.DefaultModel != nil &&
-				doc.DefaultModel.ProviderID == provider.ID &&
-				doc.DefaultModel.ModelID == item.ID {
+				defaultProviderID == provider.ID &&
+				defaultModelID == entry.Option.ModelID {
 				defaultOption = entry.Option
 				defaultMatched = true
 			}
@@ -175,48 +161,45 @@ func buildModelCatalog(path string, doc modelsDocument) (*core.ModelCatalog, map
 	}
 
 	if doc.DefaultModel != nil && !defaultMatched {
-		return nil, nil, invalidConfigError(
-			path,
+		return parsedModelCatalog{}, invalidField(
 			"defaultModel",
 			"unknown_model",
-			0,
 			fmt.Errorf(
 				"models config: defaultModel references unknown model %q for provider %q",
-				doc.DefaultModel.ModelID,
-				doc.DefaultModel.ProviderID,
+				defaultModelID,
+				defaultProviderID,
 			),
 		)
 	}
 
 	orderCatalogEntries(entries, groupOrder, len(groups))
-	return core.NewModelCatalog(groups, entries, defaultOption), providerIDs, nil
+	return parsedModelCatalog{
+		catalog:     core.NewModelCatalog(groups, entries, defaultOption),
+		providerIDs: providerIDs,
+	}, nil
 }
 
-func validateModelGroups(path string, raw []modelGroupFile) ([]core.ModelGroup, map[string]int, error) {
+func validateModelGroups(raw []modelGroupFile) ([]core.ModelGroup, map[string]int, *configFieldError) {
 	groups := make([]core.ModelGroup, 0, len(raw))
 	order := make(map[string]int, len(raw))
 	for _, item := range raw {
 		if !validConfigID(item.ID) {
-			return nil, nil, invalidConfigError(
-				path,
+			return nil, nil, invalidField(
 				"groups.id",
 				"invalid_id",
-				0,
 				fmt.Errorf("models config: invalid group id %q", item.ID),
 			)
 		}
 		if _, exists := order[item.ID]; exists {
-			return nil, nil, invalidConfigError(
-				path,
+			return nil, nil, invalidField(
 				"groups.id",
 				"duplicate",
-				0,
 				fmt.Errorf("models config: duplicate group id %q", item.ID),
 			)
 		}
-		displayName, err := normalizeDisplayName(path, "groups.displayName", item.DisplayName)
-		if err != nil {
-			return nil, nil, err
+		displayName, fieldErr := normalizeDisplayName("groups.displayName", item.DisplayName)
+		if fieldErr != nil {
+			return nil, nil, fieldErr
 		}
 		order[item.ID] = len(groups)
 		groups = append(groups, core.ModelGroup{
@@ -228,57 +211,49 @@ func validateModelGroups(path string, raw []modelGroupFile) ([]core.ModelGroup, 
 }
 
 func validateModelEntry(
-	path string,
 	providerID string,
 	providerName string,
 	baseURL string,
 	item modelFile,
 	groupOrder map[string]int,
 	modelsSeen map[string]struct{},
-) (core.ModelCatalogEntry, error) {
-	if item.ID == "" {
-		return core.ModelCatalogEntry{}, invalidConfigError(
-			path,
+) (core.ModelCatalogEntry, *configFieldError) {
+	modelID := strings.TrimSpace(item.ID)
+	if modelID == "" {
+		return core.ModelCatalogEntry{}, invalidField(
 			"models.id",
 			"required",
-			0,
 			fmt.Errorf("models config: provider %q model id is required", providerID),
 		)
 	}
-	if !noSurroundingWhitespace(item.ID) || strings.ContainsFunc(item.ID, unicode.IsControl) {
-		return core.ModelCatalogEntry{}, invalidConfigError(
-			path,
+	if strings.ContainsFunc(modelID, unicode.IsControl) {
+		return core.ModelCatalogEntry{}, invalidField(
 			"models.id",
 			"invalid",
-			0,
-			fmt.Errorf("models config: provider %q model id %q is invalid", providerID, item.ID),
+			fmt.Errorf("models config: provider %q model id %q is invalid", providerID, modelID),
 		)
 	}
-	if _, exists := modelsSeen[item.ID]; exists {
-		return core.ModelCatalogEntry{}, invalidConfigError(
-			path,
+	if _, exists := modelsSeen[modelID]; exists {
+		return core.ModelCatalogEntry{}, invalidField(
 			"models.id",
 			"duplicate",
-			0,
-			fmt.Errorf("models config: duplicate model %q for provider %q", item.ID, providerID),
+			fmt.Errorf("models config: duplicate model %q for provider %q", modelID, providerID),
 		)
 	}
-	modelsSeen[item.ID] = struct{}{}
+	modelsSeen[modelID] = struct{}{}
 
-	displayName, err := normalizeDisplayName(path, "models.displayName", item.DisplayName)
-	if err != nil {
-		return core.ModelCatalogEntry{}, err
+	displayName, fieldErr := normalizeDisplayName("models.displayName", item.DisplayName)
+	if fieldErr != nil {
+		return core.ModelCatalogEntry{}, fieldErr
 	}
 	if item.GroupID != "" {
 		if _, exists := groupOrder[item.GroupID]; !exists {
-			return core.ModelCatalogEntry{}, invalidConfigError(
-				path,
+			return core.ModelCatalogEntry{}, invalidField(
 				"models.groupId",
 				"unknown_group",
-				0,
 				fmt.Errorf(
 					"models config: model %q for provider %q references unknown group %q",
-					item.ID,
+					modelID,
 					providerID,
 					item.GroupID,
 				),
@@ -286,32 +261,31 @@ func validateModelEntry(
 		}
 	}
 	if !item.APIFormat.Valid() {
-		return core.ModelCatalogEntry{}, invalidConfigError(
-			path,
+		return core.ModelCatalogEntry{}, invalidField(
 			"models.apiFormat",
 			"unsupported_protocol",
-			0,
-			fmt.Errorf("models config: model %q has unsupported apiFormat %q", item.ID, item.APIFormat),
+			fmt.Errorf("models config: model %q has unsupported apiFormat %q", modelID, item.APIFormat),
 		)
 	}
-	if err := validateModelCapabilities(path, item); err != nil {
-		return core.ModelCatalogEntry{}, err
+	levels, defaultLevel, fieldErr := validateModelCapabilities(modelID, item)
+	if fieldErr != nil {
+		return core.ModelCatalogEntry{}, fieldErr
 	}
 
 	option := core.ModelOption{
 		GroupID:               item.GroupID,
 		ProviderID:            providerID,
-		ModelID:               item.ID,
+		ModelID:               modelID,
 		Label:                 displayName,
 		ProviderName:          providerName,
-		ReasoningLevels:       item.ReasoningLevels,
-		DefaultReasoningLevel: item.DefaultReasoningLevel,
+		ReasoningLevels:       levels,
+		DefaultReasoningLevel: defaultLevel,
 	}
 	cfg := core.ModelConfig{
 		ProviderID:      providerID,
-		ModelID:         item.ID,
-		ReasoningLevel:  item.DefaultReasoningLevel,
-		ReasoningLevels: item.ReasoningLevels,
+		ModelID:         modelID,
+		ReasoningLevel:  defaultLevel,
+		ReasoningLevels: levels,
 		Thinking:        item.Thinking,
 		APIFormat:       item.APIFormat,
 		ContextWindow:   item.ContextWindow,
@@ -324,134 +298,115 @@ func validateModelEntry(
 	}, nil
 }
 
-func validateModelCapabilities(path string, item modelFile) error {
+func validateModelCapabilities(modelID string, item modelFile) ([]string, string, *configFieldError) {
 	if item.ContextWindow <= 0 {
-		return invalidConfigError(
-			path,
+		return nil, "", invalidField(
 			"models.contextWindow",
 			"invalid_limits",
-			0,
-			fmt.Errorf("models config: model %q contextWindow must be positive", item.ID),
+			fmt.Errorf("models config: model %q contextWindow must be positive", modelID),
 		)
 	}
 	if item.MaxOutputTokens <= 0 || item.MaxOutputTokens >= item.ContextWindow {
-		return invalidConfigError(
-			path,
+		return nil, "", invalidField(
 			"models.maxOutputTokens",
 			"invalid_limits",
-			0,
 			fmt.Errorf(
 				"models config: model %q maxOutputTokens must be positive and less than contextWindow",
-				item.ID,
+				modelID,
 			),
 		)
 	}
 	if item.APIFormat != core.ProviderProtocolAnthropicMessages && item.Thinking != (core.ModelThinking{}) {
-		return invalidConfigError(
-			path,
+		return nil, "", invalidField(
 			"models.thinking",
 			"unsupported_thinking",
-			0,
-			fmt.Errorf("models config: model %q thinking requires anthropic_messages", item.ID),
+			fmt.Errorf("models config: model %q thinking requires anthropic_messages", modelID),
 		)
 	}
 	switch item.Thinking.Mode {
 	case "", "adaptive":
 	case "enabled":
 		if item.MaxOutputTokens <= 1024 {
-			return invalidConfigError(
-				path,
+			return nil, "", invalidField(
 				"models.maxOutputTokens",
 				"invalid_limits",
-				0,
 				fmt.Errorf(
 					"models config: model %q enabled thinking requires maxOutputTokens > 1024",
-					item.ID,
+					modelID,
 				),
 			)
 		}
 	default:
-		return invalidConfigError(
-			path,
+		return nil, "", invalidField(
 			"models.thinking.mode",
 			"unsupported_thinking",
-			0,
-			fmt.Errorf("models config: model %q has unsupported thinking mode %q", item.ID, item.Thinking.Mode),
+			fmt.Errorf("models config: model %q has unsupported thinking mode %q", modelID, item.Thinking.Mode),
 		)
 	}
-	return validateReasoningLevels(path, item)
+	return validateReasoningLevels(modelID, item)
 }
 
-func validateReasoningLevels(path string, item modelFile) error {
-	levels := item.ReasoningLevels
-	if len(levels) == 0 {
-		if item.DefaultReasoningLevel != "" {
-			return invalidConfigError(
-				path,
+func validateReasoningLevels(modelID string, item modelFile) ([]string, string, *configFieldError) {
+	defaultLevel := strings.TrimSpace(item.DefaultReasoningLevel)
+	if len(item.ReasoningLevels) == 0 {
+		if defaultLevel != "" {
+			return nil, "", invalidField(
 				"models.defaultReasoningLevel",
 				"unsupported_level",
-				0,
-				fmt.Errorf("models config: model %q defaultReasoningLevel requires reasoningLevels", item.ID),
+				fmt.Errorf("models config: model %q defaultReasoningLevel requires reasoningLevels", modelID),
 			)
 		}
-		return nil
+		return nil, "", nil
 	}
-	seen := make(map[string]struct{}, len(levels))
-	for _, level := range levels {
-		if level == "" || !noSurroundingWhitespace(level) || strings.ContainsFunc(level, unicode.IsControl) {
-			return invalidConfigError(
-				path,
+	levels := make([]string, 0, len(item.ReasoningLevels))
+	seen := make(map[string]struct{}, len(item.ReasoningLevels))
+	for _, rawLevel := range item.ReasoningLevels {
+		level := strings.TrimSpace(rawLevel)
+		if level == "" || strings.ContainsFunc(level, unicode.IsControl) {
+			return nil, "", invalidField(
 				"models.reasoningLevels",
 				"invalid",
-				0,
-				fmt.Errorf("models config: model %q contains invalid reasoning level", item.ID),
+				fmt.Errorf("models config: model %q contains invalid reasoning level", modelID),
 			)
 		}
 		if _, exists := seen[level]; exists {
-			return invalidConfigError(
-				path,
+			return nil, "", invalidField(
 				"models.reasoningLevels",
 				"duplicate",
-				0,
-				fmt.Errorf("models config: model %q has duplicate reasoning level %q", item.ID, level),
+				fmt.Errorf("models config: model %q has duplicate reasoning level %q", modelID, level),
 			)
 		}
 		seen[level] = struct{}{}
 		if item.APIFormat == core.ProviderProtocolAnthropicMessages {
 			if !isAnthropicEffortLevel(level) {
-				return invalidConfigError(
-					path,
+				return nil, "", invalidField(
 					"models.reasoningLevels",
 					"unsupported_level",
-					0,
-					fmt.Errorf("models config: model %q has unsupported Anthropic effort level %q", item.ID, level),
+					fmt.Errorf("models config: model %q has unsupported Anthropic effort level %q", modelID, level),
 				)
 			}
 			if level == "off" && !item.Thinking.SupportsDisabled {
-				return invalidConfigError(
-					path,
+				return nil, "", invalidField(
 					"models.reasoningLevels",
 					"unsupported_thinking",
-					0,
-					fmt.Errorf("models config: model %q off reasoning requires thinking.supportsDisabled", item.ID),
+					fmt.Errorf("models config: model %q off reasoning requires thinking.supportsDisabled", modelID),
 				)
 			}
 		}
+		levels = append(levels, level)
 	}
-	if !slices.Contains(levels, item.DefaultReasoningLevel) {
-		return invalidConfigError(
-			path,
+	if !slices.Contains(levels, defaultLevel) {
+		return nil, "", invalidField(
 			"models.defaultReasoningLevel",
 			"unsupported_level",
-			0,
 			fmt.Errorf(
 				"models config: model %q defaultReasoningLevel %q is not in reasoningLevels",
-				item.ID,
-				item.DefaultReasoningLevel,
+				modelID,
+				defaultLevel,
 			),
 		)
 	}
-	return nil
+	return levels, defaultLevel, nil
 }
 
 func isAnthropicEffortLevel(level string) bool {
@@ -463,50 +418,45 @@ func isAnthropicEffortLevel(level string) bool {
 	}
 }
 
-func validateBaseURL(path, providerID, value string) error {
-	if value == "" {
-		return invalidConfigError(
-			path,
+func normalizeBaseURL(providerID, raw string) (string, *configFieldError) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", invalidField(
 			"providers.baseUrl",
 			"required",
-			0,
 			fmt.Errorf("models config: provider %q baseUrl is required", providerID),
 		)
 	}
-	if !noSurroundingWhitespace(value) || strings.HasSuffix(value, "/") {
-		return invalidConfigError(
-			path,
+	if strings.ContainsFunc(trimmed, unicode.IsControl) {
+		return "", invalidField(
 			"providers.baseUrl",
 			"invalid_url",
-			0,
-			fmt.Errorf("models config: provider %q baseUrl must be normalized without trailing slash", providerID),
+			fmt.Errorf("models config: provider %q baseUrl must not contain control characters", providerID),
 		)
 	}
-	parsed, err := url.Parse(value)
+	normalized := strings.TrimRight(trimmed, "/")
+	parsed, err := url.Parse(normalized)
 	if err != nil ||
-		strings.ContainsAny(value, "?#") ||
+		strings.ContainsAny(normalized, "?#") ||
 		parsed.User != nil ||
 		parsed.Hostname() == "" ||
 		(parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return invalidConfigError(
-			path,
+		return "", invalidField(
 			"providers.baseUrl",
 			"invalid_url",
-			0,
 			fmt.Errorf(
 				"models config: provider %q baseUrl must be an http/https URL without userinfo, query, or fragment",
 				providerID,
 			),
 		)
 	}
-	return nil
+	return normalized, nil
 }
 
 func buildCredentials(
-	path string,
 	raw map[string]json.RawMessage,
 	configuredProviders map[string]struct{},
-) (Credentials, error) {
+) (Credentials, *configFieldError) {
 	keys := make(map[string]string, len(configuredProviders))
 	// 仅对 models.json 实际配置的 providerID 按需解码校验，自动忽略 $schema 等未知键及未引用的旧 Provider。
 	for _, providerID := range slices.Sorted(maps.Keys(configuredProviders)) {
@@ -516,21 +466,17 @@ func buildCredentials(
 		}
 		trimmed := bytes.TrimSpace(rawEntry)
 		if len(trimmed) == 0 || trimmed[0] != '{' {
-			return Credentials{}, invalidConfigError(
-				path,
+			return Credentials{}, invalidField(
 				"",
 				"invalid_type",
-				0,
 				fmt.Errorf("auth config: provider %q credential entry must be a JSON object", providerID),
 			)
 		}
 		var entry authEntryFile
 		if err := json.Unmarshal(trimmed, &entry); err != nil {
-			return Credentials{}, invalidConfigError(
-				path,
+			return Credentials{}, invalidField(
 				"",
 				"invalid_type",
-				0,
 				fmt.Errorf(
 					"auth config: provider %q credential entry has unexpected JSON type: %w",
 					providerID,
@@ -539,30 +485,24 @@ func buildCredentials(
 			)
 		}
 		if entry.Type != credentialTypeAPIKey {
-			return Credentials{}, invalidConfigError(
-				path,
+			return Credentials{}, invalidField(
 				"type",
 				"unsupported_credential_type",
-				0,
 				fmt.Errorf("auth config: provider %q has unsupported credential type %q", providerID, entry.Type),
 			)
 		}
 		// API Key 原样保留不裁剪；仅拒绝空串、纯空白或含控制字符的无效密钥，且日志严禁输出密钥原文。
 		if strings.TrimSpace(entry.Key) == "" {
-			return Credentials{}, invalidConfigError(
-				path,
+			return Credentials{}, invalidField(
 				"key",
 				"required",
-				0,
 				fmt.Errorf("auth config: provider %q credential key is required", providerID),
 			)
 		}
 		if strings.ContainsFunc(entry.Key, unicode.IsControl) {
-			return Credentials{}, invalidConfigError(
-				path,
+			return Credentials{}, invalidField(
 				"key",
 				"invalid",
-				0,
 				fmt.Errorf(
 					"auth config: provider %q credential key cannot contain control characters",
 					providerID,
@@ -595,23 +535,19 @@ func orderCatalogEntries(entries []core.ModelCatalogEntry, groupOrder map[string
 	})
 }
 
-func normalizeDisplayName(path, field, raw string) (string, error) {
+func normalizeDisplayName(field, raw string) (string, *configFieldError) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", invalidConfigError(
-			path,
+		return "", invalidField(
 			field,
 			"required",
-			0,
 			fmt.Errorf("models config: %s is required", field),
 		)
 	}
 	if strings.ContainsFunc(trimmed, unicode.IsControl) {
-		return "", invalidConfigError(
-			path,
+		return "", invalidField(
 			field,
 			"invalid",
-			0,
 			fmt.Errorf("models config: %s cannot contain control characters", field),
 		)
 	}

@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"praxis/core"
-	"praxis/internal/config"
 	modelctx "praxis/internal/context"
 	"praxis/internal/core/run/approval"
 	"praxis/internal/core/run/hook"
@@ -43,13 +42,14 @@ var defaultRetryPolicy = modelcall.RetryPolicy{
 }
 
 type CoordinatorDependencies struct {
-	Config            *config.Config
+	Catalog           *core.ModelCatalog
+	Agents            core.AgentDefinitions
 	Registry          *tools.ToolRegistry
 	ModelClient       modelcall.Client
 	Compressor        *modelctx.Compressor
 	Executor          *toolexecution.Executor
 	ApprovalGate      *approval.Gate
-	Hooks             *hook.Dispatcher
+	Hooks             *hook.RunDispatcher
 	Emitter           func(core.Event)
 	BuildSystemPrompt func(workDir string) string
 }
@@ -115,7 +115,7 @@ func (c *Coordinator) systemPrompt(workDir, extra string) string {
 	if c.deps.BuildSystemPrompt != nil {
 		base = c.deps.BuildSystemPrompt(workDir)
 	} else {
-		base = c.deps.Config.Agents.Primary().Instructions
+		base = c.deps.Agents.Primary().Instructions
 	}
 	extra = strings.TrimSpace(extra)
 	if extra == "" {
@@ -130,7 +130,7 @@ func (c *Coordinator) acquireMainSlot(
 	modelChoice core.ModelChoice,
 	kind slotKind,
 ) (*mainSlot, error) {
-	model, err := c.deps.Config.Catalog.Get(modelChoice)
+	model, err := c.deps.Catalog.Get(modelChoice)
 	if err != nil {
 		return nil, err
 	}

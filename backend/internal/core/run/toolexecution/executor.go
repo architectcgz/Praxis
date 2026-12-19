@@ -35,7 +35,7 @@ type Authorizer interface {
 // Dependencies 定义工具批执行器构造期注入的只读依赖。
 type Dependencies struct {
 	Emitter func(core.Event)
-	Hooks   *hook.Dispatcher
+	Hooks   *hook.ToolDispatcher
 	Spill   tools.OutputSpill
 }
 
@@ -68,7 +68,7 @@ type BatchResult struct {
 // 构造完成后内部状态完全只读，零锁且支持全进程并发安全复用。
 type Executor struct {
 	emitter func(core.Event)
-	hooks   *hook.Dispatcher
+	hooks   *hook.ToolDispatcher
 	spill   tools.OutputSpill
 }
 
@@ -217,7 +217,7 @@ func (b *toolBatch) executeCall(
 	// 第 3 步：审批门控（仅主代理且工具声明需审批；上游装配保证需审批工具必带有效 Authorizer）。
 	var stats reviewStats
 	if tools.RequiresApproval(tool) {
-		blockedResult, authStats, authErr := b.authorizeCall(ctx, call, prepared.Input)
+		blockedResult, authStats, authErr := b.authorizeCall(ctx, call.ID, call.Name, prepared.Input)
 		stats = authStats
 		if authErr != nil {
 			callResult.Result = *blockedResult
@@ -292,7 +292,6 @@ func (b *toolBatch) prepareToolCall(tool tools.Tool, call provider.ToolCall) (to
 		}
 	}
 	return tool.Prepare(arguments, tools.Environment{
-		SessionID:       b.source.SessionID,
 		AgentID:         b.source.AgentID,
 		RunID:           b.source.RunID,
 		WorkDir:         b.workDir,
@@ -303,13 +302,14 @@ func (b *toolBatch) prepareToolCall(tool tools.Tool, call provider.ToolCall) (to
 
 func (b *toolBatch) authorizeCall(
 	ctx context.Context,
-	call provider.ToolCall,
+	callID string,
+	toolName string,
 	frozenInput json.RawMessage,
 ) (*tools.ToolResult, reviewStats, error) {
 	authResult, authErr := b.authorizer.Authorize(ctx, approval.Request{
 		Source:      b.source,
-		CallID:      call.ID,
-		ToolName:    call.Name,
+		CallID:      callID,
+		ToolName:    toolName,
 		FrozenInput: frozenInput,
 	})
 	stats := reviewStats{

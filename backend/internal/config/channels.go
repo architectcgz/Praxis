@@ -1,7 +1,6 @@
 package config
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -53,34 +52,19 @@ type qqChannelFile struct {
 	Sandbox            bool     `json:"sandbox,omitempty"`
 }
 
-// LoadChannels 只读加载并校验 config/channels.json。
-func LoadChannels(ctx context.Context, root DataRoot) (Channels, error) {
-	if err := ctx.Err(); err != nil {
-		return Channels{}, err
-	}
-	data, err := readConfigFile(root.ChannelsFile)
-	if err != nil {
-		return Channels{}, err
-	}
-	var raw channelsFile
-	if err := decodeJSONObject(root.ChannelsFile, data, &raw); err != nil {
-		return Channels{}, err
-	}
-	return parseChannels(root.ChannelsFile, &raw)
-}
-
-func parseChannels(path string, raw *channelsFile) (Channels, error) {
+func parseChannels(raw channelsFile) (Channels, *configFieldError) {
 	qqCfg := QQChannelConfig{
 		Stream:           true,
 		Markdown:         true,
 		StreamIntervalMS: defaultStreamIntervalMS,
 		DebounceMS:       defaultDebounceMS,
 	}
-	if raw == nil || raw.QQ == nil {
+	// 未启用通道跳过内部草稿字段校验，避免关闭通道时因残留配置阻断启动。
+	if raw.QQ == nil || !raw.QQ.Enabled {
 		return Channels{QQ: qqCfg}, nil
 	}
 	q := raw.QQ
-	qqCfg.Enabled = q.Enabled
+	qqCfg.Enabled = true
 	qqCfg.AppID = strings.TrimSpace(q.AppID)
 	qqCfg.ClientSecret = strings.TrimSpace(q.ClientSecret)
 	qqCfg.OwnerOpenID = strings.TrimSpace(q.OwnerOpenID)
@@ -94,11 +78,9 @@ func parseChannels(path string, raw *channelsFile) (Channels, error) {
 	}
 	if q.StreamIntervalMS != nil {
 		if *q.StreamIntervalMS < minStreamIntervalMS || *q.StreamIntervalMS > maxStreamIntervalMS {
-			return Channels{}, invalidConfigError(
-				path,
+			return Channels{}, invalidField(
 				"qq.streamIntervalMs",
 				"out_of_range",
-				0,
 				fmt.Errorf("qq.streamIntervalMs must be between %d and %d", minStreamIntervalMS, maxStreamIntervalMS),
 			)
 		}
@@ -106,24 +88,22 @@ func parseChannels(path string, raw *channelsFile) (Channels, error) {
 	}
 	if q.DebounceMS != nil {
 		if *q.DebounceMS < 0 || *q.DebounceMS > maxDebounceMS {
-			return Channels{}, invalidConfigError(
-				path,
+			return Channels{}, invalidField(
 				"qq.debounceMs",
 				"out_of_range",
-				0,
 				fmt.Errorf("qq.debounceMs must be between 0 and %d", maxDebounceMS),
 			)
 		}
 		qqCfg.DebounceMS = *q.DebounceMS
 	}
 	if strings.ContainsFunc(qqCfg.AppID, unicode.IsControl) {
-		return Channels{}, invalidConfigError(path, "qq.appId", "invalid", 0, errors.New("qq.appId contains control characters"))
+		return Channels{}, invalidField("qq.appId", "invalid", errors.New("qq.appId contains control characters"))
 	}
 	if strings.ContainsFunc(qqCfg.ClientSecret, unicode.IsControl) {
-		return Channels{}, invalidConfigError(path, "qq.clientSecret", "invalid", 0, errors.New("qq.clientSecret contains control characters"))
+		return Channels{}, invalidField("qq.clientSecret", "invalid", errors.New("qq.clientSecret contains control characters"))
 	}
 	if strings.ContainsFunc(qqCfg.OwnerOpenID, unicode.IsControl) {
-		return Channels{}, invalidConfigError(path, "qq.ownerOpenId", "invalid", 0, errors.New("qq.ownerOpenId contains control characters"))
+		return Channels{}, invalidField("qq.ownerOpenId", "invalid", errors.New("qq.ownerOpenId contains control characters"))
 	}
 	for _, rawMember := range q.OwnerMemberOpenIDs {
 		member := strings.TrimSpace(rawMember)
@@ -131,17 +111,15 @@ func parseChannels(path string, raw *channelsFile) (Channels, error) {
 			continue
 		}
 		if strings.ContainsFunc(member, unicode.IsControl) {
-			return Channels{}, invalidConfigError(path, "qq.ownerMemberOpenIds", "invalid", 0, errors.New("qq.ownerMemberOpenIds contains control characters"))
+			return Channels{}, invalidField("qq.ownerMemberOpenIds", "invalid", errors.New("qq.ownerMemberOpenIds contains control characters"))
 		}
 		qqCfg.OwnerMemberOpenIDs = append(qqCfg.OwnerMemberOpenIDs, member)
 	}
-	if qqCfg.Enabled {
-		if qqCfg.AppID == "" {
-			return Channels{}, invalidConfigError(path, "qq.appId", "required", 0, errors.New("qq.appId is required when enabled"))
-		}
-		if qqCfg.ClientSecret == "" {
-			return Channels{}, invalidConfigError(path, "qq.clientSecret", "required", 0, errors.New("qq.clientSecret is required when enabled"))
-		}
+	if qqCfg.AppID == "" {
+		return Channels{}, invalidField("qq.appId", "required", errors.New("qq.appId is required when enabled"))
+	}
+	if qqCfg.ClientSecret == "" {
+		return Channels{}, invalidField("qq.clientSecret", "required", errors.New("qq.clientSecret is required when enabled"))
 	}
 	return Channels{QQ: qqCfg}, nil
 }
