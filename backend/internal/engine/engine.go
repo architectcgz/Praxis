@@ -124,9 +124,10 @@ type Engine struct {
 	shutdownCtx context.Context
 	shutdownFn  context.CancelFunc
 
-	mu     sync.Mutex
-	rooms  map[string]*Room
-	closed bool
+	mu      sync.Mutex
+	rooms   map[string]*Room
+	opening map[string]chan struct{}
+	closed  bool
 }
 
 // NewEngine 构造核心运行时引擎并启动后台群聊空闲回收协程。
@@ -166,6 +167,7 @@ func NewEngine(deps Dependencies) *Engine {
 		shutdownCtx: rootCtx,
 		shutdownFn:  cancel,
 		rooms:       make(map[string]*Room),
+		opening:     make(map[string]chan struct{}),
 	}
 	go eng.runIdleReaper()
 	return eng
@@ -254,11 +256,7 @@ func (e *Engine) OpenRoom(ctx context.Context, roomID string) (*Room, error) {
 		e.mu.Lock()
 		if e.closed {
 			e.mu.Unlock()
-			return nil, core.NewError(
-				core.ErrCancelled,
-				"运行时正在关闭，无法打开房间。",
-				errors.New("engine is shutting down"),
-			)
+			return nil, engineShuttingDownError()
 		}
 		if existing, ok := e.rooms[id]; ok {
 			if !existing.isClosing() {
@@ -271,50 +269,116 @@ func (e *Engine) OpenRoom(ctx context.Context, roomID string) (*Room, error) {
 			select {
 			case <-done:
 				continue
+			case <-e.shutdownCtx.Done():
+				return nil, engineShuttingDownError()
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
-		e.mu.Unlock()
-
-		meta, err := e.deps.DB.GetRoom(ctx, id)
-		if err != nil {
+		if waitCh, ok := e.opening[id]; ok {
+			e.mu.Unlock()
+			// 等待同 ID 在途的懒加载完成，避免并发重复打开同一房间日志。
+			select {
+			case <-waitCh:
+				continue
+			case <-e.shutdownCtx.Done():
+				return nil, engineShuttingDownError()
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			e.mu.Unlock()
 			return nil, err
 		}
 
-		e.mu.Lock()
-		if e.closed {
-			e.mu.Unlock()
-			return nil, core.NewError(
-				core.ErrCancelled,
-				"运行时正在关闭，无法打开房间。",
-				errors.New("engine is shutting down"),
+		waitCh := make(chan struct{})
+		e.opening[id] = waitCh
+		e.mu.Unlock()
+
+		return e.openAndRegisterRoom(ctx, id, waitCh)
+	}
+}
+
+func (e *Engine) openAndRegisterRoom(
+	ctx context.Context,
+	id string,
+	waitCh chan struct{},
+) (*Room, error) {
+	completed := false
+	defer func() {
+		if !completed {
+			e.releaseOpening(id, waitCh)
+		}
+	}()
+
+	openCtx, cancelOpen := context.WithCancel(ctx)
+	stopShutdownWatch := context.AfterFunc(e.shutdownCtx, cancelOpen)
+	meta, err := e.deps.DB.GetRoom(openCtx, id)
+	stopShutdownWatch()
+	cancelOpen()
+	if err != nil {
+		if e.shutdownCtx.Err() != nil {
+			return nil, engineShuttingDownError()
+		}
+		return nil, err
+	}
+	if e.shutdownCtx.Err() != nil {
+		return nil, engineShuttingDownError()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	roomLog, activeRecords, err := e.openRoomTranscript(meta)
+	if err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.closed || ctx.Err() != nil {
+		closed := e.closed
+		e.mu.Unlock()
+		// 停机或调用取消竞态下先在锁外关闭文件句柄，再由 defer 释放 opening 屏障。
+		if closeErr := roomLog.Close(); closeErr != nil {
+			slog.Warn(
+				"close room transcript log after aborted open failed",
+				"roomId", id,
+				"error", closeErr,
 			)
 		}
-		if existing, ok := e.rooms[id]; ok {
-			if !existing.isClosing() {
-				e.mu.Unlock()
-				return existing, nil
-			}
-			done := existing.done
-			e.mu.Unlock()
-			select {
-			case <-done:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+		if closed {
+			return nil, engineShuttingDownError()
 		}
-
-		room, err := e.startRoomLocked(meta)
-		if err != nil {
-			e.mu.Unlock()
-			return nil, err
-		}
-		e.rooms[id] = room
-		e.mu.Unlock()
-		return room, nil
+		return nil, ctx.Err()
 	}
+
+	room := e.newRoom(meta, roomLog, activeRecords)
+	e.rooms[id] = room
+	delete(e.opening, id)
+	completed = true
+	e.mu.Unlock()
+
+	go room.run()
+	close(waitCh)
+	return room, nil
+}
+
+func (e *Engine) releaseOpening(id string, waitCh chan struct{}) {
+	e.mu.Lock()
+	if cur, ok := e.opening[id]; ok && cur == waitCh {
+		delete(e.opening, id)
+	}
+	e.mu.Unlock()
+	close(waitCh)
+}
+
+func engineShuttingDownError() error {
+	return core.NewError(
+		core.ErrCancelled,
+		"运行时正在关闭，无法打开房间。",
+		errors.New("engine is shutting down"),
+	)
 }
 
 // Room 查找当前内存中的活跃房间 Actor（不触发懒加载）。
@@ -498,6 +562,10 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		room.markClosing()
 		active = append(active, room)
 	}
+	inFlight := make([]chan struct{}, 0, len(e.opening))
+	for _, waitCh := range e.opening {
+		inFlight = append(inFlight, waitCh)
+	}
 	e.mu.Unlock()
 
 	close(e.reaperStop)
@@ -511,6 +579,9 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	allDone := make(chan struct{})
 	go func() {
 		<-e.reaperDone
+		for _, waitCh := range inFlight {
+			<-waitCh
+		}
 		for _, room := range active {
 			<-room.done
 		}

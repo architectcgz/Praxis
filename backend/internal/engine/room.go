@@ -162,10 +162,13 @@ type Room struct {
 	closing      bool
 }
 
-func (e *Engine) startRoomLocked(meta core.RoomMeta) (*Room, error) {
+// openRoomTranscript 在无锁状态下打开房间 JSONL 日志并收口崩溃遗留的未完成运行。
+func (e *Engine) openRoomTranscript(
+	meta core.RoomMeta,
+) (*transcript.RoomLog, []core.TranscriptRecord, error) {
 	roomLog, opened, err := e.deps.Transcripts.OpenRoomLog(meta)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	activeRecords := opened.ActiveRecords
@@ -173,7 +176,7 @@ func (e *Engine) startRoomLocked(meta core.RoomMeta) (*Room, error) {
 		sealed, sealErr := sealUnfinishedRun(roomLog, opened.UnfinishedRun)
 		if sealErr != nil {
 			_ = roomLog.Close()
-			return nil, sealErr
+			return nil, nil, sealErr
 		}
 		for _, rec := range sealed {
 			if rec.Kind == core.RecordMessage {
@@ -181,14 +184,22 @@ func (e *Engine) startRoomLocked(meta core.RoomMeta) (*Room, error) {
 			}
 		}
 	}
+	return roomLog, activeRecords, nil
+}
 
+// newRoom 基于已打开的日志与活跃记录构造房间 Actor 实例（不执行 I/O，不启动协程）。
+func (e *Engine) newRoom(
+	meta core.RoomMeta,
+	roomLog *transcript.RoomLog,
+	activeRecords []core.TranscriptRecord,
+) *Room {
 	now := time.Now().UTC()
 	var floor *FloorController
 	if meta.Kind == core.RoomGroup {
 		floor = NewFloorController()
 	}
 
-	room := &Room{
+	return &Room{
 		id:            meta.ID,
 		engine:        e,
 		inbox:         make(chan roomTask, defaultRoomInboxCap),
@@ -205,8 +216,6 @@ func (e *Engine) startRoomLocked(meta core.RoomMeta) (*Room, error) {
 		},
 		lastActive: now,
 	}
-	go room.run()
-	return room, nil
 }
 
 // SubmitUserTurn 将人类消息投递至房间邮箱；群聊房间投递前立即抢占排队的智能体接力。

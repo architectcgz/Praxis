@@ -118,7 +118,13 @@ func (s *Store) EnsureInitialized() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, dir := range []string{s.dir, s.notesDir, s.roomsDir, s.agentsDir} {
+	dirs := []string{
+		s.dir,
+		s.notesDir,
+		s.roomsDir,
+		s.agentsDir,
+	}
+	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return core.NewError(
 				core.ErrInternal,
