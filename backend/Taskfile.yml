@@ -10,29 +10,16 @@ tasks:
     vars:
       LINK_FLAGS: '-s -w'
     cmds:
-      - task: ripgrep
       - go build -trimpath -buildvcs=false -ldflags="{{.LINK_FLAGS}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}{{exeExt}}" .
 
   build:linux:
     desc: 交叉编译 Linux amd64 单文件程序（无 CGO）
     cmds:
-      - task: ripgrep
-        vars:
-          TARGET_OS: linux
-          TARGET_ARCH: amd64
       - cmd: go build -trimpath -buildvcs=false -ldflags="-s -w" -o "{{.BIN_DIR}}/{{.APP_NAME}}-linux-amd64" .
         env:
           GOOS: linux
           GOARCH: amd64
           CGO_ENABLED: '0'
-
-  ripgrep:
-    desc: 按目标架构下载官方 ripgrep 并校验 SHA256，提取随包二进制至输出目录
-    vars:
-      TARGET_OS: '{{.TARGET_OS | default OS}}'
-      TARGET_ARCH: '{{.TARGET_ARCH | default ARCH}}'
-    cmds:
-      - go run ./build/prepare_ripgrep.go -os {{.TARGET_OS}} -arch {{.TARGET_ARCH}} -out {{.BIN_DIR}} -cache .task/ripgrep
 
   check:
     desc: 执行 Go 静态检查与编译验证
