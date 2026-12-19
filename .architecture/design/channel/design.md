@@ -2,64 +2,73 @@
 id: design-channel
 layer: module
 access: read-only
-covers: [REQ-CHAN-01, REQ-CHAN-02]
-depends: [contract-error-protocol]
-read_when: 开发或修改通用消息通道接口、流式节流降级器、QQ 官方机器人适配或本地终端通道时读取。
+covers: [REQ-CHAN-01, REQ-CHAN-02, REQ-COLLAB-01, REQ-COLLAB-02]
+depends: [contract-error-protocol, contract-validation, design-core, design-provider]
+read_when: 修改多通道抽象、流式节流降级器、QQ 多机器人 BotPool、WS 心跳 ACK 监控、RoomAnchorPool 或终端调试通道时读取。
 ---
 
-# 消息通道层设计
+# 多消息渠道与 QQ 机器人池（`channel`）设计
 
 ## 1. 职责与非职责
 
-- **负责**：定义平台无关的消息入站、普通发送、主动推送与流式回复接口；提供通用流式节流与自动降级包装器；实现 QQ 官方机器人（WebSocket 长连接 + 单聊 `stream_messages` + 主动 `messages`）及本地终端 `console` 通道。
-- **不负责**：主人身份授权与配对、消息防抖合并、指令解析、对话历史及模型执行（均归 `design-daemon` 与 `design-run`）。
+- **负责**：
+  - 定义与平台无关的统一渠道抽象（`ChannelHub`、`RoomTransport`、`InboundMessage`、`StreamWriter`、`Attachment` 多模态预留槽）与通用文本分段及流式节流降级器（`ThrottledStream`）。
+  - `channel/qq`：实现支持 **1 至 5 个 QQ 官方机器人**的 `BotPool`（每个机器人独立 `TokenProvider` + WebSocket 长连接 + 幂等去重 + **心跳 ACK 存活看门狗**），并维护 `RoomAnchorPool` 管理每个 `(roomID, botID)` 的 5 分钟 / 5 次被动 `msg_id` 锚点。
+  - 在同一 `RoomTransport` 抽象下无缝支持**双群聊交付模式**：
+    - **模式 A（多机器人真头像）**：优先使用发言 Agent 所绑机器人的新鲜被动锚点直发；若该机器人暂无新鲜锚点，默认借用同房间其他有效被动锚点并加 `【<AgentName>】\n` 零丢失中继兜底（不消耗稀缺月度主动推送额度，仅当显式配置 `allowProactiveFallback: true` 时才尝试主动推送）；
+    - **模式 B（单机器人多角色兜底）**：全部房间 Agent 共享唯一机器人，自动加 `【<AgentName>】\n` 署名并向引擎回报剩余 `msg_seq` 槽位。
+  - 实现健壮的 QQ 私聊流式与 `markdown: auto` 自动能力探测缓存，并在首帧失败时回退纯文本且杜绝流式降级产生重复气泡。
+  - `channel/console`：提供纯标准库本地终端交互调试通道（`praxis chat`）。
+- **不负责**：
+  - 不负责主人配对业务逻辑、跨机器人多 `@` 400ms 去重合并、斜杠指令路由或 LLM 调度（归属 `design-daemon` 与 `design-engine`）。
+  - 严禁直接导入 `storage`、`memory`、`engine` 或 `tools`。
 
 ## 2. 对外接口
 
 ### 构造与装配依赖
 
-- `qq.New(cfg qq.Config, httpClient *http.Client) *qq.Channel`
-  - 注入依赖：`qq.Config`（AppID、AppSecret、流式开关、Markdown 开关与心跳参数）、`*http.Client`（共享代理与超时策略的 HTTP 客户端）
-- `console.New(in io.Reader, out io.Writer) *console.Channel`
-  - 注入依赖：标准输入与输出流
-- `channel.NewThrottledStream(ch Channel, targetID, replyAnchor string, interval time.Duration) *ThrottledStream`
-  - 注入依赖：目标 `Channel`、接收方标识、可选被动回复锚点与节流间隔
+- `NewHub(channels ...Channel) *Hub`：统一启停与按 `(channelType, roomKind)` 路由出站投递。
+- `qq.NewBotPool(cfg QQConfig, transport *http.Transport, handler InboundHandler) (*BotPool, error)`：注入 1..5 机器人配置、共享代理传输与入站回调。
+- `console.NewChannel(in io.Reader, out io.Writer, handler InboundHandler) *Channel`：构造本地终端交互通道。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `Channel` | `Name() string` | 返回通道稳定标识（如 `qq`、`console`） |
-| `Channel` | `Run(ctx context.Context, onMessage func(InboundMessage)) error` | 建立并维持入站接收，直至 `ctx` 取消后优雅退出 |
-| `Channel` | `Send(ctx context.Context, targetID, text, replyAnchor string) error` | 发送完整消息；`replyAnchor` 为空时走主动推送路径，超长自动分段 |
-| `Channel` | `BeginStream(ctx context.Context, targetID, replyAnchor string) (StreamWriter, error)` | 开启单次流式回复句柄；不支持或无锚点时返回缓冲降级实现 |
-| `StreamWriter` | `Update(ctx context.Context, fullText string) error` | 以截至当前的全量文本更新同一条流式消息 |
-| `StreamWriter` | `Finish(ctx context.Context, finalText string) error` | 写入终稿并闭合流式状态 |
-| `ThrottledStream` | `Push(text string)` | 接收增量或当前完整展示文本，按节流周期合并刷出 |
-| `ThrottledStream` | `Finish(ctx context.Context, finalText string) error` | 刷新最终文本并闭合；若此前流式失败则自动降级调用 `Channel.Send` |
+| `Channel`（接口） | `Start(ctx context.Context) error` | 启动渠道连接或终端读取循环直至 `ctx` 取消 |
+| `Channel`（接口） | `SendText(ctx context.Context, target OutboundTarget, text string) error` | 发送完整纯文本或 Markdown 文本，自动按平台限长分段 |
+| `Channel`（接口） | `OpenC2CStream(ctx context.Context, target OutboundTarget) (StreamWriter, error)` | 为私聊开启流式回复句柄（不支持流式的渠道自动回退完整发送） |
+| `channel` | `NewThrottledStream(writer StreamWriter, fallback func(string) error, interval time.Duration, maxRunes int) *ThrottledStream` | 通用流式节流降级器：按节流间隔推送、超 1800 字先分段，且**一旦首帧已送达绝不重复回退整段发送** |
+| `qq.BotPool` | `RecordGroupAnchor(roomID, botID, groupOpenID, msgID string, at time.Time)` | 采集并刷新 `(roomID, botID)` 的最新被动回复锚点（上限 `msg_seq = 5`，有效窗口 `4m30s`） |
+| `qq.BotPool` | `RemainingGroupSlots(roomID, botID string) int` | 查询房间指定机器人当前剩余被动回复槽位，供单机器人模式配额感知 |
+| `qq.BotPool` | `SendGroupAsAgent(ctx context.Context, req GroupOutbound) error` | 按“原生被动锚点 -> 可选主动 -> 零丢失借锚点带署名中继”三级策略向 QQ 群可靠发送 |
+| `qq.BotPool` | `SendC2CProactive(ctx context.Context, openID, text string) error` | 通过主机器人向已绑定主人发起私聊主动推送（定时结果与主动关怀） |
+| `qq.BotPool` | `BotStatuses() []BotStatus` | 返回各 QQ 机器人在线状态与延迟，供 `/status` 展示 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`net/http`、`github.com/coder/websocket`
-- 遵守的共享契约：`contract-error-protocol`
+- 消费的下层端口：`backend/core`、`backend/internal/provider`（仅复用 `NewHTTPTransport`）、Go 标准库与纯 Go WebSocket 库。
+- 遵守的共享契约：`contract-error-protocol`（平台异常收口为 `ErrUpstream(channel_error)`）、`contract-validation`（B1 网关入站基础校验与幂等去重）。
 
 ## 4. 核心数据结构与状态不变量
 
-- `InboundMessage`：`Channel`、`MessageID`、`SenderID`、`Text`、`ReceivedAt`、`ReplyAnchor`、`Interactive`。
-- QQ `TokenProvider` 缓存 `access_token` 并在到期前 5 分钟单飞刷新；WebSocket 网关维护 `session_id` 与最新 `seq` 支持断线 Resume，并通过固定容量 LRU 集合按 `msg_id` 幂等去重。
-- `ThrottledStream` 在任一 `Update` 失败后标记 `degraded = true`，停止后续增量刷写并在 `Finish` 时通过 `Channel.Send` 一次性送达完整终稿，确保消息不丢、不重复刷屏。
+- **`InboundMessage`（多模态就绪）**：`{ ChannelType, BotID, ChatKind ("c2c"|"group"), ExternalChatID, SenderID, MessageID, RawContent, Attachments []Attachment, ReceivedAt }`。
+- **WS 心跳 ACK 看门狗不变量（`qq/gateway.go`）**：每个机器人网关连接维护 `awaitingACK bool`；发出 `opHeartbeat` 前若上一次心跳仍未收到 `opHeartbeatACK`，立即判定僵死半开连接并主动关闭触发指数退避重连（优先 `Resume`，失效自动 `Identify`）。
+- **`markdown: auto` 探测缓存不变量**：默认开启自动探测；每个机器人首次尝试 Markdown 发送若遭平台权限拒绝，立即缓存 `markdownSupported = false` 并在首帧自动以 `content_type: "text"` 重试，后续消息直接纯文本直出，避免每片流式更新浪费 `msg_seq` 与 RTT。
+- **杜绝重复气泡不变量（`ThrottledStream`）**：发送前强制按 `qqMaxMessageRunes`（1800 字符）切分；`Finish` 仅在 `streamMsgID == ""`（从未有任意流式帧被平台接受）时允许降级调用 `SendText`，一旦已产生有效气泡则只能更新闭合或发送续段，绝不重复发两遍同一内容。
+- **`RoomAnchorPool` 有效期不变量**：仅消费 `time.Since(receivedAt) < 4m30s` 且 `usedSeq < 5` 的锚点，原子递增 `msg_seq` 并在每次成功消耗前加短锁防止并发撞号。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`Run -> 鉴权换 Token -> /gateway 建 WS -> Hello/Identify/Heartbeat -> 收到 C2C_MESSAGE_CREATE -> 去重 -> onMessage`。
-- **并发与锁边界**：`TokenProvider` 短锁保护凭证缓存与单飞刷新；`ThrottledStream` 单锁保护待刷缓冲与降级标志，网络发送在锁外串行执行。
-- **失败与取消策略**：WS 断线按指数退避重连，外层 `ctx` 取消立即退出；QQ Markdown 发送遭平台拒绝时自动降级纯文本重试一次；所有错误日志绝不输出 `AppSecret` 或 `access_token`。
+- **QQ 群多机器人交付流程**：`SendGroupAsAgent(roomID, agentBotID, agentName, text)` -> 1. 尝试消耗 `(roomID, agentBotID)` 新鲜锚点直发（真头像、0 主动配额）-> 2. 若无可用锚点且 `allowProactiveFallback == true` 则尝试主动推 -> 3. 默认零丢失回退：查找同 `roomID` 内其他任意机器人的新鲜锚点，以 `【<agentName>】\n<text>` 发出。
+- **并发与锁边界**：`BotPool` 为每个机器人运行独立 WS 读/心跳协程；`TokenProvider` 按机器人独立单锁提前刷新 AccessToken；`RoomAnchorPool` 与 `markdownSupported` 缓存由各自短锁保护，绝不持锁发起 HTTP 请求。
+- **失败与取消边界**：QQ API 返回限流或网络错误时记录脱敏日志并归类 `ErrUpstream(channel_error)`；收到停机 `ctx.Done()` 时立即向全部 WS 连接发送关闭帧并等待读协程退出。
 
 ## 6. 代码落点
 
-- 根路径：`backend/internal/channel`（具体文件清单见 `.architecture/directory.md`）
+- 根路径：`backend/internal/channel/`（含 `qq/` 与 `console/`，具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（纯 Go 轻量 QQ 协议实现）**：直接使用现有 `coder/websocket` 与 `net/http` 实现 QQ v2 协议，避免引入庞大第三方 SDK，完全掌控重连、流式降级与零 CGO 单文件体积。
-- **取舍 2（通用节流与自动降级内置通道层）**：不同 IM 平台的流式频率限制与报错形态各异，将节流与降级收口在 `ThrottledStream`，使上层守护层与未来飞书/钉钉适配器无需重复造轮子。
+- **取舍 1（利用 QQ 单条多 `@` 同时发放多个被动 `msg_id` 的机制 + 零丢失借锚点中继）**：既让被 `@` 的多位机器人拥有独立真头像与充足 5 次回复配额，又让中途被同伴拉入讨论的未 `@` 机器人绝不丢消息、绝不烧毁每月仅数次的群主动额度。
+- **取舍 2（单机器人与多机器人共用同一 `RoomTransport` 接口）**：用户前期只申请 1 个 QQ 机器人也能立即体验多 Agent 群协作，后续随时扩充到 2-5 个机器人只需修改 `config.yaml` 与重新 `/bindroom`，引擎代码零改动。

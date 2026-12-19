@@ -2,59 +2,55 @@
 id: contract-validation
 layer: contract
 access: read-only
-covers: [REQ-WS-01, REQ-WS-02, REQ-EXEC-01, REQ-MODEL-01, REQ-TOOL-01, REQ-TOOL-02, REQ-HIST-02]
+covers: [REQ-CHAN-01, REQ-CHAN-03, REQ-EXEC-01, REQ-MODEL-01, REQ-TOOL-01, REQ-TOOL-02, REQ-HIST-02]
 depends: [contract-error-protocol]
-read_when: 任意新增接口入参、配置文件、磁盘反序列化、外部模型响应、工具参数或安全路径校验前必读，防止校验乱层与重复校验。
+read_when: 任意新增渠道入站、配置文件、持久化数据、外部接口响应、模型输出或路径/网络安全校验前必读。
 ---
 
 # 校验分层与职责边界契约（`validation`）
 
-本契约将 [code-style.md](../../../code-style.md) 的“边界一次校验，内部直接消费可信数据”落细为全仓唯一校验归属表，明确**谁负责校验什么、谁严禁重复校验**。
+本契约将 `code-style.md` 的“边界一次校验，内部直接消费可信数据”落细为全仓唯一校验归属表，明确 **6 处不可信边界（`B1..B6`）** 的唯一校验归属与严禁重复校验的内部可信区。
 
 ---
 
 ## 1. 适用边界与核心不变量
 
-1. **六处不可信边界，各自一次完成**：系统内仅存在 6 处不可信数据入口（`B1..B6`）；输入格式校验与文本规范化只在对应边界执行**一次**，进入内部调用链后按可信数据原样消费，禁止层层 `Trim`、层层判空或重复正则检查。
-2. **禁止校验内部常量与内部构造产物**：完全由后端代码字面量或内部流程组装的结构体、Schema 与事件对象，严禁在运行热路径中重复格式解析或 `Validate()`。
-3. **解析产物直接复用**：同一份载荷（如工具 JSON 参数、补丁正文、配置文件）在准备或加载边界完成结构化解析后，直接传递强类型产物至执行阶段，禁止丢弃并重新解析原文。
-4. **格式校验与动态业务状态校验正交分离**：静态格式校验只驻留不可信边界；运行期动态约束（如项目是否 `active`、会话是否忙、标题是否并发冲突、上下文是否超窗）由掌握对应状态的模块负责。
-5. **错误统一走 `contract-error-protocol`**：任意边界校验失败均产出稳定 `core.Error`（`{ code, params? }`），严禁把原始用户输入值、密钥或解析器原始文本塞入 `params`。
+1. **六处不可信边界，各自校验一次**：入参清洗、规范化与静态结构校验仅在对应边界完成**一次**；进入内部调用链后按可信数据原样消费，禁止下游层层 `Trim`、重复判空或重复正则检查。
+2. **禁止校验内部字面量与内部构造产物**：完全由后端常量或可信逻辑构造的结构体、工具 Schema 与事件对象，严禁在运行热路径中重复校验。
+3. **解析产物直接传递复用**：工具 JSON 参数、配置结构体、Cron 表达式、技能 frontmatter 在准备或加载边界完成结构化解析后，直接传递强类型产物至执行阶段，禁止丢弃并二次解析原文。
+4. **静态校验与运行期动态前置分离**：静态格式合法性守在 `B1..B6`；依赖运行期状态的条件（如房间忙闲、审批是否仍待决、上下文是否超窗、锚点是否过期）由持有对应状态的模块检查。
+5. **错误统一走 `contract-error-protocol`**：所有边界校验失败均返回结构化 `*core.AppError`，不泄露原始密钥、未脱敏系统错误或敏感原文。
 
 ---
 
-## 2. 六大不可信边界校验归属矩阵
+## 2. 六大不可信边界校验归属矩阵（`B1..B6`）
 
-| 编号 | 不可信边界 | 唯一归属模块 | 负责校验与规范化的内容 | 错误码归属 |
+| 编号 | 不可信边界 | 唯一归属模块 | 负责校验与规范化的内容 | 错误归属 |
 | --- | --- | --- | --- | --- |
-| **B1** | **外部宿主入参边界** | `backend/sdk/` 公开方法入口（Wails 与未来 Flutter 共用唯一入口） | 1. 必填非空、长度与有效 UTF-8；<br>2. 用户输入文本（项目名、会话标题、搜索词、任务正文）按规则仅在入口处理，任务正文校验非空与 UTF-8，保留原文换行和缩进；<br>3. 具体会话请求同时检查项目和会话 ID；资源 ID 合法性（`validResourceID` 防路径字符与保留名）、审批模式枚举、目录续页时间和 ID 的完整性、分页 `limit > 0` 与 `before >= 0` 基础范围、本地项目路径规范化绝对路径格式。 | `invalid_request` / `project.invalid` |
-| **B2** | **本地配置文件边界** | `backend/internal/config/` | 1. JSON/YAML 基础语法与无尾随脏数据；<br>2. **只校验系统实际消费的字段**（忽略未知多余字段）；<br>3. 展示文本首尾 `TrimSpace` 一次（API Key 原样保留）；<br>4. 交叉语义校验（协议枚举、正数窗口与输出上限、`defaultModel`、可选标题模型与推理档位存在性、必需 `primary`/`delegate` 目录存在且非符号链接）。 | `configuration.read_failed` / `configuration.invalid` |
-| **B3** | **磁盘持久化反序列化边界** | `backend/internal/storage/`（`sqlite` / `history`） | 1. 数据库版本、必需表列及行值；普通文件检查（拒符号链接），正常尾部常数时间检查，异常半行按契约备份截断；<br>2. 磁盘 JSON 严格解码（`DisallowUnknownFields`、无尾随字节）、`HistoryHeader.Version == 1`、记录 `kind` 与必填载荷一致；<br>3. 显式分页游标 `before` 的文件物理边界核验（`headerEnd <= before <= fileSize` 且前一字节为 `\n`）。 | `storage.incompatible_version` / `storage.corrupted` / `generic.invalid_value` / `execution.storage_error` |
-| **B4** | **外部模型 HTTP/SSE 响应边界** | `backend/internal/provider/` | 1. 协议前提（所选 Provider 凭据非空、协议受支持、请求编码合法）；<br>2. HTTP `2xx` 与内容类型（非流式 `Complete` 校验 `application/json` 与限长读取，流式 `Stream` 校验 `text/event-stream`）；<br>3. 非流式完整 JSON 响应与 SSE 流帧（单帧上限 2 MiB）格式合法性、协议块与工具调用结构解码、`reasoning_state` 结构校验、未声明工具却返回工具调用的协议违背；<br>4. 上游错误限长脱敏并标注可重试性。 | `configuration.invalid` / `execution_provider_error` / `execution_contract_error` |
-| **B5** | **模型生成业务输出边界** | 工具参数：`run/toolexecution` + `tools`；风险审核：`run/approval/review`；智能标题：`core/naming` | 模型输出属于不可信外部输入：<br>1. `toolexecution` 校验工具已注册并在当前 Agent 授权与已加载集合内（延迟加载不扩权、子代理严守最小只读权限）；<br>2. 各内置工具（`read_file`/`search_files`/`apply_patch`/`bash`/`powershell`/`subagent`）解析并校验模型 JSON 参数，解析后的强类型结构直接执行；<br>3. `approval/review` 校验风险审核 `StopReason` 与 JSON 判定结构（`safe`/`dangerous`/`uncertain` 及理由字节上限）；<br>4. Naming 只接受有效非空的标题文本，非法结果只记录诊断并保留普通标题。 | `invalid_tool_call` / `tool_not_available` / `execution_contract_error` |
-| **B6** | **真实 OS 副作用边界** | `backend/internal/platform/path.go` + `backend/internal/tools/` + `backend/sdk/` | 紧贴真实文件读写、搜索、命令启动或文件定位前必检：工具侧按当前项目根目录解析相对路径（允许绝对与跨目录路径）并实检目标存在性与文件/目录类型；数据根目录、主日志与会话私有临时输出目录隔离仍由 `platform.ResolveInRoot` 实检防逃逸。 | `invalid_tool_call` / `project.invalid` |
+| **B1** | **外部消息渠道与 CLI 入站边界** | `internal/channel/{qq,console}` + `internal/daemon` + `backend/main.go` | 1. QQ 网关事件合法性、消息去重 ID、有效 UTF-8 与长度保护；<br>2. 主人白名单验证（C2C `openid` 与群 `room_bindings.owner_member_id`）、一次性 `/bind` 与 `/bindroom` 绑定码校验；<br>3. 群聊剥离全部 `<@!...>` 标签后提取去重规范文本与被点名 Agent 列表；<br>4. 斜杠控制与显式 `/y` `/n`（含可选短码）词法解析与参数校验；CLI 各子命令独立 `FlagSet` 参数校验。 | `ErrInvalid` / `ErrPermission` / `ErrNotFound` |
+| **B2** | **本地配置、人设与技能文件边界** | `internal/config` + `internal/skill` | 1. `config.yaml` YAML 语法与消费字段校验（宽容忽略未知字段）、`secrets.env` 权限与 `${VAR}` 占位符解析（缺失即报错）；<br>2. 模型目录协议枚举、自定义 `baseUrl` 格式、正数上下文窗口、`ModelCapabilities` 合法值、QQ `BotPool`（1..5 机器人 `appId`/`clientSecret` 非空且不重名）、代理模式、主动关怀时段与双冷却正数校验；<br>3. `agents/<id>/AGENT.md` YAML frontmatter（名称、别名、模型引用、工具/MCP/技能绑定规则）；<br>4. `SKILL.md` frontmatter（`name` 匹配 `^[a-z0-9][a-z0-9-]{0,63}$` 且与目录名一致、`description <= 256` 字符、正文 `<= 64 KiB`、工作区技能仅在显式受信任工作区白名单启用）。 | `ErrConfig` / `ErrInvalid` |
+| **B3** | **磁盘持久化反序列化边界** | `internal/storage/{transcript,sqlite}` + `internal/memory` | 1. SQLite `praxis.db` 打开、WAL 模式、`schema_migrations` 顺序迁移核验、活跃定时任务部分唯一索引与外键/列完整性；<br>2. JSONL 普通文件检查（拒符号链接）、O(1) 尾行完整性检查与半行备份截断、首行 `meta` 且 `v == 2` 核验、向前兼容解码（忽略未知字段）与必填字段校验；<br>3. 记忆文件名/slug 合法性（拒路径分隔符、穿越与 Windows 保留名）与普通文件检查。 | `ErrStorage` / `ErrConflict` / `ErrInvalid` |
+| **B4** | **外部模型、MCP 与网页 HTTP 响应边界** | `internal/provider` + `internal/mcp` + `internal/tools/web` | 1. LLM 请求前协议前提核验、HTTP 状态码与 `Content-Type` 检查、单响应与单帧体积上限（8 MiB）、SSE/JSON 容错解码（如 `stop`+`tool_calls` 归一、非连续工具索引）、空内容块判 `contract_violation`、流式工具参数 `strings.Builder` 拼接、错误脱敏与可重试分类；<br>2. MCP 远端工具清单 Schema 检查与工具名合法化、调用结果体积与错误脱敏；<br>3. `web_fetch` 响应体大小上限、字符集与二进制内容拒收、HTML 文本提取清洗。 | `ErrUpstream` / `ErrInvalid` |
+| **B5** | **模型生成业务输出边界** | `internal/toolexec` + `internal/tools` + `internal/mcp` + `internal/approval` + `internal/engine` | 1. `toolexec` 核验调用工具存在于当前 Run 冻结的 `ToolSet`（零越权）；<br>2. 各内置工具与 MCP `remoteTool.Prepare` 在准备阶段将模型原始 JSON 解析为强类型结构（MCP 强制校验为 JSON 对象 `map[string]any`，空串视作 `{}`，拒绝数组/标量/`null`），`schedule_create` 在 `Prepare` 完成 Cron/时间/时区校验，`load_skill` 校验名称位于当前 Agent 绑定技能集合；<br>3. `approval` 风险审核校验模型输出 JSON 裁决枚举（`safe`/`dangerous`/`uncertain`）与理由长度上限；<br>4. 群聊可选轻量路由响应校验返回成员均属于当前房间成员列表。 | `ErrInvalid` / `ErrPermission` / `ErrUpstream` |
+| **B6** | **真实 OS 文件系统与网络 SSRF 副作用边界** | `internal/platform` + `internal/toolcore`（`PathGuard`）+ `internal/tools/web` | 1. **`PathGuard` 文件边界**：紧贴真实文件读写/编辑/列目录/检索前解析真实路径并实检符号链接，默认拒绝访问整个 `~/.praxis/` 数据根目录以及 `~/.ssh/**`、`~/.aws/**`、`**/.env*` 等敏感凭据路径，仅对当前 Agent 绑定的 `skillDir` 与 `<DataRoot>/tmp/tool-output/` 开放受控只读放行（严禁 `strings.HasPrefix`，一律用 `filepath.Rel` 核验子树包含）；<br>2. **代理兼容的 SSRF 网络边界**：`web_fetch` 在 `Prepare`/发包前与**每一次** `CheckRedirect` 跳转校验目标主机及解析 IP 不属于回环、RFC1918 私网、链路本地、IPv6 ULA 或云元数据网段；仅在直连（非代理）传输启用 `DialContext` 解析 IP 钉扎，避免误伤本机 `127.0.0.1` HTTP 代理。 | `ErrPermission` / `ErrInvalid` |
 
 ---
 
 ## 3. 动态业务前置条件归属（非静态格式校验）
 
-以下检查依赖运行期可变状态，由对应状态所有者在锁内或准入点执行，不与 `B1..B6` 混淆：
-
-| 模块 | 动态业务校验职责 | 典型错误码 |
+| 模块 | 动态业务约束 | 典型错误 |
 | --- | --- | --- |
-| `backend/sdk` | 在 B1 后核验项目真实路径、目录归属和可编辑字段；按项目取得操作资格，归档、删除排除任何注册会话。创建读持久化状态，提交与审批读取共享启用状态 | `request.conflict` / `project.invalid` / `generic.not_found` |
-| `internal/core/project`、`internal/core/session` | 项目内注册唯一性、归档只读、会话 opening/open/closing/deleting、在途操作与写入准入 | `request.conflict` / `project.invalid` |
-| `internal/core/run` | 单会话提交至结算的互斥、模型及档位是否可用、子代理配额，输入只读检查和取消分类 | `agent.executing` / `model.not_configured` / `input.rejected` / `generic.internal_error` / `request_canceled` / `request_timeout` |
-| `core/run/approval` | 审批单是否仍处于待裁决态、是否匹配当前 `runId`/`callId`（防重复裁决与取消后过期裁决） | `generic.not_found` / `request.conflict` |
-| `context` 与 `internal/core/run`（Loop） | 活跃上下文 + 固定开销是否触发压缩或必留原文已超模型窗口上限 | `execution_resource_limit` |
-| `internal/storage/sqlite` | 项目目录唯一键、标题条件更新及关联约束；不从用户提供的两个 ID 推断归属 | `request.conflict` / `generic.not_found` |
+| `internal/daemon` | 房间是否已绑定、`/bindroom` 绑定码是否过期、待审批提示是否已送达（屏障检查） | `ErrNotFound` / `ErrPermission` / `ErrConflict` |
+| `internal/engine` | 房间是否关闭中、群聊接力是否达 `maxAgentHops`、禁止同 Agent 连续自我接力、`ask_agent` 禁止递归 | `ErrConflict` / `ErrPermission` / `ErrExecution` |
+| `internal/approval` | 审批单是否仍待决、是否匹配 `(roomID, approvalID)`、是否已达 5 分钟超时 | `ErrNotFound` / `ErrConflict` / `ErrExecution(approval_timeout)` |
+| `internal/context` | 活跃窗口是否达到触发压缩阈值、压缩后是否真实缩小体积、必留内容是否超出模型窗口 | `ErrExecution(resource_limit)` |
+| `internal/proactive` | 当前时间是否处于免打扰时段、是否同时满足用户静默与上次关怀双冷却、日计数是否达上限、过期 `once` 是否超 `missedOnceTtlMinutes` | 静默跳过（非错误） |
 
 ---
 
-## 4. 严禁重复校验的内部可信区（防乱层红线）
+## 4. 严禁重复校验的内部可信区
 
-- **`backend/wails/`**：不单独维护平行入参校验包——仅做桌面 RPC 绑定转发、系统原生文件对话框与 `ServiceOptions.MarshalError` 错误编码，全部外部入参校验统一收口在 `backend/sdk/`（确保 Wails 与未来 Flutter 共享唯一校验实现）。
-- **`backend/internal/modelcall/`**：**零业务内容校验**（无 `Validate`、无预算评估、不重验模型配置），只负责纯净单次模型请求（非流式 `Complete` / 流式 `Stream`）与通用重试包装。
-- **`backend/internal/core/project/`、`backend/internal/core/session/` 与 `backend/internal/core/run/`**：信任上游已过 `B1/B2/B3` 的 ID、规范化字符串与配置快照，不再重复判空、裁剪或校验内部构造的 `HistoryEntry` / `Event`；运行期动态条件仍在准入点或执行时检查。输入 Hook 不返回替换文本；标题裁剪只作用于独立展示值。
-- **`backend/internal/storage/`**：只负责磁盘格式完整性、SQLite 唯一/条件约束与游标物理边界，不承担 `project.State == active` 或权限类业务规则判断。
-- **`frontend/`**：仅做 UI 体验防呆（如空输入禁点发送、提交忙碌态防连点），不承担安全校验边界，也不靠解析错误文案推断校验失败类型。
+- **`internal/modelcall`**：零业务参数校验（不重验模型目录、不做上下文预算、不重检工具定义），专注纯净单次调用、计时与退避重试。
+- **`internal/engine` 内部流转**：信任已通过 `B1`/`B2`/`B3` 的 `RoomID`、`AgentSpec`、`RuntimeSnapshot` 与已冻结 `ToolSet`，不在每轮热路径重复裁剪字符串或重验静态配置。
+- **`internal/tools` 执行函数 `Execute`**：直接使用 `Prepare` 阶段冻结产出的强类型 `Input`，禁止丢弃已解析参数重新解析原始 JSON。
+- **`internal/storage` 写路径**：仅保证磁盘物理完整与 SQLite 约束，不承担主人权限、房间协作模式或审批策略判断。

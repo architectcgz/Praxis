@@ -2,95 +2,83 @@
 id: design-storage
 layer: module
 access: read-only
-covers: [REQ-WS-01, REQ-WS-02, REQ-HIST-01, REQ-HIST-02, REQ-HIST-03]
-depends: [contract-history-jsonl, contract-error-protocol, contract-validation, design-core]
-read_when: 项目和会话共库、元数据分页、历史文件延迟创建、首尾探针、物理恢复及删除时读取。
+covers: [REQ-HIST-01, REQ-HIST-02, REQ-HIST-03, REQ-PROACT-01, REQ-PROACT-02, REQ-CHAN-01]
+depends: [contract-history-jsonl, contract-error-protocol, contract-validation, design-core, design-platform]
+read_when: 修改 v:2 可分析 JSONL 轨迹读写与恢复，或修改 praxis.db SQLite 顺序迁移、房间/绑定/定时/状态仓储时读取。
 ---
 
-# 统一元数据与历史存储（`sqlite`、`history`）设计
+# 持久化存储（`storage`）设计
 
 ## 1. 职责与非职责
 
-- `storage/sqlite` 独占一个应用数据库的连接与结构，管理项目和会话元数据、分页、搜索、条件更新与删除。
-- `storage/history` 管理 Agent 追加日志，内部实现 JSONL 行读写、反向分页、跨 Agent 并行轻量统计扫描和物理修复。不导出通用行文件接口，两个包互不依赖。
-- 不管理任务、会话准入、自动命名、未闭合运行的业务统计或跨介质删除顺序。
+- **负责**：
+  - `storage/transcript`：提供遵循 `contract-history-jsonl` 的 `v:2` 追加式可分析 JSONL 轨迹引擎，负责按 `(c2c | room | job)` 打开段文件、O(1) 尾行完整性检查与半行备份截断、单趟前扫恢复活跃窗口与累计统计、带截断回滚的单条/批次追加写与严格单 FD 生命周期管理。
+  - `storage/sqlite`：管理 `~/.praxis/praxis.db`（`modernc.org/sqlite` 纯 Go 无 CGO + WAL 模式 + 嵌入式 `schema_migrations` 顺序迁移），提供 `rooms`、`room_bindings`、`schedules` 与 `kv_state` 四张运行态元数据表仓储。
+- **不负责**：
+  - 不在 SQLite 中存储对话正文、工具输出或记忆索引（记忆归属 `design-memory`）。
+  - 不承担上下文视角投影、压缩摘要策略或定时任务执行编排（分别归属 `design-context`、`design-engine`、`design-proactive`）。
 
 ## 2. 对外接口
 
 ### 构造与装配依赖
 
-- bootstrap 以 `config.DataRoot` 对应的用户数据根装配 `sqlite.Database` 与 `history.Store`。SDK 统一安排关闭，历史句柄归具体 Session。
-- SQLite 只在文件缺失时初始化。History 创建存储对象不创建会话目录；底层使用标准库缓冲读写、定位读取与 JSON 编解码。
+- `sqlite.Open(dbPath string) (*DB, error)`：打开或创建 `praxis.db`，启用 WAL 与外键约束，顺序执行嵌入式 `schema_migrations`。
+- `transcript.NewStore(transcriptsDir, corruptDir string) *Store`：注入轨迹根目录与损坏尾行备份目录。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `sqlite` | `Initialize(ctx, root) error` | 仅缺库时在同目录建临时库，建表、关闭并安全安装，不覆盖已有库 |
-| `sqlite` | `Open(ctx, root) (*Database, error)` | 以 `mode=rw` 打开已存在的库并验证版本、表及必需列 |
-| `Database` | `Close(ctx) error` | 上层排空后关闭连接 |
-| `Database` | `CreateProject(ctx, value) error` | 规范化目录键唯一，重复注册返回冲突 |
-| `Database` | `ListProjects(ctx, page) (core.ProjectList, error)` | 仅取一页目录，隔离可识别的单条异常 |
-| `Database` | `GetProject(ctx, projectID) (core.Project, error)` | 按主键读取元数据 |
-| `Database` | `UpdateProject(ctx, projectID, req) (core.Project, error)` | 只更新名称、状态及时间，不改变绑定目录 |
-| `Database` | `DeleteProject(ctx, projectID) error` | 仅在无关联会话时删除元数据 |
-| `Database` | `CreateSession(ctx, value) error` | 事务内插入会话并刷新所属项目活跃时间，不访问日志 |
-| `Database` | `GetSession(ctx, projectID, sessionID) (core.Session, error)` | 核验归属，未命中返回 generic.not_found |
-| `Database` | `ListSessions(ctx, projectID, page) (core.SessionList, error)` | 按项目分页，不读历史；以 PageRequest 的时间与 ID 续查 |
-| `Database` | `SearchSessions(ctx, query, page) (core.SessionList, error)` | 按标题或会话 ID 检索，结果含项目 ID |
-| `Database` | `UpdateTitle(ctx, projectID, sessionID, expectedTitle, title, at) error` | 条件改名，不返回拼装的旧快照 |
-| `Database` | `SetApprovalMode(ctx, sessionID, mode, at) error` | 写覆盖或用 NULL 恢复继承，失败不发布 |
-| `Database` | `DeleteSession(ctx, projectID, sessionID) error` | 按归属删除会话记录，不操作目录 |
-| `Database` | `DeleteUntitledSession(ctx, projectID, sessionID) error` | 退出清理时附加空标题条件，未命中跳过 |
-| `history` | `New(root) *Store` | 定位历史根和尾部备份目录 |
-| `Store` | `OpenSession(ctx, sessionID, mainAgentID) (*LoadedSession, error)` | 主首屏、子探针、未闭合片段与日志持有者 |
-| `Store` | `MainLogPath(sessionID) string` | 计算主日志路径，查询不创建文件 |
-| `Store` | `IsEmptySession(ctx, sessionID) (bool, error)` | 无历史事实才为空；不可读或不能确认时返回错误 |
-| `Store` | `Delete(ctx, sessionID) error` | 删除应用内该会话目录，缺失即成功，不接收代码目录 |
-| `SessionLog` | `Append(ctx, agentID, header, entry) (int64, error)` | 首次写入时创建文件与头，返回业务行偏移 |
-| `SessionLog` | `AppendAndSync(ctx, agentID, header, entry) (int64, error)` | 单条同步提交 |
-| `SessionLog` | `AppendBatchAndSync(ctx, agentID, entries) ([]int64, error)` | 同一日志恢复补写，未常驻的句柄用完关闭 |
-| `SessionLog` | `ReadContextHistory(ctx, agentID) ([]core.HistoryEntry, error)` | 按摘要与保留偏移组装上下文历史 |
-| `SessionLog` | `ReadBackward(ctx, agentID, before, limit) (core.HistoryPage, error)` | 只读分页，校验物理边界并对齐工具配对 |
-| `SessionLog` | `OpenAgentLogFile(ctx, agentID) error` | 懒打开已发现的历史成员日志，读操作不创建文件 |
-| `SessionLog` | `Close(ctx) error` | 刷盘并关闭已登记句柄，幂等返回关闭结果 |
+| `transcript.Store` | `OpenSegment(ctx, kind RoomKind, roomID string, segment int, workDir string) (*Log, RecoveryState, error)` | 打开或新建房间段文件，执行 O(1) 尾行修复与单趟前扫，返回单 FD 句柄与恢复快照 |
+| `transcript.Store` | `OpenJobLog(scheduleID, scheduleName, runID string) (*Log, error)` | 为单次隔离定时任务创建独立追踪文件（调用方必须 `defer Close()`） |
+| `transcript.Log` | `Append(rec core.TranscriptRecord) (int64, error)` | 分配单调 `seq` 并以 `SetEscapeHTML(false)` 写入单行 JSON，失败自动 `Truncate` 回滚 |
+| `transcript.Log` | `AppendAndSync(rec core.TranscriptRecord) (int64, error)` | 写入单条记录并执行 `fsync`（用于用户输入、`compact`、`run_end`） |
+| `transcript.Log` | `AppendBatchAndSync(recs []core.TranscriptRecord) (int64, error)` | 在单次缓冲写与单次 `fsync` 内原子提交多条记录（主动关怀、定时交接、崩溃闭合） |
+| `transcript.Log` | `ActiveWindow() (CompactCheckpoint, []core.TranscriptRecord)` | 返回最近一次 `compact`（含 `retainedSeqs`）及之后的活跃 `msg` 切片（已跳过 `trace`/`run_end`） |
+| `transcript.Log` | `Stats() SegmentStats` | 返回当前段累计运行数、轮次、工具步数与全量 `TokenUsage` |
+| `transcript.Log` | `Close() error` | 刷盘并关闭唯一文件句柄，防止 FD 泄漏 |
+| `sqlite.DB` | `UpsertRoom(ctx, meta core.RoomMeta) error` | 创建或更新房间元数据（含 `work_dir`、`approval_mode`、`active_segment`、`active_model`、`updated_at`） |
+| `sqlite.DB` | `GetRoom(ctx, idOrAlias string) (core.RoomMeta, error)` | 按 ID 或唯一别名查询房间元数据 |
+| `sqlite.DB` | `BindRoomChannel(ctx, binding RoomBinding) error` | 写入或更新 `(channel_type, bot_id, external_chat_id) -> (room_id, owner_member_id)` 跨机器人群映射 |
+| `sqlite.DB` | `ResolveRoomBinding(ctx, channelType, botID, externalChatID string) (RoomBinding, bool, error)` | 按渠道与机器人视角群标识反查唯一逻辑 `room_id` 与群内主人标识 |
+| `sqlite.DB` | `ListRoomBindings(ctx, roomID string) ([]RoomBinding, error)` | 列出逻辑房间已绑定的全部机器人通道映射 |
+| `sqlite.DB` | `CreateSchedule(ctx, item Schedule) error` | 插入定时任务（受 `WHERE enabled = 1` 部分唯一索引保护，已完成 `once` 名称可复用） |
+| `sqlite.DB` | `ListSchedules(ctx, includeDisabled bool) ([]Schedule, error)` | 列出持久化定时任务供 `/schedules` 与调度器加载 |
+| `sqlite.DB` | `AdvanceSchedule(ctx, id string, nextRunAt *time.Time, enabled bool, lastStatus string) error` | 原子推进周期任务下次触发时间或停用已完成/过期 `once` 任务 |
+| `sqlite.DB` | `DeleteSchedule(ctx, nameOrID string) error` | 删除或停用指定定时任务 |
+| `sqlite.DB` | `GetKV(ctx, key string) (string, bool, error)` | 读取 `kv_state` 键值（主人绑定、心跳日计数、双冷却时间戳） |
+| `sqlite.DB` | `SetKV(ctx, key, value string) error` | 原子写入 `kv_state` 键值 |
+| `sqlite.DB` | `RecordHeartbeatAtomic(ctx, day string, now time.Time, maxPerDay int) (allowed bool, count int, err error)` | 在单事务内原子核对日上限并更新 `heartbeat_day`、`heartbeat_count` 与 `last_heartbeat_at` |
+| `sqlite.DB` | `Close() error` | 执行 WAL checkpoint 并关闭 SQLite 连接 |
 
 ## 3. 依赖契约
 
-- `contract-history-jsonl` 定义磁盘记录、游标、刷盘与恢复，`contract-validation` B3 定义磁盘边界，`contract-error-protocol` 定义错误分类。共享模型复用 `core`，路径安全依赖 `platform`。
+- 消费的下层端口：`backend/core`、`backend/internal/platform`、`modernc.org/sqlite`。
+- 遵守的共享契约：`contract-history-jsonl`、`contract-error-protocol`、`contract-validation`（B3 持久化反序列化边界）。
 
 ## 4. 核心数据结构与状态不变量
 
-### SQLite：`~/.praxis/praxis.db`
-
-| 表 | 列与约束 |
-| --- | --- |
-| `projects` | `id` 全局主键，`name`、规范化 `path`（按平台 `PathKey` 唯一）、`state`（active/archived）、`created_at`、`updated_at` |
-| `sessions` | `id` 全局主键，`project_id` 关联项目，`title` 默认空串、`state`（active/archived）、可空 `approval_mode`、`created_at`、`updated_at` |
-
-- 时间统一 UTC，整数纳秒。项目、项目内会话和全局搜索均以 `updated_at DESC, id ASC` 稳定排序，分页仅取所需元数据；项目内索引以 `project_id` 开头。续页条件为时间更早或同时间且 ID 更大；以本页末项产生下一游标。路径键与平台大小写规则一致。
-- 项目归属固定，不通过数据库级联绕过文件清理；不存运行期标志、标题来源、历史存在标记或用量副本。标题条件写使用 `WHERE id=? AND title=? AND project_id=?`，未命中仅在同一项目查询存在性，区分 `generic.not_found` 和 `request.conflict`。
-- 只使用目标库格式，不导入、迁移或清除其他数据。验证通过后启用 WAL，逐连接启用外键约束。已有空库、损坏、缺表或不兼容都不得当首次启动；保留现场并拒绝就绪，无重建入口。
-- `projects` 与 `sessions` 均作为 B3 持久化反序列化唯一校验入口：逐行以原始 `any` 承接列值并做严格类型断言（`string`/`int64`，仅 `sessions.approval_mode` 允许 `nil` 或 `string`），单遍完成资源 ID（`platform.ValidResourceID`）、有效 UTF-8 与禁控制字符、规范化绝对路径及 `path_key` 一致性、枚举 `.Valid()` 与正数时间戳校验；任意列类型或行值非法均返回 `storage.corrupted`，与 `generic.not_found` 及 I/O 错误严格分离。
-
-### 历史：`~/.praxis/sessions/<sessionID>/agents/<agentID>.jsonl`
-
-- 新建、空会话打开、查看、改名和审批变更不建日志。目录缺失或主文件缺失表示没有相应历史，不能跳过仍存在的其他 Agent；零字节无记录。未知 Agent 与已有成员空历史不同。
-- 首次业务追加才建目录和文件，头与首条事实合批。读取既有文件拒绝链接、非法版本和损坏完整行，权限错误不能解释为空。
-- `storage/history` 作为 JSONL 持久化反序列化唯一 B3 校验入口：校验整行有效 UTF-8、首行 `agent_meta` 版本兼容（`version != 1` 直接返回 `storage.incompatible_version`）、严格单行 JSON 解码（`DisallowUnknownFields` 且拒绝尾随数据）、5 类业务记录及 `ContentBlock` 跨字段与角色约束单遍核验（复用 `core` 枚举 `.Valid()` 与 `ReasoningState.Validate()`），并对全部 3 处持久化 `Failure` 落点执行按 `contract-error-protocol` 分组及逐错误码的 `Params` 白名单与值类型/范围校验（`tool_result.error` 仅允许组 D 8 个工具错误码，`error.error` 与 `run_summary.error` 仅允许组 C 9 个执行错误码，JSON 数字校验为合法区间内精确整数，字符串校验非空、有效 UTF-8、无控制字符且长度受限），任意违背返回 `storage.corrupted` 并保留原文件不动。
+- **SQLite 5 表结构（`praxis.db`）**：
+  - `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`；
+  - `rooms(id TEXT PRIMARY KEY, alias TEXT UNIQUE, kind TEXT NOT NULL, work_dir TEXT, approval_mode TEXT, active_segment INTEGER NOT NULL, active_model TEXT, members_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`；
+  - `room_bindings(channel_type TEXT NOT NULL, bot_id TEXT NOT NULL, external_chat_id TEXT NOT NULL, room_id TEXT NOT NULL, owner_member_id TEXT NOT NULL, bound_at TEXT NOT NULL, PRIMARY KEY (channel_type, bot_id, external_chat_id))`；
+  - `schedules(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, cron_expr TEXT, run_at TEXT, timezone TEXT NOT NULL, prompt TEXT NOT NULL, agent_id TEXT NOT NULL, target_room_id TEXT NOT NULL, approval_policy TEXT NOT NULL, enabled INTEGER NOT NULL, next_run_at TEXT, last_run_at TEXT, last_status TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)` + 部分唯一索引 `CREATE UNIQUE INDEX idx_schedules_active_name ON schedules(name) WHERE enabled = 1`；
+  - `kv_state(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`。
+- **单 FD 与无写锁不变量**：每个活跃 `Room` 独占 1 个 `*transcript.Log`，由单协程串行追加，绝不并发共享写句柄；`/new` 先 `Close()` 旧段句柄再打开新段。
+- **压缩检查点逻辑寻址不变量**：`ActiveWindow` 完全依据 `compact.compactedThroughSeq` 与 `compact.retainedSeqs` 在内存切片中重建，无任何字节偏移读写。
 
 ## 5. 关键流程与并发/异常边界
 
-1. 主日志与全部历史子代理在 `OpenSession` 中以有界并发（上限 8）并行装载：主日志存在才打开，先读首屏并按需仅对 `[headerEnd, NextCursor)` 区间以行首 `kind` 快速过滤补扫统计、沿游标续扫未闭合片段；子日志以单次只读句柄按序核验首行头及版本、按需修复尾部半行、探测末行并顺扫前置已结算增量累加 `Totals`，末行非结算边界（`run_summary` 或带 `compaction` 的独立 `summary`）时在同一只读句柄上向左倒扫未闭合片段后立即关闭句柄。`UnfinishedRun` 按时间顺序提供片段及前置累计 `PrevTotal`，由 Session 计算补写并刷新结果。
-2. `SessionLog` 短锁仅维护索引，每个 Agent 独立串行读、写、刷盘和关闭。首次创建与已有文件打开语义分离。64 KiB 反扫块允许单行跨块；按偏移点读及 `before` 行边界规则见历史契约。
-3. 追加或同步失败回退至写前偏移，回退失败停用该句柄并保留诊断。仅成功后向上交付偏移。首写和结算由调用方提供独立提交上下文。
-4. 仅隔离可单独识别的异常项目行。整库不可用、查询失败、兼容性和权限问题必须显式返回，不能伪造空页。可重试删除不假设文件系统与数据库共享事务。
+- **正常流程**：打开段 -> `RecoverTail` 检查末字节并按需备份截断至 `logs/corrupt/` -> 单趟前扫构建 `nextSeq` 与 `ActiveWindow` -> 若发现未闭合运行由 `engine` 经 `AppendBatchAndSync` 补写中断记录 -> 运行期单协程顺序追加。
+- **并发与锁边界**：`transcript.Log` 严格单协程所有权，零互斥锁；`sqlite.DB` 使用 WAL 模式与 `busy_timeout`，事务短小无外网/模型调用。
+- **失败与取消边界**：`Write`/`Sync` 失败立即 `Truncate(startOffset)` 回滚并保留主错；完整行 JSON 损坏或 `v != 2` 立刻返回 `ErrStorage(corrupted | incompatible_version)` 且保持原文件完好不动；迁移失败整体回滚事务停止启动。
 
 ## 6. 代码落点
 
-- 根路径：`backend/internal/storage/sqlite/` 与 `backend/internal/storage/history/`。文件清单与职责见 `.architecture/directory.md`。
+- 根路径：`backend/internal/storage/`（含 `transcript/` 与 `sqlite/`，具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
 
 ## 7. 关键取舍（前提与边界）
 
-- 两张关联表共享一个连接生命周期与事务边界；库级故障由用户处理，不自动覆盖原始数据。
-- 无历史文件按空处理，无法区分从未发送与外部移除。文件与元数据分别清理，保留可重试入口。
+- **取舍 1（单趟逻辑 `seq` 顺序前扫恢复）**：单对话段经 `/new` 与自动压缩后体量天然有界（通常数 MB 内），单趟线性前扫在毫秒级完成，避免复杂的物理字节偏移与反向块切分逻辑。
+- **取舍 2（嵌入式 `schema_migrations` 顺序迁移表）**：数据库结构演进只需新增递增编号 SQL 迁移脚本即可平滑升级个人数据，无需人工重建 `praxis.db`。
+- **取舍 3（定时任务部分唯一索引 `WHERE enabled = 1`）**：一次性提醒完成后 `enabled = 0`，用户可自然复用“每日提醒”“买菜”等常见任务名而无需人工清理历史记录。

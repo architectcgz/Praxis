@@ -2,169 +2,100 @@
 id: contract-error-protocol
 layer: contract
 access: read-only
-covers: [REQ-EXEC-01, REQ-EXEC-02, REQ-MODEL-01, REQ-TOOL-01, REQ-HIST-02, REQ-UI-03]
-read_when: 任意定义、包装、传播、落盘或前端渲染错误码与失败参数的模块开发时必读。
+covers: [REQ-EXEC-01, REQ-EXEC-02, REQ-MODEL-01, REQ-TOOL-01, REQ-TOOL-03, REQ-HIST-02]
+depends: []
+read_when: 任意定义、包装、传播、落盘或面向聊天渠道输出错误与脱敏提示的模块开发时必读。
 ---
 
-# 错误码与失败协议契约（`error-protocol`）
+# 错误协议与脱敏契约（`error-protocol`）
 
 ## 1. 适用边界与不变量
 
-- **全出口统一契约**：SDK 方法返回、Wails 桌面绑定、实时事件、JSONL 持久化记录、工具回执与启动失败提示全部共享唯一结构化失败形状 `{ code, params? }`（`core.Failure`），**后端严禁构造或透传自由文本 `PublicMessage`**。
-- **展示与诊断彻底分离**：
-  - 后端领域层只产出稳定错误码、受控白名单 `params` 与内部诊断错误链（`Cause`），严禁通过字符串裁剪或正则从 `err.Error()` 提取语义；
-  - 原始错误链（含栈上下文、OS/SQL/上游 HTTP 细节）仅在消费边界写入 `praxis.log` 一次（Handle Errors Once）；
-  - 桌面 React 与未来 Flutter 客户端各自依据 `{ code, params? }` 查本地化映射表渲染面向用户的提示文案，程序分支严格依赖 `code`。
-- **白名单脱敏红线**：`params` 只能包含对应错误码显式声明的安全受控键（如 `path`、`field`、`reason`、`offset`、`httpStatus`、`retryCount`、`limit`），严禁写入 API Key、配置原文、原始用户输入值、未注册配置键、上游 HTTP/SSE 响应正文或 `err.Error()`。
-- **主错优先与双错保留**：
-  - 仅补充调用上下文时用 `fmt.Errorf("...: %w", err)` 保留原码；进入新语义边界才重分类，并去掉见同码即短路的包装捷径。
-  - 主操作失败与回滚/关闭/取消次错并存时，由操作所有者显式指定唯一主错误经 `%w` 保留错误链契约，次错仅通过 `%v` 附入诊断文本或当场记日志留痕（不塞入 `Unwrap` 链污染上游 `errors.Is` 分支）；仅平级且无控制流分支冲突的多错聚合（如多观察者 Hook、批量关闭）使用 `errors.Join`。严禁次错覆盖主错或按并发完成顺序抢码。
+- **生产方**：`config`、`storage`、`memory`、`skill`、`toolcore`、`tools`、`mcp`、`provider`、`modelcall`、`context`、`approval`、`toolexec`、`engine`、`proactive`、`channel`、`daemon`、`bootstrap`。
+- **消费方**：`modelcall.Retry`（依据 `Retryable` 与 `Kind` 决定重试）、`storage/transcript`（落盘脱敏错误摘要）、`daemon` / `channel`（向用户输出 `UserMessage`）、`platform.Logger`（在唯一消费边界记录脱敏诊断链 `Cause`）。
+- **核心不变量**：
+  1. **展示与诊断彻底分离**：`AppError` 明确分离**面向用户的安全文案 `UserMessage`**与**仅供内部诊断的错误链 `Cause`**。聊天渠道与轨迹落盘只允许消费 `Kind`、`Reason`、`HTTPStatus` 与 `UserMessage`，严禁将原始 `Cause.Error()`、堆栈、系统路径隐私、API Key、`clientSecret` 或上游 HTTP 响应正文直接发送给用户或写入轨迹。
+  2. **统一 8 大错误类别**：全系统所有业务与基础设施失败均收敛至唯一 8 种 `ErrorKind`，程序分支严格依据 `Kind`（辅以少量受控 `Reason` 与 `Retryable` 标志），严禁对错误文案做正则或子串猜测。
+  3. **单点日志记录（Handle Errors Once）**：`Cause` 错误链仅在最外层消费边界（如 `daemon` 入口、任务结算、MCP 监督器或 CLI 退出边界）向 `praxis.log` 记录一次，且经过 `platform.Logger` 自动敏感键脱敏。
+  4. **主错优先与双错保留**：仅补充上下文时使用 `fmt.Errorf("...: %w", err)` 保留底层 `*core.AppError`；进入新语义边界时通过构造函数重新归类并将原错挂入 `Cause`。主操作失败与清理/回滚次错并存时，保留主错作为 `%w` 契约，次错仅通过 `%v` 附入诊断或当场记日志，严禁次错覆盖主错。
 
 ---
 
-## 2. 核心数据结构与稳定错误码表
+## 2. 数据结构与 8 大错误类别
 
-### 2.1 公共数据结构
+### 2.1 `core.AppError` 结构定义（`backend/core`）
 
 ```go
-// 对外、事件、JSONL 与工具回执统一使用的结构化失败值（backend/core）
-type Failure struct {
-	Code   string         `json:"code"`
-	Params map[string]any `json:"params,omitempty"`
-}
+type ErrorKind string
 
-// 后端内部错误载体（支持 errors.Is / errors.AsType）
-type Error struct {
-	Code   ErrorCode
-	Params map[string]any
-	Cause  error
+const (
+	ErrInvalid    ErrorKind = "invalid"    // 入参、工具参数、路径或格式非法
+	ErrConfig     ErrorKind = "config"     // 配置文件读取、语法/语义校验、密钥缺失或模型未配置
+	ErrPermission ErrorKind = "permission" // 非主人未授权、PathGuard/SSRF 拦截、工具未授权或审批拒绝
+	ErrNotFound   ErrorKind = "not_found"  // 房间、代理、技能、模型、定时任务或待审批单不存在
+	ErrConflict   ErrorKind = "conflict"   // 唯一键冲突、单实例锁占用、房间关闭中或审批重复/已过期
+	ErrStorage    ErrorKind = "storage"    // SQLite/JSONL/记忆/溢盘读写故障、数据损坏或主版本不兼容
+	ErrUpstream   ErrorKind = "upstream"   // LLM 官方/中转、MCP 服务器、QQ 平台或网页抓取外部故障
+	ErrExecution  ErrorKind = "execution"  // 执行中止、超时、上下文资源超限或未预期内部故障
+)
+
+type AppError struct {
+	Kind        ErrorKind // 必填：8 种稳定错误类别之一
+	Reason      string    // 可选受控细分标识，如 timeout / canceled / resource_limit / interrupted / corrupted / incompatible_version / risk_denied / approval_denied / ssrf_blocked / path_denied
+	UserMessage string    // 必填：面向用户的安全可读简明提示（严禁含密钥、原文或未脱敏 err.Error()）
+	Retryable   bool      // 仅瞬态上游或网络故障可置 true，供 modelcall.Retry 判断
+	HTTPStatus  int       // 可选：上游 HTTP 状态码（仅 ErrUpstream）
+	Cause       error     // 可选：内部原始错误链，支持 Unwrap()，绝不直接向用户输出
 }
 ```
 
-**Wails 桌面绑定原生错误通道**（全部绑定方法直接返回标准 Go `(T, error)` 或 `error`，由 Wails 3 原生 `ServiceOptions.MarshalError` 编码结构化失败载荷）：
+### 2.2 8 类错误边界对照表
 
-```go
-// 每个 Wails 绑定服务注册时均显式传入同一 MarshalError 函数：
-application.NewServiceWithOptions(svc, application.ServiceOptions{
-	MarshalError: marshalBindingError,
-})
-```
+| `Kind` | 典型场景 | 常用受控 `Reason` | `Retryable` 语义 |
+| --- | --- | --- | --- |
+| `invalid` | 斜杠参数非法、工具 JSON 非对象或字段缺失、Cron 表达式非法、路径格式非法 | `invalid_args`, `invalid_path`, `invalid_schedule` | 恒为 `false` |
+| `config` | `config.yaml`/`AGENT.md`/`SKILL.md` 语法或字段错、`${VAR}` 密钥缺失、未配置可用模型 | `missing_file`, `invalid_schema`, `missing_secret`, `model_not_configured` | 恒为 `false` |
+| `permission` | 非主人发消息、`PathGuard` 拦 `~/.praxis/` 或密钥路径、SSRF 拦内网 IP、工具/技能未绑定、审批或风险审核拒绝 | `unauthorized`, `path_denied`, `ssrf_blocked`, `tool_not_allowed`, `approval_denied`, `risk_denied` | 恒为 `false` |
+| `not_found` | 房间别名、Agent、技能名、定时任务名、审批短码或目标文件不存在 | `room`, `agent`, `skill`, `schedule`, `approval`, `file` | 恒为 `false` |
+| `conflict` | 单实例锁已被占用、活跃定时任务同名、审批已被裁决或过期、房间正在关闭 | `instance_locked`, `duplicate_name`, `approval_resolved`, `room_closing` | 恒为 `false` |
+| `storage` | SQLite 读写失败、JSONL 追加/刷盘失败、完整行损坏、不支持的主版本、溢盘失败 | `io_failed`, `corrupted`, `incompatible_version`, `spill_failed` | 恒为 `false` |
+| `upstream` | 模型接口 4xx/5xx/断流/空块契约违背、MCP 连接或调用失败、QQ API 异常、网页抓取失败 | `http_error`, `stream_broken`, `contract_violation`, `mcp_error`, `channel_error` | 仅 408/429/5xx、网络断流、意外 EOF 与流读超时可为 `true`；确定性 `*url.Error`/TLS `x509`/400/401/403 恒为 `false` |
+| `execution` | 用户 `/stop`、模型/工具/审批 5 分钟超时、必留上下文超出模型窗口、崩溃恢复中断、内部兜底异常 | `canceled`, `timeout`, `approval_timeout`, `resource_limit`, `interrupted`, `internal` | 恒为 `false` |
 
-- 业务失败时，Go 绑定方法返回脱敏后的安全 `error`（其 `Error()` 仅输出稳定错误码，绝不暴露内部 `Cause.Error()`），并由 `ServiceOptions.MarshalError` 将 `{ code, params? }`（`core.Failure`）序列化写入前端 `RuntimeError.cause`；
-- 前端 `@wailsio/runtime` 收到业务失败时以 `RuntimeError` reject（结构化载荷位于 `err.cause`）；桥接不可用、传输故障或框架级 `ReferenceError`/`TypeError` 由 `frontend/src/api/bindings.ts` 唯一入口统一归一为 `AppError`（`binding_unavailable` / `generic.internal_error`），同时保留 Wails 3 原生 `CancellablePromise<T>` 取消链路。
+### 2.3 明确不归类为错误的正常状态
 
-### 2.2 稳定错误码全表（4 组）
-
-#### 组 A：宿主 / RPC 传输与通用业务码
-
-| 错误码 | 语义 | 允许的 `params` 白名单 |
-| --- | --- | --- |
-| `invalid_request` | 宿主/绑定入参格式或必填校验失败 | `field?`, `reason?` |
-| `binding_unavailable` | 前端桥接不可用或传输层崩溃兜底 | 无 |
-| `request_canceled` | 调用方主动取消请求或显式停止执行 | 无 |
-| `request_timeout` | 请求、提交阶段任务或应用退出预算超时 | 无 |
-| `application.startup_failed` | 应用启动初始化失败 | `reason?`（如 `"timeout"`, `"instance_locked"`） |
-| `generic.invalid_value` | 领域边界值非法（含分页游标越界/非行边界） | `field?`, `reason?` |
-| `generic.not_found` | 项目、会话、Agent 或目标资源不存在 | `resource?`（`"project"\|"session"\|"agent"\|"approval"`） |
-| `generic.internal_error` | 未知内部错误，含普通 Hook 故障及外层仍有效时的 Hook 局部超时 | 无 |
-| `input.rejected` | 仅输入检查通过专用 `InputRejection` 主动拒绝 | `message?`：专供用户阅读的安全纯文本 |
-| `request.conflict` | 重复打开、会话未打开、操作互斥、项目仍有注册会话、重复创建、标题过期或审批冲突 | `resource?`, `reason?`（如 `opening`、`already_open`、`not_open`、`closing`、`deleting`、`sessions_open`、`title_conflict`） |
-| `execution.storage_error` | 磁盘、SQLite 或日志读写/刷盘 I/O 失败 | 无 |
-
-#### 组 B：领域与数据状态码
-
-| 错误码 | 语义 | 允许的 `params` 白名单 |
-| --- | --- | --- |
-| `configuration.read_failed` | 配置文件缺失、无权限或读取失败 | `path` |
-| `configuration.invalid` | 配置文件语法错、字段非法、缺必需角色或所选 Provider 缺凭据 | `path?`, `field?`, `reason?`, `offset?`, `providerId?` |
-| `project.invalid` | 项目路径非法、非目录或请求要求启用而项目已归档 | `field?`, `reason?` |
-| `agent.executing` | 目标会话的主任务从提交到收尾期间或空闲主动压缩已占槽 | 无 |
-| `model.not_configured` | 未配置可用模型或所选模型/推理档位不存在（`ModelCatalog.Get` 未命中返回无参错误，不回显未验证入参） | 无 |
-| `storage.incompatible_version` | 数据库或历史文件版本不受支持（保留原文件不动） | `path?`, `version?` |
-| `storage.corrupted` | 历史含损坏完整行、元数据损坏、库损坏或缺表（保留原文件不动） | `path?` |
-
-#### 组 C：Run 终态与模型请求失败码（写入 `run_summary.error` / `error.error` / `run_ended`）
-
-| 错误码 | 语义 | 允许的 `params` 白名单 |
-| --- | --- | --- |
-| `execution_timeout` | 模型请求、摘要或审核超时 | `stage?`（`"iteration"\|"summary"\|"risk_review"`） |
-| `execution_provider_error` | 模型服务商调用失败（重试耗尽或不可重试） | `httpStatus?`, `reason?` |
-| `execution_resource_limit` | 必留上下文或固定开销超出模型窗口上限 | `limit?` |
-| `execution_storage_error` | 执行期间历史追加或终态刷盘失败 | 无 |
-| `execution_contract_error` | 请求编码、预算契约或上游响应格式违背 | 无 |
-| `execution_interrupted` | 崩溃恢复收敛或无可靠终态的中断 | 无 |
-| `request_canceled` | 用户显式停止 Run | 无 |
-| `execution_cancelled` | 会话关闭、主 Run 级联停子或外部取消 | 无 |
-| `execution_failed` | 其他未细分执行失败兜底 | 无 |
-
-> 模型请求失败直接复用组 C 错误码，并通过 `ModelRequestError.Stage`（`iteration` / `summary` / `risk_review`）区分触发阶段，不单独新造 `model.*_failed` 码。
-
-#### 组 D：工具回执失败码（写入 `tool_result.error`）
-
-| 错误码 | 语义 | 允许的 `params` 白名单 |
-| --- | --- | --- |
-| `invalid_tool_call` | 模型传入的工具参数缺失、非法或路径/目标类型无效 | `field?`, `reason?` |
-| `tool_not_available` | 工具未注册、在当前宿主不可用、延迟工具未加载或超出子代理最小权限 | `reason?` |
-| `tool_execution_failed` | 工具执行期失败（含原生工具执行错误与补丁应用失败） | `reason?` |
-| `tool_timeout` | 工具单次执行超过超时上限（如 `bash`、`powershell`、`search_files`；本地命令工具保留已捕获的部分输出或转存路径避免重复执行副作用） | 无 |
-| `tool_interrupted` | 工具被外部取消、崩溃恢复闭合或结果未确认 | `reason`（`"canceled"\|"interrupted"\|"unconfirmed"`） |
-| `tool_output_save_failed` | 超长输出写入临时转存文件失败 | 无 |
-| `tool_risk_denied` | `auto` 模式模型风险审核判定危险并拒绝 | 无 |
-| `tool_approval_denied` | 用户在人工审批中拒绝执行 | 无 |
-
-### 2.3 明确不进入错误码表的非错误状态
-
-- `subagent_wait` 超时（正常业务状态 `status: "timed_out"`，子代理继续运行）；
-- `bash` 与 `powershell` 命令的非零 `exitCode`（工具本身正常执行完毕并交付输出与退出码）；
-- 模型正常 `stopReason`（如 `completed`、`tool_calls`、`max_tokens`）；
-- AI 风险审核升级人工审批时展示的纯文本风险提示（仅作人工审批界面的信息提示，不混入 `tool_risk_denied` 错误载荷，也不参与程序分支）。
+- `shell` 命令正常结束但返回非零退出码（属于工具正常输出，交付输出与 `exitCode`）；
+- 主动关怀返回 `[NO_REPLY]` 或群聊成员返回 `[PASS]`（正常静默控制信号）；
+- 模型正常停止原因（`completed`、`tool_calls`、`max_tokens`、`stop_sequence`）；
+- `auto` 风险审核判定不确定并附带纯文本说明升级人工确认（`RiskNote` 仅作展示信息，不构成错误）。
 
 ---
 
-## 3. 传播与消费规则
+## 3. 传播、落盘与脱敏边界
 
-- **生产与映射边界**：
-  - `storage`、`config`、`provider`、`tools`、`session`、`run` 直接构造 `core.Error` 或 `core.Failure`；`internal/**` 不反向依赖 `wails`；
-  - `provider/httpclient` 与各协议解码器在 HTTP/SSE 边界即刻将上游报错收敛为 `execution_provider_error` + 受控 `httpStatus`/`reason`，阻断上游响应正文流出；
-  - `sdk` 直接返回 `*core.Error`；`wails/bindings` 将其编码为脱敏安全错误并经 `ServiceOptions.MarshalError` 序列化 `*core.Failure` 至 `RuntimeError.cause`；
-  - RPC 点分码与 Run 下划线终态码之间仅通过显式映射表互转，禁止字符串替换。
-- **提交边界**：接纳前错误直接由 RPC 返回；接纳后未能提交用户消息，由 `run_not_started.error` 携带同一失败结构。检查任务 Context：外层取消或超时优先；会话已关门拒绝进入写入时为 `request.conflict`。仅 `BeforeUserInput` 的显式拒绝映射 `input.rejected`。用户消息同步写入失败为 `execution.storage_error`。提交后的失败按 Run 结算，普通 Hook 故障从 `generic.internal_error` 映射为 `execution_failed`。
-- **主动压缩边界（`CompactSession`）**：调用方占槽前或等待期间上下文取消/超时归类为 `request_canceled` / `request_timeout`；内部摘要模型请求超时归类为 `execution_timeout`（`stage: "summary"`）；会话关闭或应用退出触发的中止归类为 `execution_cancelled`；历史读盘或摘要同步刷盘失败归类为 `execution_storage_error`；`ModelCatalog.Get` 未命中返回无参 `model.not_configured`（不回显未验证入参）。
-- **专用提示白名单**：只从类型化拒绝值的专用字段取 `params.message`，不得从错误字符串解析。仅允许有效、非空、长度受限的 UTF-8 纯文本，不含敏感值、原始输入、日志或诊断。无效时省略该键，界面回退到本地化默认拒绝文案。禁止 HTML/Markdown 渲染、按文本分支或将本例外扩展至其他错误码。
-- **取消等待**：关闭会话、删除会话或项目一旦接纳，`request_canceled` 只说明调用方不再等待，不代表操作撤销。应用退出预算耗尽返回 `request_timeout` 并记录未完成阶段。
-- **未确认落盘**：终态写入失败发 `run_exited_uncommitted`（`execution_storage_error`），仍须释放槽位，不伪造 `run_ended`。
-- **前端消费红线**：
-  - `frontend/src/api/bindings.ts` 是唯一入站错误归一出口，从 Wails 3 `RuntimeError.cause` 提取 `{ code, params? }` 并将其他 reject 统一归约为 `AppError { code, params?, message }`，同时保留 `CancellablePromise<T>` 取消能力；
-  - 前端为组 A+B、组 C、组 D 建立**编译期穷尽 `Record<Code, ...>` 渲染表**，所有程序逻辑严格按 `code` 分支，禁止对工具输出或错误信息做正则猜测。
+- **上游错误即时收口**：`provider`、`mcp`、`channel/qq` 与 `tools/web` 必须在收到外部错误的第一时间构造 `AppError`，将上游原始响应正文截断并仅保留于 `Cause`（日志记录时脱敏），`UserMessage` 仅提供类似“模型服务限流（HTTP 429），稍后可重试”或“MCP 服务暂时不可用”的安全摘要。
+- **确定性网络错误禁重试**：解析失败的 URL、非法协议、DNS 明确错误或 TLS `x509` 证书错误一律标记 `Retryable: false`，避免无效等待消耗用户时间。
+- **JSONL 轨迹错误序列化（`ErrorSummary`）**：落盘至 `msg.blocks[].err` 或 `run_end.err` 时，仅序列化 `{ kind, reason?, message, httpStatus? }`（使用 `UserMessage`），严禁写入 `Cause`。
+- **兜底保护**：消费边界遇到未经 `AppError` 包装的普通 Go `error` 时，在渠道输出统一降级为通用安全提示（如“执行遇到内部错误，请查看本地诊断日志”），绝不直接回显 `err.Error()`。
 
 ---
 
 ## 4. 最小合法样例
 
-**Wails 绑定配置校验失败 `RuntimeError.cause` 载荷**：
+**工具拒绝敏感路径（`msg` 中 `tool_result` 的 `err` 字段）**：
 
 ```json
-{
-  "code": "configuration.invalid",
-  "params": {
-    "path": ".praxis/config/models.json",
-    "field": "defaultModel",
-    "reason": "unknown_model"
-  }
-}
+{"kind":"permission","reason":"path_denied","message":"拒绝访问受保护的配置或密钥路径。"}
 ```
 
-**历史 JSONL 工具超时回执错误与模型限流错误**：
+**上游中转站限流（`run_end.err` 或 `trace` 记录）**：
 
 ```json
-{"code":"tool_timeout"}
-{"code":"execution_provider_error","params":{"httpStatus":429}}
+{"kind":"upstream","reason":"http_error","httpStatus":429,"message":"模型接口触发限流（HTTP 429），重试后仍未成功。"}
 ```
 
-**无需动态参数的忙态冲突 `RuntimeError.cause` 载荷**：
+**审批 5 分钟超时自动拒绝（`tool_result.err`）**：
 
 ```json
-{
-  "code": "agent.executing"
-}
+{"kind":"execution","reason":"approval_timeout","message":"等待主人确认超时（5 分钟），已自动拒绝执行。"}
 ```

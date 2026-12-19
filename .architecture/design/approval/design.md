@@ -2,83 +2,71 @@
 id: design-approval
 layer: module
 access: read-only
-covers: [REQ-TOOL-03]
-depends: [contract-error-protocol, contract-events, contract-validation, design-core, design-provider, design-modelcall]
-read_when: 开发或修改主代理审批策略（ask/auto/bypass）、冻结参数人工审批门控、单次裁决、OnWaitingChanged 回调或 auto 模式非流式风险审核降级逻辑时读取。
+covers: [REQ-TOOL-03, REQ-CHAN-03, REQ-PROACT-01]
+depends: [contract-error-protocol, contract-events, contract-validation, design-core, design-modelcall]
+read_when: 修改本地安全白名单、5 分钟超时审批门控、提示发出屏障、显式 /y /n 裁决、auto 风险审核或无人值守定时审批策略时读取。
 ---
 
-# 主代理分级审批与风险审核（`approval`）设计
+# 分级审批与风险把关（`approval`）设计
 
 ## 1. 职责与非职责
 
 - **负责**：
-  - 仅为**主代理**需要审批的高风险工具调用执行分级审批裁决：支持全局默认与单会话覆盖两级策略（`ask` 人工逐项确认、`auto` 模型风险审核、`bypass` 跳过审批）。
-  - 管理人工确认的阻塞挂起队列，提供单次有效裁决（`Resolve`）与取消自动失效机制；在进入与离开挂起等待时，通过主代理 `Run` 注入的 `OnWaitingChanged` 业务回调通知 `Run` 原子切换自身状态，并经构造期注入的 `Emitter` 配合 `Request.Source` 发射 `core.ToolApprovalRequired` / `core.ToolApprovalResolved`。
-  - 在 `auto` 模式下通过主代理 `Run` 注入的非流式模型请求入口（`CompleteReview`）发起独立风险审核请求，解析并校验模型结构化判定（B5），按 `safe` 放行、`dangerous` 直接拒绝、`uncertain` 或任意审核异常保守降级为人工确认执行收口。
-  - 将风险审核详情（判定、理由与异常原因）写入 `praxis.log`，并将审核请求消耗的 `Usage` 与请求次数回传上层计入当前 `RunStats`。
+  - 提供全系统统一的授权决策入口 `Gate`：依次执行**本地安全白名单匹配** -> **交互模式分支（`ask` / `auto` / `bypass`）**或**无人值守定时任务策略（`readonly` / `allowlist` / `bypass`）**。
+  - 维护待人工审批表（按 `(roomID, approvalID)` 索引，短码如 `a3`），强制实施**提示已发送顺序屏障**（仅接受聊天渠道在提示成功送达之后收到的主人 `/y` / `/n`）与**强制等待超时**（默认 5 分钟自动拒绝并通知，彻底防死锁）。
+  - 实现 `auto` 模式专用风险审核器：支持配置低成本专用 `reviewModel`（未指定时回退当前模型），非流式结构化输出 `{verdict: safe|dangerous|uncertain, reason}`（最多重试 2 次），`safe` 自动放行、`dangerous` 直接拦截、`uncertain` 或审核失败平滑升级人工确认并附带 `RiskNote`。
 - **不负责**：
-  - **不直接修改 Agent 运行状态**：不直接发射 `agent_state_changed`（`Run.status` 切换与 `agent_state_changed` 完全归属主代理 `Run` 在 `OnWaitingChanged` 内维护）。
-  - **完全不服务子代理**（子代理仅持有只读免审批最小权限工具，不接入审批门控，无子代理审批入口）。
-  - 不负责工具禁用检查、权限检查或参数格式解析（归属 `toolexecution` 与 `tools`）。
-  - 不直接拼装模型重试、模型请求 Hook、模型尝试事件或 `ModelRequestError`/`ModelRequestInterrupted` 落盘（统一内聚在主代理 `Run` 注入的 `CompleteReview` 中）。
-  - 不提供持久化审批规则引擎（无 `ruleId`、无“永久记住此类命令”规则库），也不向对话 JSONL 写入成功的风险审核条目。
+  - 不解析聊天文本中的 `@` 前缀或斜杠词法（由 `daemon` 在 B1 入口解析并验证主人身份后调用 `Resolve`）。
+  - 不执行工具本身或管理工具并发批（归属 `design-toolexec`）。
 
 ## 2. 对外接口
 
 ### 构造与装配依赖
 
-- `NewGate(emitter func(core.Event)) *Gate`
-  - 注入依赖：跨会话共享的事件出口 `emitter`；风险审核超时（1 分钟）、输入截断上限（4 KiB）、目标理由字数（200 字符）与理由字节上限（1000 字节）均内聚为 `approval` 包内常量；风险审核详情与降级诊断直接经进程默认 `slog` 写入 `praxis.log`；装配完成后事件出口只读，跨会话并发复用。
+- `NewGate(client modelcall.Client, cfg ApprovalConfig) *Gate`
+  - 注入依赖：`modelcall.Client`（用于 `auto` 模式风险审核）、`ApprovalConfig`（默认超时 5m、本地允许工具与 Shell 前缀白名单、可选 `reviewModel`）。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `Gate` | `ForRun(run RunContext) *RunGate` | 绑定单次主 Run 的只读上下文（`ProjectPath`、`UserInput`、`Model`、会话实时审批模式读取函数 `ApprovalMode`、非流式审核请求函数 `CompleteReview` 与状态回调 `OnWaitingChanged`），返回专属 `*RunGate` |
-| `Gate` | `Resolve(ctx context.Context, decision Decision) error` | 处理前端人工批准/拒绝单次裁决（`Decision{SessionID, AgentID, RunID, CallID, Approved}`），由 `run.Coordinator` 路由调用 |
-| `RunGate` | `Authorize(ctx context.Context, req Request) (Result, error)` | 按当前有效 `ApprovalMode` 执行 `bypass` / `ask` / `auto` 裁决；`Request` 含 `Source core.EventSource`、`CallID`、`ToolName`、`FrozenInput json.RawMessage`；`Result` 返回互斥裁决枚举 `Outcome`（`OutcomeApproved` / `OutcomeRiskDenied` / `OutcomeApprovalDenied`）、`ReviewUsage core.UsageTotals` 与 `ReviewAttempts int` |
+| `Gate` | `Authorize(ctx context.Context, req AuthRequest) (Decision, error)` | 执行完整授权流程（白名单 -> 策略分支 -> 风险审核或等待人工裁决），返回放行/拒绝结果及 `trace` 审计数据 |
+| `Gate` | `MarkPromptDelivered(roomID, approvalID string, deliveredAt time.Time)` | 渠道成功发出审批提示后记录屏障时间戳，防止此前消息误触发审批 |
+| `Gate` | `Resolve(roomID, approvalID string, allow bool, receivedAt time.Time) error` | 供 `daemon` 快路径提交主人的显式 `/y` / `/n` 裁决（支持 `approvalID` 为空时匹配该房间唯一待决项） |
+| `Gate` | `CancelRoom(roomID string)` | 房间 `/stop` 或关闭时立即取消该房间全部待决审批 |
+| `Gate` | `PendingForRoom(roomID string) []PendingInfo` | 返回当前房间等待确认的审批摘要供 `/status` 查询 |
+| `Gate` | `UpdateConfig(cfg ApprovalConfig)` | `/reload` 热重载本地白名单、超时与 `reviewModel` 配置 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`（`ApprovalMode`、`ModelConfig`、`UsageTotals`、`Event`、`EventSource`、`Error`、`RiskVerdict`）、`backend/internal/modelcall`（`Response`）、`backend/internal/provider`（`Request`、`OutputSchema`、`StopReason`）。
-- 遵守的共享契约：`contract-error-protocol`、`contract-events`（经 `Gate.emitter` 配合 `req.Source` 发射 `core.ToolApprovalRequired` / `core.ToolApprovalResolved`）、`contract-validation`（B5 风险审核输出业务校验）。
+- 消费的下层端口：`backend/core`、`backend/internal/modelcall`。
+- 遵守的共享契约：`contract-error-protocol`（拒绝归 `ErrPermission(approval_denied | risk_denied)`，超时归 `ErrExecution(approval_timeout)`）、`contract-events`（经回调发射 `EventApprovalNeeded`）、`contract-validation`（B5 风险审核 JSON 校验）。
 
 ## 4. 核心数据结构与状态不变量
 
-- **互斥裁决枚举不变量**：`Result.Outcome` 使用显式字符串枚举（`OutcomeApproved`、`OutcomeRiskDenied`、`OutcomeApprovalDenied`），零值空串永不等于 `OutcomeApproved`，防止未裁决或异常路径零值误放行，消费方按枚举穷尽分支。
-- **审批策略实时生效不变量**：每次进入 `RunGate.Authorize` 时读取当前会话有效 `ApprovalMode`（会话覆盖优先于全局默认）；策略变更立即作用于后续新操作，绝不影响已进入等待态的审批单或其他会话。
-- **审批单一次性与唯一键不变量**：
-  - 内存待决表按 `(RunID, CallID)` 唯一索引，每条挂起记录持有容量为 1 的结果通道与校验归属字段（`SessionID`/`AgentID`），均直接取自 `req.Source`；
-  - 同一 `(RunID, CallID)` 至多被裁决一次，裁决成功或 `ctx` 取消离开时**先在锁内从映射删除并关闭/发送通道，再在锁外经 `Gate.emitter` 发射 `core.ToolApprovalResolved` 并调用 `OnWaitingChanged(false)`**；重复裁决或针对已取消/已结束任务的裁决直接返回 `generic.not_found`。
-- **冻结输入防漂移不变量**：`core.ToolApprovalRequired` 与风险审核请求构造均直接消费同一份已由 `tools.Prepare` 序列化冻结的 `FrozenInput json.RawMessage`（`buildReviewRequest` 零异常构造 `provider.Request`），用户与审核模型所见即批准后实际执行内容。
-- **风险审核非流式结构化输出不变量（B5）**：
-  - 审核提示词与 `OutputSchema` 在 `NewGate` 时按包内常量直接初始化，明确将用户任务、工具名与参数视为不可信数据防提示注入，强制要求 JSON `{ "verdict": "safe" | "dangerous" | "uncertain", "reason": string }`，并直接通过 `CompleteReview` 走非流式请求一次取回完整响应；
-  - `approval/review.go` 在 `CompleteReview` 返回后由 `parseRiskAssessment` 校验 `StopReason == completed`、严格 JSON 解码（拒绝多余字段、重复键与尾随数据）、枚举合法性及 `reason` 按包内常量上限（1000 字节）执行 UTF-8 裁剪；
-  - 升级人工确认时，`aiRiskReason` 仅作界面纯文本风险提示标注，绝不参与任何程序控制分支；即便审核失败并降级人工确认，其返回的累计 `Attempts` 与 `TotalUsage` 仍一并随 `Result` 回传不漏账。
+- **本地白名单优先不变量**：每次进入需审批工具前，先检查本地配置白名单（受信任工具名与 `shell` 安全只读命令前缀，如 `git status`、`go vet`）；命中则直接放行并记 `trace(event="approval", decision="allowlist")`，不打扰主人。
+- **提示屏障与单次裁决不变量**：
+  - 待审批项创建时 `deliveredAt` 为零值；在 `MarkPromptDelivered` 调用前或 `receivedAt.Before(deliveredAt)` 的任何裁决均视为预发消息直接忽略/拒绝；
+  - 每个待审批项在短锁内原子转移至终态，确保至多一次有效裁决，重复 `/y` 或任务取消后的迟到 `/y` 一律返回 `ErrConflict(approval_resolved)`。
+- **无人值守零挂起不变量**：当 `req.UnattendedPolicy` 非空（定时任务）时，`Gate` 绝不进入人工等待分支：`readonly` 拒绝全部需审批工具、`allowlist` 仅放行白名单、`bypass` 直接放行。
+- **强制超时不变量**：人工等待必然绑定 `timeout` 定时器（默认 5 分钟），到期自动清理待决项并返回 `ErrExecution(approval_timeout)`。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程（`RunGate.Authorize`）**：
-  1. 读取当前会话有效 `ApprovalMode`：
-     - `bypass` -> 立即返回 `Outcome: OutcomeApproved`；
-     - `ask` -> 直接进入人工确认挂起；
-     - `auto` -> 构造携带 `OutputSchema` 的 `provider.Request`，调用 `CompleteReview` 执行非流式风险评估。
-  2. `auto` 分支结果收口：
-     - `verdict == "safe"` -> 记 `praxis.log` 并返回 `Outcome: OutcomeApproved`（附带 `ReviewUsage`/`ReviewAttempts`）；
-     - `verdict == "dangerous"` -> 记 `praxis.log` 并返回 `Outcome: OutcomeRiskDenied`；
-     - `verdict == "uncertain"` -> 记 `praxis.log`，携带 `riskVerdict` 与限长 `aiRiskReason` 进入人工确认挂起。
-  3. 人工确认挂起：锁内登记 `(RunID, CallID)` -> 锁外调用 `OnWaitingChanged(true)` 并经 `Gate.emitter` 发射 `core.ToolApprovalRequired` -> 阻塞 `select` 等待 `Resolve` 或 `ctx.Done()` -> 离开前锁内摘除待决条目 -> 锁外发射 `core.ToolApprovalResolved` 并调用 `OnWaitingChanged(false)`；人工批准返回 `Outcome: OutcomeApproved`，人工拒绝返回 `Outcome: OutcomeApprovalDenied`。
-- **并发与锁边界**：`Gate.mu` 仅保护待决映射的插入、查找与删除，**严禁持锁调用 `CompleteReview`、写日志、`OnWaitingChanged` 或发射事件**；待决项删除后即失去再次裁决资格，杜绝竞态双重执行。
-- **失败与保守降级边界**：
-  - 在 `auto` 模式下，若 `CompleteReview` 返回可恢复上游/超时失败、响应被截断（`StopReason != completed`）或 JSON 结构/枚举非法：**先记录完整诊断详情至 `praxis.log`，再保守降级转入人工确认（`escalate`）**，不静默放行，也不直接中断整次主 Run；
-  - 若底层审核失败落盘遭遇存储错误（`execution_storage_error`）或外部 `ctx` 已取消（存储错优先于取消），立即向上返回错误，不再转入人工等待。
+- **交互人工确认流程**：
+  1. `Authorize` 生成短码 `approvalID` 登记入待决表并回调上层发射 `EventApprovalNeeded`；
+  2. `daemon` 向通道发送冻结预览（群聊明确提示 `请 @我回复 /y 放行，或 /n 拒绝`），发送成功后立即调用 `MarkPromptDelivered`；
+  3. 阻塞等待 `decisionCh`、`timeoutTimer` 或 `ctx.Done()` 三选一；
+  4. 收到主人 `/y`（群聊同步刷新锚点后再调用 `Resolve`）即唤醒放行，超 5 分钟则自动拒绝并由 `toolexec` 将超时原因回传模型与通知用户。
+- **并发与锁边界**：`Gate` 单互斥锁仅保护内存待决映射与配置快照，绝不持锁发起 `reviewModel` 网络调用或等待人工响应通道。
+- **失败与取消边界**：`auto` 审核最多重试 2 次，格式非法或请求失败绝不静默放行，而是降级升级为人工确认并在 `RiskNote` 说明原因；`CancelRoom` 或 Run `ctx` 取消时立即清理条目并唤醒等待协程。
 
 ## 6. 代码落点
 
-- 根路径：`backend/internal/core/run/approval/`（具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
+- 根路径：`backend/internal/approval/`（具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（`auto` 审核失败默认保守降级为人工确认，而非直接放行或打断主 Run）**：假设用户选用 `auto` 是为了减少低风险打扰而非放弃安全底线，降级转人工既守住安全又不因一次审核抖动浪费整次任务进度；唯一例外是用户主动取消或底层存储故障，此时立即终止。
-- **取舍 2（应用级 `Emitter` 构造注入 + `Request.Source` 显式归属 + 极简 `OnWaitingChanged` 回调）**：`Run.status` 与 `agent_state_changed` 严格归属主代理 `Run` 通过 `OnWaitingChanged(bool)` 维护，审批事件由 `Gate` 携带 `req.Source` 直发，兼顾待决表归属校验与零逐层回调透传。
-- **取舍 3（彻底移除子代理审批与永久规则库）**：子代理权限已在工具层锁死为只读免审批，前端与后端均不维护复杂规则引擎和 `ruleId` 占位字段，大幅降低状态复杂度与误放行风险。
+- **取舍 1（仅接受显式 `/y` `/n` + 提示发出屏障）**：拒绝模糊自然语言口语匹配，从根源避免用户在群聊或连发私聊时无意间放行高危操作。
+- **取舍 2（5 分钟强制超时自动拒绝）**：确保主人临时离开手机时，私聊与群聊房间不会无限期卡在等待审批状态。
+- **取舍 3（支持低成本专用 `reviewModel`）**：让高价推理主模型专注主任务，把高频风险初筛交给快速便宜模型，兼顾响应速度与成本。

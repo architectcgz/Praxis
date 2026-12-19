@@ -2,69 +2,65 @@
 id: design-config
 layer: module
 access: read-only
-covers: [REQ-WS-02, REQ-MODEL-01, REQ-MODEL-02]
-depends: [contract-error-protocol, contract-validation, design-core]
-read_when: 开发或修改本地配置文件路径、首启默认补齐或模型/凭据/Agent/设置加载校验时读取。
+covers: [REQ-MODEL-01, REQ-MODEL-02, REQ-CHAN-01, REQ-MEM-01, REQ-TOOL-01, REQ-TOOL-02]
+depends: [contract-error-protocol, contract-validation, design-core, design-platform]
+read_when: 修改数据根目录解析、首启模板初始化、config.yaml、secrets.env、AGENT.md 解析校验或配置快照加载时读取。
 ---
 
-# 本地配置（`config`）设计
+# 配置与人设加载（`config`）设计
 
 ## 1. 职责与非职责
 
 - **负责**：
-  - 定位固定数据根目录 `.praxis/` 及 `.praxis/config/` 下全部配置文件路径（不提供环境变量覆写）。
-  - 首次启动时以不覆写方式（`O_EXCL`）自动补齐缺失的基础配置文件及必需的默认 `agents/primary/AGENT.md`、`agents/delegate/AGENT.md`。
-  - 启动时一次性只读加载并校验模型目录、Provider 凭据、Agent 定义和全局设置，产出全进程不可变共享 `*Config` 对象；修改本地配置文件后重启应用生效。
+  - 统一解析数据根目录（`--data-dir` > `PRAXIS_DATA_DIR` > `~/.praxis`，全仓唯一 `ResolveDataRoot` 入口）及其全部标准子路径。
+  - 首启或执行 `praxis init` 时原子补齐带注释的 `config.yaml`、`secrets.env`（`0600` 权限）、默认 `agents/primary/AGENT.md` 与基础目录，不覆盖已有用户文件。
+  - 加载并按 B2 契约校验单一主配置 `config.yaml`、密钥文件 `secrets.env`（配合 OS 环境变量解析 `${VAR}` 占位符）及 `agents/<id>/AGENT.md` 全部人设（YAML frontmatter + Markdown 提示词），组装出不可变只读 `Config` 快照，同时支持热重载重新加载。
+  - 提供 `Doctor` 配置自检能力，清晰报告缺失密钥、语法错、模型目录为空或机器人配置异常。
 - **不负责**：
-  - 不提供配置写回、界面配置页、工具启停开关或运行期热重载（本地文件是唯一编辑来源）。
-  - 不向调用方返回面向界面拼接好的 `PublicMessage` 文本（只返回稳定错误码与受控结构化参数）。
+  - 不在运行期反向写回修改 `config.yaml` 或 `secrets.env`（`/model` 临时切换仅持久化在 SQLite `rooms` 表）。
+  - 不负责 `SKILL.md` 扫描（归属 `design-skill`），不建立网络或数据库连接。
 
 ## 2. 对外接口
 
 ### 构造与装配依赖
 
-- 纯包级只读加载函数，无可变全局状态且不依赖 `tools` 包。
-- 产出只读共享结构体 `*Config`（含可选已解析 `TitleModel *core.ModelConfig`、`Catalog *core.ModelCatalog`、`Credentials`（仅按 `providerID` 查询，不提供全量明文遍历）、`Agents core.AgentDefinitions`、`Settings`（仅保留运行期消费的 `ApprovalMode` 与 `Proxy`））。
+- 无常驻状态包；调用方按数据根目录调用包级初始化与加载函数产出不可变值对象。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `config` | `ResolveDataRoot() (DataRoot, error)` | 解析固定 `.praxis/` 数据根目录与 `.praxis/config/` 下全部子路径（不提供环境变量覆写） |
-| `DataRoot` | `EnsureDirectories() error` | 准备用户数据根与配置目录，不创建项目或会话历史目录 |
-| `DataRoot` | `InitializeDefaults(ctx) error` | 首启以不覆写方式（`O_EXCL`）补齐基础 JSON 与默认 `agents/primary/AGENT.md`、`agents/delegate/AGENT.md` |
-| `config` | `Load(ctx, root DataRoot) (*Config, error)` | 聚合只读加载并交叉校验全部配置文件，产出全进程不可变 `*Config` |
-| `config` | `LoadModels(ctx, root DataRoot) (*core.ModelCatalog, Credentials, error)` | 解析 `models.json` 与 `auth.json`（顶层严检语法并按 `models.json` 已配置 Provider 按需解码校验 `api_key` 凭据），校验协议枚举、窗口/输出上限、默认模型与推理档位合法性 |
-| `config` | `LoadAgents(ctx, root DataRoot) (core.AgentDefinitions, error)` | 解析 `agents/<id>/AGENT.md`（YAML frontmatter + 正文），核验必需存在非符号链接的 `primary` 与 `delegate` |
-| `config` | `LoadSettings(ctx, root DataRoot) (Settings, *core.ModelChoice, error)` | 加载运行期 `Settings`（审批默认与代理策略）及待模型目录解析的可选标题模型选择 |
+| `config` | `ResolveDataRoot(flagDir string) (DataPaths, error)` | 全仓唯一数据目录与全部标准子路径解析入口（含 `tmp/tool-output`、`logs/corrupt`） |
+| `config` | `EnsureDefaults(paths DataPaths) (InitReport, error)` | 首启或 `praxis init` 补齐缺失的 `config.yaml`、`secrets.env`（`0600`）与默认 `primary/AGENT.md` |
+| `config` | `Load(paths DataPaths) (*Config, error)` | 一次加载并校验 `secrets.env`、`config.yaml` 与全部 `agents/*/AGENT.md`，返回冻结只读配置 |
+| `config` | `LoadReloadable(paths DataPaths) (*ReloadableConfig, error)` | 供 `/reload` 热重载模型目录、人设、主动策略与审批白名单，不改动需重启的网络连接绑定 |
+| `config` | `Diagnose(paths DataPaths) []CheckItem` | 供 `praxis doctor` 执行配置文件、密钥变量、人设与工作目录完整性诊断 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`（`ModelCatalog`、`ModelChoice`、`AgentDefinition`、`ApprovalMode`、`Error`）、`go.yaml.in/yaml/v3`。
-- 遵守的共享契约：`contract-error-protocol`、`contract-validation`（B2 配置边界校验）。
+- 消费的下层端口：`backend/core`、`backend/internal/platform`、`gopkg.in/yaml.v3`。
+- 遵守的共享契约：`contract-error-protocol`（`ErrConfig` / `ErrInvalid`）、`contract-validation`（B2 配置边界一次校验）。
 
 ## 4. 核心数据结构与状态不变量
 
-- **固定配置文件布局（`.praxis/config/`）**：
-  - `models.json`：分组、Provider（`id`/`displayName`/`baseUrl`）、模型能力（`id`/`displayName`/`groupId`/`apiFormat`/`contextWindow`/`maxOutputTokens`/`reasoningLevels`/`defaultReasoningLevel`/`thinking`）及可选 `defaultModel`。
-  - `auth.json`：顶层 JSON 对象按 `providerID -> { type: "api_key", key }` 组织，与模型目录物理隔离；顶层解码为 `map[string]json.RawMessage` 后仅对 `models.json` 中已配置的 `providerID` 按需解码校验 `api_key` 类型与非空无控制字符密钥，自动忽略 `$schema` 等未知顶层键及未被引用的旧 Provider 条目；已配置但缺失凭据保持调用期缺凭据语义。
-  - `settings.json`：全局 `approvalMode` 缺省 `ask`，`proxyMode` 缺省 `environment`，可选 `direct`、`explicit` 与 `proxyUrl`。可选 `titleModel` 使用 `core.ModelChoice` 的提供方、模型与推理档位。省略时关闭智能命名，不回退到主模型或全局默认模型。
-  - `LoadSettings` 将未解析的可选 `titleModel`（`*core.ModelChoice`）作为第二返回值交给 `Load` 经模型目录核验并解析为 `Config.TitleModel *core.ModelConfig`，运行期 `Settings` 仅保留 `ApprovalMode` 与 `Proxy`；显式配置标题模型但引用或档位无效时返回 `configuration.invalid`。仅普通标题不依赖模型；运行时标题调用失败不影响主任务。
-  - `agents/<id>/AGENT.md`：YAML frontmatter（`name` 必填、`description` 可选）+ Markdown 指令正文；必需存在 `primary` 与 `delegate`。
-- **“只校验我们需要的部分”原则**：
-  - 忽略 JSON 与 YAML frontmatter 中的未知多余字段（不启用 `DisallowUnknownFields` / `KnownFields(true)`），`auth.json` 亦按 `models.json` 已配置 Provider 集合按需解码条目，允许用户添加 `$schema`、注释字段、自定义标签或保留未被引用的旧 Provider，并兼容版本字段演进。
-  - 严格校验 JSON/YAML 基础语法、无尾随脏数据，以及本系统实际消费字段的必填性与业务语义：合法协议枚举、正数窗口与输出上限、合法 HTTP/HTTPS URL、`defaultModel` 与 `defaultReasoningLevel` 存在性、有效 `api_key` 非空密钥、非符号链接的必需 Agent 目录与非空指令。
-  - 面向展示的文本字段（`displayName`、Agent `name` 与正文外围空白）在加载边界统一 `TrimSpace` 一次，不因前后多打空格报错；API Key 原样保留不裁剪。
+- **`DataPaths`**：统一给出 `Root`、`ConfigFile`（`config.yaml`）、`SecretsFile`（`secrets.env`）、`DBFile`（`praxis.db`）、`LogFile`（`praxis.log`）、`LockFile`（`praxis.lock`）、`AgentsDir`、`SkillsDir`、`MemoryDir`、`TranscriptsDir`、`SpillDir`（`tmp/tool-output`）、`CorruptDir`（`logs/corrupt`）。
+- **`Config` 顶层结构（对应 `config.yaml`）**：
+  - `providers` / `models` / `defaultModel` / `reviewModel`（含按模型覆写的 `ModelCapabilities` 与自定义 `baseUrl`）；
+  - `network`（`proxyMode: environment|direct|explicit`、`proxyUrl`）；
+  - `channels.qq`（`bots: []QQBotConfig` 支持 1..5 个机器人，各自 `id`/`appId`/`clientSecret`/`agentId`/`isPrimary`、`markdown: auto|on|off`、`stream`、`debounceMs`、`allowProactiveFallback`）；
+  - `approval`（`mode: ask|auto|bypass`、`timeoutSeconds` 默认 300、`allowTools`、`allowShellPrefixes`）；
+  - `tools`（`workDir`、`trustedSkillWorkspaces` 默认空）；
+  - `proactive`（`timezone`、`missedOnceTtlMinutes` 默认 30、`heartbeat{enabled: true, intervalMinutes: 60, minIdleMinutes: 180, cooldownMinutes: 180, quietHours: "23:00-08:30", maxPerDay: 3}`）；
+  - `mcp`（`servers` 列表，每项含传输类型、`allowTools`/`denyTools` glob、`trustReadOnly` 默认 `false`）；
+  - `agents`（自 `agents/<id>/AGENT.md` 加载的 `map[string]core.AgentSpec`，至少包含 `primary`）。
+- **密钥隔离不变量**：所有 `${VAR}` 优先读取进程环境变量，未命中则读取 `secrets.env`；解析失败返回 `ErrConfig(missing_secret)` 仅指出变量名，严禁打印变量值。
+- **Bot 池不变量**：启用 QQ 渠道时机器人数量必须在 `1..5` 之间，`id` 与 `appId` 均全局唯一，且恰好指定 1 个主机器人承载私聊 C2C。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`ResolveDataRoot -> EnsureDirectories -> InitializeDefaults(仅首次启动补缺) -> Load(依次只读解析 models/auth/agents/settings 并交叉校验) -> 返回不可变 *Config`。
-- **并发与锁边界**：`Load` 在进程启动期构建唯一 `*Config` 且发布后永不修改，包内无全局可变状态与锁，运行期全进程无锁只读共享。
-- **失败与取消策略**：
-  - 严格区分两类稳定错误码：
-    - `configuration.read_failed`（文件缺失/权限/读 I/O 失败）：携带受控参数 `{ path }`；
-    - `configuration.invalid`（语法错、类型错或语义校验失败）：携带受控参数 `{ path, field?, reason?, offset? }`。
-  - 严禁构造 `PublicMessage`，严禁把配置原文、API Key 或底层解析器自由文本塞入 `Params`；完整原始错误链仅写入 `praxis.log`。
+- **正常流程**：`ResolveDataRoot -> 读取 secrets.env -> 解析 config.yaml 并展开 ${VAR} -> 扫描 agents/*/AGENT.md 解析 frontmatter -> 交叉校验模型/Bot/Agent/时段引用 -> 返回不可变 *Config`。
+- **并发与锁边界**：加载产物全部不可变，运行期由 `bootstrap.Runtime` 经 `atomic.Pointer` 无锁共享；`/reload` 在后台完成全量新配置校验无误后才原子切换，失败时旧快照毫发无损。
+- **失败与取消边界**：文件缺失归 `ErrConfig(missing_file)`，YAML 语法或交叉引用非法归 `ErrConfig(invalid_schema)` 并明确指出文件名与字段路径，不把配置错误伪装成空配置。
 
 ## 6. 代码落点
 
@@ -72,6 +68,6 @@ read_when: 开发或修改本地配置文件路径、首启默认补齐或模型
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（只校验消费字段、放行未知字段）**：假设用户直接手改配置文件并可能放置 `$schema` 或个人备注，放行未知字段可避免无谓启动失败并提升版本演进兼容性；代价是可选字段拼写错误（如 `proxy_url`）不会在加载期报错，而是走默认值。
-- **取舍 2（首启一并补齐 `primary` 与 `delegate` 默认模板）**：使用 `O_EXCL` 只补缺不覆写，让空数据目录开箱可启动、仅需补填模型与密钥即可工作，避免用户手建必需 Markdown 文件。
-- **取舍 3（结构化 `{ code, params }` 替代 `PublicMessage`）**：配置错误只输出稳定码与白名单参数（文件路径、字段名、受控原因码），文案渲染交由桌面 React 或未来 Flutter 客户端本地化完成，从源头杜绝密钥与配置原文泄漏。
+- **取舍 1（单一 `config.yaml` + `secrets.env` 统一配置与密钥）**：YAML 支持注释、多行与清晰层级，所有密钥统一经 `${VAR}` 隔离在 `0600` 权限文件中，兼顾人类可读性、安全分享配置模板与容器环境变量部署。
+- **取舍 2（忽略未知 YAML 字段，只强校验系统真实消费字段）**：保持向前兼容与手动加注释/扩展字段的友好度，避免无害字段阻断升级。
+- **取舍 3（将超长工具输出溢盘目录纳入 `DataPaths.SpillDir`）**：放在 `<DataRoot>/tmp/tool-output` 避免同机运行多 `--data-dir` 实例在系统 `/tmp` 发生文件碰撞，同时便于 `PathGuard` 精确放行只读。
