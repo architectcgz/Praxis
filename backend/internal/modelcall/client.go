@@ -208,6 +208,9 @@ func (c client) Stream(
 			usage = mergeUsage(usage, event.Usage)
 
 		case provider.StreamComplete:
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return assembleStreamResponse(parts, usage, ""), ctxErr
+			}
 			return assembleStreamResponse(parts, usage, event.StopReason), nil
 
 		case provider.StreamError:

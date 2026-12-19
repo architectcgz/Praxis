@@ -29,8 +29,8 @@ type CompactResult struct {
 	AfterTokens  int  `json:"afterTokens"`
 }
 
-// CompactionOp 表示一次已占主槽的后台主动压缩句柄，调用方释放会话短操作资格后再等待结果。
-type CompactionOp struct {
+// Compaction 表示一次已占主槽的后台主动压缩句柄，调用方释放会话短操作资格后再等待结果。
+type Compaction struct {
 	done   chan struct{}
 	cancel context.CancelCauseFunc
 	result CompactResult
@@ -38,7 +38,12 @@ type CompactionOp struct {
 }
 
 // Wait 等待主动压缩完成并释放主槽；若调用方上下文取消或超时则同步取消后台压缩请求。
-func (o *CompactionOp) Wait(ctx context.Context) (CompactResult, error) {
+func (o *Compaction) Wait(ctx context.Context) (CompactResult, error) {
+	select {
+	case <-o.done:
+		return o.result, o.err
+	default:
+	}
 	select {
 	case <-o.done:
 		return o.result, o.err
@@ -49,17 +54,17 @@ func (o *CompactionOp) Wait(ctx context.Context) (CompactResult, error) {
 }
 
 // StartCompaction 在持有会话短操作资格时同步占槽并启动主代理主动上下文压缩，
-// 保证与 StartMainRun 互斥且可被 StopSession / Shutdown 立即取消并等待收尾。
+// 保证与 StartMainRun 互斥且可被 StopActive / StopSession / Shutdown 立即取消并等待收尾。
 func (c *Coordinator) StartCompaction(
 	ctx context.Context,
 	sess *session.Session,
 	req CompactSessionRequest,
-) (*CompactionOp, error) {
+) (*Compaction, error) {
 	slot, err := c.acquireMainSlot(ctx, sess, req.Model, slotCompaction)
 	if err != nil {
 		return nil, err
 	}
-	op := &CompactionOp{
+	op := &Compaction{
 		done:   make(chan struct{}),
 		cancel: slot.cancel,
 	}
@@ -67,7 +72,7 @@ func (c *Coordinator) StartCompaction(
 	return op, nil
 }
 
-func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *CompactionOp) {
+func (c *Coordinator) runCompaction(slot *mainSlot, focus string, op *Compaction) {
 	defer func() {
 		// 先释放主槽再唤醒等待者，保证调用方返回后立即提交新任务不会误撞忙态。
 		c.release(slot)
@@ -167,7 +172,7 @@ func (c *Coordinator) executeCompaction(slot *mainSlot, focus string) (CompactRe
 	summaryEntry.Summary = &summaryPayload
 
 	commitCtx, cancel := context.WithTimeout(context.Background(), commitTimeout)
-	_, err = slot.sess.AppendHistoryAndSync(commitCtx, primary, "", summaryEntry)
+	_, err = slot.sess.AppendHistoryAndSync(commitCtx, primary, summaryEntry)
 	cancel()
 	if err != nil {
 		return CompactResult{}, wrapCommitStorageError("append compaction summary", commitCtx, err)

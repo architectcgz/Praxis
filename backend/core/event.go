@@ -2,35 +2,24 @@ package core
 
 import "time"
 
-// EventKind 标识后端向宿主推送的全部 20 种业务事件类型。
+// EventKind 标识运行期向外推送的全部 17 种业务事件类型。
 type EventKind string
 
-// 分组 A：会话元数据事件（1 种）。
+// Run 生命周期与 Agent 状态事件（4 种）。
 const (
-	EventSessionApprovalUpdated EventKind = "session_approval_updated"
-)
-
-// 分组 B：已持久化历史交付事件（1 种）。
-const (
-	EventHistoryAppended EventKind = "history_appended"
-)
-
-// 分组 C：Run 生命周期与 Agent 状态事件（5 种）。
-const (
-	EventRunNotStarted        EventKind = "run_not_started"
 	EventRunStarted           EventKind = "run_started"
 	EventRunEnded             EventKind = "run_ended"
 	EventRunExitedUncommitted EventKind = "run_exited_uncommitted"
 	EventAgentStateChanged    EventKind = "agent_state_changed"
 )
 
-// 分组 D：子代理协作事件（2 种）。
+// 子代理协作事件（2 种）。
 const (
 	EventSubagentStarted  EventKind = "subagent_started"
 	EventSubagentReleased EventKind = "subagent_released"
 )
 
-// 分组 E：运行期流式活动与主代理审批事件（11 种）。
+// 运行期流式活动与主代理审批事件（11 种）。
 const (
 	EventTurnStarted          EventKind = "turn_started"
 	EventTurnEnded            EventKind = "turn_ended"
@@ -103,29 +92,6 @@ func (e Event) Kind() EventKind {
 	}
 	return e.Payload.eventKind()
 }
-
-// SessionApprovalUpdated 通知会话级审批模式覆盖或继承状态变更。
-type SessionApprovalUpdated struct {
-	GlobalMode    ApprovalMode  `json:"globalMode"`
-	SessionMode   *ApprovalMode `json:"sessionMode,omitempty"`
-	EffectiveMode ApprovalMode  `json:"effectiveMode"`
-}
-
-func (SessionApprovalUpdated) eventKind() EventKind { return EventSessionApprovalUpdated }
-
-// HistoryAppended 交付已写入 JSONL 并取得物理偏移的历史记录列表（不含 reasoning_state）。
-type HistoryAppended struct {
-	Entries []HistoryEntry `json:"entries"`
-}
-
-func (HistoryAppended) eventKind() EventKind { return EventHistoryAppended }
-
-// RunNotStarted 通知已接纳提交但在用户消息持久化前终止，不产生历史、结算与统计。
-type RunNotStarted struct {
-	Error Failure `json:"error"`
-}
-
-func (RunNotStarted) eventKind() EventKind { return EventRunNotStarted }
 
 // RunStarted 通知目标 Agent 的新 Run 已准入并启动。
 type RunStarted struct {

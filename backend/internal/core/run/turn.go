@@ -33,9 +33,13 @@ func (l loop) executeTurn(ctx context.Context, t *turn, value *modelctx.ModelCon
 	if tokens := resp.Usage.InputTokens; tokens != nil {
 		budget.Observe(*value, shape, int(*tokens))
 	}
+	blocks := resp.Blocks
+	if blocks == nil {
+		blocks = []core.ContentBlock{}
+	}
 	message := core.Message{
 		Role:       core.MessageRoleAssistant,
-		Content:    resp.Blocks,
+		Content:    blocks,
 		Model:      new(req.Model.Choice()),
 		StopReason: resp.StopReason,
 		Timing:     resp.Timing,
@@ -75,7 +79,7 @@ func (l loop) emitDelta(source core.EventSource, d modelcall.Delta) {
 	default:
 		return
 	}
-	l.emitter(core.Event{Source: source, Payload: payload})
+	l.emit(core.Event{Source: source, Payload: payload})
 }
 
 func (l loop) prepareRequest(
@@ -124,7 +128,7 @@ func (l loop) prepareRequest(
 	}
 	if result.Changed {
 		commit, cancel := context.WithTimeout(context.Background(), commitTimeout)
-		entry, err := p.sess.AppendHistory(commit, p.agent, p.source.RunID, result.Summary)
+		entry, err := p.sess.AppendHistory(commit, p.agent, result.Summary)
 		cancel()
 		if err != nil {
 			return req, shape, wrapCommitStorageError("append summary", commit, err)
@@ -146,6 +150,7 @@ func (l loop) executeTools(
 		Calls:       calls,
 		ResolveTool: func(name string) (tools.Tool, *tools.CallError) { return p.tools.Resolve(name, loaded) },
 		Authorizer:  p.authorizer,
+		Emit:        l.emit,
 	})
 	t.result.stats.Usage.AddTotals(batch.ReviewUsage)
 	t.result.stats.ModelRequests += uint64(batch.ReviewAttempts)
@@ -171,7 +176,7 @@ func (l loop) appendMessage(t *turn, value *modelctx.ModelContext, message core.
 	p := t.params
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
-	entry, err := p.sess.AppendHistory(ctx, p.agent, p.source.RunID, core.NewMessageEntry(time.Now().UTC(), message))
+	entry, err := p.sess.AppendHistory(ctx, p.agent, core.NewMessageEntry(time.Now().UTC(), message))
 	if err != nil {
 		return wrapCommitStorageError("append message", ctx, err)
 	}

@@ -1,10 +1,12 @@
-// Package provider 定义统一模型协议抽象接口、请求/响应/流事件契约、共享解码与用量校验原语、跨协议工具 ID 映射与体积估算。
+// Package provider 定义统一模型协议抽象接口、请求/响应/流事件契约、用量校验、Schema 对象解码、跨协议工具 ID 映射与体积估算。
 package provider
 
 import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"slices"
 	"unicode/utf8"
 
@@ -275,4 +277,32 @@ func estimateToolDefinitionTokens(def tools.ToolDefinition) int {
 	return EstimateTextTokens(def.Name) +
 		EstimateTextTokens(def.Description) +
 		EstimateTextTokens(string(def.InputSchema)) + 8
+}
+
+// DecodeSchemaObject 将 JSON Schema 字节解码为顶层对象映射，拒绝 null 或非对象载荷。
+func DecodeSchemaObject(raw json.RawMessage) (map[string]any, error) {
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, err
+	}
+	if object == nil {
+		return nil, fmt.Errorf("JSON schema must be an object")
+	}
+	return object, nil
+}
+
+// ValidateUsage 校验解码后的可选用量计数不包含负数；发现负数时记录脱敏日志并返回 false，防止写入存储边界触发损坏错。
+func ValidateUsage(usage core.Usage, protocol core.ProviderProtocol) bool {
+	for _, count := range []*int64{
+		usage.InputTokens,
+		usage.OutputTokens,
+		usage.CacheReadInputTokens,
+		usage.CacheCreationInputTokens,
+	} {
+		if count != nil && *count < 0 {
+			slog.Warn("ignoring invalid model usage", "protocol", string(protocol), "reason", "negative_count")
+			return false
+		}
+	}
+	return true
 }

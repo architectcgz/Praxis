@@ -12,12 +12,11 @@ import (
 	"praxis/internal/storage/history"
 )
 
-// Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）、历史存储、事件出口与可选按实例注销回调。
+// Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）、历史存储与可选按实例注销回调。
 type Dependencies struct {
 	History             *history.Store
 	PrimaryName         string
 	DefaultApprovalMode core.ApprovalMode
-	Emitter             func(core.Event)
 	OnDeregister        func(*Session)
 }
 
@@ -106,7 +105,6 @@ type Session struct {
 	history             *history.Store
 	primaryName         string
 	defaultApprovalMode core.ApprovalMode
-	emit                func(core.Event)
 	onDeregister        func(*Session)
 
 	mu               sync.Mutex
@@ -136,7 +134,6 @@ func New(id, workDir string, deps Dependencies) *Session {
 		history:             deps.History,
 		primaryName:         deps.PrimaryName,
 		defaultApprovalMode: deps.DefaultApprovalMode,
-		emit:                deps.Emitter,
 		onDeregister:        deps.OnDeregister,
 		state:               stateOpening,
 		openDone:            make(chan struct{}),
@@ -519,7 +516,7 @@ func (s *Session) waitDrained() {
 func (s *Session) Primary() *Agent { return s.primary }
 
 // RegisterSubagent 先同步落盘子代理首条委派指令（作为子运行开始分界），再将子代理原子登记进名册，
-// 避免首写失败残留幽灵子代理；首条指令不重复发射 history_appended，由调用方随 subagent_started 发布。
+// 避免首写失败残留幽灵子代理；首条指令由调用方随 subagent_started 发布。
 func (s *Session) RegisterSubagent(
 	ctx context.Context,
 	agentID string,
@@ -575,8 +572,8 @@ func (s *Session) ApprovalMode() core.ApprovalMode {
 	}
 }
 
-// SetApprovalMode 串行化单会话审批更新：先在锁外持久化 SQLite，成功后再原子发布内存值并推送事件；
-// 并发写竞争返回 request.conflict，持久化失败不改内存、不发事件。
+// SetApprovalMode 串行化单会话审批更新：先在锁外持久化 SQLite，成功后再原子发布内存值；
+// 并发写竞争返回 request.conflict，持久化失败不改内存。
 // 调用方（SDK）须已持有 Acquire 短操作资格并确认所属项目处于 active 状态。
 func (s *Session) SetApprovalMode(
 	ctx context.Context,
@@ -608,21 +605,6 @@ func (s *Session) SetApprovalMode(
 		return err
 	}
 	s.setApprovalMode(mode)
-
-	var sessionMode *core.ApprovalMode
-	if mode != nil {
-		sessionMode = new(*mode)
-	}
-	s.emit(core.Event{
-		Source: core.EventSource{
-			SessionID: s.id,
-		},
-		Payload: core.SessionApprovalUpdated{
-			GlobalMode:    s.defaultApprovalMode,
-			SessionMode:   sessionMode,
-			EffectiveMode: core.EffectiveApprovalMode(s.defaultApprovalMode, sessionMode),
-		},
-	})
 	return nil
 }
 

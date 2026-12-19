@@ -61,34 +61,17 @@ type queuedWork struct {
 	done        chan error
 }
 
-type pendingApproval struct {
-	sessionID string
-	agentID   string
-	runID     string
-	callID    string
-	toolName  string
-}
+// runDisplay 承载单次主任务的局部流式展示状态；mu 仅保护文本缓冲与工具提示以承受并行只读工具事件回调。
+type runDisplay struct {
+	svc            *Service
+	primaryAgentID string
+	targetID       string
+	replyAnchor    string
+	stream         *channel.ThrottledStream
 
-type runOutcome struct {
-	text    string
-	errText string
-}
-
-type runTracker struct {
-	sessionID   string
-	agentID     string
-	targetID    string
-	replyAnchor string
-	stream      *channel.ThrottledStream
-	done        chan runOutcome
-
-	mu          sync.Mutex
-	runID       string
-	textBuf     strings.Builder
-	finalText   string
-	toolStatus  string
-	pending     *pendingApproval
-	finished    bool
+	mu         sync.Mutex
+	textBuf    strings.Builder
+	toolStatus string
 }
 
 // Service 是常驻个人 AI 助手的唯一业务编排所有者。
@@ -117,7 +100,6 @@ type Service struct {
 	debounceTimer      *time.Timer
 	queue              []queuedWork
 	workerRunning      bool
-	activeTrack        *runTracker
 
 	closeOnce sync.Once
 	closeErr  error
@@ -145,7 +127,6 @@ func Open(ctx context.Context, opts Options) (*Service, error) {
 	rt, err := bootstrap.Assemble(ctx, bootstrap.Options{
 		DataDir:           opts.DataDir,
 		LogToStderr:       opts.LogToStderr,
-		Emitter:           svc.onEvent,
 		BuildSystemPrompt: svc.buildSystemPrompt,
 		RunScheduled:      svc.ExecuteScheduled,
 		RunHeartbeat:      svc.ExecuteHeartbeat,
@@ -257,7 +238,11 @@ func (s *Service) HandleInbound(msg channel.InboundMessage) {
 	}
 
 	// 刷新主人最近发言时间，供主动关怀静默间隔判定使用。
-	_ = s.rt.Database.SetDaemonState(context.Background(), proactive.StateKeyLastUserChatAt, time.Now().UTC().Format(time.RFC3339))
+	_ = s.rt.Database.SetDaemonState(
+		context.Background(),
+		proactive.StateKeyLastUserChatAt,
+		time.Now().UTC().Format(time.RFC3339),
+	)
 
 	// 2. 待审批快路径：不经防抖与忙态队列，直接裁决当前挂起的高风险工具。
 	if s.tryHandleApprovalReply(msg, text) {
@@ -412,49 +397,33 @@ func (s *Service) executeWork(ctx context.Context, item queuedWork) error {
 	if err != nil {
 		return err
 	}
-	defer release()
 
 	var stream *channel.ThrottledStream
 	if item.kind == workUserMessage {
-		interval := time.Duration(s.rt.Config.Channels.QQ.StreamIntervalMS) * time.Millisecond
-		if s.ch.Name() == "console" {
-			interval = 60 * time.Millisecond
-		}
-		stream = channel.NewThrottledStream(ctx, s.ch, item.targetID, item.replyAnchor, interval)
+		stream = s.newStream(ctx, item.targetID, item.replyAnchor)
+	}
+	display := &runDisplay{
+		svc:            s,
+		primaryAgentID: sess.Primary().ID(),
+		targetID:       item.targetID,
+		replyAnchor:    item.replyAnchor,
+		stream:         stream,
 	}
 
-	track := &runTracker{
-		sessionID:   sess.ID(),
-		agentID:     sess.Primary().ID(),
-		targetID:    item.targetID,
-		replyAnchor: item.replyAnchor,
-		stream:      stream,
-		done:        make(chan runOutcome, 1),
-	}
-
-	s.mu.Lock()
-	s.activeTrack = track
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		if s.activeTrack == track {
-			s.activeTrack = nil
-		}
-		s.mu.Unlock()
-	}()
-
-	slog.Info(
-		"run starting",
-		"sessionId", sess.ID(),
-		"model", formatModelSpec(model),
-		"promptPreview", singleLinePreview(item.prompt, 48),
-	)
-	res, err := s.rt.Coordinator.StartMainRun(ctx, sess, run.StartMainRunRequest{
+	mainRun, err := s.rt.Coordinator.StartMainRun(ctx, sess, run.MainRunRequest{
 		Prompt:            item.prompt,
 		Model:             model,
 		ExtraSystemPrompt: item.extraSystem,
+		OnEvent:           display.handleEvent,
 	})
+	release()
 	if err != nil {
+		if ctx.Err() != nil {
+			if stream != nil {
+				_ = stream.Finish(context.Background(), "")
+			}
+			return err
+		}
 		errText := formatUserError(err)
 		if stream != nil {
 			_ = stream.Finish(ctx, errText)
@@ -464,26 +433,58 @@ func (s *Service) executeWork(ctx context.Context, item queuedWork) error {
 		return err
 	}
 
-	track.mu.Lock()
-	track.runID = res.RunID
-	track.mu.Unlock()
+	slog.Info(
+		"run starting",
+		"sessionId", sess.ID(),
+		"runId", mainRun.RunID(),
+		"model", formatModelSpec(model),
+		"promptPreview", singleLinePreview(item.prompt, 48),
+	)
 
-	var outcome runOutcome
-	select {
-	case outcome = <-track.done:
-	case <-ctx.Done():
+	res, err := mainRun.Wait(ctx)
+	if err != nil {
 		if stream != nil {
 			_ = stream.Finish(context.Background(), "")
 		}
-		return ctx.Err()
+		return err
 	}
 
-	reply := strings.TrimSpace(outcome.text)
-	if outcome.errText != "" {
+	reply := strings.TrimSpace(res.FinalText)
+	if res.Outcome != core.RunOutcomeCompleted {
+		if partial := display.partialText(); partial != "" {
+			reply = partial
+		}
+	}
+	var errText string
+	if !res.Committed {
+		errText = "任务已结束，但历史保存失败（请检查磁盘空间与权限）。"
+	} else {
+		switch res.Outcome {
+		case core.RunOutcomeInterrupted:
+			errText = "已停止当前任务。"
+		case core.RunOutcomeFailed:
+			if res.Error != nil {
+				errText = formatFailure(*res.Error)
+			} else {
+				errText = "任务执行失败。"
+			}
+		}
+	}
+	slog.Info(
+		"run ended",
+		"runId", res.RunID,
+		"outcome", res.Outcome,
+		"committed", res.Committed,
+		"turns", res.Stats.Turns,
+		"toolCalls", res.Stats.ToolCalls,
+		"durationMs", res.DurationMS,
+		"replyChars", len([]rune(reply)),
+	)
+	if errText != "" {
 		if reply != "" {
-			reply = reply + "\n\n" + outcome.errText
+			reply = reply + "\n\n" + errText
 		} else {
-			reply = outcome.errText
+			reply = errText
 		}
 	}
 	if reply == "" {
@@ -498,76 +499,54 @@ func (s *Service) executeWork(ctx context.Context, item queuedWork) error {
 	return s.ch.Send(sendCtx, item.targetID, reply, item.replyAnchor)
 }
 
-func (s *Service) onEvent(ev core.Event) {
-	s.mu.Lock()
-	track := s.activeTrack
-	s.mu.Unlock()
-	if track == nil || ev.Source.SessionID != track.sessionID {
-		return
+func (s *Service) newStream(ctx context.Context, targetID, replyAnchor string) *channel.ThrottledStream {
+	interval := time.Duration(s.rt.Config.Channels.QQ.StreamIntervalMS) * time.Millisecond
+	if s.ch.Name() == "console" {
+		interval = 60 * time.Millisecond
 	}
-	if ev.Source.AgentID != "" && ev.Source.AgentID != track.agentID {
-		return
-	}
+	return channel.NewThrottledStream(ctx, s.ch, targetID, replyAnchor, interval)
+}
 
-	track.mu.Lock()
-	if track.runID == "" && ev.Source.RunID != "" {
-		track.runID = ev.Source.RunID
-	}
-	if track.runID != "" && ev.Source.RunID != "" && ev.Source.RunID != track.runID {
-		track.mu.Unlock()
+func (d *runDisplay) partialText() string {
+	d.mu.Lock()
+	text := strings.TrimSpace(d.textBuf.String())
+	d.mu.Unlock()
+	return text
+}
+
+func (d *runDisplay) handleEvent(ev core.Event) {
+	if ev.Source.AgentID != "" && ev.Source.AgentID != d.primaryAgentID {
 		return
 	}
 
 	switch payload := ev.Payload.(type) {
+	case core.TurnStarted:
+		// 新回合开始时清空上一轮临时增量缓冲与工具状态，防止多轮正文拼接错乱。
+		d.mu.Lock()
+		d.textBuf.Reset()
+		d.toolStatus = ""
+		d.mu.Unlock()
+
 	case core.TextDelta:
-		track.textBuf.WriteString(payload.Text)
-		track.toolStatus = ""
-		display := track.textBuf.String()
-		stream := track.stream
-		track.mu.Unlock()
-		if stream != nil {
-			stream.Push(display)
+		d.mu.Lock()
+		d.textBuf.WriteString(payload.Text)
+		d.toolStatus = ""
+		display := d.textBuf.String()
+		d.mu.Unlock()
+		if d.stream != nil {
+			d.stream.Push(display)
 		}
-		return
 
-	case core.ToolCall:
-		slog.Info("tool call", "runId", ev.Source.RunID, "tool", payload.Name)
-		if track.textBuf.Len() == 0 {
-			track.toolStatus = fmt.Sprintf("正在准备调用 `%s`...", payload.Name)
-			display := track.toolStatus
-			stream := track.stream
-			track.mu.Unlock()
-			if stream != nil {
-				stream.Push(display)
-			}
+	case core.ModelRequestStarted:
+		if payload.Stage != core.ModelStageSummary || d.stream == nil {
 			return
 		}
-		track.mu.Unlock()
-		return
-
-	case core.ToolStarted:
-		if track.textBuf.Len() == 0 && track.toolStatus != "" {
-			display := strings.Replace(track.toolStatus, "正在准备调用", "正在执行", 1)
-			track.toolStatus = display
-			stream := track.stream
-			track.mu.Unlock()
-			if stream != nil {
-				stream.Push(display)
-			}
-			return
+		d.mu.Lock()
+		empty := d.textBuf.Len() == 0
+		d.mu.Unlock()
+		if empty {
+			d.stream.Push("正在压缩上下文...")
 		}
-		track.mu.Unlock()
-		return
-
-	case core.ToolResult:
-		hasErr := payload.Error != nil
-		var durationMS int64
-		if payload.Timing != nil {
-			durationMS = payload.Timing.DurationMS
-		}
-		slog.Info("tool finished", "runId", ev.Source.RunID, "tool", payload.Name, "ok", !hasErr, "durationMs", durationMS)
-		track.mu.Unlock()
-		return
 
 	case core.ModelRequestEnded:
 		if payload.Status != core.ModelRequestStatusCompleted {
@@ -575,119 +554,72 @@ func (s *Service) onEvent(ev core.Event) {
 			if payload.Error != nil {
 				code = payload.Error.Code
 			}
-			slog.Warn("model request ended", "runId", ev.Source.RunID, "stage", payload.Stage, "status", payload.Status, "retry", payload.RetryCount, "code", code)
+			slog.Warn(
+				"model request ended",
+				"runId", ev.Source.RunID,
+				"stage", payload.Stage,
+				"status", payload.Status,
+				"retry", payload.RetryCount,
+				"code", code,
+			)
 		}
-		track.mu.Unlock()
-		return
+
+	case core.ToolCall:
+		slog.Info("tool call", "runId", ev.Source.RunID, "tool", payload.Name)
+		if d.stream == nil {
+			return
+		}
+		d.mu.Lock()
+		var display string
+		if d.textBuf.Len() == 0 {
+			d.toolStatus = fmt.Sprintf("正在准备调用 `%s`...", payload.Name)
+			display = d.toolStatus
+		}
+		d.mu.Unlock()
+		if display != "" {
+			d.stream.Push(display)
+		}
+
+	case core.ToolStarted:
+		if d.stream == nil {
+			return
+		}
+		d.mu.Lock()
+		var display string
+		if d.textBuf.Len() == 0 && d.toolStatus != "" {
+			display = strings.Replace(d.toolStatus, "正在准备调用", "正在执行", 1)
+			d.toolStatus = display
+		}
+		d.mu.Unlock()
+		if display != "" {
+			d.stream.Push(display)
+		}
+
+	case core.ToolResult:
+		hasErr := payload.Error != nil
+		var durationMS int64
+		if payload.Timing != nil {
+			durationMS = payload.Timing.DurationMS
+		}
+		slog.Info(
+			"tool finished",
+			"runId", ev.Source.RunID,
+			"tool", payload.Name,
+			"ok", !hasErr,
+			"durationMs", durationMS,
+		)
 
 	case core.ToolApprovalRequired:
-		slog.Info("tool approval required", "runId", ev.Source.RunID, "tool", payload.Name, "callId", payload.CallID)
-		runID := ev.Source.RunID
-		if runID == "" {
-			runID = track.runID
-		}
-		track.pending = &pendingApproval{
-			sessionID: ev.Source.SessionID,
-			agentID:   ev.Source.AgentID,
-			runID:     runID,
-			callID:    payload.CallID,
-			toolName:  payload.Name,
-		}
-		targetID := track.targetID
-		anchor := track.replyAnchor
-		track.mu.Unlock()
-		s.launchBG(func(ctx context.Context) {
-			_ = s.sendText(ctx, targetID, formatApprovalPrompt(payload), anchor)
+		slog.Info(
+			"tool approval required",
+			"runId", ev.Source.RunID,
+			"tool", payload.Name,
+			"callId", payload.CallID,
+		)
+		d.svc.launchBG(func(ctx context.Context) {
+			_ = d.svc.sendText(ctx, d.targetID, formatApprovalPrompt(payload), d.replyAnchor)
 		})
-		return
-
-	case core.ToolApprovalResolved:
-		if track.pending != nil && track.pending.callID == payload.CallID {
-			track.pending = nil
-		}
-		track.mu.Unlock()
-		return
-
-	case core.HistoryAppended:
-		for _, entry := range payload.Entries {
-			if entry.Kind == core.HistoryKindMessage && entry.Message != nil && entry.Message.Role == core.MessageRoleAssistant {
-				var sb strings.Builder
-				for _, block := range entry.Message.Content {
-					if block.Kind == core.ContentBlockText {
-						sb.WriteString(block.Text)
-					}
-				}
-				if sb.Len() > 0 {
-					track.finalText = sb.String()
-				}
-			}
-		}
-		track.mu.Unlock()
-		return
-
-	case core.TurnStarted:
-		// 新回合开始时清空上一轮工具前的临时增量缓冲，防止多轮思考文本拼接错乱。
-		track.textBuf.Reset()
-		track.mu.Unlock()
-		return
-
-	case core.RunNotStarted:
-		if !track.finished {
-			track.finished = true
-			track.done <- runOutcome{errText: formatFailure(payload.Error)}
-		}
-		track.mu.Unlock()
-		return
-
-	case core.RunEnded:
-		if !track.finished {
-			track.finished = true
-			final := track.finalText
-			if final == "" {
-				final = track.textBuf.String()
-			}
-			var errText string
-			switch payload.Outcome {
-			case core.RunOutcomeInterrupted:
-				errText = "已停止当前任务。"
-			case core.RunOutcomeFailed:
-				if payload.Error != nil {
-					errText = formatFailure(*payload.Error)
-				} else {
-					errText = "任务执行失败。"
-				}
-			}
-			slog.Info(
-				"run ended",
-				"runId", ev.Source.RunID,
-				"outcome", payload.Outcome,
-				"turns", payload.Run.Turns,
-				"toolCalls", payload.Run.ToolCalls,
-				"durationMs", payload.DurationMS,
-				"replyChars", len([]rune(final)),
-			)
-			track.done <- runOutcome{text: final, errText: errText}
-		}
-		track.mu.Unlock()
-		return
-
-	case core.RunExitedUncommitted:
-		if !track.finished {
-			track.finished = true
-			final := track.finalText
-			if final == "" {
-				final = track.textBuf.String()
-			}
-			track.done <- runOutcome{
-				text:    final,
-				errText: "任务已结束，但历史保存失败（请检查磁盘空间与权限）。",
-			}
-		}
-		track.mu.Unlock()
-		return
 	}
-
-	track.mu.Unlock()
 }
 
 func (s *Service) buildSystemPrompt(workDir string) string {
@@ -808,7 +740,7 @@ func (s *Service) authorizeGroupSender(msg channel.InboundMessage, text string) 
 	}
 
 	slog.Warn(
-		"ignored group message from unauthorized member (send /bindgroup in private chat to bind yourself in this group)",
+		"ignored group message from unauthorized member (send /bindgroup in private chat to bind this group)",
 		"groupOpenId", msg.GroupID,
 		"memberOpenId", msg.SenderID,
 	)
@@ -821,7 +753,8 @@ func (s *Service) initOwner(ctx context.Context) error {
 	for _, memberID := range s.rt.Config.Channels.QQ.OwnerMemberOpenIDs {
 		s.configGroupMembers[memberID] = true
 	}
-	if savedGroups, ok, err := s.rt.Database.GetDaemonState(ctx, stateKeyGroupOwners); err == nil && ok && savedGroups != "" {
+	savedGroups, ok, err := s.rt.Database.GetDaemonState(ctx, stateKeyGroupOwners)
+	if err == nil && ok && savedGroups != "" {
 		var parsed map[string]string
 		if json.Unmarshal([]byte(savedGroups), &parsed) == nil && parsed != nil {
 			s.groupOwners = parsed
@@ -913,12 +846,21 @@ func (s *Service) launchBG(fn func(context.Context)) {
 func (s *Service) printStartupBanner() {
 	fmt.Fprintf(os.Stderr, "[INFO] Praxis daemon started (channel=%s, data=%s)\n", s.ch.Name(), s.rt.Root.Root)
 	if s.currentModel.ModelID == "" {
-		fmt.Fprintf(os.Stderr, "[WARN] No model configured yet. Edit %s and %s.\n", s.rt.Root.ModelsFile, s.rt.Root.AuthFile)
+		fmt.Fprintf(
+			os.Stderr,
+			"[WARN] No model configured yet. Edit %s and %s.\n",
+			s.rt.Root.ModelsFile,
+			s.rt.Root.AuthFile,
+		)
 	} else {
 		fmt.Fprintf(os.Stderr, "[INFO] Active model: %s/%s\n", s.currentModel.ProviderID, s.currentModel.ModelID)
 	}
 	if s.pairingCode != "" {
-		fmt.Fprintf(os.Stderr, "[INFO] Owner not bound yet. Send \"/bind %s\" to your QQ bot to bind yourself as the sole owner.\n", s.pairingCode)
+		fmt.Fprintf(
+			os.Stderr,
+			"[INFO] Owner not bound yet. Send \"/bind %s\" to your QQ bot to bind yourself as the sole owner.\n",
+			s.pairingCode,
+		)
 	}
 }
 
@@ -1022,6 +964,12 @@ func formatFailure(f core.Failure) string {
 func formatUserError(err error) string {
 	if appErr, ok := errors.AsType[*core.Error](err); ok && appErr != nil {
 		return formatFailure(appErr.Failure())
+	}
+	if errors.Is(err, context.Canceled) {
+		return "任务已中止。"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求超时，请稍后重试。"
 	}
 	return "请求处理失败，请查看运行日志。"
 }

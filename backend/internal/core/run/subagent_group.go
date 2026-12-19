@@ -15,7 +15,7 @@ import (
 	"praxis/internal/tools"
 )
 
-// parentRun 冻结 SubagentGroup 所需的主任务只读上下文与最小委派校验入口，避免持有可变 *Run 形成循环引用。
+// parentRun 冻结 SubagentGroup 所需的主任务只读上下文与最小委派校验入口，避免持有可变 *agentRun 形成循环引用。
 type parentRun struct {
 	deps               runDeps
 	agents             core.AgentDefinitions
@@ -41,7 +41,7 @@ type SubagentGroup struct {
 
 type subagentSlot struct {
 	info   tools.SubagentInfo
-	run    *Run
+	run    *agentRun
 	cancel context.CancelCauseFunc
 	done   chan struct{}
 }
@@ -73,18 +73,6 @@ func (g *SubagentGroup) ListSubagents() []tools.SubagentInfo {
 	result := make([]tools.SubagentInfo, 0, len(g.order))
 	for _, id := range g.order {
 		result = append(result, g.slots[id].info)
-	}
-	return result
-}
-
-func (g *SubagentGroup) snapshots() []ActiveRun {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	result := make([]ActiveRun, 0, g.active)
-	for _, id := range g.order {
-		if slot := g.slots[id]; slot.info.Active {
-			result = append(result, slot.run.snapshot())
-		}
 	}
 	return result
 }
@@ -156,7 +144,7 @@ func (g *SubagentGroup) StartSubagent(
 	}
 	// 工具调用结束不会取消子任务，只有主任务或该子任务自己的停止信号能取消它。
 	child, cancel := context.WithCancelCause(parent.ctx)
-	r := &Run{
+	r := &agentRun{
 		deps:         parent.deps,
 		ctx:          child,
 		id:           platform.NewRunID(),
@@ -206,12 +194,12 @@ func (g *SubagentGroup) execute(slot *subagentSlot) {
 	defer close(slot.done)
 	r := slot.run
 	r.emit("", core.RunStarted{StartedAt: r.startedAt})
-	outcome, failure := r.execute()
+	res := r.execute()
 	slot.cancel(errExecutionCancelled)
 	g.mu.Lock()
 	slot.info.Active = false
-	slot.info.Outcome = outcome
-	switch outcome {
+	slot.info.Outcome = res.Outcome
+	switch res.Outcome {
 	case core.RunOutcomeCompleted:
 		slot.info.State = core.AgentIdle
 	case core.RunOutcomeInterrupted:
@@ -224,9 +212,9 @@ func (g *SubagentGroup) execute(slot *subagentSlot) {
 	g.reportLocked(tools.SubagentReport{
 		AgentID: slot.info.AgentID,
 		Final:   true,
-		Outcome: outcome,
-		Text:    r.finalText,
-		Error:   failure,
+		Outcome: res.Outcome,
+		Text:    res.FinalText,
+		Error:   res.Error,
 	})
 	g.mu.Unlock()
 	r.emit("", core.SubagentReleased{})

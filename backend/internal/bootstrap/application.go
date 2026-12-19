@@ -29,11 +29,10 @@ const (
 	cleanupTimeout     = 30 * time.Second
 )
 
-// Options 定义启动装配阶段由守护层注入的目录覆盖、事件出口、系统提示词构造器与主动触达回调。
+// Options 定义启动装配阶段由守护层注入的目录覆盖、系统提示词构造器与主动触达回调。
 type Options struct {
 	DataDir           string
 	LogToStderr       bool
-	Emitter           func(core.Event)
 	BuildSystemPrompt func(workDir string) string
 	RunScheduled      func(ctx context.Context, job proactive.Schedule) error
 	RunHeartbeat      func(ctx context.Context) (bool, error)
@@ -170,7 +169,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		registry,
 		spill,
 		modelClient,
-		opts.Emitter,
 		opts.BuildSystemPrompt,
 	)
 
@@ -178,7 +176,6 @@ func Assemble(ctx context.Context, opts Options) (_ *Runtime, retErr error) {
 		History:             historyStore,
 		PrimaryName:         cfg.Agents.Primary().Name,
 		DefaultApprovalMode: cfg.Settings.ApprovalMode,
-		Emitter:             opts.Emitter,
 	}
 
 	if err := startupCtx.Err(); err != nil {

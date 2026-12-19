@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"praxis/core"
+	"praxis/internal/core/run"
 	"praxis/internal/platform"
 	"praxis/internal/proactive"
 	"praxis/internal/provider"
@@ -36,7 +37,8 @@ func (s *Service) ExecuteScheduled(ctx context.Context, job proactive.Schedule) 
 		targetID: ownerID,
 		prompt:   fmt.Sprintf("[Scheduled Task: %s]\n%s", job.Name, job.Prompt),
 		extraSystem: "You are executing a scheduled reminder or recurring task triggered automatically on time. " +
-			"Use tools if the task requires fetching live information or checking files, then produce a clear, friendly message ready to push directly to the user.",
+			"Use tools if the task requires fetching live information or checking files, " +
+			"then produce a clear, friendly message ready to push directly to the user.",
 		done: done,
 	})
 
@@ -55,10 +57,12 @@ func (s *Service) ExecuteHeartbeat(ctx context.Context) (bool, error) {
 	ownerID := s.ownerID
 	sess := s.activeSess
 	modelChoice := s.currentModel
-	busy := s.workerRunning || s.activeTrack != nil || len(s.queue) > 0
+	busy := s.workerRunning
 	s.mu.Unlock()
 
-	if ownerID == "" || sess == nil || busy || modelChoice.ProviderID == "" || modelChoice.ModelID == "" {
+	if ownerID == "" || sess == nil || busy ||
+		s.rt.Coordinator.SessionStatus(sess.ID()) != run.SessionIdle ||
+		modelChoice.ProviderID == "" || modelChoice.ModelID == "" {
 		return false, nil
 	}
 	modelCfg, err := s.rt.Config.Catalog.Get(modelChoice)
@@ -95,16 +99,23 @@ func (s *Service) ExecuteHeartbeat(ctx context.Context) (bool, error) {
 		promptBuilder.WriteString("\nUpcoming schedules:\n")
 		for _, item := range schedules {
 			if item.Enabled && !item.NextRunAt.IsZero() {
-				fmt.Fprintf(&promptBuilder, "- %s at %s\n", item.Name, item.NextRunAt.In(loc).Format("2006-01-02 15:04"))
+				when := item.NextRunAt.In(loc).Format("2006-01-02 15:04")
+				fmt.Fprintf(&promptBuilder, "- %s at %s\n", item.Name, when)
 			}
 		}
 	}
-	promptBuilder.WriteString("\nDecide whether to proactively send a brief, warm, genuinely relevant check-in message to the user right now.")
+	promptBuilder.WriteString(
+		"\nDecide whether to proactively send a brief, warm, genuinely relevant check-in message right now.",
+	)
 
 	sysPrompt := s.buildSystemPrompt(sess.WorkDir()) + "\n\n## Proactive Check-In Rules\n" +
-		"- You are quietly checking whether there is a thoughtful, natural reason to message the user right now (e.g., following up on something they mentioned earlier, a gentle greeting after a long gap, or checking in on an ongoing task).\n" +
-		"- Only send a message if it feels warm, specific, and genuinely welcome. Keep it short (1-3 natural sentences) in the user's language.\n" +
-		"- If there is nothing meaningful to say or reaching out right now would feel forced or repetitive, respond with EXACTLY: [NO_REPLY]\n"
+		"- You are quietly checking whether there is a thoughtful, natural reason to message the user right now " +
+		"(e.g., following up on something they mentioned earlier, a gentle greeting after a long gap, " +
+		"or checking in on an ongoing task).\n" +
+		"- Only send a message if it feels warm, specific, and genuinely welcome. " +
+		"Keep it short (1-3 natural sentences) in the user's language.\n" +
+		"- If there is nothing meaningful to say or reaching out right now would feel forced or repetitive, " +
+		"respond with EXACTLY: [NO_REPLY]\n"
 
 	hbCtx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
 	defer cancel()
@@ -131,11 +142,11 @@ func (s *Service) ExecuteHeartbeat(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	// 二次确认期间没有被主人新消息抢占，避免并发撞车。
+	// 二次确认期间没有被主人新消息或主动压缩抢占，避免并发撞车。
 	s.mu.Lock()
-	stillIdle := !s.closing && !s.workerRunning && s.activeTrack == nil && len(s.queue) == 0
+	stillIdle := !s.closing && !s.workerRunning && s.activeSess == sess
 	s.mu.Unlock()
-	if !stillIdle {
+	if !stillIdle || s.rt.Coordinator.SessionStatus(sess.ID()) != run.SessionIdle {
 		return false, nil
 	}
 

@@ -300,12 +300,17 @@ func encodeEntry(entry core.HistoryEntry) ([]byte, error) {
 	switch entry.Kind {
 	case core.HistoryKindMessage:
 		msg := entry.Message
+		content := encodeContentBlocks(msg.Content)
+		if content == nil {
+			// 允许 assistant 空回复落盘为空数组 []，避免序列化为 null。
+			content = []persistedContentBlock{}
+		}
 		return encodeJSONLine(messageEntry{
 			Kind:       core.HistoryKindMessage,
 			At:         entry.At,
 			Role:       msg.Role,
 			Origin:     msg.Origin,
-			Content:    encodeContentBlocks(msg.Content),
+			Content:    content,
 			Model:      msg.Model,
 			StopReason: msg.StopReason,
 			Timing:     encodeTiming(msg.Timing),
@@ -584,8 +589,11 @@ func decodeMessageEntry(raw *messageEntry) (core.Message, error) {
 	if !raw.Role.Valid() {
 		return core.Message{}, fmt.Errorf("invalid message role %q", raw.Role)
 	}
-	if len(raw.Content) == 0 {
-		return core.Message{}, errors.New("message content must contain at least one block")
+	if raw.Content == nil {
+		return core.Message{}, errors.New("message content array is required")
+	}
+	if len(raw.Content) == 0 && raw.Role != core.MessageRoleAssistant {
+		return core.Message{}, fmt.Errorf("%s message content must contain at least one block", raw.Role)
 	}
 	if raw.Origin != core.MessageOriginUser && raw.Origin != core.MessageOriginDirective {
 		return core.Message{}, fmt.Errorf("invalid message origin %q", raw.Origin)

@@ -1,13 +1,13 @@
-// Package httpclient 提供遵循全局代理策略的模型 HTTP 客户端（区分普通请求与流式读空闲超时）及上游错误脱敏。
+// Package httpclient 提供遵循全局代理策略的模型 HTTP 客户端（区分普通请求与流式读空闲超时）及传输与契约错误转换。
 package httpclient
 
 import (
-	"bytes"
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -43,12 +43,11 @@ const (
 	idleConnectionTimeout = 90 * time.Second
 	responseHeaderTimeout = time.Minute
 	streamIdleTimeout     = time.Minute
-	maxJSONResponseBytes  = 4 << 20
 	maxErrorBodyBytes     = 16 << 10
 )
 
 // Client 持有共享底层连接池的普通与流式 HTTP 客户端，无请求态可变字段，可并发复用。
-// 普通请求（DoJSON）受调用方 ctx 超时控制；流式请求（DoStream）额外启用流式读空闲超时。
+// 普通请求（Standard）受调用方 ctx 超时控制；流式请求（StreamClient）额外启用流式读空闲超时。
 type Client struct {
 	transport *http.Transport
 	standard  *http.Client
@@ -88,7 +87,7 @@ func NewClient(proxy Proxy) *Client {
 	}
 }
 
-// Standard 返回遵循全局代理策略的标准 *http.Client，供联网工具与消息通道复用连接池。
+// Standard 返回遵循全局代理策略的标准 *http.Client，供非流式模型请求、联网工具与消息通道复用连接池。
 func (c *Client) Standard() *http.Client {
 	if c == nil {
 		return http.DefaultClient
@@ -96,9 +95,12 @@ func (c *Client) Standard() *http.Client {
 	return c.standard
 }
 
-// DoStream 发起流式 HTTP 请求（用于 SSE Stream），对响应体单次 Read 应用读空闲超时。
-func (c *Client) DoStream(req *http.Request) (*http.Response, error) {
-	return c.stream.Do(req)
+// StreamClient 返回带单次 Read 空闲超时保护的流式 *http.Client，供模型流式请求复用连接池。
+func (c *Client) StreamClient() *http.Client {
+	if c == nil {
+		return http.DefaultClient
+	}
+	return c.stream
 }
 
 // CloseIdleConnections 释放共享传输层上的全部空闲连接。
@@ -107,40 +109,6 @@ func (c *Client) CloseIdleConnections() {
 		return
 	}
 	c.transport.CloseIdleConnections()
-}
-
-// DoJSON 执行单次非流式 JSON HTTP 请求并完成 B4 边界校验：2xx、application/json 与响应体上限。
-func (c *Client) DoJSON(req *http.Request) ([]byte, error) {
-	ctx := req.Context()
-	resp, err := c.standard.Do(req)
-	if err != nil {
-		return nil, ClassifyTransportError(ctx, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, DecodeErrorResponse(resp)
-	}
-	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		return nil, ContractError(fmt.Errorf(
-			"provider returned unexpected content-type %q",
-			resp.Header.Get("Content-Type"),
-		))
-	}
-
-	limit := int64(maxJSONResponseBytes)
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, ClassifyTransportError(ctx, err)
-	}
-	if int64(len(body)) > limit {
-		return nil, ContractError(fmt.Errorf("provider JSON response exceeds %d bytes", maxJSONResponseBytes))
-	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return nil, ContractError(errors.New("provider returned empty JSON response body"))
-	}
-	return body, nil
 }
 
 // streamTransport 限制响应体单次等待数据的时间，不限制持续到达数据的长流。
@@ -219,11 +187,23 @@ func IsRetryable(err error) bool {
 	return ok
 }
 
-// isRetryableHTTPStatus 判断 HTTP 非 2xx 状态码是否属于瞬态可重试错误（408 / 429 / 5xx）。
-func isRetryableHTTPStatus(statusCode int) bool {
+// IsRetryableHTTPStatus 判断 HTTP 非 2xx 状态码是否属于瞬态可重试错误（408 / 429 / 5xx）。
+func IsRetryableHTTPStatus(statusCode int) bool {
 	return statusCode == http.StatusRequestTimeout ||
 		statusCode == http.StatusTooManyRequests ||
 		(statusCode >= http.StatusInternalServerError && statusCode <= 599)
+}
+
+// IsRetryableErrorCode 判断上游返回的结构化错误码或错误类型是否属于可重试的瞬态故障。
+func IsRetryableErrorCode(code string) bool {
+	switch strings.ToLower(code) {
+	case "server_error", "rate_limit_exceeded", "too_many_requests", "service_unavailable",
+		"timeout", "overloaded", "internal_error",
+		"rate_limit_error", "overloaded_error", "timeout_error", "api_error":
+		return true
+	default:
+		return false
+	}
 }
 
 // ContractError 构造不可重试的协议违背或本地请求构造错误（execution_contract_error）。
@@ -239,13 +219,48 @@ func ProviderError(params map[string]any, retryable bool, cause error) error {
 	return core.NewError(core.ErrExecutionProviderError, params, cause)
 }
 
-// ClassifyTransportError 将网络、EOF 与流空闲超时归一为可重试 provider 错误；外层 ctx 中止原样返回。
-func ClassifyTransportError(ctx context.Context, err error) error {
+// NonAPIError 转换非上游 API 业务错误：外层 ctx 中止原样透传，传输断连与流空闲超时转为可重试 provider 错误，其余按契约错误返回。
+func NonAPIError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	var params map[string]any
 	if errors.Is(err, errStreamIdleTimeout) {
+		return transportError(err)
+	}
+	if errors.Is(err, bufio.ErrTooLong) {
+		return ContractError(err)
+	}
+	if _, ok := errors.AsType[*json.SyntaxError](err); ok {
+		return ContractError(err)
+	}
+	if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		return ContractError(err)
+	}
+	if _, ok := errors.AsType[*json.InvalidUnmarshalError](err); ok {
+		return ContractError(err)
+	}
+	text := err.Error()
+	if strings.Contains(text, "error parsing response json:") ||
+		strings.Contains(text, "expected destination type") {
+		return ContractError(err)
+	}
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return transportError(err)
+	}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return transportError(err)
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(text, "error reading response body:") {
+		return transportError(err)
+	}
+	return ContractError(err)
+}
+
+func transportError(err error) error {
+	var params map[string]any
+	if errors.Is(err, errStreamIdleTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		params = map[string]any{core.ErrParamReason: "timeout"}
 	}
 	// 外层 ctx 仍有效时隔离底层传输偶发的内部取消/超时哨兵，防止被上层误判为调用方中止或阻断重试。
@@ -255,44 +270,13 @@ func ClassifyTransportError(ctx context.Context, err error) error {
 	return ProviderError(params, true, err)
 }
 
-// DecodeErrorResponse 限长读取非 2xx 错误响应正文仅写入内部 Cause 供诊断日志，对外只暴露 httpStatus。
-func DecodeErrorResponse(response *http.Response) error {
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, int64(maxErrorBodyBytes)+1))
-
-	var detailErr error
-	if err != nil {
-		detailErr = fmt.Errorf(
-			"provider request failed with HTTP %d: %s (read response body: %v)",
-			response.StatusCode,
-			http.StatusText(response.StatusCode),
-			err,
-		)
-	} else {
-		detail := strings.Join(strings.Fields(string(body)), " ")
-		if len(detail) > maxErrorBodyBytes {
-			detail = truncateUTF8(detail, maxErrorBodyBytes)
-		}
-		if detail != "" {
-			detailErr = fmt.Errorf(
-				"provider request failed with HTTP %d: %s: %s",
-				response.StatusCode,
-				http.StatusText(response.StatusCode),
-				detail,
-			)
-		} else {
-			detailErr = fmt.Errorf(
-				"provider request failed with HTTP %d: %s",
-				response.StatusCode,
-				http.StatusText(response.StatusCode),
-			)
-		}
+// SanitizeErrorText 将上游错误诊断文本折叠为单行并按上限截断，供内部日志记录，避免超长正文污染日志。
+func SanitizeErrorText(text string) string {
+	detail := strings.Join(strings.Fields(text), " ")
+	if len(detail) > maxErrorBodyBytes {
+		return truncateUTF8(detail, maxErrorBodyBytes)
 	}
-	return ProviderError(
-		map[string]any{core.ErrParamHTTPStatus: response.StatusCode},
-		isRetryableHTTPStatus(response.StatusCode),
-		detailErr,
-	)
+	return detail
 }
 
 func truncateUTF8(text string, maxBytes int) string {

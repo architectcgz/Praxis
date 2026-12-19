@@ -45,12 +45,11 @@ func (s *Session) ReadContextHistory(ctx context.Context, agentID string) ([]cor
 	return s.log.ReadContextHistory(ctx, agentID)
 }
 
-// AppendHistory 追加普通业务历史事实，写入成功后回填物理偏移、标记已有历史并发射 history_appended。
+// AppendHistory 追加普通业务历史事实，写入成功后回填物理偏移并标记已有历史。
 // 返回保留完整内容（含 reasoning_state）与真实 Offset 的条目供当前 Run 继续构建上下文。
 func (s *Session) AppendHistory(
 	ctx context.Context,
 	agent *Agent,
-	runID string,
 	entry core.HistoryEntry,
 ) (core.HistoryEntry, error) {
 	offset, err := s.log.Append(ctx, agent.ID(), agent.Header(), entry)
@@ -59,16 +58,14 @@ func (s *Session) AppendHistory(
 	}
 	entry.Offset = offset
 	agent.markHasHistory()
-	s.emitHistory(agent.ID(), runID, entry)
 	return entry, nil
 }
 
-// AppendHistoryAndSync 同步刷盘关键历史事实（主用户输入、终态 run_summary），
-// 仅在刷盘成功后回填偏移、标记已有历史并发射 history_appended；失败时不发布事件。
+// AppendHistoryAndSync 同步刷盘关键历史事实（主用户输入、主动压缩摘要、终态 run_summary），
+// 仅在刷盘成功后回填偏移并标记已有历史。
 func (s *Session) AppendHistoryAndSync(
 	ctx context.Context,
 	agent *Agent,
-	runID string,
 	entry core.HistoryEntry,
 ) (core.HistoryEntry, error) {
 	offset, err := s.log.AppendAndSync(ctx, agent.ID(), agent.Header(), entry)
@@ -77,7 +74,6 @@ func (s *Session) AppendHistoryAndSync(
 	}
 	entry.Offset = offset
 	agent.markHasHistory()
-	s.emitHistory(agent.ID(), runID, entry)
 	return entry, nil
 }
 
@@ -120,32 +116,19 @@ func (s *Session) AppendProactiveExchangeAndSync(
 	}
 	summaryEntry := core.NewRunSummaryEntry(now, summary)
 
-	if _, err := s.AppendHistory(ctx, s.primary, "", userEntry); err != nil {
+	if _, err := s.AppendHistory(ctx, s.primary, userEntry); err != nil {
 		return err
 	}
-	if _, err := s.AppendHistory(ctx, s.primary, "", assistantEntry); err != nil {
+	if _, err := s.AppendHistory(ctx, s.primary, assistantEntry); err != nil {
 		return err
 	}
-	if _, err := s.AppendHistoryAndSync(ctx, s.primary, "", summaryEntry); err != nil {
+	if _, err := s.AppendHistoryAndSync(ctx, s.primary, summaryEntry); err != nil {
 		return err
 	}
 	totals := s.primary.Totals()
 	totals.AddRun(runStats)
 	s.primary.RecordSettlement(core.RunOutcomeCompleted, totals)
 	return nil
-}
-
-func (s *Session) emitHistory(agentID, runID string, entry core.HistoryEntry) {
-	s.emit(core.Event{
-		Source: core.EventSource{
-			SessionID: s.id,
-			AgentID:   agentID,
-			RunID:     runID,
-		},
-		Payload: core.HistoryAppended{
-			Entries: []core.HistoryEntry{entry.WithoutReasoningState()},
-		},
-	})
 }
 
 func visiblePage(page core.HistoryPage) core.HistoryPage {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"praxis/core"
@@ -20,17 +19,17 @@ import (
 	"praxis/internal/tools"
 )
 
-// runDeps 持有单次主/子 Run 执行期真正消费的最小只读依赖。
+// runDeps 持有单次主/子代理执行期真正消费的最小只读依赖与当次事件回调。
 type runDeps struct {
 	ModelClient modelcall.Client
 	Compressor  *modelctx.Compressor
 	Executor    *toolexecution.Executor
 	Hooks       *hook.RunDispatcher
-	Emitter     func(core.Event)
+	Emit        func(core.Event)
 }
 
-// Run 的执行协程独占上下文、秒表和正文；外部查询只读不可变身份及原子发布的进度。
-type Run struct {
+// agentRun 为单次主/子代理执行体，启动后由单协程独占秒表、累计统计与答复正文，无需额外锁。
+type agentRun struct {
 	deps         runDeps
 	ctx          context.Context
 	id           string
@@ -44,21 +43,25 @@ type Run struct {
 	children     *SubagentGroup
 	span         *platform.Span
 	startedAt    time.Time
-	waiting      atomic.Bool
-	stats        atomic.Pointer[core.RunStats]
+	stats        core.RunStats
 	finalText    string
 }
 
-func (c *Coordinator) newMainRun(slot *mainSlot, prompt, extraSystemPrompt string) *Run {
+func (c *Coordinator) newMainRun(
+	slot *mainSlot,
+	prompt string,
+	extraSystemPrompt string,
+	emit func(core.Event),
+) *agentRun {
 	workDir := slot.sess.WorkDir()
 	execDeps := runDeps{
 		ModelClient: c.deps.ModelClient,
 		Compressor:  c.deps.Compressor,
 		Executor:    c.deps.Executor,
 		Hooks:       c.deps.Hooks,
-		Emitter:     c.deps.Emitter,
+		Emit:        emit,
 	}
-	r := &Run{
+	r := &agentRun{
 		deps:         execDeps,
 		ctx:          slot.ctx,
 		id:           slot.runID,
@@ -88,13 +91,14 @@ func (c *Coordinator) newMainRun(slot *mainSlot, prompt, extraSystemPrompt strin
 		UserInput:        r.input,
 		Model:            r.model,
 		ApprovalMode:     r.sess.ApprovalMode,
+		Emit:             emit,
 		CompleteReview:   r.complete(core.ModelStageRiskReview),
 		OnWaitingChanged: r.changeWaiting,
 	})
 	return r
 }
 
-func (r *Run) bindTools(authorized []tools.Tool, group *SubagentGroup) {
+func (r *agentRun) bindTools(authorized []tools.Tool, group *SubagentGroup) {
 	role := r.agent.Header().Role
 	for _, tool := range tools.NewSubagentTools(group) {
 		if tools.AppliesToRole(tool, role) {
@@ -104,32 +108,20 @@ func (r *Run) bindTools(authorized []tools.Tool, group *SubagentGroup) {
 	r.tools = tools.NewToolSet(authorized)
 }
 
-func (r *Run) startClock() {
+func (r *agentRun) startClock() {
 	r.span = platform.StartSpan()
 	r.startedAt = r.span.Snapshot().StartedAt
-	r.stats.Store(new(core.RunStats))
 }
 
-func (r *Run) snapshot() ActiveRun {
+func (r *agentRun) changeWaiting(waiting bool) {
 	state := core.AgentExecuting
-	if r.waiting.Load() {
+	if waiting {
 		state = core.AgentWaiting
 	}
-	return ActiveRun{
-		AgentID:   r.agent.ID(),
-		RunID:     r.id,
-		StartedAt: r.startedAt,
-		State:     state,
-		Stats:     *r.stats.Load(),
-	}
+	r.emit("", core.AgentStateChanged{State: state})
 }
 
-func (r *Run) changeWaiting(waiting bool) {
-	r.waiting.Store(waiting)
-	r.emit("", core.AgentStateChanged{State: r.snapshot().State})
-}
-
-func (r *Run) eventSource(turnID string) core.EventSource {
+func (r *agentRun) eventSource(turnID string) core.EventSource {
 	return core.EventSource{
 		SessionID: r.sess.ID(),
 		AgentID:   r.agent.ID(),
@@ -138,11 +130,11 @@ func (r *Run) eventSource(turnID string) core.EventSource {
 	}
 }
 
-func (r *Run) emit(turnID string, payload core.EventPayload) {
-	r.deps.Emitter(core.Event{Source: r.eventSource(turnID), Payload: payload})
+func (r *agentRun) emit(turnID string, payload core.EventPayload) {
+	r.deps.Emit(core.Event{Source: r.eventSource(turnID), Payload: payload})
 }
 
-func (r *Run) execute() (core.RunOutcome, *core.Failure) {
+func (r *agentRun) execute() MainRunResult {
 	err := r.iterate()
 	if r.children != nil {
 		r.children.CloseAndWait()
@@ -150,7 +142,7 @@ func (r *Run) execute() (core.RunOutcome, *core.Failure) {
 	return r.settle(err)
 }
 
-func (r *Run) iterate() error {
+func (r *agentRun) iterate() error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
@@ -179,7 +171,7 @@ func (r *Run) iterate() error {
 		completeSummary: r.complete(core.ModelStageSummary),
 	}
 	l := loop{
-		emitter:    r.deps.Emitter,
+		emit:       r.deps.Emit,
 		compressor: r.deps.Compressor,
 		executor:   r.deps.Executor,
 	}
@@ -187,10 +179,8 @@ func (r *Run) iterate() error {
 }
 
 // recordTurn 主任务只交付最后一轮答复；子任务中断也要保留最近一次可读的阶段成果。
-func (r *Run) recordTurn(result turnResult) {
-	stats := *r.stats.Load()
-	stats.Add(result.stats)
-	r.stats.Store(&stats)
+func (r *agentRun) recordTurn(result turnResult) {
+	r.stats.Add(result.stats)
 	if result.assistantMessage != nil {
 		var text strings.Builder
 		for _, block := range result.assistantMessage.Content {
@@ -204,7 +194,7 @@ func (r *Run) recordTurn(result turnResult) {
 	}
 }
 
-func (r *Run) complete(stage core.ModelRequestStage) func(
+func (r *agentRun) complete(stage core.ModelRequestStage) func(
 	context.Context, string, provider.Request,
 ) (modelcall.Response, error) {
 	return func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error) {
@@ -212,13 +202,13 @@ func (r *Run) complete(stage core.ModelRequestStage) func(
 	}
 }
 
-func (r *Run) stream(
+func (r *agentRun) stream(
 	ctx context.Context, turnID string, req provider.Request, delta func(modelcall.Delta),
 ) (modelcall.Response, error) {
 	return r.request(ctx, turnID, core.ModelStageIteration, req, delta)
 }
 
-func (r *Run) request(
+func (r *agentRun) request(
 	ctx context.Context, turnID string, stage core.ModelRequestStage, req provider.Request, delta func(modelcall.Delta),
 ) (modelcall.Response, error) {
 	attemptOnce := func(attempt context.Context, retry int) (modelcall.Response, error) {
@@ -258,7 +248,7 @@ func (r *Run) request(
 	return resp, err
 }
 
-func (r *Run) finishAttempt(ctx context.Context, call hook.ModelCall, resp modelcall.Response, err error) error {
+func (r *agentRun) finishAttempt(ctx context.Context, call hook.ModelCall, resp modelcall.Response, err error) error {
 	end := core.ModelRequestEnded{
 		RequestID:  call.RequestID,
 		Stage:      call.Stage,
@@ -291,7 +281,7 @@ func (r *Run) finishAttempt(ctx context.Context, call hook.ModelCall, resp model
 	return err
 }
 
-func (r *Run) recordAttemptFailure(
+func (r *agentRun) recordAttemptFailure(
 	ctx context.Context, end *core.ModelRequestEnded, partial []core.ContentBlock, err error,
 ) error {
 	var entry core.HistoryEntry
@@ -321,7 +311,7 @@ func (r *Run) recordAttemptFailure(
 	}
 	commit, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
-	_, writeErr := r.sess.AppendHistory(commit, r.agent, r.id, entry)
+	_, writeErr := r.sess.AppendHistory(commit, r.agent, entry)
 	if writeErr != nil && commit.Err() != nil {
 		return fmt.Errorf("record model attempt failure timed out: %v", writeErr)
 	}

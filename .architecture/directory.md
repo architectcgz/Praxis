@@ -29,7 +29,7 @@ read_when: 从代码路径反查所属设计与需求，或从需求/设计精�
 | `backend/internal/core/run/toolexecution/` | `design-toolexecution` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 单轮工具批授权检查、参数冻结与只读并行/写串行调度 |
 | `backend/internal/core/run/hook/` | `design-hook` | `REQ-EXEC-01..02`, `REQ-TOOL-01` | `contract-error-protocol` | 内核 5 组扩展切入点与按消费方隔离的强类型顺序分发器 |
 | `backend/internal/context/` | `design-context` | `REQ-EXEC-04` | `contract-history-jsonl`, `contract-error-protocol`, `contract-validation` | 活跃上下文构建、预算估算与 90% 自动摘要压缩 |
-| `backend/internal/provider/` | `design-provider` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | OpenAI Chat/Responses 与 Anthropic 协议编解码、代理 HTTP 与 SSE 流 |
+| `backend/internal/provider/` | `design-provider` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 基于官方 Go SDK 的 OpenAI Chat/Responses 与 Anthropic 薄封装适配、代理 HTTP 与有界事件流 |
 | `backend/internal/modelcall/` | `design-modelcall` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events` | 纯净模型调用客户端、流保序组装、计时装饰与指数重试 |
 | `backend/internal/tools/` | `design-tools` | `REQ-TOOL-01..02`, `REQ-MEM-01..02`, `REQ-PROACT-01`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation` | 工具协议、注册表、文件/搜索/补丁/Shell/联网/记忆/定时/子代理工具与转存 |
 | `backend/internal/platform/` | `design-platform` | `REQ-EXEC-02`, `REQ-TOOL-01`, `NFR-01` | `contract-error-protocol`, `contract-validation` | UUIDv7 ID、跨平台路径规范化、单实例文件锁、结构化日志与秒表 |
@@ -123,16 +123,28 @@ backend/
     │   ├── cron.go                      # 5 段 Cron 解析推进与免打扰时段判定
     │   └── engine.go                    # SQLite 持久定时调度器与主动关怀心跳循环
     ├── provider/                        # [design-provider | REQ-MODEL-02, REQ-EXEC-02]
-    │   ├── codec.go                     # 公共 JSON 编解码辅助
-    │   ├── provider.go                  # Provider 接口与统一流事件定义
-    │   ├── tool_call_ids.go             # 跨协议工具调用 ID 归一化
-    │   ├── usage.go                     # 用量归并原语
-    │   ├── anthropic/                   # Anthropic Messages 协议编解码与流式解析
-    │   ├── httpclient/                  # 代理 HTTP 客户端、流空闲超时与上游脱敏
-    │   ├── openai_chat/                 # OpenAI Chat Completions 协议编解码与流式解析
-    │   ├── openai_responses/            # OpenAI Responses 协议编解码与流式解析
-    │   ├── router/                      # 按协议路由与凭据注入
-    │   └── streaming/                   # 有界 SSE 行扫描与流关闭保护
+    │   ├── provider.go                  # Provider 接口、统一流事件、用量校验、Schema 解码与体积估算
+    │   ├── tool_call_ids.go             # 跨协议工具调用 ID 归一化（1..40 字节）
+    │   ├── anthropic/
+    │   │   ├── decode.go                # Anthropic Messages 非流式响应与 SDK 流累加解码
+    │   │   ├── encode.go                # Anthropic Messages 请求参数、缓存与延迟工具编码
+    │   │   └── provider.go              # Anthropic 官方 SDK 客户端薄封装与 HTTP 请求错误转换
+    │   ├── httpclient/
+    │   │   └── http.go                  # 代理 HTTP 客户端、流式读空闲超时与传输/契约错误转换
+    │   ├── openai_chat/
+    │   │   ├── decode.go                # OpenAI Chat Completions 非流式与流式响应解码
+    │   │   ├── encode.go                # OpenAI Chat Completions 请求参数编码
+    │   │   └── provider.go              # OpenAI 官方 SDK Chat Completions 薄封装
+    │   ├── openai_responses/
+    │   │   ├── decode.go                # OpenAI Responses 非流式与流式响应解码
+    │   │   ├── encode.go                # OpenAI Responses 请求参数、推理重放与工具搜索编码
+    │   │   └── provider.go              # OpenAI 官方 SDK Responses 薄封装
+    │   ├── openaisdk/
+    │   │   └── client.go                # OpenAI 官方 SDK 共享基址规范化、请求选项与 HTTP/SSE 错误转换
+    │   ├── router/
+    │   │   └── router.go                # 按协议路由与请求边界凭据注入
+    │   └── streaming/
+    │       └── stream.go                # 有界事件流通道驱动与取消关闭保护
     ├── storage/
     │   ├── history/                     # [design-storage | REQ-HIST-01..03]
     │   │   ├── agent_log.go             # 单 Agent 串行日志句柄与分页读取

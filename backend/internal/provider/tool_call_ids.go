@@ -7,10 +7,11 @@ import (
 	"praxis/core"
 )
 
-var portableToolCallID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var portableToolCallID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
 
 // NormalizeToolCallIDs 为单次模型请求建立确定性的 tool_call_id 规范化映射，不修改原始历史条目。
-// 满足 1..64 字节 ASCII 字母/数字/下划线/连字符的 ID 原样保留；不满足的 ID 映射为避开全部已有 ID 的无碰撞值。
+// 满足 1..40 字节 ASCII 字母/数字/下划线/连字符的 ID 原样保留，同时兼容 OpenAI Chat（40 字符上限）、OpenAI Responses 与 Anthropic；
+// 不满足的 ID 映射为避开全部已有 ID 的无碰撞值。
 func NormalizeToolCallIDs(messages []core.HistoryEntry) map[string]string {
 	ids := make(map[string]string)
 	used := make(map[string]bool)

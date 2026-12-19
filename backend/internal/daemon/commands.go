@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -22,33 +21,31 @@ func (s *Service) tryHandleApprovalReply(msg channel.InboundMessage, text string
 	}
 
 	s.mu.Lock()
-	track := s.activeTrack
+	sess := s.activeSess
 	s.mu.Unlock()
-	if track == nil {
+	if sess == nil {
 		return false
 	}
 
-	track.mu.Lock()
-	pending := track.pending
-	track.mu.Unlock()
-	if pending == nil {
+	pending, ok := s.rt.Coordinator.PendingApproval(sess.ID())
+	if !ok {
 		return false
 	}
 
 	err := s.rt.Coordinator.ResolveApproval(context.Background(), approval.Decision{
-		SessionID: pending.sessionID,
-		AgentID:   pending.agentID,
-		RunID:     pending.runID,
-		CallID:    pending.callID,
+		SessionID: pending.SessionID,
+		AgentID:   pending.AgentID,
+		RunID:     pending.RunID,
+		CallID:    pending.CallID,
 		Approved:  approved,
 	})
 	if err != nil {
 		return false
 	}
 
-	reply := fmt.Sprintf("已拒绝执行 %s。", pending.toolName)
+	reply := fmt.Sprintf("已拒绝执行 %s。", pending.ToolName)
 	if approved {
-		reply = fmt.Sprintf("已放行 %s，继续执行。", pending.toolName)
+		reply = fmt.Sprintf("已放行 %s，继续执行。", pending.ToolName)
 	}
 	s.launchBG(func(ctx context.Context) {
 		_ = s.sendText(ctx, replyTargetOf(msg), reply, msg.ReplyAnchor)
@@ -81,7 +78,7 @@ func (s *Service) handleCommand(ctx context.Context, msg channel.InboundMessage,
 	case "/help":
 		reply = commandHelpText()
 	case "/stop":
-		reply = s.cmdStop(ctx)
+		reply = s.cmdStop()
 	case "/new":
 		reply = s.cmdNewSession(ctx)
 	case "/cd":
@@ -91,7 +88,8 @@ func (s *Service) handleCommand(ctx context.Context, msg channel.InboundMessage,
 	case "/mode":
 		reply = s.cmdApprovalMode(ctx, arg)
 	case "/compact":
-		reply = s.cmdCompact(ctx, arg)
+		s.cmdCompact(ctx, msg, arg)
+		return
 	case "/schedules":
 		reply = s.cmdSchedules(ctx)
 	case "/bindgroup":
@@ -131,38 +129,27 @@ func commandHelpText() string {
 /help - 显示本帮助`)
 }
 
-func (s *Service) cmdStop(ctx context.Context) string {
+func (s *Service) cmdStop() string {
 	s.mu.Lock()
-	track := s.activeTrack
+	sess := s.activeSess
 	s.mu.Unlock()
-	if track == nil {
+	if sess == nil {
 		return "当前没有正在运行的任务。"
 	}
-	track.mu.Lock()
-	runID := track.runID
-	sessID := track.sessionID
-	agentID := track.agentID
-	track.mu.Unlock()
-	if runID == "" {
-		return "当前没有可中止的任务。"
-	}
-	if err := s.rt.Coordinator.StopRun(ctx, sessID, agentID, runID); err != nil {
-		if errors.Is(err, core.ErrNotFound) {
-			return "任务已经结束。"
-		}
-		return "停止任务失败，请稍后重试。"
+	if !s.rt.Coordinator.StopActive(sess.ID()) {
+		return "当前没有正在运行的任务。"
 	}
 	return "已发送停止信号。"
 }
 
 func (s *Service) cmdNewSession(ctx context.Context) string {
 	s.mu.Lock()
-	if s.workerRunning || s.activeTrack != nil {
-		s.mu.Unlock()
-		return "当前有任务正在执行，请先等它结束或发送 /stop 后再开启新对话段。"
-	}
+	busy := s.workerRunning
 	oldSess := s.activeSess
 	s.mu.Unlock()
+	if busy || (oldSess != nil && s.rt.Coordinator.SessionStatus(oldSess.ID()) != run.SessionIdle) {
+		return "当前有任务正在执行，请先等它结束或发送 /stop 后再开启新对话段。"
+	}
 
 	workDir := s.rt.Config.Settings.WorkDir
 	var mode *core.ApprovalMode
@@ -287,42 +274,66 @@ func (s *Service) cmdApprovalMode(ctx context.Context, arg string) string {
 	return fmt.Sprintf("已将高危工具审批模式切换为：%s。", mode)
 }
 
-func (s *Service) cmdCompact(ctx context.Context, focus string) string {
+func (s *Service) cmdCompact(ctx context.Context, msg channel.InboundMessage, focus string) {
+	targetID := replyTargetOf(msg)
+	sendReply := func(text string) {
+		_ = s.sendText(ctx, targetID, text, msg.ReplyAnchor)
+	}
+
 	s.mu.Lock()
 	sess := s.activeSess
 	model := s.currentModel
-	busy := s.workerRunning || s.activeTrack != nil
+	busy := s.workerRunning
 	s.mu.Unlock()
 
 	if sess == nil {
-		return "当前没有活跃会话。"
+		sendReply("当前没有活跃会话。")
+		return
 	}
-	if busy {
-		return "当前有任务正在执行，请待空闲后再执行 /compact。"
+	if busy || s.rt.Coordinator.SessionStatus(sess.ID()) != run.SessionIdle {
+		sendReply("当前有任务正在执行，请待空闲后再执行 /compact。")
+		return
 	}
 	if model.ProviderID == "" || model.ModelID == "" {
-		return "尚未配置可用模型，无法压缩上下文。"
+		sendReply("尚未配置可用模型，无法压缩上下文。")
+		return
 	}
 	release, err := sess.Acquire()
 	if err != nil {
-		return "当前会话不可压缩。"
+		sendReply("当前会话不可压缩。")
+		return
 	}
-	op, err := s.rt.Coordinator.StartCompaction(ctx, sess, run.CompactSessionRequest{
+	compaction, err := s.rt.Coordinator.StartCompaction(ctx, sess, run.CompactSessionRequest{
 		Model: model,
 		Focus: focus,
 	})
 	release()
 	if err != nil {
-		return formatUserError(err)
+		sendReply(formatUserError(err))
+		return
 	}
-	res, err := op.Wait(ctx)
-	if err != nil {
-		return formatUserError(err)
+
+	stream := s.newStream(ctx, targetID, msg.ReplyAnchor)
+	stream.Push("正在压缩上下文...")
+
+	res, err := compaction.Wait(ctx)
+	var reply string
+	switch {
+	case err != nil:
+		if ctx.Err() != nil {
+			_ = stream.Finish(context.Background(), "")
+			return
+		}
+		reply = formatUserError(err)
+	case !res.Changed:
+		reply = fmt.Sprintf("当前对话较短（约 %d tokens），无需压缩。", res.BeforeTokens)
+	default:
+		reply = fmt.Sprintf("上下文压缩完成：约 %d -> %d tokens。", res.BeforeTokens, res.AfterTokens)
 	}
-	if !res.Changed {
-		return fmt.Sprintf("当前对话较短（约 %d tokens），无需压缩。", res.BeforeTokens)
-	}
-	return fmt.Sprintf("上下文压缩完成：约 %d -> %d tokens。", res.BeforeTokens, res.AfterTokens)
+
+	sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
+	defer cancel()
+	_ = stream.Finish(sendCtx, reply)
 }
 
 func (s *Service) cmdSchedules(ctx context.Context) string {
@@ -362,7 +373,7 @@ func (s *Service) cmdStatus(ctx context.Context) string {
 	sess := s.activeSess
 	model := s.currentModel
 	queued := len(s.queue)
-	busy := s.activeTrack != nil
+	workerRunning := s.workerRunning
 	s.mu.Unlock()
 
 	modelStr := "未配置"
@@ -372,10 +383,23 @@ func (s *Service) cmdStatus(ctx context.Context) string {
 	workDir := "-"
 	approvalMode := string(s.rt.Config.Settings.ApprovalMode)
 	var runs uint64
+	stateText := "空闲"
 	if sess != nil {
 		workDir = sess.WorkDir()
 		approvalMode = string(sess.ApprovalMode())
 		runs = sess.Primary().Totals().Runs
+		switch s.rt.Coordinator.SessionStatus(sess.ID()) {
+		case run.SessionRunning:
+			stateText = "执行中"
+		case run.SessionCompacting:
+			stateText = "上下文压缩中"
+		default:
+			if workerRunning {
+				stateText = "执行中"
+			}
+		}
+	} else if workerRunning {
+		stateText = "执行中"
 	}
 	activeSchedules := 0
 	if items, err := s.rt.Proactive.List(ctx); err == nil {
@@ -385,17 +409,14 @@ func (s *Service) cmdStatus(ctx context.Context) string {
 			}
 		}
 	}
-	stateText := "空闲"
-	if busy {
-		stateText = "执行中"
-	}
 	hb := s.rt.Config.Settings.Proactive.Heartbeat
 	hbText := "关闭"
 	if hb.Enabled {
 		hbText = fmt.Sprintf("开启（免打扰 %s，日上限 %d）", hb.QuietHours, hb.MaxPerDay)
 	}
 	return fmt.Sprintf(
-		"Praxis 运行状态\n- 渠道: %s | 状态: %s（队列 %d）\n- 在线时长: %s\n- 当前模型: %s\n- 工作目录: %s\n- 审批模式: %s\n- 本段累计轮次: %d\n- 启用定时任务: %d\n- 主动关怀: %s",
+		"Praxis 运行状态\n- 渠道: %s | 状态: %s（队列 %d）\n- 在线时长: %s\n- 当前模型: %s\n"+
+			"- 工作目录: %s\n- 审批模式: %s\n- 本段累计轮次: %d\n- 启用定时任务: %d\n- 主动关怀: %s",
 		s.ch.Name(),
 		stateText,
 		queued,

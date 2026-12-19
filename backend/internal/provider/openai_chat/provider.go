@@ -1,15 +1,18 @@
+// Package openaichat 基于 OpenAI 官方 Go SDK 适配 Chat Completions API 的非流式 Complete 与流式 Stream 调用。
 package openaichat
 
 import (
-	"bytes"
 	"context"
-	"fmt"
-	"net/http"
+
+	"github.com/openai/openai-go/v4"
 
 	"praxis/internal/provider"
 	"praxis/internal/provider/httpclient"
+	"praxis/internal/provider/openaisdk"
 	"praxis/internal/provider/streaming"
 )
+
+const protocolName = "openai chat"
 
 // Config 保存已校验的 OpenAI Chat Completions 服务端点与单次请求凭据。
 type Config struct {
@@ -27,7 +30,7 @@ type Provider struct {
 // New 使用已校验端点、凭据与共享 HTTP 客户端创建 OpenAI Chat Completions 协议适配器。
 func New(cfg Config, client *httpclient.Client) *Provider {
 	return &Provider{
-		baseURL: cfg.BaseURL,
+		baseURL: openaisdk.NormalizeBaseURL(cfg.BaseURL),
 		apiKey:  cfg.APIKey,
 		client:  client,
 	}
@@ -35,63 +38,41 @@ func New(cfg Config, client *httpclient.Client) *Provider {
 
 var _ provider.Provider = (*Provider)(nil)
 
-// Complete 发起单次非流式 JSON 请求（stream: false）并返回解码后的完整协议中立响应。
+// Complete 发起单次非流式 JSON 请求并返回解码后的完整协议中立响应。
 func (p *Provider) Complete(
 	ctx context.Context,
 	request provider.Request,
 ) (provider.Response, error) {
-	payload, allowTools, err := buildPayload(request, false)
+	params, allowTools, err := buildParams(request, false)
 	if err != nil {
 		return provider.Response{}, httpclient.ContractError(err)
 	}
-	httpRequest, err := p.newHTTPRequest(ctx, payload, "application/json")
+	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.Standard())
+	service := openai.NewChatCompletionService(opts...)
+	resp, err := service.New(ctx, params)
 	if err != nil {
-		return provider.Response{}, httpclient.ContractError(err)
+		return provider.Response{}, openaisdk.RequestError(ctx, protocolName, err)
 	}
-	body, err := p.client.DoJSON(httpRequest)
-	if err != nil {
-		return provider.Response{}, err
-	}
-	return decodeResponse(body, allowTools)
+	return decodeResponse(resp, allowTools)
 }
 
-// Stream 发起单次流式 SSE 请求（stream: true）并返回协议中立事件通道。
+// Stream 发起单次流式 SSE 请求并返回协议中立事件通道。
 func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	payload, allowTools, err := buildPayload(request, true)
+	params, allowTools, err := buildParams(request, true)
 	if err != nil {
 		return nil, httpclient.ContractError(err)
 	}
-	httpRequest, err := p.newHTTPRequest(ctx, payload, "text/event-stream")
-	if err != nil {
-		return nil, httpclient.ContractError(err)
+	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.StreamClient())
+	service := openai.NewChatCompletionService(opts...)
+	stream := service.NewStreaming(ctx, params)
+	if err := stream.Err(); err != nil {
+		_ = stream.Close()
+		return nil, openaisdk.RequestError(ctx, protocolName, err)
 	}
-	response, err := streaming.Open(p.client, httpRequest)
-	if err != nil {
-		return nil, err
-	}
-	dec := decoder{allowTools: allowTools}
-	return streaming.Start(ctx, response, dec), nil
-}
-
-func (p *Provider) newHTTPRequest(
-	ctx context.Context,
-	payload []byte,
-	accept string,
-) (*http.Request, error) {
-	httpRequest, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		p.baseURL+chatEndpointPath,
-		bytes.NewReader(payload),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("build openai chat request: %w", err)
-	}
-	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Accept", accept)
-	return httpRequest, nil
+	return streaming.Start(ctx, stream, func(emit streaming.EmitFunc) (provider.StopReason, error) {
+		return decodeStream(ctx, stream, allowTools, emit)
+	}), nil
 }

@@ -50,7 +50,6 @@ type CoordinatorDependencies struct {
 	Executor          *toolexecution.Executor
 	ApprovalGate      *approval.Gate
 	Hooks             *hook.RunDispatcher
-	Emitter           func(core.Event)
 	BuildSystemPrompt func(workDir string) string
 }
 
@@ -70,44 +69,107 @@ const (
 
 // 主槽从接纳一直占用至 AfterRun 返回或主动压缩退出。所有可变字段归 Coordinator.mu，不跨外部调用。
 type mainSlot struct {
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	done       chan struct{}
-	kind       slotKind
-	sessionID  string
-	agentID    string
-	runID      string
-	sess       *session.Session
-	model      core.ModelConfig
-	committing bool
-	stopCause  error
-	run        *Run
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	done      chan struct{}
+	kind      slotKind
+	sessionID string
+	agentID   string
+	runID     string
+	sess      *session.Session
+	model     core.ModelConfig
+	stopCause error
+	run       *agentRun
 }
 
-type StartMainRunRequest struct {
+type MainRunRequest struct {
 	Prompt            string
 	Model             core.ModelChoice
 	ExtraSystemPrompt string
+	OnEvent           func(core.Event)
 }
 
-type SubmitResult struct {
-	RunID string `json:"runId"`
+// MainRunResult 描述单次主任务终态结算后的结果、答复正文与统计快照。
+type MainRunResult struct {
+	RunID      string
+	Outcome    core.RunOutcome
+	Committed  bool
+	FinalText  string
+	Error      *core.Failure
+	Stats      core.RunStats
+	Totals     core.AgentTotals
+	DurationMS int64
+}
+
+// MainRun 表示一次已完成用户输入落盘并启动后台执行的主任务句柄。
+// 调用方释放会话短操作资格后通过 Wait 等待终态结果；调用方取消等待不会隐式取消已接纳任务。
+type MainRun struct {
+	runID  string
+	done   chan struct{}
+	result MainRunResult
+}
+
+// RunID 返回本次主任务已分配的只读执行标识。
+func (m *MainRun) RunID() string {
+	return m.runID
+}
+
+// Wait 阻塞等待主任务完成结算并释放主槽后返回完整 MainRunResult；
+// 仅当调用方自身 ctx 提前取消或超时且任务尚未结束时返回 ctx.Err()，不隐式取消已接纳主任务。
+func (m *MainRun) Wait(ctx context.Context) (MainRunResult, error) {
+	select {
+	case <-m.done:
+		return m.result, nil
+	default:
+	}
+	select {
+	case <-m.done:
+		return m.result, nil
+	case <-ctx.Done():
+		return MainRunResult{}, ctx.Err()
+	}
 }
 
 func NewCoordinator(deps CoordinatorDependencies) *Coordinator {
 	return &Coordinator{deps: deps, slots: make(map[string]*mainSlot)}
 }
 
-// StartMainRun 持会话短操作资格调用，接纳后请求取消不再影响任务。
+// StartMainRun 持会话短操作资格同步完成模型核验、主槽占用、前置输入检查与原始用户消息刷盘，
+// 任一步失败立即释放主槽并直接返回 error；落盘成功后同步构造执行体并启动后台执行，返回 *MainRun 句柄。
 func (c *Coordinator) StartMainRun(
-	ctx context.Context, sess *session.Session, req StartMainRunRequest,
-) (SubmitResult, error) {
+	ctx context.Context,
+	sess *session.Session,
+	req MainRunRequest,
+) (*MainRun, error) {
+	emit := req.OnEvent
+	if emit == nil {
+		emit = func(core.Event) {}
+	}
 	slot, err := c.acquireMainSlot(ctx, sess, req.Model, slotRun)
 	if err != nil {
-		return SubmitResult{}, err
+		return nil, err
 	}
-	go c.submit(slot, req.Prompt, req.ExtraSystemPrompt)
-	return SubmitResult{RunID: slot.runID}, nil
+	input := hook.UserInput{
+		SessionID: slot.sessionID,
+		AgentID:   slot.agentID,
+		RunID:     slot.runID,
+		Prompt:    req.Prompt,
+		First:     !slot.sess.Primary().HasHistory(),
+	}
+	if err := c.commitInput(ctx, slot, input); err != nil {
+		c.release(slot)
+		return nil, err
+	}
+	r := c.newMainRun(slot, req.Prompt, req.ExtraSystemPrompt, emit)
+	c.mu.Lock()
+	slot.run = r
+	c.mu.Unlock()
+	handle := &MainRun{
+		runID: slot.runID,
+		done:  make(chan struct{}),
+	}
+	go c.runMain(slot, r, input, handle)
+	return handle, nil
 }
 
 func (c *Coordinator) systemPrompt(workDir, extra string) string {
@@ -175,41 +237,33 @@ func (c *Coordinator) acquireMainSlot(
 	return slot, nil
 }
 
-func (c *Coordinator) submit(slot *mainSlot, prompt, extraSystemPrompt string) {
-	defer c.release(slot)
-	input := hook.UserInput{
-		SessionID: slot.sessionID,
-		AgentID:   slot.agentID,
-		RunID:     slot.runID,
-		Prompt:    prompt,
-		First:     !slot.sess.Primary().HasHistory(),
-	}
-	if err := c.commitInput(slot, input); err != nil {
-		c.deps.Emitter(core.Event{
-			Source: core.EventSource{
-				SessionID: input.SessionID,
-				AgentID:   input.AgentID,
-				RunID:     input.RunID,
-			},
-			Payload: core.RunNotStarted{Error: submitFailure(err)},
-		})
-		return
-	}
-	r := c.newMainRun(slot, prompt, extraSystemPrompt)
-	c.mu.Lock()
-	slot.run = r
-	c.mu.Unlock()
+func (c *Coordinator) runMain(slot *mainSlot, r *agentRun, input hook.UserInput, handle *MainRun) {
+	defer func() {
+		// 先释放主槽再唤醒等待者，保证调用方从 Wait 返回后立即发起下一次任务绝不误撞忙态。
+		c.release(slot)
+		close(handle.done)
+	}()
 	r.emit("", core.RunStarted{StartedAt: r.startedAt})
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	c.deps.Hooks.AfterUserInput(ctx, input)
 	cancel()
-	r.execute()
+	handle.result = r.execute()
 }
 
-func (c *Coordinator) commitInput(slot *mainSlot, input hook.UserInput) error {
-	err := c.deps.Hooks.BeforeUserInput(slot.ctx, input)
+func (c *Coordinator) commitInput(ctx context.Context, slot *mainSlot, input hook.UserInput) error {
+	checkCtx, cancelCheck := context.WithCancelCause(ctx)
+	stopWatch := context.AfterFunc(slot.ctx, func() {
+		cancelCheck(context.Cause(slot.ctx))
+	})
+	err := c.deps.Hooks.BeforeUserInput(checkCtx, input)
+	stopWatch()
+	cancelCheck(nil)
+
 	if slot.ctx.Err() != nil {
-		return context.Cause(slot.ctx)
+		return slotCancelError(context.Cause(slot.ctx))
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	if err != nil {
 		return inputError(err, input.Prompt)
@@ -219,33 +273,39 @@ func (c *Coordinator) commitInput(slot *mainSlot, input hook.UserInput) error {
 	}
 	// 会话关门与任务取消是两个独立判定点，不能持会话锁再进入调度器。
 	c.mu.Lock()
-	if slot.stopCause != nil {
-		cause := slot.stopCause
-		c.mu.Unlock()
-		return cause
-	}
-	slot.committing = true
+	cause := slot.stopCause
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
+	if cause != nil {
+		return slotCancelError(cause)
+	}
+	commitCtx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	defer cancel()
 	entry := core.NewMessageEntry(time.Now().UTC(), core.Message{
 		Role:    core.MessageRoleUser,
 		Content: []core.ContentBlock{core.NewTextBlock(input.Prompt)},
 	})
-	_, err = slot.sess.AppendHistoryAndSync(ctx, slot.sess.Primary(), input.RunID, entry)
+	_, err = slot.sess.AppendHistoryAndSync(commitCtx, slot.sess.Primary(), entry)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			if errors.Is(err, ctxErr) {
-				return fmt.Errorf("append user input: %w", err)
-			}
-			return fmt.Errorf("append user input: %w (cause: %v)", ctxErr, err)
+		if commitCtx.Err() != nil {
+			return core.NewError(
+				core.ErrStorageError,
+				nil,
+				fmt.Errorf("append user input timed out: %v", err),
+			)
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || core.CodeOf(err) != "" {
+		if core.CodeOf(err) != "" {
 			return fmt.Errorf("append user input: %w", err)
 		}
-		return core.NewError(core.ErrStorageError, nil, err)
+		return core.NewError(core.ErrStorageError, nil, fmt.Errorf("append user input: %w", err))
 	}
 	return nil
+}
+
+func slotCancelError(cause error) error {
+	if errors.Is(cause, errMainUserStopped) {
+		return core.NewError(core.ErrRequestCanceled, nil, cause)
+	}
+	return core.NewError(core.ErrExecutionCancelled, nil, cause)
 }
 
 func inputError(err error, prompt string) error {

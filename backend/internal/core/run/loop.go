@@ -14,9 +14,9 @@ import (
 	"praxis/internal/tools"
 )
 
-// loop 封装单 Agent 多轮 ReAct 迭代；组件只读共享，预算锚点与当前消息序列只属于一次 execute。
+// loop 封装单 Agent 多轮 ReAct 迭代；组件只读共享，事件回调按次传入，预算锚点与消息序列只属于一次 execute。
 type loop struct {
-	emitter    func(core.Event)
+	emit       func(core.Event)
 	compressor *modelctx.Compressor
 	executor   *toolexecution.Executor
 }
@@ -53,7 +53,7 @@ func (l loop) execute(
 		// 只在本轮的值副本上补齐 TurnID，运行级事件不携带轮次。
 		t := turn{params: p}
 		t.params.source.TurnID = platform.NewTurnID()
-		l.emitter(core.Event{Source: t.params.source, Payload: core.TurnStarted{}})
+		l.emit(core.Event{Source: t.params.source, Payload: core.TurnStarted{}})
 		err := l.executeTurn(ctx, &t, &value, budget)
 		switch {
 		case err == nil:
@@ -65,7 +65,7 @@ func (l loop) execute(
 			t.result.status = core.TurnStatusFailed
 		}
 		// 一旦开始，无论有无可用答复，都必须交接已发生的请求和工具开销。
-		l.emitter(core.Event{Source: t.params.source, Payload: core.TurnEnded{Status: t.result.status}})
+		l.emit(core.Event{Source: t.params.source, Payload: core.TurnEnded{Status: t.result.status}})
 		recordTurn(t.result)
 		if err != nil {
 			return err

@@ -18,7 +18,6 @@ func assembleCoordinator(
 	registry *tools.ToolRegistry,
 	spill tools.OutputSpill,
 	modelClient modelcall.Client,
-	emitter func(core.Event),
 	buildSystemPrompt func(workDir string) string,
 ) *run.Coordinator {
 	compressionHooks := hook.NewCompressionDispatcher(hook.CompressionHooks{})
@@ -26,11 +25,10 @@ func assembleCoordinator(
 	runHooks := hook.NewRunDispatcher(hook.RunHooks{})
 
 	compressor := modelctx.NewCompressor(compressionHooks)
-	approvalGate := approval.NewGate(emitter)
+	approvalGate := approval.NewGate()
 	executor := toolexecution.NewExecutor(toolexecution.Dependencies{
-		Emitter: emitter,
-		Hooks:   toolHooks,
-		Spill:   spill,
+		Hooks: toolHooks,
+		Spill: spill,
 	})
 	return run.NewCoordinator(run.CoordinatorDependencies{
 		Catalog:           catalog,
@@ -41,7 +39,6 @@ func assembleCoordinator(
 		Executor:          executor,
 		ApprovalGate:      approvalGate,
 		Hooks:             runHooks,
-		Emitter:           emitter,
 		BuildSystemPrompt: buildSystemPrompt,
 	})
 }

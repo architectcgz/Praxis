@@ -16,7 +16,7 @@ type ModelContext struct {
 }
 
 // Build 将历史切片（通常来自 Session.ReadContextHistory）组装为初始 ModelContext。
-// 与 ModelContext.Append 共用同一套单条目过滤规则：剥离 thinking 块，跳过非对话条目。
+// 与 ModelContext.Append 共用同一套单条目过滤规则：剥离 thinking 块，跳过空消息与非对话条目。
 func Build(systemPrompt string, history []core.HistoryEntry) ModelContext {
 	modelCtx := ModelContext{
 		SystemPrompt: systemPrompt,
@@ -68,7 +68,7 @@ func (c ModelContext) LoadedTools() []string {
 }
 
 // normalizeEntry 执行冷建与热演进共用的单条目规范化：
-// 仅保留 summary 与 message 条目，并剥离不回传模型的 thinking 块（保留 reasoning_state 交协议层判定）。
+// 仅保留 summary 与剥离 thinking 块后非空的 message 条目（空 assistant 回复不加载进模型上下文，reasoning_state 交协议层判定）。
 func normalizeEntry(entry core.HistoryEntry) (core.HistoryEntry, bool) {
 	switch entry.Kind {
 	case core.HistoryKindSummary:

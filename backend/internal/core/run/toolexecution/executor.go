@@ -1,5 +1,5 @@
 // Package toolexecution 负责单轮工具批次的 6 步安全门控、只读有界并发/写串行调度与结构化错误回执。
-// 执行器跨会话共享，事件来源由每批请求独立提供。
+// 执行器跨会话共享，事件来源与回调由每批请求独立提供。
 package toolexecution
 
 import (
@@ -34,19 +34,19 @@ type Authorizer interface {
 
 // Dependencies 定义工具批执行器构造期注入的只读依赖。
 type Dependencies struct {
-	Emitter func(core.Event)
-	Hooks   *hook.ToolDispatcher
-	Spill   tools.OutputSpill
+	Hooks *hook.ToolDispatcher
+	Spill tools.OutputSpill
 }
 
 // BatchRequest 描述单轮模型产出的工具调用批次及其运行期只读上下文。
-// Calls 非空且 ResolveTool 非 nil 由调用方保证；Authorizer 仅主代理注入。
+// Calls 非空且 ResolveTool、Emit 非 nil 由调用方保证；Authorizer 仅主代理注入。
 type BatchRequest struct {
 	Source      core.EventSource
 	WorkDir     string
 	Calls       []provider.ToolCall
 	ResolveTool func(name string) (tools.Tool, *tools.CallError)
 	Authorizer  Authorizer
+	Emit        func(core.Event)
 }
 
 // CallResult 记录单个工具调用的结构化回执与执行耗时。
@@ -67,17 +67,15 @@ type BatchResult struct {
 // Executor 编排单轮工具批次的 6 步安全门控、只读并发/写串行调度与超长输出转存。
 // 构造完成后内部状态完全只读，零锁且支持全进程并发安全复用。
 type Executor struct {
-	emitter func(core.Event)
-	hooks   *hook.ToolDispatcher
-	spill   tools.OutputSpill
+	hooks *hook.ToolDispatcher
+	spill tools.OutputSpill
 }
 
 // NewExecutor 构造无可变请求态的跨会话工具批执行器。
 func NewExecutor(deps Dependencies) *Executor {
 	return &Executor{
-		emitter: deps.Emitter,
-		hooks:   deps.Hooks,
-		spill:   deps.Spill,
+		hooks: deps.Hooks,
+		spill: deps.Spill,
 	}
 }
 
@@ -91,6 +89,7 @@ func (e *Executor) ExecuteBatch(ctx context.Context, req BatchRequest) (BatchRes
 		workDir:    req.WorkDir,
 		outputDir:  e.spill.SessionDir(req.Source.SessionID),
 		authorizer: req.Authorizer,
+		emit:       req.Emit,
 	}
 	sem := make(chan struct{}, min(len(req.Calls), maxReadOnlyConcurrency))
 
@@ -180,6 +179,7 @@ type toolBatch struct {
 	workDir    string
 	outputDir  string
 	authorizer Authorizer
+	emit       func(core.Event)
 }
 
 type reviewStats struct {
@@ -356,7 +356,7 @@ func (b *toolBatch) runPreparedCall(
 	hookCall hook.ToolCall,
 ) CallResult {
 	span := platform.StartSpan()
-	b.executor.emitter(core.Event{
+	b.emit(core.Event{
 		Source:  b.source,
 		Payload: core.ToolStarted{CallID: hookCall.CallID, Timing: *span.Snapshot()},
 	})
@@ -394,7 +394,7 @@ func (b *toolBatch) runPreparedCall(
 }
 
 func (b *toolBatch) emitToolResult(callResult CallResult) {
-	b.executor.emitter(core.Event{
+	b.emit(core.Event{
 		Source: b.source,
 		Payload: core.ToolResult{
 			CallID: callResult.CallID,

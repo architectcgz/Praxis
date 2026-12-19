@@ -2,9 +2,9 @@
 id: design-run
 layer: module
 access: read-only
-covers: [REQ-WS-03, REQ-EXEC-01, REQ-EXEC-02, REQ-EXEC-03, REQ-EXEC-04, REQ-COLLAB-01, REQ-COLLAB-02, REQ-COLLAB-03]
-depends: [contract-history-jsonl, contract-error-protocol, contract-events, contract-validation, design-core, design-config, design-session, design-context, design-modelcall, design-tools, design-approval, design-toolexecution, design-hook]
-read_when: 开发或修改纯运行期执行调度 Coordinator、主/子同构 Run 与运行期事件来源归属、模型尝试重试落盘、终态结算或 SubagentGroup 汇报与同生共死收尾时读取。
+covers: [REQ-EXEC-01, REQ-EXEC-02, REQ-EXEC-03, REQ-EXEC-04, REQ-COLLAB-01, REQ-COLLAB-02, REQ-COLLAB-03]
+depends: [contract-history-jsonl, contract-error-protocol, contract-events, contract-validation, design-core, design-platform, design-session, design-context, design-modelcall, design-tools, design-approval, design-toolexecution, design-hook]
+read_when: 开发或修改运行期调度器 Coordinator、单次主任务句柄 MainRun、会话状态查询 SessionStatus、按次注入事件回调、主/子同构执行、模型尝试重试落盘、终态结算、主动压缩或 SubagentGroup 协作收尾时读取。
 ---
 
 # 任务运行与调度（`run`）设计
@@ -12,14 +12,15 @@ read_when: 开发或修改纯运行期执行调度 Coordinator、主/子同构 R
 ## 1. 职责与非职责
 
 - **负责**：
-  - Coordinator 唯一拥有从 submitting 到收尾完成的主槽、任务取消和审批路由。接纳阶段负责只读输入检查、同步提交用户消息、启动正式 Run 或报告未启动。
-  - 正式 `Run` 绑定事件来源 `core.EventSource`、维护计时和用量、驱动 Hook、构建初始上下文与冻结工具集、执行同包私有 ReAct 循环（详见 [loop.md](./loop.md)）并同步结算主子任务。
-  - 在 `Run` 内部通过统一私有方法结合 `modelcall.Retry` 驱动 `iteration`（流式 `Stream`）、`summary`（非流式 `Complete`）与 `risk_review`（非流式 `Complete`）三类模型调用，集中承担单次尝试的 `Before/AfterModelRequest` 钩子、`model_request_started`/`model_request_ended` 发射与失败/中止尝试的 `ModelRequestError` / `ModelRequestInterrupted` 落盘，保持 `modelcall` 彻底纯净。
-  - 管理绑定到当次主 Run 生命周期的 `SubagentGroup`：托管本次主 Run 的 `subagents` map、单会话并发配额上限（默认 10）、去重有序的子代理汇报队列（供 `report_to_main` 与终态回流写入、`wait_subagent` 消费）以及主子严格同生共死级联收尾。
+  - `Coordinator` 作为单会话主任务槽（`mainSlot`）与运行期控制面的唯一权威持有方：统一裁定主任务（`slotRun`）与空闲主动压缩（`slotCompaction`）的互斥准入、会话运行状态查询（`SessionStatus`）、挂起审批查询与裁决路由、活跃任务取消、单 Run 精确停止、会话级停运与进程退出收敛。
+  - `StartMainRun` 在持有会话短操作资格期间同步完成模型核验、占槽、分配 `RunID`、执行 `BeforeUserInput` 检查与原始 `user` 消息同步落盘；任一步失败立即释放主槽并直接返回结构化 `error`，落盘成功后同步绑定当次 `OnEvent` 回调、构造正式执行体 `agentRun` 并启动后台执行，返回 `*MainRun` 句柄。
+  - 包内执行体 `agentRun` 绑定当次 `OnEvent` 回调与 `core.EventSource` 归属坐标，将其单向透传至包内私有 ReAct 循环（详见 [loop.md](./loop.md)）、主代理专属 `*approval.RunGate`、`toolexecution` 批请求与当次 `SubagentGroup`；统一维护运行计时、用量统计、三类模型尝试（`iteration`、`summary`、`risk_review`）重试与失败/中止落盘，并在唯一终态出口同步刷盘 `run_summary`、交付 `MainRunResult`。
+  - 管理绑定到当次主任务生命周期的 `SubagentGroup`：托管本次主任务的子代理槽位表、单会话并发配额上限（10）、去重有序的子代理汇报队列（供 `report_to_main` 与终态回流写入、`wait_subagent` 消费）及主子严格同生共死级联收尾。
 - **不负责**：
-  - 不负责项目或会话注册、打开、关闭、历史分页、SQLite 元数据或标题生成。仅消费已取得准入的具体 Session。
-  - 不负责 `B1` 外部入参校验、模型底层协议编解码、上下文压缩算法、对外宿主事件 JSON 投影或具体工具实现（分别归属 `sdk`、`provider`、`context`、`wails`/`sdk` 与 `tools`）。
-  - 不允许脱离主 Run 的后台孤儿子代理，不支持运行中向子代理追加指令（需调整方向时取消并重新委派），也不在会话空闲时被迟到子报告自动唤醒新主 Run。
+  - 不持有进程级全局 `Emitter`，不负责跨渠道流式节流、入站防抖排队、主人认证或消息格式投影（归属 `daemon` 与 `channel`）。
+  - 不负责会话创建、打开、关闭、历史分页或 SQLite 元数据维护（归属 `core/session` 与 `storage`）；仅消费已取得准入的具体 `*session.Session`。
+  - 不负责外部入参校验、模型底层协议编解码、上下文压缩算法或具体业务工具实现（分别归属 `daemon`/`config`、`provider`、`context` 与 `tools`）。
+  - 不允许脱离主任务的后台孤儿子代理，不支持向运行中子代理追加指令（需调整方向时取消并重新委派），也不支持子代理汇报在会话空闲时自动唤醒新主任务。
 
 ## 2. 对外接口
 
@@ -28,83 +29,104 @@ read_when: 开发或修改纯运行期执行调度 Coordinator、主/子同构 R
 ### 构造与装配依赖
 
 - `NewCoordinator(deps CoordinatorDependencies) *Coordinator`
-  - 注入依赖：`Config *config.Config`（启动期只读不可变配置）、`Registry *tools.ToolRegistry`、`ModelClient modelcall.Client`（纯净单次模型请求器）、`Compressor *context.Compressor`（上下文压缩器）、`Executor *toolexecution.Executor`（工具批执行器）、`ApprovalGate *approval.Gate`（主代理审批门控，已注入 `Emitter`）、`Hooks *hook.Dispatcher` 与 `Emitter func(core.Event)`（跨会话共享的事件发射出口）；模型默认重试策略（最多 8 次、总超时 10 分钟、阶梯退避）、提交/摘要超时、最大轮次（100）与并发子代理上限（10）均内聚为 `run` 包内常量，运行期诊断日志直接经进程默认 `slog` 写入 `praxis.log`。
+  - 注入依赖：`Catalog *core.ModelCatalog`（启动期冻结只读模型目录）、`Agents core.AgentDefinitions`（启动期冻结主/子代理定义）、`Registry *tools.ToolRegistry`（并发安全工具注册表）、`ModelClient modelcall.Client`（纯净单次模型请求器）、`Compressor *context.Compressor`（上下文压缩器）、`Executor *toolexecution.Executor`（零全局事件出口的工具批执行器，按批接收 `Emit`）、`ApprovalGate *approval.Gate`（零全局事件出口的主代理审批门控，按次 `ForRun` 接收 `Emit`）、`Hooks *hook.RunDispatcher`（5 组运行期扩展钩子）与可选 `BuildSystemPrompt func(workDir string) string`（动态主系统提示词装配函数，未设置时回退至主代理静态 `Instructions`）。
+  - `Coordinator` 零 `Emitter` 依赖；模型默认重试策略（最多 8 次、单次总超时 10 分钟、阶梯退避 1s/3s/5s/10s/30s）、提交超时（30 秒）、摘要超时（2 分钟）、最大轮次（100）与并发子代理上限（10）内聚为 `run` 包内常量；运行期诊断日志经进程默认 `slog` 写入 `praxis.log`。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `Coordinator` | `StartMainRun(ctx, sess *session.Session, req StartMainRunRequest) (SubmitResult, error)` | 同步冻结配置、占槽、创建任务 Context 与 RunID；异步处理，回执仅 RunID |
-| `Coordinator` | `StartCompaction(ctx, sess *session.Session, req CompactSessionRequest) (*CompactionOp, error)` | 同步核验模型并独占主槽启动空闲会话主动上下文压缩，返回 `CompactionOp` 供 SDK 释放会话短操作资格后等待结果；与主 Run 互斥且受 `StopSession` / `Shutdown` 取消收敛 |
-| `CompactionOp` | `Wait(ctx) (CompactResult, error)` | 等待后台主动压缩完成并释放主槽；调用方 `ctx` 取消或超时时同步取消后台摘要请求并返回 `ctx.Err()` |
-| `Coordinator` | `StopRun(ctx, projectID, sessionID, agentID, runID) error` | 精确命中该次提交、主 Run 或子 Run，只请求停止，不等待结算 |
-| `Coordinator` | `StopSession(ctx, projectID, sessionID) error` | 关门后等待正在执行的输入检查自然结束；已进入写入或运行则请求停止，等主槽释放 |
-| `Coordinator` | `ResolveApproval(ctx, decision) error` | 以主槽核对项目、会话、主代理及 Run，再将内部 Decision 交给审批门按调用 ID 裁决 |
-| `Coordinator` | `ActiveSnapshot(projectID, sessionID) RuntimeSnapshot` | 提交期无虚构开始时间，运行期含实时状态、开始时间和统计 |
-| `Coordinator` | `Shutdown(ctx) error` | 永久关停准入，取消所有提交及运行，等主子任务退出 |
+| `Coordinator` | `StartMainRun(ctx context.Context, sess *session.Session, req MainRunRequest) (*MainRun, error)` | 持会话短操作资格同步完成模型核验、主槽占用、分配 `RunID`、前置输入检查与用户消息同步落盘；任一步失败立即释放主槽并直接返回 `error`；落盘成功后同步构造绑定 `req.OnEvent` 的正式执行体并启动后台执行，返回 `*MainRun` 供调用方释放短操作资格后等待终态 |
+| `MainRun` | `RunID() string` | 返回本次主任务已分配的只读 `RunID`（构造即固定，无并发写） |
+| `MainRun` | `Wait(ctx context.Context) (MainRunResult, error)` | 阻塞等待主任务完成结算并释放主槽后返回完整 `MainRunResult`；仅当调用方自身 `ctx` 取消或超时且任务尚未结束时返回 `ctx.Err()`，不因等待方退出而隐式取消已接纳任务 |
+| `Coordinator` | `StartCompaction(ctx context.Context, sess *session.Session, req CompactSessionRequest) (*Compaction, error)` | 持会话短操作资格同步核验模型并独占主槽启动空闲会话主动上下文压缩，返回 `*Compaction` 供调用方释放短操作资格后等待结果；与 `StartMainRun` 共用主槽严格互斥 |
+| `Compaction` | `Wait(ctx context.Context) (CompactResult, error)` | 等待后台主动压缩完成并释放主槽；调用方 `ctx` 取消或超时时同步取消后台摘要请求并返回 `ctx.Err()` |
+| `Coordinator` | `SessionStatus(sessionID string) SessionStatus` | 按 `sessionID` 从统一主槽返回会话当前运行状态轻量枚举（`SessionIdle` / `SessionRunning` / `SessionCompacting`），不拷贝统计或子代理列表 |
+| `Coordinator` | `PendingApproval(sessionID string) (approval.PendingInfo, bool)` | 按 `sessionID` 核对当前活跃 `slotRun` 后委托 `ApprovalGate` 查询当前挂起的人工审批摘要（`SessionID`、`AgentID`、`RunID`、`CallID`、`ToolName`）；无活跃主任务或无挂起审批时返回 `false` |
+| `Coordinator` | `ResolveApproval(ctx context.Context, decision approval.Decision) error` | 以主槽核对活跃 `slotRun` 的会话、主代理、RunID 与未停运状态后，委托 `ApprovalGate.Resolve` 执行一次性人工审批裁决 |
+| `Coordinator` | `StopActive(sessionID string) bool` | 按 `sessionID` 直接取消当前活跃主任务或主动压缩并返回是否命中，不阻塞等待结算，免除调用方先查坐标再回传停止 |
+| `Coordinator` | `StopRun(ctx context.Context, sessionID, agentID, runID string) error` | 按 `(sessionID, agentID, runID)` 精确命中当前活跃主任务或其下指定子代理并立即发出取消信号，不阻塞等待结算；未命中返回 `generic.not_found` |
+| `Coordinator` | `StopSession(ctx context.Context, sessionID string) error` | 在会话关门并排空短操作后调用，向当前会话主槽（`slotRun` 或 `slotCompaction`）发出取消信号并等待主槽彻底释放 |
+| `Coordinator` | `Shutdown(ctx context.Context) error` | 永久封闭准入，向全部活跃主槽发出取消并共享调用方退出预算等待所有主子任务与主动压缩收尾释放 |
 
-> **包内私有（不对外暴露）**：`Run`、`loop`（含 `loopParams` / `turnResult`）与 `SubagentGroup` 均为 `backend/internal/core/run` 包内实现；`SubagentGroup` 对工具层实现 `tools.SubagentRuntime` 接口。
+> **包内私有（不对外暴露）**：`agentRun`、`loop`（含 `loopParams` / `turnResult`）与 `SubagentGroup` 均为 `backend/internal/core/run` 包内实现；`SubagentGroup` 对工具层实现 `tools.SubagentRuntime` 接口。
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`、`backend/internal/config`、`backend/internal/core/session`（消费已打开的 `*session.Session` / `*session.Agent`）、`backend/internal/context`、`backend/internal/modelcall`、`backend/internal/tools`、`backend/internal/core/run/{approval,toolexecution,hook}`、`backend/internal/platform`（生成内部 `RequestID`）。
+- 消费的下层端口：`backend/core`、`backend/internal/core/session`（消费已打开的 `*session.Session` / `*session.Agent`）、`backend/internal/context`、`backend/internal/modelcall`、`backend/internal/provider`（仅 `Request` / `ToolCall`）、`backend/internal/tools`、`backend/internal/core/run/{approval,toolexecution,hook}`、`backend/internal/platform`（ID 生成与单调秒表）。
 - 遵守的共享契约：`contract-history-jsonl`、`contract-error-protocol`、`contract-events`、`contract-validation`。
 
 ## 4. 核心数据结构与状态不变量
 
-- `Coordinator.mu` 只保护停运标记和按全局唯一 SessionID 定位的主任务槽（`mainSlot`）。`mainSlot` 显式持有操作类型枚举 `kind`（`slotRun` / `slotCompaction`）、`projectID`、`sessionID`、`agentID`、`runID`（仅 `slotRun` 分配）、原会话引用、冻结模型配置、任务上下文及完成信号；`StartMainRun` 与 `StartCompaction` 共用私有辅助方法 `acquireMainSlot` 执行模型查询、停运/占槽互斥与登记，`hook.UserInput` 仅在正式主 Run 提交链路构造。运行请求和快照类型属于本包。`slotRun` 提交期、`slotCompaction` 与正式 Run 共用同一独占权，不提前构造运行计时或统计；`slotCompaction` 不分配 `runID`，`ActiveSnapshot` 返回空快照且 `StopRun` 不命中，但受 `StopSession` 与 `Shutdown` 立即取消并等待主槽释放。
-- SDK 已完成 B1。持有短操作资格时，Coordinator 同步检查停运、模型与档位和主槽，冲突返回 `agent.executing`，无可用选择为 `model.not_configured`。生成 RunID 并登记成功后才交付回执；占槽前拒绝不发任务事件。工作由应用托管，不继承返回即失效的请求 Context。
-- 没有正式运行时由 Coordinator 发 `run_not_started`；正式运行后只走 `run_ended` 或 `run_exited_uncommitted`。所有出口最终释放同一槽，已结束任务的停止意图不得命中新的槽。
-- **内部业务回调与运行期事件来源归属不变量**：
-  - `Coordinator`、`toolexecution.Executor` 与 `approval.Gate` 在装配期统一注入进程级只读 `Emitter func(core.Event)`，包内私有 `loop` 直接复用同一 `Emitter`；运行期各层仅按值传递不可变 `core.EventSource`（`Run` 绑定 `(ProjectID, SessionID, AgentID, RunID)`，`loop` 按轮在值副本上补齐 `TurnID` 并透传至 `toolexecution` 与 `approval`）；`modelcall` 与通用 `hook.Dispatcher` 保持零 `Emitter`。
-  - **对内真正驱动业务状态与控制流的通知使用极简强类型 Callback**：
-    - `Run.recordTurn(turnResult)` 函数回调：累加 `Run.stats` 并维护最新答复正文（主代理取最后一轮答复，子代理保留最近一次可读阶段成果）；
-    - `approval` 的 `OnWaitingChanged(waiting bool)`：由主代理 `Run` 自己原子切换 `Run.status`（`waiting` <-> `executing`）并发射 `agent_state_changed`；
-    - `modelcall.Stream` 的 `onDelta(Delta)`：流式增量消费。
-  - **全部运行期事件携带统一 `core.EventSource` 直发 `Emitter`**：对外传输协议裁剪与 JSON 投影隔离在 `sdk/events.go` 与 `wails/bindings/events.go` 边界。
+- **公开请求、句柄、状态枚举与终态结果**：
+  - `SessionStatus` 字符串枚举定义会话运行期三态：`SessionIdle`（`"idle"`）、`SessionRunning`（`"running"`）、`SessionCompacting`（`"compacting"`），与持久化归档枚举 `core.SessionState` 正交分离。
+  - `MainRunRequest` 包含 `Prompt string`、`Model core.ModelChoice`、`ExtraSystemPrompt string` 与可选 `OnEvent func(core.Event)`；`OnEvent` 为当次主任务专属事件回调，未传入时在入口归一化为空函数，调用方须确保 `OnEvent` 并发安全以承受只读工具并行段的多协程回调。
+  - `MainRun` 持有不可变 `runID string`、终态信号 `done chan struct{}` 与单写者终态结果 `result MainRunResult`（经 `close(done)` 建立 happens-before 可见性，零锁读取）。
+  - `MainRunResult` 包含 `RunID string`、`Outcome core.RunOutcome`、`Committed bool`、`FinalText string`、`Error *core.Failure`、`Stats core.RunStats`、`Totals core.AgentTotals` 与 `DurationMS int64`；`Committed == true` 标志 `run_summary` 已同步刷盘，`FinalText` 为主代理最后一轮落盘的 `assistant` 正文（末轮无文本块或空回复时为空串）。
+  - `CompactSessionRequest`、`Compaction` 与 `CompactResult` 承载空闲主动压缩参数、等待句柄与前后估算 Token 统计。
+- **单会话主槽与单一权威状态源不变量**：
+  - `Coordinator.mu` 仅保护停运标记 `closed bool` 与按 `sessionID` 索引的主槽表 `slots map[string]*mainSlot`。
+  - `mainSlot` 持 `ctx`、`cancel`、`done chan struct{}`、`kind`（`slotRun` / `slotCompaction`）、`sessionID`、`agentID`、`runID`（仅 `slotRun` 分配）、`sess`、`model`、`stopCause` 与 `run *agentRun`。
+  - `StartMainRun` 与 `StartCompaction` 共用私有 `acquireMainSlot` 在 `Coordinator.mu` 下执行模型查表、停运检查与主槽互斥占用，冲突返回 `agent.executing`，模型未命中返回 `model.not_configured`。
+  - 任何在 `StartMainRun` 成功返回后存续的 `slotRun` 均保证原始 `user` 消息已同步落盘、`slot.run` 非空且 `runID` 固定；主任务只有唯一正式运行路径与唯一终态出口，启动前失败直接作为 `StartMainRun` 的 `error` 返回。
+  - 运行态真相全部收敛于内核持有方：会话运行态由 `Coordinator.SessionStatus` 提供，挂起审批由 `Coordinator.PendingApproval`（底层归属 `ApprovalGate`）提供，终态正文与结算统计由 `MainRun.Wait` 直接交付；消费方仅维护局部展示状态，不镜像运行期权威数据。
+  - **先释槽再唤醒不变量**：`runMain` 与 `runCompaction` 退出时严格先调用 `c.release(slot)` 删除主槽并关闭 `slot.done`，再执行 `close(done)` 唤醒 `Wait`，保证调用方从 `Wait` 返回后立即发起下一次任务绝不误撞忙态。
+- **按次注入的事件回调与来源归属不变量**：
+  - `Coordinator`、`toolexecution.Executor` 与 `approval.Gate` 在装配期均不持有全局 `Emitter`；单次主任务的 `emit func(core.Event)` 在 `StartMainRun` 中由 `req.OnEvent` 绑定至 `*agentRun`，并在本次执行树内单向透传：
+    - `agentRun` 自身发射 `run_started`、`agent_state_changed`、`model_request_started`（含自动压缩 `summary` 阶段，供渠道展示压缩进度）、`model_request_ended`、`run_ended` / `run_exited_uncommitted`；
+    - 包内私有 `loop` 直接接收 `emit` 发射 `turn_started`、`turn_ended`、`text_delta`、`thinking_delta`、`tool_call`；
+    - `toolexecution.BatchRequest` 随当轮批请求携带 `Emit` 发射 `tool_started`、`tool_result`；
+    - `approval.Gate.ForRun(approval.RunContext)` 随当次主任务携带 `Emit` 发射 `tool_approval_required`、`tool_approval_resolved`；
+    - `SubagentGroup` 继承所属主任务的 `emit`，每条事件按值携带各自 `(SessionID, AgentID, RunID, TurnID)`，消费方按 `AgentID` 过滤主/子输出。
+  - 驱动内核控制流的强类型内部回调保持极简：`agentRun.recordTurn(turnResult)`（累加统计并维护最新答复正文）、`approval.RunContext.OnWaitingChanged(waiting bool)`（由主代理 `agentRun` 原子切换等待态并发射 `agent_state_changed`）以及 `modelcall.Stream` 的 `onDelta(Delta)`；`modelcall` 与 `hook.RunDispatcher` 保持零事件回调。
 - **单次模型尝试收口与重试不变量**：
-  - `Run` 通过单一私有方法调用 `modelcall.Retry(ctx, defaultRetryPolicy, attempt)` 统一承接 `iteration`（`Stream`）、`summary`（`Complete`）与 `risk_review`（`Complete`）；
-  - 每次 `attempt(attemptCtx, retryCount)` 严格按序执行：生成内部 `RequestID` -> `BeforeModelRequest` Hook -> 发射 `model_request_started(retryCount)` -> 调纯净 `modelClient.Complete` 或 `Stream` -> 失败时以独立提交超时（30 秒）调 `Session.AppendHistory` 落盘 1 条 `core.ModelRequestError`（含 `Stage`、`Error`、`Partial`、`Timing`），主动中止/取消时落盘 1 条 `core.ModelRequestInterrupted`（含 `Stage`、`Partial`、`Timing`，不含 `Failure`；任何已上报 `Usage` 仍经 `model_request_ended` 与 `RunStats` 计入统计，并由 `Session` 推 `history_appended`）-> 发射 `model_request_ended(retryCount)` -> 锁外调用 `AfterModelRequest`；
-  - 若 `BeforeModelRequest` 返回非取消错误（`generic.internal_error`）或 `ModelRequestError`/`ModelRequestInterrupted` 写盘失败（以 `execution_storage_error` 为唯一主错经 `%w` 返回，原错误以 `%v` 附作诊断上下文写入 `praxis.log`，不污染 `errors.Is` 取消分支），因均为不可重试错误，`modelcall.Retry` 自动立即终止且绝不重试。
-- **主/子同构纯单 Agent `Run` 与审批归属不变量**：
-  - `Run` 持有本次执行绑定依赖与冻结快照（`ID`、`Session`、`Agent`、`Model`、`SystemPrompt`、`Tools *tools.ToolSet`、`Authorizer toolexecution.Authorizer`）、无锁实时运行态（`waiting atomic.Bool`、`stats atomic.Pointer[core.RunStats]` 配合单调 `Span` 秒表）与生命周期控制（`ctx`）；
-  - **审批完全归属主代理 `Run`**：仅主代理在构造 `Run` 时通过 `approval.Gate.ForRun(...)` 绑定 `*approval.RunGate` 作为 `Authorizer`，并注入绑定 `stage: "risk_review"` 的非流式 `CompleteReview` 与 `OnWaitingChanged`；子代理 `Authorizer == nil`；`loop` 仅透传 `toolexecution.Authorizer` 接口，零 `approval` 包依赖；
-  - `Run` 不缓存跨任务的上下文和历史偏移；主用户正文由本轮任务保留，按值交给审批门和终态观察者，退出即释放。
-- **`SubagentGroup`（绑定当次主 Run 的子代理调度与汇报唯一所有者）**：
-  - 仅归单次主 Run 所有，持局部 `mu` 管理：`closed bool`、`slots map[string]*subagentSlot`（活跃与已结束子代理）、`active int`（严格 `<= 10`）、去重有序的 `reports` 队列与唤醒通道 `signal`（无子代理指令队列）。
-- **主子严格同生共死不变量**：
-  - 任一子代理 `ctx` 由所属主 Run `ctx` 派生；主 Run 任何路径结算写入 `run_summary` 前必先调用 `SubagentGroup.CloseAndWait()`：置 `closed = true` 拒绝新派发 -> 锁外取消全部活跃子代理 -> 逐个 `<-slot.done` 等待彻底落盘结算；保证主 Run 进入任意终态时活跃子代理数恒为 0。
+  - `agentRun` 通过单一私有方法调用 `modelcall.Retry(ctx, defaultRetryPolicy, attempt)` 统一承接 `iteration`（流式 `Stream`）、`summary`（非流式 `Complete`）与 `risk_review`（非流式 `Complete`）；
+  - 每次 `attempt(attemptCtx, retryCount)` 严格按序执行：生成内部 `RequestID` -> `BeforeModelRequest` Hook -> 发射 `model_request_started(retryCount)` -> 调纯净 `modelClient.Complete` 或 `Stream` -> 失败时以独立 `commitTimeout`（30 秒）调 `Session.AppendHistory` 落盘 1 条 `core.ModelRequestError`（含 `Stage`、`Error`、`Partial`、`Timing`），主动中止/取消时落盘 1 条 `core.ModelRequestInterrupted`（含 `Stage`、`Partial`、`Timing`，已上报 `Usage` 仍经 `model_request_ended` 与 `RunStats` 计入统计）-> 发射 `model_request_ended(retryCount)` -> 锁外调用 `AfterModelRequest`；
+  - `BeforeModelRequest` 返回非取消错误（`generic.internal_error`）或尝试记录写盘失败（升级为主错 `execution_storage_error`，原错误以 `%v` 附作诊断上下文写入 `praxis.log`）均为不可重试错误，`modelcall.Retry` 立即终止。
+- **主/子同构单 Agent `agentRun`、`SubagentGroup` 与主子同生共死不变量**：
+  - 主/子代理共用同一 `agentRun` 结构与私有 `loop`；审批门控仅归属主代理（子代理 `Authorizer == nil`）；
+  - `SubagentGroup` 归单次主任务独占，持局部 `mu` 管理 `closed bool`、`slots map[string]*subagentSlot`、`active int`（严格 `<= 10`）、去重有序的 `reports` 队列与唤醒通道 `signal`；
+  - 任一子代理 `ctx` 由所属主任务 `ctx` 派生；主任务在任意终态写入 `run_summary` 前必先调用 `SubagentGroup.CloseAndWait()`：置 `closed = true` 拒绝新派发 -> 锁外取消全部活跃子代理 -> 逐个 `<-slot.done` 等待彻底结算；保证主任务结束时活跃子代理数恒为 0。
 
 ## 5. 关键流程与并发/异常边界
 
-### 从提交到正式运行
+### 主任务同步接纳与启动（`StartMainRun`）
 
-1. 占槽后异步调用 `BeforeUserInput`。只有主用户消息走该检查。按 `contract-error-protocol` 区分拒绝、故障、外层任务取消或超时。首错、任务取消或超时、关闭拒绝进入提交点、输入写入失败均以 `run_not_started` 终止；不发开始事件、不结算、不计次、不调后置输入或运行 Hook。
-2. **取消与关门**：普通关闭或删除遇到正在执行的输入检查，等它自然返回；不强杀 Hook。`BeginInputCommit` 在 Session 锁下决定关门与写入先后；取得资格后，在主槽短锁下检查取消并标记进入写入，StopRun 与此步骤互斥。任一步未通过都不写。停运回调即使遇到尚未标记写入的任务也必须登记停止意图并等待，不能只扫描正式 Run。应用停运可直接取消输入检查。两把锁不嵌套，均不跨 I/O。
-3. 以独立提交超时（30 秒）提交原始 `user` 消息，`Session.AppendHistoryAndSync` 成功才跨越分界线。写入中只记录停止意图，不撤销写入。成功后发 `history_appended(user)`，确定正式开始时间并发出 `run_started`。失败走未启动出口，不发布假消息。
-4. 同步 `AfterUserInput`。若写入中已请求停止，直接中断结算，禁止请求模型；否则执行 `BeforeRun`。拦截时保留原文并按失败结算；不重复追加用户消息。子任务使用 `directive`，不触发两个用户输入 Hook，仍需独立执行与收尾。
+1. 调用方持有 `sess.Acquire()` 短操作资格调用 `Coordinator.StartMainRun(ctx, sess, req)`。
+2. `acquireMainSlot` 校验模型目录、检查 `ctx.Err()`、确认未停运且 `c.slots[sessionID] == nil`，分配 `runID` 并登记 `slotRun` 主槽。
+3. 同步执行 `commitInput`（派生同时受外层 `ctx` 与 `slot.ctx` 取消约束的检查上下文）：
+   - 执行 `Hooks.BeforeUserInput`，按 `contract-error-protocol` 区分输入拒收（`input.rejected` + 受控纯文本 `message`）、钩子故障（`generic.internal_error`）与取消/超时；
+   - 调用 `sess.BeginInputCommit()` 裁定会话未关门，并在 `Coordinator.mu` 短锁下确认 `slot.stopCause == nil`；
+   - 以独立 `commitTimeout`（30 秒）调用 `sess.AppendHistoryAndSync` 将原始 `user` 消息同步刷盘（失败或超时归类 `storage_error` / `execution_storage_error`）；
+   - 上述任一步失败时立即调用 `c.release(slot)` 释放主槽并直接向调用方返回 `error`，不发射任何 Run 事件、不计次、不结算、不调用 `AfterUserInput` 或 `AfterRun`。
+4. 原始 `user` 消息落盘成功后，在 `StartMainRun` 返回前同步构造绑定当次 `emit`、`SubagentGroup`、`ToolSet` 与 `*approval.RunGate` 的正式 `*agentRun`，在 `Coordinator.mu` 下登记 `slot.run = r`，创建 `*MainRun` 句柄并启动 `go c.runMain(slot, r, input, handle)`，立即返回 `handle, nil`；调用方随即释放 `sess.Acquire()` 短操作资格，再阻塞等待 `handle.Wait(ctx)`。
 
-### 执行与结算
+### 主任务后台执行与终态结算（`runMain` -> `agentRun.execute` -> `settle`）
 
-1. 正式 Run 以 `Session.ReadContextHistory` 与 `context.Build` 取得初始上下文，绑定冻结配置、工具集、模型调用与回调。
-2. 构造私有 `loopParams`（注入绑定好阶段的 `completeSummary`、`streamIteration` 以及 `source`、`tools`、`authorizer`）并委托同包私有 `loop.execute(ctx, modelCtx, params, r.recordTurn)` 驱动多轮 ReAct；各层经共享 `Emitter` 与值传递的 `core.EventSource` 直接投递事件，主代理审批等待经 `OnWaitingChanged` 切换 `Run.waiting`，每轮结束经 `r.recordTurn` 原子累加 `result.stats` 至 `Run.stats`（主代理保存最终答复文本用于终态观察，子代理同时记录最新非空 `assistantMessage` 正文作终态汇报备选）；
-3. 主任务任意正式终态先 `SubagentGroup.CloseAndWait()`，确保子任务全部退出。各 Agent 在独立提交上下文写 `run_summary`；成功才 `agent.RecordSettlement` 并发出 `run_ended`，否则发 `run_exited_uncommitted`，不虚增累计。
-4. 调用 `AfterRun` 交付终态与结算确认信息（同次用户正文、最终答复及已确认累计），错误仅记诊断。释放主槽并通知等待者，不能在 Hook 结束前接纳下一次提交。非正常进程退出由冷开恢复，不自动重跑。
+1. `runMain` 发射 `core.RunStarted`，并以独立 `commitTimeout` 同步执行 `Hooks.AfterUserInput`。
+2. `agentRun.execute` 先检查 `r.ctx.Err()`（若提交后立即被停止则跳过模型调用直接进入结算）；随后执行 `Hooks.BeforeRun`，经 `Session.ReadContextHistory` 与 `context.Build` 构造初始 `ModelContext`，委托同包私有 `loop.execute(r.ctx, modelCtx, params, r.recordTurn)` 驱动多轮 ReAct（详见 [loop.md](./loop.md)）；`r.recordTurn` 原子累加 `stats` 并更新 `finalText`（主代理每次 `assistant` 落盘均按本轮正文覆盖 `finalText`，子代理保留最近一次非空阶段正文作终态汇报备选）。
+3. 离开循环后，主任务先执行 `SubagentGroup.CloseAndWait()` 收尾全部子代理，再进入唯一终态出口 `settle(err)`：
+   - 计算终态 `Outcome`（`completed` / `interrupted` / `failed`）与受控 `core.Failure`（存储错误优先于取消）；
+   - 以独立 `commitTimeout` 调用 `Session.AppendHistoryAndSync` 写入 `run_summary`：写盘成功时执行 `agent.RecordSettlement` 并发射 `core.RunEnded`（`Committed = true`）；写盘失败时不虚增累计，置 `Committed = false`、`Outcome = failed`、`Error = execution_storage_error` 并发射 `core.RunExitedUncommitted`；
+   - 以独立 `commitTimeout` 调用 `Hooks.AfterRun` 交付终态与已确认累计（错误仅记诊断日志），返回 `MainRunResult`。
+4. `runMain` 写入 `handle.result`，并在 `defer` 中严格按 `c.release(slot)` -> `close(handle.done)` 顺序释放主槽并唤醒 `MainRun.Wait`。
 
-### 空闲主动上下文压缩（`StartCompaction`）
+### 空闲主动上下文压缩（`StartCompaction` -> `Compaction.Wait`）
 
-1. 在持有会话短操作资格时通过 `acquireMainSlot(..., slotCompaction)` 核验配置模型（未命中返回无参 `model.not_configured`）并独占主槽（与主 Run 互斥，冲突返回 `agent.executing`），立即返回 `*CompactionOp` 供 SDK 释放短操作资格再等待；后台退出时严格先释放主槽再关闭 `op.done`，确保返回后新提交不会误撞忙态。
-2. 后台经 `Session.ReadContextHistory` 与 `context.Build` 组装主代理活跃上下文，通过 `tools.DescribeToolSet(Registry.ToolsForRole(core.AgentRolePrimary), tools.SubagentDescriptors(core.AgentRolePrimary))` 构建不含执行句柄的只读工具目录视图并填充估算必需字段，直接调用 `CoordinatorDependencies.Compressor.Compact` 执行压缩：全程仅走 `BeforeCompression` / `AfterCompression` 压缩 Hook（`RunID` 为空），不伪造 `RunID`，不触发用户输入/Run/模型 Hook，不发射运行期流事件或写入 `run_summary`、`ModelRequestError` / `ModelRequestInterrupted`。
-3. 每次摘要请求均以 `summaryTimeout` 与 `modelcall.Retry(defaultRetryPolicy)` 调用非流式 `ModelClient.Complete`，跨全部摘要分片与重试精确累加 `Attempts` 与 `TotalUsage`；若主槽未取消而摘要阶段超时，以独立根因包装为 `execution_timeout`（`stage: "summary"`）。
-4. 若无可压缩新消息（`Changed == false`）直接返回前后估算 Token 且不写盘；否则在确认主槽未取消后，清空独立 `Summary.Usage` 并写入 `Summary.Compaction = &CompactionStats{ ModelRequests: attempts, Usage: usage }`，使用独立 `commitTimeout` 调用 `Session.AppendHistoryAndSync(commitCtx, primary, "", summaryEntry)` 同步刷盘（推送不带 `runId` 的 `history_appended`），成功后基于 `primary.Totals()` 调用 `AddModelUsage(attempts, usage)` 并经 `primary.RecordTotals` 原子刷新内存累计、保留原 `lastOutcome`。
-5. 取消归类区分调用方取消与生命周期取消：`CompactionOp.Wait` 因调用方 `ctx` 结束取消后台时归 `context.Canceled`（由 SDK 映射为 `request_canceled` / `request_timeout`），由 `StopSession` / `Shutdown` 触发的取消归 `execution_cancelled`；历史读盘或同步刷盘失败归 `execution_storage_error`。
+1. 在持有 `sess.Acquire()` 短操作资格时通过 `acquireMainSlot(..., slotCompaction)` 核验配置模型并独占主槽，立即返回 `*Compaction` 供调用方释放短操作资格后再调用 `Wait(ctx)`；后台退出严格先 `c.release(slot)` 再 `close(done)`；压缩期间 `SessionStatus(sessionID)` 返回 `SessionCompacting`，渠道侧在发起压缩后即可实时推送压缩进度并在 `Wait` 返回后收尾。
+2. 后台经 `Session.ReadContextHistory`、`context.Build` 与只读工具目录视图 `tools.DescribeToolSet` 调用 `Compressor.Compact`；每次摘要请求以 `summaryTimeout`（2 分钟）与 `modelcall.Retry(defaultRetryPolicy)` 调用非流式 `ModelClient.Complete`，跨全部摘要分片与重试精确累加 `Attempts` 与 `TotalUsage`；全程仅走压缩前后 Hook，不分配 `RunID`，不发射运行期流事件，也不写 `run_summary` 或模型尝试记录。
+3. 无可压缩新消息（`Changed == false`）直接返回前后估算 Token 且不写盘；否则确认主槽未取消后以独立 `commitTimeout` 同步刷盘摘要条目并经 `primary.RecordTotals` 原子刷新累计（保留原 `lastOutcome`）。调用方 `ctx` 取消归 `context.Canceled`，`StopActive` / `StopSession` / `Shutdown` 取消归 `execution_cancelled`，摘要超时归 `execution_timeout`（stage 为 summary），读写失败归 `execution_storage_error`。
 
-- **主子工具协作（`SubagentGroup` 实现收窄后的 `tools.SubagentRuntime`）**：
-  - `ListSubagents() []tools.SubagentInfo` 拷贝 `slots` 快照；`ListSubagentDefinitions() []tools.SubagentDefinition` 从冻结配置过滤非 `primary` 定义；
-  - `StartSubagent(ctx, callID, assignment) (tools.SubagentStartedResult, error)` 校验未关组、配额未满、目标定义合法且 `allowedTools` 经 `ToolSet.ValidateDelegation`（返回 `([]tools.Tool, *tools.CallError)`）确认属于主代理授权的只读免审批可委派子集 -> 预占配额、向 `Session.RegisterSubagent` 登记统一 `*session.Agent`、发 `subagent_started` 后启子 Run；
-  - `WaitSubagents(ctx, agentIDs, waitAll) ([]tools.SubagentReport, error)` 响应 `ctx`（30s 超时仅返回 `timed_out`，不取消子代理）与 `signal`，返回去重后的阶段性与终态汇报；`ReportToMain(ctx, agentID, runID, text) error` 将子代理阶段性进展推入 `reports` 并唤醒 `signal`；`CancelSubagent(agentID) bool` 仅取消目标活跃子 Run 并返回是否命中。
-- **并发与锁边界**：`Coordinator.mu`、`SubagentGroup.mu` 只保护极短纯内存切换，严禁持锁调用模型、等待子报告/`done` 或发射事件；固定锁序 `Coordinator.mu -> SubagentGroup.mu`；共享 `Emitter` 并发安全，支持只读并发工具段并发调用。
-- **失败与取消边界**：`ctx` 取消归类 `interrupted`，故障归类 `failed` 并附稳定 `core.Failure`；回合中途中断必先投递 `turn_ended` 并回调 `recordTurn` 记账，再进入结算。
+### 主子协作、并发与锁边界
+
+- **主子工具协作（`SubagentGroup` 实现 `tools.SubagentRuntime`）**：
+  - `ListSubagents` 与 `ListSubagentDefinitions` 返回只读快照；
+  - `StartSubagent` 校验未封组、配额未满、目标定义合法且 `allowedTools` 经 `ToolSet.ValidateDelegation` 确认属主代理授权的只读免审批可委派子集 -> 预占配额、向 `Session.RegisterSubagent` 登记子代理、发 `subagent_started` 后以主任务派生 `ctx` 与同一 `emit` 启动子任务（子任务不触发用户输入 Hook）；
+  - `WaitSubagents` 监听 `ctx`（单次等待超时仅返回 `timed_out`，不取消子代理）与 `signal` 返回去重后的阶段性与终态汇报；`ReportToMain` 写入阶段进展并唤醒；`CancelSubagent` 仅取消目标活跃子代理。
+- **并发与锁边界**：
+  - `Coordinator.mu` 与 `SubagentGroup.mu` 只保护极短内存状态切换，严禁持锁执行磁盘 I/O、模型请求、等待 `slot.done`、执行 Hook 或调用 `OnEvent`；固定锁序 `Coordinator.mu -> SubagentGroup.mu`，且不与 `Session.mu` 嵌套。
+  - `StartMainRun` 同步提交期间持有 `sess.Acquire()` 短操作资格，`Session.Close` 先排空短操作再回调 `Coordinator.StopSession`，故 `StopSession` 遇到的全部主槽均已完成提交并可直接取消等待释放；`Shutdown` 置 `closed = true` 后对所有活跃主槽（含正在 `StartMainRun` 中执行 `BeforeUserInput` 的槽）立即发出取消并共享退出预算等待 `<-slot.done`。
+  - `StopActive` 命中 `slotRun` 时以用户手动停止取消（归类 `request_canceled`），命中 `slotCompaction` 时以生命周期取消立即中止摘要（归类 `execution_cancelled`）；`StopRun` 精确绑定 `(sessionID, agentID, runID)`，将用户对主/子代理的定向停止映射为 `request_canceled`，将级联取消、会话关闭或应用退出映射为 `execution_cancelled`；回合中途中断必先闭合 `turn_ended` 并回调 `recordTurn` 记账，再进入结算。
 
 ## 6. 代码落点
 
@@ -112,6 +134,7 @@ read_when: 开发或修改纯运行期执行调度 Coordinator、主/子同构 R
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（`Coordinator` 彻底剥离会话开关与历史加载，只做纯运行期调度）**：零 SQLite 依赖，与 `internal/core/session` 清晰分工，避免上帝对象与双层透传。
-- **取舍 2（极简业务 Callback + 构造期注入共享 `Emitter` 与值传递 `core.EventSource`）**：仅在真正影响内核状态/控制流的节点设回调（`recordTurn`、`OnWaitingChanged`、`onDelta`）；运行期事件出口在构造期一次性注入各无状态协作组件，运行期只传递轻量的 `core.EventSource` 值对象，既免除逐层闭包透传与重复 Observer 转发层，又将对外 JSON 投影严格隔离在 `sdk`/`wails` 边界。
-- **取舍 3（单次模型尝试 Hook/事件/失败落盘收口为 `Run` 私有方法 + `modelcall.Retry` 函数组合）**：三类模型场景（`StreamIteration`、`CompleteSummary`、`CompleteReview`）共用同一份 `Run` 内部重试闭包，既保持 `modelcall` 零业务耦合，又免去多余的装饰器结构体与阶段字符串透传。
+- **取舍 1（同步输入提交与 `*MainRun` / `*Compaction` 对称句柄）**：常驻服务场景下用户输入落盘为本地低延迟 I/O 且调用方本就需等待任务结果，在 `StartMainRun` 返回前同步完成输入检查与写盘使启动失败直接以 `error` 返回，返回后的 `*MainRun` 与 `*Compaction` 共享“同步占槽启动 -> 释放短操作资格 -> `Wait` 获取完整终态结果”的统一契约；前提是 `BeforeUserInput` Hook 保持轻量可控且响应 `ctx` 取消。
+- **取舍 2（按次注入 `OnEvent` 回调，主调度器零全局事件总线）**：单次主任务的实时事件回调随 `MainRunRequest` 传入并在执行树内单向透传（`agentRun` -> `loop` / `RunGate` / `toolBatch` / `SubagentGroup`），使事件直接归属到发起本次任务的局部展示作用域；前提是调用方传入的 `OnEvent` 必须并发安全以承受只读工具并行段的多协程回调。
+- **取舍 3（窄接口按职责拆分，拒绝大聚合快照）**：`Coordinator` 作为唯一权威状态源，按真实消费意图拆分出轻量 `SessionStatus`（三态枚举）、`PendingApproval`（审批单摘要）与 `StopActive`（直连取消），不对外拼接跨职责聚合快照对象，既免除调用方影子状态，又保持读取零冗余拷贝。
+- **取舍 4（单次模型尝试收口为 `agentRun` 私有方法 + `modelcall.Retry` 组合）**：`iteration`、`summary` 与 `risk_review` 三类调用共用同一份内部重试与落盘闭包，保持 `modelcall` 纯净无业务耦合，同时避免冗余装饰器与阶段分发层。

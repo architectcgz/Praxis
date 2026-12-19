@@ -1,5 +1,5 @@
 // Package approval 实现主代理高风险工具调用的分级审批门控与 auto 模式非流式风险审核。
-// 审批门控仅服务主代理，跨会话共享事件出口和待决表。
+// 审批门控仅服务主代理，跨会话共享待决表，事件回调按次绑定。
 package approval
 
 import (
@@ -16,14 +16,24 @@ import (
 
 const approvalResource = "approval"
 
-// RunContext 绑定单次主代理 Run 的冻结模型配置、会话实时审批模式与业务回调。
+// RunContext 绑定单次主代理 Run 的冻结模型配置、会话实时审批模式、事件回调与业务回调。
 type RunContext struct {
 	WorkDir          string
 	UserInput        string
 	Model            core.ModelConfig
 	ApprovalMode     func() core.ApprovalMode
+	Emit             func(core.Event)
 	CompleteReview   func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error)
 	OnWaitingChanged func(waiting bool)
+}
+
+// PendingInfo 描述当前挂起等待人工裁决的主代理审批单只读摘要。
+type PendingInfo struct {
+	SessionID string
+	AgentID   string
+	RunID     string
+	CallID    string
+	ToolName  string
 }
 
 // Decision 表示用户针对主代理待决审批单提交的单次人工裁决。
@@ -68,23 +78,22 @@ type pendingKey struct {
 type pendingEntry struct {
 	sessionID string
 	agentID   string
+	toolName  string
 	decision  chan bool
 }
 
 // Gate 管理全进程跨会话复用的主代理人工审批待决表。
 // mu 仅保护 pending 映射的插入、查找与摘除，严禁持锁调用模型、写日志或触发外部回调。
 type Gate struct {
-	emitter func(core.Event)
-	format  reviewFormat
+	format reviewFormat
 
 	mu      sync.Mutex
 	pending map[pendingKey]pendingEntry
 }
 
 // NewGate 构造无可变共享配置的跨会话主代理审批门控。
-func NewGate(emitter func(core.Event)) *Gate {
+func NewGate() *Gate {
 	return &Gate{
-		emitter: emitter,
 		format:  newReviewFormat(),
 		pending: make(map[pendingKey]pendingEntry),
 	}
@@ -103,6 +112,25 @@ func (g *Gate) ForRun(run RunContext) *RunGate {
 		gate: g,
 		run:  run,
 	}
+}
+
+// PendingForRun 查找指定主任务当前挂起的待审批项并返回只读副本。
+// 需审批工具串行执行，同一主 Run 至多存在 1 条挂起项。
+func (g *Gate) PendingForRun(sessionID, agentID, runID string) (PendingInfo, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for key, entry := range g.pending {
+		if key.runID == runID && entry.sessionID == sessionID && entry.agentID == agentID {
+			return PendingInfo{
+				SessionID: entry.sessionID,
+				AgentID:   entry.agentID,
+				RunID:     key.runID,
+				CallID:    key.callID,
+				ToolName:  entry.toolName,
+			}, true
+		}
+	}
+	return PendingInfo{}, false
 }
 
 // Resolve 处理前端提交的主代理单次人工审批裁决。
@@ -211,13 +239,14 @@ func (r *RunGate) waitForUserApproval(
 	r.gate.registerPending(key, pendingEntry{
 		sessionID: req.Source.SessionID,
 		agentID:   req.Source.AgentID,
+		toolName:  req.ToolName,
 		decision:  ch,
 	})
 
 	r.run.OnWaitingChanged(true)
 	defer func() {
 		r.gate.removePending(key, ch)
-		r.gate.emitter(core.Event{
+		r.run.Emit(core.Event{
 			Source:  req.Source,
 			Payload: core.ToolApprovalResolved{CallID: req.CallID},
 		})
@@ -234,7 +263,7 @@ func (r *RunGate) waitForUserApproval(
 		payload.RiskVerdict = assessment.verdict
 		payload.AIRiskReason = assessment.reason
 	}
-	r.gate.emitter(core.Event{Source: req.Source, Payload: payload})
+	r.run.Emit(core.Event{Source: req.Source, Payload: payload})
 
 	select {
 	case approved := <-ch:

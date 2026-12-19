@@ -21,10 +21,10 @@ var (
 	errStageTimeout = errors.New("model stage exceeded timeout")
 )
 
-// settle 是正式 Run 的唯一终态出口。只有持久化确认过的累计才能发布给外部及后续任务。
-func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
+// settle 是正式 agentRun 的唯一终态出口。只有持久化确认过的累计才能发布给外部及后续任务。
+func (r *agentRun) settle(err error) MainRunResult {
 	timing := r.span.End()
-	stats := *r.stats.Load()
+	stats := r.stats
 	totals := r.agent.Totals()
 	nextTotals := totals
 	nextTotals.AddRun(stats)
@@ -45,9 +45,10 @@ func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
 		slog.Warn("run failed", "run", r.id, "code", summary.Error.Code)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
-	_, writeErr := r.sess.AppendHistoryAndSync(ctx, r.agent, r.id, core.NewRunSummaryEntry(timing.FinishedAt, summary))
+	_, writeErr := r.sess.AppendHistoryAndSync(ctx, r.agent, core.NewRunSummaryEntry(timing.FinishedAt, summary))
 	cancel()
-	if writeErr == nil {
+	committed := writeErr == nil
+	if committed {
 		totals = nextTotals
 		r.agent.RecordSettlement(summary.Outcome, totals)
 		r.emit("", core.RunEnded{
@@ -71,7 +72,7 @@ func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
 		AgentID:     r.agent.ID(),
 		RunID:       r.id,
 		Role:        r.agent.Header().Role,
-		Committed:   writeErr == nil,
+		Committed:   committed,
 		Totals:      totals,
 		UserInput:   r.input,
 		FinalOutput: r.finalText,
@@ -84,10 +85,19 @@ func (r *Run) settle(err error) (core.RunOutcome, *core.Failure) {
 	observe, stop := context.WithTimeout(context.Background(), commitTimeout)
 	defer stop()
 	r.deps.Hooks.AfterRun(observe, result)
-	return summary.Outcome, summary.Error
+	return MainRunResult{
+		RunID:      r.id,
+		Outcome:    summary.Outcome,
+		Committed:  committed,
+		FinalText:  r.finalText,
+		Error:      summary.Error,
+		Stats:      stats,
+		Totals:     totals,
+		DurationMS: timing.DurationMS,
+	}
 }
 
-func (r *Run) cancelCode() core.ErrorCode {
+func (r *agentRun) cancelCode() core.ErrorCode {
 	expected := errSubagentUserStopped
 	if r.children != nil {
 		expected = errMainUserStopped
@@ -230,26 +240,6 @@ func stageTimeoutCause(stageCtx context.Context) error {
 		}
 	}
 	return errStageTimeout
-}
-
-// submitFailure 保留提交前未进入正式 Run 的组 A/B 错误映射（用于 run_not_started）。
-func submitFailure(err error) core.Failure {
-	if appErr, ok := errors.AsType[*core.Error](err); ok && appErr != nil && appErr.Code != "" {
-		return core.Failure{
-			Code:   string(appErr.Code),
-			Params: maps.Clone(appErr.Params),
-		}
-	}
-	switch {
-	case errors.Is(err, errExecutionCancelled):
-		return core.Failure{Code: string(core.ErrExecutionCancelled)}
-	case errors.Is(err, errMainUserStopped), errors.Is(err, context.Canceled):
-		return core.Failure{Code: string(core.ErrRequestCanceled)}
-	case errors.Is(err, context.DeadlineExceeded):
-		return core.Failure{Code: string(core.ErrRequestTimeout)}
-	default:
-		return core.Failure{Code: string(core.ErrInternal)}
-	}
 }
 
 // runFailure 是正式运行与模型尝试失败的唯一冻结契约出口，将内部错误单点投影为组 C 错误码与白名单参数。

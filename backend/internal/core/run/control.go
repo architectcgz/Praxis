@@ -2,38 +2,55 @@ package run
 
 import (
 	"context"
-	"time"
 
 	"praxis/core"
 	"praxis/internal/core/run/approval"
 )
 
-type ActiveRun struct {
-	AgentID   string
-	RunID     string
-	StartedAt time.Time
-	State     core.AgentState
-	Stats     core.RunStats
-}
+// SessionStatus 描述单会话在运行期调度器中的三态占用情况，与持久化归档状态正交。
+type SessionStatus string
 
-type RuntimeSnapshot struct {
-	Primary   *ActiveRun
-	Subagents []ActiveRun
-}
+const (
+	SessionIdle       SessionStatus = "idle"
+	SessionRunning    SessionStatus = "running"
+	SessionCompacting SessionStatus = "compacting"
+)
 
-func (c *Coordinator) ActiveSnapshot(sessionID string) RuntimeSnapshot {
+// SessionStatus 按 sessionID 返回当前会话在调度器主槽中的运行状态。
+func (c *Coordinator) SessionStatus(sessionID string) SessionStatus {
 	c.mu.Lock()
 	slot := c.slots[sessionID]
-	if slot == nil || slot.kind != slotRun {
-		c.mu.Unlock()
-		return RuntimeSnapshot{}
+	var kind slotKind
+	if slot != nil {
+		kind = slot.kind
 	}
-	r := slot.run
 	c.mu.Unlock()
-	if r == nil {
-		return RuntimeSnapshot{Primary: &ActiveRun{AgentID: slot.agentID, RunID: slot.runID}}
+
+	switch kind {
+	case slotRun:
+		return SessionRunning
+	case slotCompaction:
+		return SessionCompacting
+	default:
+		return SessionIdle
 	}
-	return RuntimeSnapshot{Primary: new(r.snapshot()), Subagents: r.children.snapshots()}
+}
+
+// PendingApproval 按 sessionID 查询当前活跃主任务挂起的人工审批摘要。
+func (c *Coordinator) PendingApproval(sessionID string) (approval.PendingInfo, bool) {
+	c.mu.Lock()
+	slot := c.slots[sessionID]
+	var agentID, runID string
+	valid := slot != nil && slot.kind == slotRun && slot.run != nil && slot.stopCause == nil
+	if valid {
+		agentID = slot.agentID
+		runID = slot.runID
+	}
+	c.mu.Unlock()
+	if !valid {
+		return approval.PendingInfo{}, false
+	}
+	return c.deps.ApprovalGate.PendingForRun(sessionID, agentID, runID)
 }
 
 func (c *Coordinator) ResolveApproval(ctx context.Context, decision approval.Decision) error {
@@ -47,6 +64,28 @@ func (c *Coordinator) ResolveApproval(ctx context.Context, decision approval.Dec
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "approval"}, nil)
 	}
 	return c.deps.ApprovalGate.Resolve(ctx, decision)
+}
+
+// StopActive 按 sessionID 取消当前活跃主任务或主动压缩，不阻塞等待结算，返回是否命中活跃主槽。
+func (c *Coordinator) StopActive(sessionID string) bool {
+	c.mu.Lock()
+	slot := c.slots[sessionID]
+	if slot == nil {
+		c.mu.Unlock()
+		return false
+	}
+	cause := errExecutionCancelled
+	if slot.kind == slotRun {
+		cause = errMainUserStopped
+	}
+	if slot.stopCause == nil {
+		slot.stopCause = cause
+	} else {
+		cause = slot.stopCause
+	}
+	c.mu.Unlock()
+	slot.cancel(cause)
+	return true
 }
 
 // StopRun 精确绑定原任务。锁外仅调用已经捕获的取消函数，不再按会话重新查找。
@@ -74,12 +113,12 @@ func (c *Coordinator) StopRun(ctx context.Context, sessionID, agentID, runID str
 	r := slot.run
 	c.mu.Unlock()
 	if r == nil {
-		return core.NewError(core.ErrConflict, nil, nil)
+		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
 	}
 	return r.children.stop(agentID, runID, errSubagentUserStopped)
 }
 
-// StopSession 只在会话关门并排空短操作后调用。输入检查未返回时只登记停止，不打断检查。
+// StopSession 只在会话关门并排空短操作后调用；此时若主槽仍存在，均已完成提交，可直接取消并等待释放。
 func (c *Coordinator) StopSession(ctx context.Context, sessionID string) error {
 	c.mu.Lock()
 	slot := c.slots[sessionID]
@@ -93,11 +132,8 @@ func (c *Coordinator) StopSession(ctx context.Context, sessionID string) error {
 	} else {
 		cause = slot.stopCause
 	}
-	cancel := slot.kind == slotCompaction || slot.committing
 	c.mu.Unlock()
-	if cancel {
-		slot.cancel(cause)
-	}
+	slot.cancel(cause)
 	return slot.wait(ctx)
 }
 
