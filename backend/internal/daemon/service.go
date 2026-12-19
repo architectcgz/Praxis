@@ -1,485 +1,371 @@
-// Package daemon 编排单文件常驻助手的生命周期、主人认证、消息防抖排队、快捷指令、流式回复与主动触达。
+// Package daemon 提供薄入站路由、主人认证、多机器人群聊去重、斜杠控制、事件投影与主动调度衔接。
 package daemon
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/big"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"praxis/core"
-	"praxis/internal/bootstrap"
 	"praxis/internal/channel"
 	"praxis/internal/channel/console"
 	"praxis/internal/channel/qq"
 	"praxis/internal/config"
-	"praxis/internal/core/run"
-	"praxis/internal/core/session"
-	"praxis/internal/platform"
+	"praxis/internal/engine"
+	"praxis/internal/mcp"
+	"praxis/internal/memory"
 	"praxis/internal/proactive"
+	"praxis/internal/skill"
+	"praxis/internal/storage/sqlite"
 )
 
 const (
-	stateKeyActiveSession = "active_session_id"
-	stateKeyOwnerOpenID   = "owner_openid"
-	stateKeyGroupOwners   = "owner_group_members"
-	stateKeyActiveModel   = "active_model_choice"
-	groupBindCodeTTL      = 5 * time.Minute
-	shutdownTimeout       = 30 * time.Second
-	outboundTimeout       = 30 * time.Second
+	stateKeyOwnerOpenID = "owner_openid"
+
+	roomBindCodeTTL = 10 * time.Minute
+	controlDedupTTL = 2 * time.Second
+	outboundTimeout = 30 * time.Second
+	consoleStreamMS = 60 * time.Millisecond
+	defaultStreamMS = 400 * time.Millisecond
+	defaultDedupMS  = 400 * time.Millisecond
+	defaultDebounce = 1200 * time.Millisecond
 )
 
-// Options 配置常驻守护服务的启动目录、通道模式与日志输出。
-type Options struct {
-	DataDir      string
-	ForceConsole bool
-	LogToStderr  bool
+// ReloadReport 汇总一次 /reload 原子热重载后的模型、智能体、技能与 MCP 状态。
+type ReloadReport struct {
+	ModelsCount int
+	AgentsCount int
+	MCPCount    int
+	SkillsCount int
+	ReloadedAt  time.Time
+	Note        string
 }
 
-type workKind uint8
+// ReloadFunc 由顶层装配根注入，负责执行配置、技能与 MCP 的原子热重载。
+type ReloadFunc func(ctx context.Context) (ReloadReport, error)
 
-const (
-	workUserMessage workKind = iota + 1
-	workScheduled
-)
-
-type queuedWork struct {
-	kind        workKind
-	targetID    string
-	replyAnchor string
-	prompt      string
-	extraSystem string
-	done        chan error
+// Dependencies 定义守护路由层构造期注入的全部只读协作依赖。
+type Dependencies struct {
+	Config     *config.Holder
+	DB         *sqlite.Database
+	Memory     *memory.Store
+	SkillStore func() *skill.Store
+	MCP        *mcp.Manager
+	Engine     *engine.Engine
+	Proactive  *proactive.Scheduler
+	Channel    channel.Channel
+	QQPool     *qq.BotPool
+	Reload     ReloadFunc
 }
 
-// runDisplay 承载单次主任务的局部流式展示状态；mu 仅保护文本缓冲与工具提示以承受并行只读工具事件回调。
-type runDisplay struct {
-	svc            *Service
-	primaryAgentID string
-	targetID       string
-	replyAnchor    string
-	stream         *channel.ThrottledStream
-
-	mu         sync.Mutex
-	textBuf    strings.Builder
-	toolStatus string
+type roomBindTicket struct {
+	roomID    string
+	alias     string
+	code      string
+	expiresAt time.Time
 }
 
-// Service 是常驻个人 AI 助手的唯一业务编排所有者。
-// mu 仅保护内存状态切换与队列元数据，严禁持锁执行网络 I/O、磁盘写盘或模型调用。
+type groupDedupKey struct {
+	roomID string
+	sender string
+	text   string
+}
+
+type groupDedupBatch struct {
+	roomID      string
+	text        string
+	agents      []string
+	replyTarget channel.OutboundTarget
+	timer       *time.Timer
+}
+
+// Service 是消息渠道与核心运行时引擎之间的薄协调服务。
+// mu 仅保护认证状态、短期绑定码表及防抖/去重定时器索引，持锁期间严禁执行 I/O、网络或引擎调用。
 type Service struct {
-	rt        *bootstrap.Runtime
-	ch        channel.Channel
-	lock      *platform.InstanceLock
+	deps      Dependencies
 	startedAt time.Time
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
 	bgWG      sync.WaitGroup
 
-	mu                 sync.Mutex
-	closing            bool
-	activeSess         *session.Session
-	currentModel       core.ModelChoice
-	ownerID            string
-	pairingCode        string
-	groupOwners        map[string]string
-	configGroupMembers map[string]bool
-	groupBindCode      string
-	groupBindExpiry    time.Time
-	debounceBuf        []channel.InboundMessage
-	debounceTimer      *time.Timer
-	queue              []queuedWork
-	workerRunning      bool
-
-	closeOnce sync.Once
-	closeErr  error
+	mu               sync.Mutex
+	closing          bool
+	ownerID          string
+	pairingCode      string
+	roomBindCodes    map[string]roomBindTicket
+	c2cDebounceBuf   []channel.InboundMessage
+	c2cDebounceTimer *time.Timer
+	c2cDebounceGen   uint64
+	groupDedup       map[groupDedupKey]*groupDedupBatch
+	recentControls   map[string]time.Time
 }
 
-// Open 初始化单实例锁、运行时装配、活跃主会话、默认模型与消息通道。
-func Open(ctx context.Context, opts Options) (*Service, error) {
-	root, err := config.ResolveDataRoot(opts.DataDir)
-	if err != nil {
-		return nil, err
+// NewService 构造常驻守护路由服务；构造后需调用 Init 完成主房间预热、绑定回填与主人初始化。
+func NewService(deps Dependencies) *Service {
+	runCtx, cancel := context.WithCancel(context.Background())
+	return &Service{
+		deps:           deps,
+		startedAt:      time.Now(),
+		runCtx:         runCtx,
+		runCancel:      cancel,
+		roomBindCodes:  make(map[string]roomBindTicket),
+		groupDedup:     make(map[groupDedupKey]*groupDedupBatch),
+		recentControls: make(map[string]time.Time),
 	}
-	lock, err := platform.AcquireInstanceLock(root.LockFile)
-	if err != nil {
-		return nil, err
-	}
-
-	parentCtx, parentCancel := context.WithCancel(context.Background())
-	svc := &Service{
-		lock:      lock,
-		startedAt: time.Now(),
-		runCtx:    parentCtx,
-		runCancel: parentCancel,
-	}
-
-	rt, err := bootstrap.Assemble(ctx, bootstrap.Options{
-		DataDir:           opts.DataDir,
-		LogToStderr:       opts.LogToStderr,
-		BuildSystemPrompt: svc.buildSystemPrompt,
-		RunScheduled:      svc.executeScheduled,
-		RunHeartbeat:      svc.executeHeartbeat,
-	})
-	if err != nil {
-		parentCancel()
-		_ = lock.Release()
-		return nil, err
-	}
-	svc.rt = rt
-
-	svc.ch = selectChannel(opts.ForceConsole, rt.Config.Channels.QQ, rt.HTTPClient)
-
-	savedModel, _, _ := rt.Database.GetDaemonState(ctx, stateKeyActiveModel)
-	svc.currentModel = resolveInitialModel(savedModel, rt.Config.Catalog)
-
-	if err := svc.initOwner(ctx); err != nil {
-		parentCancel()
-		_ = rt.CloseResources(context.Background())
-		_ = lock.Release()
-		return nil, err
-	}
-
-	sess, err := svc.loadOrCreateSession(ctx)
-	if err != nil {
-		parentCancel()
-		_ = rt.CloseResources(context.Background())
-		_ = lock.Release()
-		return nil, err
-	}
-	svc.activeSess = sess
-	return svc, nil
 }
 
-// Run 启动主动触达引擎与消息通道，阻塞直至 ctx 取消或通道返回致命错误。
-func (s *Service) Run(ctx context.Context) error {
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	s.printStartupBanner()
-
-	var proactiveWG sync.WaitGroup
-	proactiveWG.Go(func() {
-		_ = s.rt.Proactive.Run(runCtx)
-	})
-
-	chErr := s.ch.Run(runCtx, s.handleInbound)
-	cancel()
-	proactiveWG.Wait()
-	return chErr
+// Init 预热主伴侣房间、回填已持久化的 QQ 群房间绑定并初始化唯一主人身份或首次配对码。
+func (s *Service) Init(ctx context.Context) error {
+	if _, err := s.deps.Engine.EnsureC2CRoom(ctx); err != nil {
+		return err
+	}
+	if err := s.hydrateRoomBindings(ctx); err != nil {
+		return err
+	}
+	return s.initOwner(ctx)
 }
 
-// Close 在共享预算内停运主子任务、排空后台协程、关闭会话与底层存储并释放单实例锁。
-func (s *Service) Close(ctx context.Context) error {
-	s.closeOnce.Do(func() {
-		budget, cancel := context.WithTimeout(ctx, shutdownTimeout)
-		defer cancel()
+// PrintStartupBanner 向标准错误打印启动摘要及未绑定主人时的一次性 6 位配对码。
+func (s *Service) PrintStartupBanner() {
+	snap := s.snapshot()
+	chName := s.deps.Channel.Name()
 
-		s.mu.Lock()
-		s.closing = true
-		if s.debounceTimer != nil {
-			s.debounceTimer.Stop()
-			s.debounceTimer = nil
+	defaultModel := "(unconfigured)"
+	if snap != nil && snap.Catalog != nil {
+		if choice := snap.Catalog.DefaultChoice(); choice.Ref() != "" {
+			defaultModel = choice.Ref()
 		}
-		s.debounceBuf = nil
-		pendingQueue := s.queue
-		s.queue = nil
-		sess := s.activeSess
-		s.mu.Unlock()
+	}
+	agentCount := 0
+	if snap != nil {
+		agentCount = snap.Agents.Len()
+	}
 
-		for _, item := range pendingQueue {
-			if item.done != nil {
-				item.done <- context.Canceled
-			}
-		}
+	s.mu.Lock()
+	owner := s.ownerID
+	code := s.pairingCode
+	s.mu.Unlock()
 
-		s.runCancel()
-		var errs []error
-		if err := s.rt.Coordinator.Shutdown(budget); err != nil {
-			errs = append(errs, err)
+	if chName == "qq" && s.deps.QQPool != nil {
+		fmt.Fprintf(
+			os.Stderr,
+			"[INFO] Praxis started (channel=qq, bots=%d, agents=%d, model=%s)\n",
+			s.deps.QQPool.EnabledCount(),
+			agentCount,
+			defaultModel,
+		)
+		if owner == "" && code != "" {
+			fmt.Fprintf(
+				os.Stderr,
+				"[INFO] QQ owner not bound yet. Send \"/bind %s\" to the bot in private chat.\n",
+				code,
+			)
 		}
+		return
+	}
+
+	fmt.Fprintf(
+		os.Stderr,
+		"[INFO] Praxis local console ready (agents=%d, model=%s). Type /help for controls.\n",
+		agentCount,
+		defaultModel,
+	)
+}
+
+// Shutdown 停止所有挂起防抖与去重定时器、取消后台投递并在 ctx 截止前排空在途协程。
+func (s *Service) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closing = true
+	if s.c2cDebounceTimer != nil {
+		s.c2cDebounceTimer.Stop()
+		s.c2cDebounceTimer = nil
+	}
+	s.c2cDebounceBuf = nil
+	s.c2cDebounceGen++
+	for key, batch := range s.groupDedup {
+		if batch.timer != nil {
+			batch.timer.Stop()
+		}
+		delete(s.groupDedup, key)
+	}
+	clear(s.roomBindCodes)
+	clear(s.recentControls)
+	s.mu.Unlock()
+
+	s.runCancel()
+
+	done := make(chan struct{})
+	go func() {
 		s.bgWG.Wait()
-		if sess != nil {
-			if err := sess.Close(budget); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if err := s.rt.CloseResources(budget); err != nil {
-			errs = append(errs, err)
-		}
-		if err := s.lock.Release(); err != nil {
-			errs = append(errs, err)
-		}
-		s.closeErr = errors.Join(errs...)
-	})
-	return s.closeErr
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-// handleInbound 处理来自任意渠道的单条入站消息：认证主人、分发快路径指令/审批，其余进入防抖队列。
-func (s *Service) handleInbound(msg channel.InboundMessage) {
-	text := strings.TrimSpace(msg.Text)
-	if text == "" {
-		return
-	}
-	msg.Text = text
-
-	// 1. 主人身份绑定与白名单校验。
-	if !s.authorizeSender(msg, text) {
-		return
+// DispatchScheduledJob 供 proactive.Scheduler 回调，在隔离通道运行定时任务并主动投递结果。
+func (s *Service) DispatchScheduledJob(ctx context.Context, job core.Schedule) error {
+	targetRoom := strings.TrimSpace(job.TargetRoomID)
+	if targetRoom == "" {
+		targetRoom = core.DefaultC2CRoomID
 	}
 
-	// 刷新主人最近发言时间，供主动关怀静默间隔判定使用。
-	_ = s.rt.Database.SetDaemonState(
-		context.Background(),
-		proactive.StateKeyLastUserChatAt,
-		time.Now().UTC().Format(time.RFC3339),
+	if targetRoom == core.DefaultC2CRoomID && s.deps.Channel.Name() == "qq" && s.currentOwnerID() == "" {
+		slog.Info("skipping scheduled job because qq owner is not bound yet", "schedule", job.Name)
+		return nil
+	}
+
+	slog.Info(
+		"scheduled job triggered",
+		"scheduleId", job.ID,
+		"name", job.Name,
+		"targetRoom", targetRoom,
 	)
 
-	// 2. 待审批快路径：不经防抖与忙态队列，直接裁决当前挂起的高风险工具。
-	if s.tryHandleApprovalReply(msg, text) {
-		return
-	}
-
-	// 3. 快捷斜杠指令快路径（/stop、/new、/cd、/model、/mode、/compact、/schedules、/status、/help）。
-	if strings.HasPrefix(text, "/") {
-		s.launchBG(func(ctx context.Context) {
-			s.handleCommand(ctx, msg, text)
-		})
-		return
-	}
-
-	// 4. 普通聊天消息：终端交互或防抖为 0 时直入队列，QQ 通道按防抖窗合并连发短消息。
-	targetID := replyTargetOf(msg)
-	debounce := s.debounceDuration(msg)
-	if debounce <= 0 {
-		s.enqueueWork(queuedWork{
-			kind:        workUserMessage,
-			targetID:    targetID,
-			replyAnchor: msg.ReplyAnchor,
-			prompt:      text,
-		})
-		return
-	}
-
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		return
-	}
-	var flushPrev []channel.InboundMessage
-	if len(s.debounceBuf) > 0 && replyTargetOf(s.debounceBuf[0]) != targetID {
-		flushPrev = s.debounceBuf
-		s.debounceBuf = nil
-	}
-	s.debounceBuf = append(s.debounceBuf, msg)
-	if s.debounceTimer != nil {
-		s.debounceTimer.Reset(debounce)
-	} else {
-		s.debounceTimer = time.AfterFunc(debounce, s.flushDebounce)
-	}
-	s.mu.Unlock()
-
-	if len(flushPrev) > 0 {
-		s.enqueueDebouncedBatch(flushPrev)
-	}
-}
-
-func (s *Service) flushDebounce() {
-	s.mu.Lock()
-	if s.closing || len(s.debounceBuf) == 0 {
-		s.debounceBuf = nil
-		s.debounceTimer = nil
-		s.mu.Unlock()
-		return
-	}
-	batch := s.debounceBuf
-	s.debounceBuf = nil
-	s.debounceTimer = nil
-	s.mu.Unlock()
-
-	s.enqueueDebouncedBatch(batch)
-}
-
-func (s *Service) enqueueDebouncedBatch(batch []channel.InboundMessage) {
-	lines := make([]string, len(batch))
-	for i, m := range batch {
-		lines[i] = m.Text
-	}
-	last := batch[len(batch)-1]
-	s.enqueueWork(queuedWork{
-		kind:        workUserMessage,
-		targetID:    replyTargetOf(last),
-		replyAnchor: last.ReplyAnchor,
-		prompt:      strings.Join(lines, "\n"),
-	})
-}
-
-func replyTargetOf(msg channel.InboundMessage) string {
-	if msg.ReplyTarget != "" {
-		return msg.ReplyTarget
-	}
-	return msg.SenderID
-}
-
-func (s *Service) enqueueWork(item queuedWork) {
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		if item.done != nil {
-			item.done <- context.Canceled
+	_, err := s.deps.Engine.RunJob(ctx, job, func(deliverCtx context.Context, delivery engine.JobDelivery) error {
+		text := strings.TrimSpace(delivery.Text)
+		if text == "" && delivery.Err != nil {
+			text = fmt.Sprintf("定时任务「%s」执行失败：%s", job.Name, core.UserMessageOf(delivery.Err))
 		}
-		return
-	}
-	s.queue = append(s.queue, item)
-	if s.workerRunning {
-		s.mu.Unlock()
-		return
-	}
-	s.workerRunning = true
-	s.mu.Unlock()
-
-	s.launchBG(s.drainQueue)
+		if text == "" {
+			return nil
+		}
+		if targetRoom == core.DefaultC2CRoomID {
+			return s.sendProactiveC2C(deliverCtx, text)
+		}
+		return s.sendGroupAsAgent(
+			deliverCtx,
+			targetRoom,
+			delivery.AgentID,
+			delivery.Speaker,
+			text,
+			s.allowGroupProactiveFallback(),
+		)
+	})
+	return err
 }
 
-func (s *Service) drainQueue(ctx context.Context) {
-	for {
-		s.mu.Lock()
-		if s.closing || len(s.queue) == 0 {
-			s.workerRunning = false
-			s.mu.Unlock()
+// DispatchHeartbeat 供 proactive.Scheduler 回调，在 c2c-main 单协程邮箱内执行主动关怀判定与推送。
+func (s *Service) DispatchHeartbeat(ctx context.Context, info proactive.HeartbeatInfo) (bool, error) {
+	if s.deps.Channel.Name() == "qq" && s.currentOwnerID() == "" {
+		return false, nil
+	}
+	out, err := s.deps.Engine.SubmitHeartbeat(ctx, engine.HeartbeatTick{
+		Now:            info.Now,
+		LastUserChatAt: info.LastUserChatAt,
+		MinIdle:        info.MinIdle,
+		Upcoming:       info.Upcoming,
+		Deliver: func(deliverCtx context.Context, text string) error {
+			return s.sendProactiveC2C(deliverCtx, text)
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	return out.Sent, nil
+}
+
+func (s *Service) hydrateRoomBindings(ctx context.Context) error {
+	if s.deps.QQPool == nil {
+		return nil
+	}
+	rooms, err := s.deps.DB.ListRooms(ctx)
+	if err != nil {
+		return err
+	}
+	for _, room := range rooms {
+		if room.Kind != core.RoomGroup {
+			continue
+		}
+		bindings, listErr := s.deps.DB.ListRoomBindings(ctx, room.ID)
+		if listErr != nil {
+			slog.Warn("list room bindings during startup failed", "roomId", room.ID, "error", listErr)
+			continue
+		}
+		for _, b := range bindings {
+			if b.ChannelType == "qq" {
+				s.deps.QQPool.BindRoom(b.RoomID, b.BotID, b.ExternalChatID)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) dispatchUserTurn(
+	roomID string,
+	isGroup bool,
+	text string,
+	mentioned []string,
+	replyTarget channel.OutboundTarget,
+) {
+	s.launchBG(func(ctx context.Context) {
+		if isGroup {
+			s.runGroupTurn(ctx, roomID, text, mentioned, replyTarget)
 			return
 		}
-		item := s.queue[0]
-		s.queue = s.queue[1:]
-		s.mu.Unlock()
-
-		err := s.executeWork(ctx, item)
-		if item.done != nil {
-			item.done <- err
-		}
-	}
+		s.runC2CTurn(ctx, roomID, text, replyTarget)
+	})
 }
 
-func (s *Service) executeWork(ctx context.Context, item queuedWork) error {
-	s.mu.Lock()
-	sess := s.activeSess
-	model := s.currentModel
-	s.mu.Unlock()
-
-	if sess == nil {
-		return errors.New("no active session")
-	}
-	if model.ProviderID == "" || model.ModelID == "" {
-		msg := fmt.Sprintf(
-			"尚未配置可用模型。请编辑 %s 和 %s 添加至少一个模型与密钥后重启 Praxis。",
-			s.rt.Root.ModelsFile,
-			s.rt.Root.AuthFile,
-		)
-		_ = s.sendText(ctx, item.targetID, msg, item.replyAnchor)
-		return errors.New("model not configured")
-	}
-
-	release, err := sess.Acquire()
-	if err != nil {
-		return err
-	}
-
+func (s *Service) runC2CTurn(
+	ctx context.Context,
+	roomID string,
+	text string,
+	target channel.OutboundTarget,
+) {
 	var stream *channel.ThrottledStream
-	if item.kind == workUserMessage {
-		stream = s.newStream(ctx, item.targetID, item.replyAnchor)
-	}
-	display := &runDisplay{
-		svc:            s,
-		primaryAgentID: sess.Primary().ID(),
-		targetID:       item.targetID,
-		replyAnchor:    item.replyAnchor,
-		stream:         stream,
+	if s.c2cStreamEnabled(target.BotID) {
+		interval, maxRunes := s.streamParams(target.BotID)
+		stream = channel.NewThrottledStream(ctx, s.deps.Channel, target, interval, maxRunes)
 	}
 
-	mainRun, err := s.rt.Coordinator.StartMainRun(ctx, sess, run.MainRunRequest{
-		Prompt:            item.prompt,
-		Model:             model,
-		ExtraSystemPrompt: item.extraSystem,
-		OnEvent:           display.handleEvent,
+	display := &c2cDisplay{
+		svc:    s,
+		roomID: roomID,
+		target: target,
+		stream: stream,
+	}
+
+	outcome, err := s.deps.Engine.SubmitUserTurn(ctx, roomID, engine.UserTurn{
+		Text:    text,
+		OnEvent: display.handleEvent,
 	})
-	release()
+
+	reply := display.fullText()
+	if reply == "" && len(outcome.Replies) > 0 {
+		reply = strings.TrimSpace(outcome.Replies[len(outcome.Replies)-1].Text)
+	}
+
+	var notice string
 	if err != nil {
-		if ctx.Err() != nil {
-			if stream != nil {
-				_ = stream.Finish(context.Background(), "")
-			}
-			return err
-		}
-		errText := formatUserError(err)
-		if stream != nil {
-			_ = stream.Finish(ctx, errText)
+		if errors.Is(err, context.Canceled) || errors.Is(err, core.ErrCancelled) {
+			notice = "已停止当前任务。"
 		} else {
-			_ = s.sendText(ctx, item.targetID, errText, item.replyAnchor)
+			notice = core.UserMessageOf(err)
 		}
-		return err
+	} else if len(outcome.Replies) > 0 {
+		last := outcome.Replies[len(outcome.Replies)-1]
+		if last.Outcome == core.OutcomeInterrupted {
+			notice = "已停止当前任务。"
+		}
 	}
 
-	slog.Info(
-		"run starting",
-		"sessionId", sess.ID(),
-		"runId", mainRun.RunID(),
-		"model", formatModelSpec(model),
-		"promptPreview", singleLinePreview(item.prompt, 48),
-	)
-
-	res, err := mainRun.Wait(ctx)
-	if err != nil {
-		if stream != nil {
-			_ = stream.Finish(context.Background(), "")
-		}
-		return err
-	}
-
-	reply := strings.TrimSpace(res.FinalText)
-	if res.Outcome != core.RunOutcomeCompleted {
-		if partial := display.partialText(); partial != "" {
-			reply = partial
-		}
-	}
-	var errText string
-	if !res.Committed {
-		errText = "任务已结束，但历史保存失败（请检查磁盘空间与权限）。"
-	} else {
-		switch res.Outcome {
-		case core.RunOutcomeInterrupted:
-			errText = "已停止当前任务。"
-		case core.RunOutcomeFailed:
-			if res.Error != nil {
-				errText = formatFailure(*res.Error)
-			} else {
-				errText = "任务执行失败。"
-			}
-		}
-	}
-	slog.Info(
-		"run ended",
-		"runId", res.RunID,
-		"outcome", res.Outcome,
-		"committed", res.Committed,
-		"turns", res.Stats.Turns,
-		"toolCalls", res.Stats.ToolCalls,
-		"durationMs", res.DurationMS,
-		"replyChars", len([]rune(reply)),
-	)
-	if errText != "" {
+	if notice != "" {
 		if reply != "" {
-			reply = reply + "\n\n" + errText
+			reply = reply + "\n\n" + notice
 		} else {
-			reply = errText
+			reply = notice
 		}
 	}
 	if reply == "" {
@@ -489,474 +375,497 @@ func (s *Service) executeWork(ctx context.Context, item queuedWork) error {
 	sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
 	defer cancel()
 	if stream != nil {
-		return stream.Finish(sendCtx, reply)
-	}
-	return s.ch.Send(sendCtx, item.targetID, reply, item.replyAnchor)
-}
-
-func (s *Service) newStream(ctx context.Context, targetID, replyAnchor string) *channel.ThrottledStream {
-	interval := time.Duration(s.rt.Config.Channels.QQ.StreamIntervalMS) * time.Millisecond
-	if s.ch.Name() == "console" {
-		interval = 60 * time.Millisecond
-	}
-	return channel.NewThrottledStream(ctx, s.ch, targetID, replyAnchor, interval)
-}
-
-func (d *runDisplay) partialText() string {
-	d.mu.Lock()
-	text := strings.TrimSpace(d.textBuf.String())
-	d.mu.Unlock()
-	return text
-}
-
-func (d *runDisplay) handleEvent(ev core.Event) {
-	if ev.Source.AgentID != "" && ev.Source.AgentID != d.primaryAgentID {
+		if finishErr := stream.Finish(sendCtx, reply); finishErr != nil {
+			slog.Warn("finish c2c stream failed", "roomId", roomID, "error", finishErr)
+		}
 		return
 	}
+	if sendErr := s.sendC2CChunks(sendCtx, target, reply); sendErr != nil {
+		slog.Warn("send c2c reply failed", "roomId", roomID, "error", sendErr)
+	}
+}
 
-	switch payload := ev.Payload.(type) {
-	case core.TurnStarted:
-		// 新回合开始时清空上一轮临时增量缓冲与工具状态，防止多轮正文拼接错乱。
+func (s *Service) runGroupTurn(
+	ctx context.Context,
+	roomID string,
+	text string,
+	mentioned []string,
+	fallbackTarget channel.OutboundTarget,
+) {
+	display := &groupDisplay{
+		svc:            s,
+		roomID:         roomID,
+		fallbackTarget: fallbackTarget,
+		runs:           make(map[string]*turnAccumulator),
+	}
+
+	_, err := s.deps.Engine.SubmitUserTurn(ctx, roomID, engine.UserTurn{
+		Text:            text,
+		MentionedAgents: mentioned,
+		OnEvent:         display.handleEvent,
+	})
+	if err != nil && !display.hasSent() {
+		notice := core.UserMessageOf(err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, core.ErrCancelled) {
+			notice = "已停止当前任务。"
+		}
+		sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
+		defer cancel()
+		if sendErr := s.sendReply(sendCtx, fallbackTarget, notice); sendErr != nil {
+			slog.Warn("send group error notice failed", "roomId", roomID, "error", sendErr)
+		}
+	}
+}
+
+type turnAccumulator struct {
+	buf         strings.Builder
+	turnHasText bool
+}
+
+func (a *turnAccumulator) beginTurn() {
+	a.turnHasText = false
+}
+
+func (a *turnAccumulator) appendDelta(delta string) string {
+	if delta == "" {
+		return a.buf.String()
+	}
+	// 后续轮次产生正文前追加双换行，完整保留前几轮输出而不覆盖 Turn 1。
+	if !a.turnHasText && a.buf.Len() > 0 {
+		a.buf.WriteString("\n\n")
+	}
+	a.turnHasText = true
+	a.buf.WriteString(delta)
+	return a.buf.String()
+}
+
+func (a *turnAccumulator) text() string {
+	return strings.TrimSpace(a.buf.String())
+}
+
+// c2cDisplay 投影私聊多轮流式事件，跨工具轮次保留历史正文并通过 ThrottledStream 节流推送。
+type c2cDisplay struct {
+	svc    *Service
+	roomID string
+	target channel.OutboundTarget
+	stream *channel.ThrottledStream
+
+	mu  sync.Mutex
+	acc turnAccumulator
+}
+
+func (d *c2cDisplay) fullText() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.acc.text()
+}
+
+func (d *c2cDisplay) handleEvent(ev core.StreamEvent) {
+	switch ev.Kind {
+	case core.EventTurnStarted:
 		d.mu.Lock()
-		d.textBuf.Reset()
-		d.toolStatus = ""
+		d.acc.beginTurn()
 		d.mu.Unlock()
 
-	case core.TextDelta:
+	case core.EventTextDelta:
 		d.mu.Lock()
-		d.textBuf.WriteString(payload.Text)
-		d.toolStatus = ""
-		display := d.textBuf.String()
+		display := d.acc.appendDelta(ev.Text)
 		d.mu.Unlock()
 		if d.stream != nil {
 			d.stream.Push(display)
 		}
 
-	case core.ModelRequestStarted:
-		if payload.Stage != core.ModelStageSummary || d.stream == nil {
+	case core.EventToolState:
+		slog.Info(
+			"tool state",
+			"roomId", ev.RoomID,
+			"runId", ev.RunID,
+			"tool", ev.ToolName,
+			"step", ev.ToolStep,
+			"ok", ev.ToolOK,
+		)
+		if d.stream == nil || ev.ToolStep != "started" {
 			return
 		}
 		d.mu.Lock()
-		empty := d.textBuf.Len() == 0
+		empty := d.acc.buf.Len() == 0
 		d.mu.Unlock()
 		if empty {
-			d.stream.Push("正在压缩上下文...")
+			d.stream.Push(fmt.Sprintf("正在执行 `%s`...", ev.ToolName))
 		}
 
-	case core.ModelRequestEnded:
-		if payload.Status != core.ModelRequestStatusCompleted {
-			code := ""
-			if payload.Error != nil {
-				code = payload.Error.Code
+	case core.EventApprovalRequired:
+		d.svc.deliverApprovalPrompt(ev, false, d.target)
+	}
+}
+
+// groupDisplay 投影群聊多智能体事件，按 RunID 聚合多轮文本并在每个智能体结束时有序发群。
+type groupDisplay struct {
+	svc            *Service
+	roomID         string
+	fallbackTarget channel.OutboundTarget
+
+	mu      sync.Mutex
+	runs    map[string]*turnAccumulator
+	sentAny bool
+}
+
+func (d *groupDisplay) hasSent() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sentAny
+}
+
+func (d *groupDisplay) handleEvent(ev core.StreamEvent) {
+	switch ev.Kind {
+	case core.EventTurnStarted:
+		d.mu.Lock()
+		acc := d.ensureRunLocked(ev.RunID)
+		acc.beginTurn()
+		d.mu.Unlock()
+
+	case core.EventTextDelta:
+		d.mu.Lock()
+		acc := d.ensureRunLocked(ev.RunID)
+		acc.appendDelta(ev.Text)
+		d.mu.Unlock()
+
+	case core.EventToolState:
+		slog.Info(
+			"group tool state",
+			"roomId", ev.RoomID,
+			"runId", ev.RunID,
+			"agentId", ev.AgentID,
+			"tool", ev.ToolName,
+			"step", ev.ToolStep,
+			"ok", ev.ToolOK,
+		)
+
+	case core.EventApprovalRequired:
+		d.svc.deliverApprovalPrompt(ev, true, d.fallbackTarget)
+
+	case core.EventRunFinished:
+		d.mu.Lock()
+		acc := d.runs[ev.RunID]
+		delete(d.runs, ev.RunID)
+		var text string
+		if acc != nil {
+			text = acc.text()
+		}
+		d.mu.Unlock()
+
+		if text == "" {
+			text = strings.TrimSpace(ev.Text)
+		}
+		switch {
+		case ev.Outcome == core.OutcomeInterrupted:
+			if text != "" {
+				text += "\n\n已停止当前任务。"
+			} else {
+				text = "已停止当前任务。"
 			}
+		case ev.ErrText != "":
+			if text != "" {
+				text += "\n\n" + ev.ErrText
+			} else {
+				text = ev.ErrText
+			}
+		}
+		if text == "" {
+			return
+		}
+
+		d.mu.Lock()
+		d.sentAny = true
+		d.mu.Unlock()
+
+		sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
+		defer cancel()
+		if err := d.svc.sendGroupAsAgent(
+			sendCtx,
+			d.roomID,
+			ev.AgentID,
+			ev.Speaker,
+			text,
+			d.svc.allowGroupProactiveFallback(),
+		); err != nil {
 			slog.Warn(
-				"model request ended",
-				"runId", ev.Source.RunID,
-				"stage", payload.Stage,
-				"status", payload.Status,
-				"retry", payload.RetryCount,
-				"code", code,
+				"send group agent reply failed",
+				"roomId", d.roomID,
+				"agentId", ev.AgentID,
+				"error", err,
 			)
 		}
-
-	case core.ToolCall:
-		slog.Info("tool call", "runId", ev.Source.RunID, "tool", payload.Name)
-		if d.stream == nil {
-			return
-		}
-		d.mu.Lock()
-		var display string
-		if d.textBuf.Len() == 0 {
-			d.toolStatus = fmt.Sprintf("正在准备调用 `%s`...", payload.Name)
-			display = d.toolStatus
-		}
-		d.mu.Unlock()
-		if display != "" {
-			d.stream.Push(display)
-		}
-
-	case core.ToolStarted:
-		if d.stream == nil {
-			return
-		}
-		d.mu.Lock()
-		var display string
-		if d.textBuf.Len() == 0 && d.toolStatus != "" {
-			display = strings.Replace(d.toolStatus, "正在准备调用", "正在执行", 1)
-			d.toolStatus = display
-		}
-		d.mu.Unlock()
-		if display != "" {
-			d.stream.Push(display)
-		}
-
-	case core.ToolResult:
-		hasErr := payload.Error != nil
-		var durationMS int64
-		if payload.Timing != nil {
-			durationMS = payload.Timing.DurationMS
-		}
-		slog.Info(
-			"tool finished",
-			"runId", ev.Source.RunID,
-			"tool", payload.Name,
-			"ok", !hasErr,
-			"durationMs", durationMS,
-		)
-
-	case core.ToolApprovalRequired:
-		slog.Info(
-			"tool approval required",
-			"runId", ev.Source.RunID,
-			"tool", payload.Name,
-			"callId", payload.CallID,
-		)
-		d.svc.launchBG(func(ctx context.Context) {
-			_ = d.svc.sendText(ctx, d.targetID, formatApprovalPrompt(payload), d.replyAnchor)
-		})
 	}
 }
 
-func (s *Service) buildSystemPrompt(workDir string) string {
-	now := time.Now().In(s.rt.Config.Settings.Proactive.Location)
-
-	var sb strings.Builder
-	sb.WriteString(s.rt.Config.Agents.Primary().Instructions)
-	sb.WriteString("\n\n## Runtime Environment\n")
-	fmt.Fprintf(&sb, "- Local time: %s (%s)\n", now.Format("2006-01-02 15:04 MST"), now.Weekday().String())
-	fmt.Fprintf(&sb, "- Active channel: %s\n", s.ch.Name())
-	fmt.Fprintf(&sb, "- Current working directory: %s\n", workDir)
-
-	if profile := s.rt.Memory.PromptProfile(); profile != "" {
-		sb.WriteString("\n## Persistent User Profile (memory/profile.md)\n")
-		sb.WriteString(profile)
-		sb.WriteString("\n")
+func (d *groupDisplay) ensureRunLocked(runID string) *turnAccumulator {
+	acc, ok := d.runs[runID]
+	if !ok {
+		acc = &turnAccumulator{}
+		d.runs[runID] = acc
 	}
-	return sb.String()
+	return acc
 }
 
-func (s *Service) authorizeSender(msg channel.InboundMessage, text string) bool {
-	if s.ch.Name() == "console" {
-		return true
+// deliverApprovalPrompt 异步发送完整无截断的高危审批提示，仅在发送成功后解锁审批屏障。
+func (s *Service) deliverApprovalPrompt(
+	ev core.StreamEvent,
+	isGroup bool,
+	target channel.OutboundTarget,
+) {
+	if ev.Approval == nil {
+		return
 	}
-	if msg.GroupID != "" {
-		return s.authorizeGroupSender(msg, text)
+	promptText := formatApprovalPrompt(ev, isGroup)
+	if promptText == "" {
+		return
 	}
-
-	s.mu.Lock()
-	owner := s.ownerID
-	code := s.pairingCode
-	s.mu.Unlock()
-
-	if owner != "" {
-		if msg.SenderID != owner {
-			slog.Warn("ignored message from unauthorized sender", "channel", msg.Channel)
-			return false
-		}
-		return true
-	}
-
-	// 尚未绑定主人时，仅接受精确匹配一次性配对码的 /bind 指令。
-	fields := strings.Fields(text)
-	if len(fields) == 2 && strings.EqualFold(fields[0], "/bind") && code != "" && fields[1] == code {
-		if err := s.rt.Database.SetDaemonState(context.Background(), stateKeyOwnerOpenID, msg.SenderID); err != nil {
-			slog.Error("persist owner binding failed", "error", err)
-			return false
-		}
-		s.mu.Lock()
-		s.ownerID = msg.SenderID
-		s.pairingCode = ""
-		s.mu.Unlock()
-		slog.Info("bound sole owner via pairing code", "channel", msg.Channel)
-		s.launchBG(func(ctx context.Context) {
-			_ = s.sendText(ctx, replyTargetOf(msg), "主人绑定成功，以后这里只响应你本人。直接和我聊天就好，发送 /help 查看快捷指令。", msg.ReplyAnchor)
-		})
-		return false
-	}
-	slog.Warn("ignored message before owner binding", "channel", msg.Channel)
-	return false
-}
-
-func (s *Service) authorizeGroupSender(msg channel.InboundMessage, text string) bool {
-	s.mu.Lock()
-	boundMember := s.groupOwners[msg.GroupID]
-	cfgAllowed := s.configGroupMembers[msg.SenderID]
-	bindCode := s.groupBindCode
-	bindExpiry := s.groupBindExpiry
-	pairCode := s.pairingCode
-	hasC2COwner := s.ownerID != ""
-	s.mu.Unlock()
-
-	if (boundMember != "" && msg.SenderID == boundMember) || cfgAllowed {
-		return true
-	}
-
-	fields := strings.Fields(text)
-	matchedGroupCode := len(fields) == 2 &&
-		strings.EqualFold(fields[0], "/bindgroup") &&
-		bindCode != "" &&
-		time.Now().Before(bindExpiry) &&
-		fields[1] == bindCode
-	matchedInitialCode := !hasC2COwner &&
-		len(fields) == 2 &&
-		(strings.EqualFold(fields[0], "/bind") || strings.EqualFold(fields[0], "/bindgroup")) &&
-		pairCode != "" &&
-		fields[1] == pairCode
-
-	if matchedGroupCode || matchedInitialCode {
-		s.mu.Lock()
-		if s.groupOwners == nil {
-			s.groupOwners = make(map[string]string)
-		}
-		s.groupOwners[msg.GroupID] = msg.SenderID
-		encoded, err := json.Marshal(s.groupOwners)
-		if matchedGroupCode {
-			s.groupBindCode = ""
-			s.groupBindExpiry = time.Time{}
-		}
-		s.mu.Unlock()
-		if err != nil {
-			slog.Error("encode group owner binding failed", "error", err)
-			return false
-		}
-		if err := s.rt.Database.SetDaemonState(context.Background(), stateKeyGroupOwners, string(encoded)); err != nil {
-			slog.Error("persist group owner binding failed", "error", err)
-			return false
-		}
-		slog.Info("bound sole owner for qq group", "groupOpenId", msg.GroupID)
-		s.launchBG(func(ctx context.Context) {
-			_ = s.sendText(ctx, replyTargetOf(msg), "群内主人绑定成功，以后本群只响应你本人的 @ 消息。", msg.ReplyAnchor)
-		})
-		return false
-	}
-
-	slog.Warn(
-		"ignored group message from unauthorized member (send /bindgroup in private chat to bind this group)",
-		"groupOpenId", msg.GroupID,
-		"memberOpenId", msg.SenderID,
+	slog.Info(
+		"tool approval required",
+		"roomId", ev.RoomID,
+		"runId", ev.RunID,
+		"agentId", ev.AgentID,
+		"tool", ev.ToolName,
+		"callId", ev.CallID,
+		"shortId", ev.Approval.ShortID,
 	)
-	return false
-}
 
-func (s *Service) initOwner(ctx context.Context) error {
-	s.groupOwners = make(map[string]string)
-	s.configGroupMembers = make(map[string]bool)
-	for _, memberID := range s.rt.Config.Channels.QQ.OwnerMemberOpenIDs {
-		s.configGroupMembers[memberID] = true
-	}
-	savedGroups, ok, err := s.rt.Database.GetDaemonState(ctx, stateKeyGroupOwners)
-	if err == nil && ok && savedGroups != "" {
-		var parsed map[string]string
-		if json.Unmarshal([]byte(savedGroups), &parsed) == nil && parsed != nil {
-			s.groupOwners = parsed
+	s.launchBG(func(_ context.Context) {
+		sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
+		defer cancel()
+
+		var sendErr error
+		if isGroup {
+			sendErr = s.sendGroupAsAgent(
+				sendCtx,
+				ev.RoomID,
+				ev.AgentID,
+				ev.Speaker,
+				promptText,
+				s.allowGroupProactiveFallback(),
+			)
+		} else {
+			sendErr = s.sendC2CChunks(sendCtx, target, promptText)
 		}
-	}
-
-	if s.ch.Name() == "console" {
-		s.ownerID = console.OwnerID
-		return nil
-	}
-	if cfgOwner := s.rt.Config.Channels.QQ.OwnerOpenID; cfgOwner != "" {
-		s.ownerID = cfgOwner
-		return nil
-	}
-	saved, ok, err := s.rt.Database.GetDaemonState(ctx, stateKeyOwnerOpenID)
-	if err != nil {
-		return err
-	}
-	if ok && strings.TrimSpace(saved) != "" {
-		s.ownerID = strings.TrimSpace(saved)
-		return nil
-	}
-	code, err := generatePairingCode()
-	if err != nil {
-		return err
-	}
-	s.pairingCode = code
-	return nil
-}
-
-func (s *Service) loadOrCreateSession(ctx context.Context) (*session.Session, error) {
-	if savedID, ok, err := s.rt.Database.GetDaemonState(ctx, stateKeyActiveSession); err == nil && ok && savedID != "" {
-		if meta, err := s.rt.Database.GetSession(ctx, savedID); err == nil && meta.State == core.SessionActive {
-			return s.openSession(ctx, meta)
+		if sendErr != nil {
+			slog.Error(
+				"send approval prompt failed; keeping approval barrier closed",
+				"roomId", ev.RoomID,
+				"agentId", ev.AgentID,
+				"callId", ev.CallID,
+				"error", sendErr,
+			)
+			return
 		}
-	}
-	if meta, err := s.rt.Database.GetLatestActiveSession(ctx); err == nil {
-		_ = s.rt.Database.SetDaemonState(ctx, stateKeyActiveSession, meta.ID)
-		return s.openSession(ctx, meta)
-	}
-	return s.createAndOpenSession(ctx, s.rt.Config.Settings.WorkDir, nil)
-}
-
-func (s *Service) createAndOpenSession(
-	ctx context.Context,
-	workDir string,
-	approvalMode *core.ApprovalMode,
-) (*session.Session, error) {
-	meta := core.NewSession(platform.NewSessionID(), workDir, time.Now().UTC())
-	meta.ApprovalMode = approvalMode
-	if err := s.rt.Database.CreateSession(ctx, meta); err != nil {
-		return nil, err
-	}
-	sess, err := s.openSession(ctx, meta)
-	if err != nil {
-		return nil, err
-	}
-	_ = s.rt.Database.SetDaemonState(ctx, stateKeyActiveSession, meta.ID)
-	return sess, nil
-}
-
-func (s *Service) openSession(ctx context.Context, meta core.Session) (*session.Session, error) {
-	sess := session.New(meta.ID, meta.WorkDir, s.rt.Session)
-	if err := sess.Open(ctx, meta); err != nil {
-		return nil, err
-	}
-	return sess, nil
-}
-
-func (s *Service) debounceDuration(msg channel.InboundMessage) time.Duration {
-	if msg.Interactive || s.ch.Name() == "console" {
-		return 0
-	}
-	return time.Duration(s.rt.Config.Channels.QQ.DebounceMS) * time.Millisecond
-}
-
-func (s *Service) sendText(ctx context.Context, targetID, text, replyAnchor string) error {
-	sendCtx, cancel := context.WithTimeout(ctx, outboundTimeout)
-	defer cancel()
-	return s.ch.Send(sendCtx, targetID, text, replyAnchor)
-}
-
-func (s *Service) launchBG(fn func(context.Context)) {
-	s.bgWG.Go(func() {
-		fn(s.runCtx)
+		s.deps.Engine.MarkApprovalDelivered(ev.RoomID, ev.AgentID, ev.CallID)
 	})
 }
 
-func (s *Service) printStartupBanner() {
-	fmt.Fprintf(os.Stderr, "[INFO] Praxis daemon started (channel=%s, data=%s)\n", s.ch.Name(), s.rt.Root.Root)
-	if s.currentModel.ModelID == "" {
-		fmt.Fprintf(
-			os.Stderr,
-			"[WARN] No model configured yet. Edit %s and %s.\n",
-			s.rt.Root.ModelsFile,
-			s.rt.Root.AuthFile,
-		)
+func formatApprovalPrompt(ev core.StreamEvent, isGroup bool) string {
+	p := ev.Approval
+	if p == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("高危工具调用确认")
+	if p.ShortID != "" {
+		fmt.Fprintf(&b, " [%s]", p.ShortID)
+	}
+	b.WriteByte('\n')
+	if isGroup && ev.Speaker != "" {
+		fmt.Fprintf(&b, "- 智能体: %s\n", ev.Speaker)
+	}
+	fmt.Fprintf(&b, "- 工具: %s\n", p.ToolName)
+	if summary := strings.TrimSpace(p.Summary); summary != "" {
+		fmt.Fprintf(&b, "- 摘要: %s\n", summary)
+	}
+	if reason := strings.TrimSpace(ev.Text); reason != "" {
+		fmt.Fprintf(&b, "- 风险审核说明: %s\n", reason)
+	}
+	if preview := strings.TrimSpace(p.RawPreview); preview != "" {
+		b.WriteString("- 完整载荷:\n")
+		b.WriteString(preview)
+		b.WriteByte('\n')
+	}
+	if !p.ExpiresAt.IsZero() {
+		remain := max(time.Until(p.ExpiresAt).Round(time.Second), time.Second)
+		fmt.Fprintf(&b, "- 超时时间: %s\n", remain)
+	}
+	if isGroup {
+		if p.ShortID != "" {
+			fmt.Fprintf(
+				&b,
+				"请 @我 回复 /y 放行，或 /n 拒绝（多待决项请附审批码：/y %s 或 /n %s）。",
+				p.ShortID,
+				p.ShortID,
+			)
+		} else {
+			b.WriteString("请 @我 回复 /y 放行，或 /n 拒绝。")
+		}
 	} else {
-		fmt.Fprintf(os.Stderr, "[INFO] Active model: %s/%s\n", s.currentModel.ProviderID, s.currentModel.ModelID)
+		if p.ShortID != "" {
+			fmt.Fprintf(
+				&b,
+				"请回复 /y 放行，或 /n 拒绝（多待决项请附审批码：/y %s 或 /n %s）。",
+				p.ShortID,
+				p.ShortID,
+			)
+		} else {
+			b.WriteString("请回复 /y 放行，或 /n 拒绝。")
+		}
 	}
-	if s.pairingCode != "" {
-		fmt.Fprintf(
-			os.Stderr,
-			"[INFO] Owner not bound yet. Send \"/bind %s\" to your QQ bot to bind yourself as the sole owner.\n",
-			s.pairingCode,
-		)
-	}
+	return b.String()
 }
 
-func selectChannel(
-	forceConsole bool,
-	qqCfg config.QQChannelConfig,
-	httpClient *http.Client,
-) channel.Channel {
-	if forceConsole {
-		return console.New(os.Stdin, os.Stdout)
+func (s *Service) sendReply(ctx context.Context, target channel.OutboundTarget, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
 	}
-	if qqCfg.Enabled {
-		return qq.New(qq.Config{
-			AppID:        qqCfg.AppID,
-			ClientSecret: qqCfg.ClientSecret,
-			Stream:       qqCfg.Stream,
-			Markdown:     qqCfg.Markdown,
-			Sandbox:      qqCfg.Sandbox,
-		}, httpClient)
-	}
-	return console.New(os.Stdin, os.Stdout)
-}
-
-func resolveInitialModel(saved string, catalog *core.ModelCatalog) core.ModelChoice {
-	if saved != "" {
-		if choice, ok := parseModelSpec(saved); ok {
-			if _, err := catalog.Get(choice); err == nil {
-				return choice
+	if s.deps.Channel.Name() == "qq" {
+		for _, chunk := range channel.SplitChunks(trimmed, qq.MaxMessageRunes) {
+			if err := s.deps.Channel.Send(ctx, target, chunk); err != nil {
+				return err
 			}
 		}
+		return nil
 	}
-	def := catalog.DefaultModel()
-	if def.ProviderID != "" && def.ModelID != "" {
-		return def.DefaultChoice()
-	}
-	return core.ModelChoice{}
+	return s.deps.Channel.Send(ctx, target, trimmed)
 }
 
-func generatePairingCode() (string, error) {
-	n, err := rand.Int(rand.Reader, big.NewInt(900000))
-	if err != nil {
-		return "", fmt.Errorf("generate pairing code: %w", err)
+func (s *Service) sendC2CChunks(ctx context.Context, target channel.OutboundTarget, text string) error {
+	return s.sendReply(ctx, target, text)
+}
+
+func (s *Service) sendProactiveC2C(ctx context.Context, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
 	}
-	return fmt.Sprintf("%06d", n.Int64()+100000), nil
-}
-
-func formatApprovalPrompt(req core.ToolApprovalRequired) string {
-	var sb strings.Builder
-	sb.WriteString("[需要确认操作]\n")
-	fmt.Fprintf(&sb, "工具: %s\n", req.Name)
-	input := truncateRunes(strings.TrimSpace(req.Input), 300)
-	fmt.Fprintf(&sb, "参数: %s\n", input)
-	if req.AIRiskReason != "" {
-		fmt.Fprintf(&sb, "风险提示: %s\n", req.AIRiskReason)
+	target := channel.OutboundTarget{
+		Channel:  s.deps.Channel.Name(),
+		TargetID: s.currentOwnerID(),
+		IsGroup:  false,
 	}
-	sb.WriteString("请直接回复「同意」放行，或回复「拒绝」取消。")
-	return sb.String()
-}
-
-func truncateRunes(text string, maxRunes int) string {
-	runes := []rune(text)
-	if len(runes) <= maxRunes {
-		return text
+	if s.deps.QQPool != nil {
+		target.BotID = s.deps.QQPool.PrimaryBotID()
+	} else if s.deps.Channel.Name() == "console" {
+		target.BotID = console.BotID
+		target.TargetID = console.OwnerID
 	}
-	return string(runes[:maxRunes]) + "..."
+	return s.sendC2CChunks(ctx, target, trimmed)
 }
 
-func singleLinePreview(text string, maxRunes int) string {
-	return truncateRunes(strings.Join(strings.Fields(text), " "), maxRunes)
+func (s *Service) sendGroupAsAgent(
+	ctx context.Context,
+	roomID string,
+	agentID string,
+	agentName string,
+	text string,
+	allowProactiveFallback bool,
+) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	if s.deps.QQPool != nil {
+		return s.deps.QQPool.SendAsAgent(ctx, roomID, agentID, agentName, trimmed, allowProactiveFallback)
+	}
+	return s.deps.Channel.Send(ctx, channel.OutboundTarget{
+		Channel:     s.deps.Channel.Name(),
+		BotID:       console.BotID,
+		TargetID:    roomID,
+		GroupID:     roomID,
+		IsGroup:     true,
+		ReplyAnchor: console.BotID,
+		AgentID:     agentID,
+		AgentName:   agentName,
+	}, trimmed)
 }
 
-func formatFailure(f core.Failure) string {
-	switch core.ErrorCode(f.Code) {
-	case core.ErrModelNotConfigured:
-		return "当前所选模型未配置或不可用，请用 /model 查看可用模型。"
-	case core.ErrExecutionTimeout:
-		return "模型或工具请求超时，请稍后重试。"
-	case core.ErrExecutionProviderError:
-		if status, ok := f.Params[core.ErrParamHTTPStatus]; ok {
-			return fmt.Sprintf("上游模型服务异常（HTTP %v），请稍后重试或检查密钥/额度。", status)
+func (s *Service) c2cStreamEnabled(botID string) bool {
+	if s.deps.Channel.Name() == "console" {
+		return true
+	}
+	snap := s.snapshot()
+	if snap == nil {
+		return true
+	}
+	if bot, ok := s.lookupQQBot(snap, botID); ok {
+		return bot.Stream
+	}
+	return true
+}
+
+func (s *Service) streamParams(botID string) (time.Duration, int) {
+	if s.deps.Channel.Name() == "console" {
+		return consoleStreamMS, 0
+	}
+	interval := defaultStreamMS
+	if snap := s.snapshot(); snap != nil {
+		if bot, ok := s.lookupQQBot(snap, botID); ok && bot.StreamIntervalMS > 0 {
+			interval = time.Duration(bot.StreamIntervalMS) * time.Millisecond
 		}
-		return "上游模型服务暂时不可用，请稍后重试。"
-	case core.ErrExecutionResourceLimit:
-		return "当前对话上下文超出所选模型上限，请发送 /compact 或 /new 后继续。"
-	case core.ErrRequestCanceled, core.ErrExecutionCancelled:
-		return "任务已中止。"
-	case core.ErrInputRejected:
-		if msg, ok := f.Params[core.ErrParamMessage].(string); ok && msg != "" {
-			return msg
-		}
-		return "输入未通过检查。"
-	default:
-		return fmt.Sprintf("执行失败（%s）。", f.Code)
 	}
+	return interval, qq.MaxMessageRunes
 }
 
-func formatUserError(err error) string {
-	if appErr, ok := errors.AsType[*core.Error](err); ok && appErr != nil {
-		return formatFailure(appErr.Failure())
+func (s *Service) lookupQQBot(snap *config.Snapshot, botID string) (config.QQBotConfig, bool) {
+	if snap == nil {
+		return config.QQBotConfig{}, false
 	}
-	if errors.Is(err, context.Canceled) {
-		return "任务已中止。"
+	if botID != "" {
+		if bot, ok := snap.QQ.BotByID(botID); ok {
+			return bot, true
+		}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "请求超时，请稍后重试。"
+	if s.deps.QQPool != nil {
+		if bot, ok := snap.QQ.BotByID(s.deps.QQPool.PrimaryBotID()); ok {
+			return bot, true
+		}
 	}
-	return "请求处理失败，请查看运行日志。"
+	enabled := snap.QQ.EnabledBots()
+	if len(enabled) > 0 {
+		return enabled[0], true
+	}
+	return config.QQBotConfig{}, false
+}
+
+func (s *Service) allowGroupProactiveFallback() bool {
+	if snap := s.snapshot(); snap != nil {
+		return snap.QQ.AllowProactiveFallback
+	}
+	if s.deps.QQPool != nil {
+		return s.deps.QQPool.AllowProactiveFallback()
+	}
+	return false
+}
+
+func (s *Service) snapshot() *config.Snapshot {
+	if s.deps.Config == nil {
+		return nil
+	}
+	return s.deps.Config.Get()
+}
+
+func (s *Service) currentOwnerID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownerID
+}
+
+func (s *Service) launchBG(fn func(ctx context.Context)) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
+	s.bgWG.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.bgWG.Done()
+		fn(s.runCtx)
+	}()
 }

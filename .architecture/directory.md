@@ -43,77 +43,62 @@ backend/
 ├── main.go                                 # 子命令 CLI 入口（serve / chat / init / doctor / status）[design-bootstrap]
 ├── Taskfile.yml                            # 无 CGO 跨平台单文件构建与静态检查任务
 ├── core/                                   # [design-core | REQ-EXEC-02, REQ-MODEL-02, REQ-HIST-01, REQ-HIST-03]
-│   ├── agent.go                            # AgentSpec、AgentBinding 与群聊成员定义
-│   ├── error.go                            # 8 类 AppError、脱敏 ErrorSummary 与错误提取辅助
-│   ├── event.go                            # 6 变体 StreamEvent 与进展/审批/发言权/终态载荷
-│   ├── model.go                            # ModelCatalog、ModelProfile、ModelCapabilities 与 TokenUsage
-│   ├── room.go                             # RoomMeta、RoomKind、ApprovalMode 与 RoomStatus
-│   ├── tool.go                             # 跨层共享 ToolDefinition（解耦 provider 与 tools）
-│   └── transcript.go                       # v:2 JSONL 轨迹 5 种记录类型与 ContentBlock
+│   ├── agent.go                            # AgentDefinition、AgentDefinitions 与群聊别名索引
+│   ├── error.go                            # 8 类 AppError、ErrorKindOf 与脱敏 UserMessageOf
+│   ├── event.go                            # 6 变体 StreamEvent 与进展/审批/终态载荷
+│   ├── model.go                            # ModelCatalog、ModelSpec、ModelCapabilities、Usage 与 ToolDefinition
+│   ├── room.go                             # RoomMeta、RoomBinding、RoomKind、ApprovalMode、RoomStatus 与 Schedule
+│   └── transcript.go                       # v:2 JSONL 轨迹 5 种记录类型、ReasoningState 与 ContentBlock
 └── internal/
     ├── platform/                           # [design-platform | REQ-EXEC-02, REQ-TOOL-01, NFR-01]
-    │   ├── id.go                           # UUIDv7 生成、ValidSlug 与 Windows 保留名判定
+    │   ├── id.go                           # UUIDv7 生成、ValidResourceName 与 Windows 保留名判定
     │   ├── lock_unix.go                    # Unix 非阻塞单实例文件锁
     │   ├── lock_windows.go                 # Windows 非阻塞单实例文件锁
     │   ├── logging.go                      # praxis.log 脱敏轮转结构化日志器
     │   ├── path.go                         # PathKey、NormalizePath 与 ResolveInRoot 防逃逸原语
-    │   └── timing.go                       # 单调时钟秒表 Span（LatencyMs / TTFTMs）
+    │   └── timing.go                       # 单调时钟秒表 Span（TTFTMS / TotalMS）
     ├── config/                             # [design-config | REQ-MODEL-01..02, REQ-CHAN-01, REQ-MEM-01]
     │   ├── agents.go                       # agents/*/AGENT.md YAML frontmatter 与正文解析校验
     │   ├── dataroot.go                     # 唯一 ResolveDataRoot 与全部标准子路径解析
-    │   ├── defaults.go                     # 首启与 praxis init 默认 config.yaml / secrets.env / AGENT.md 模板
-    │   ├── doctor.go                       # praxis doctor 配置、密钥与环境健康自检
-    │   ├── load.go                         # config.yaml 加载、${VAR} 解析与全量/热重载交叉校验
-    │   └── secrets.go                      # secrets.env（0600）与 OS 环境变量密钥解析器
+    │   ├── defaults.go                     # 首启与 praxis init 默认 config.yaml / secrets.env / AGENT.md / profile.md 模板
+    │   ├── load.go                         # config.yaml 与 secrets.env 加载、${VAR} 展开与 Holder 原子热重载
+    │   └── validate.go                     # 全量配置结构解析、默认值填充与交叉校验
     ├── storage/
     │   ├── transcript/                     # [design-storage | REQ-HIST-01..03, REQ-COLLAB-03]
-    │   │   ├── codec.go                    # v:2 JSONL 向前兼容编解码（SetEscapeHTML(false)）
-    │   │   ├── log.go                      # 单 FD 句柄、单调 seq 追加、批量刷盘与截断回滚
-    │   │   ├── recover.go                  # O(1) 尾行完整性检查、logs/corrupt 备份截断与单趟前扫
-    │   │   └── store.go                    # c2c / rooms / jobs 段文件与定时任务日志路径管理
+    │   │   └── store.go                    # v:2 JSONL 编解码、O(1) 尾行备份恢复、单趟前扫、单 FD 写入与定时轨迹落盘
     │   └── sqlite/                         # [design-storage | REQ-HIST-01..02, REQ-PROACT-01..02, REQ-CHAN-01]
-    │       ├── database.go                 # praxis.db WAL 打开与嵌入式 schema_migrations 顺序迁移
-    │       ├── kv.go                       # kv_state 读写与主动关怀单事务原子计数更新
+    │       ├── database.go                 # praxis.db WAL 打开、schema_migrations 顺序迁移与 daemon_state 原子存取
     │       ├── rooms.go                    # rooms 与 room_bindings 跨机器人群映射仓储
     │       └── schedules.go                # schedules 仓储（含 WHERE enabled = 1 部分唯一索引）
     ├── memory/                             # [design-memory | REQ-MEM-01..02]
     │   ├── search.go                       # 零 SQLite 依赖纯 Go CJK 二元组 + ASCII BM25 检索器
-    │   ├── store.go                        # profile/notes/rooms/agents 原子读写、patch 替换与预算提醒
-    │   └── view.go                         # ScopedView（C2C / 群聊强隔离 / 定时任务视图）
+    │   └── store.go                        # ScopedView 强隔离视图、原子读写/patch 局部修补与预算告警注入
     ├── skill/                              # [design-skill | REQ-TOOL-01..02]
-    │   ├── catalog.go                      # workspace > agent > global 三级 SKILL.md 扫描与校验
-    │   ├── render.go                       # 确定性按名排序静态目录渲染与绑定过滤
-    │   └── tool.go                         # 只读免审批 load_skill 工具（实时读盘）
+    │   └── skill.go                        # 三级 SKILL.md 扫描校验、确定性静态目录渲染、只读免审批 load_skill 工具
     ├── toolcore/                           # [design-toolcore | REQ-TOOL-01..02, REQ-COLLAB-03]
     │   ├── pathguard.go                    # 默认拦截 DataRoot 与敏感凭据路径、放行绑定技能与溢盘只读
     │   ├── registry.go                     # 静态内置 + 外部源 ReplaceSource 分槽与平面 ToolSet 快照
     │   ├── spill.go                        # 超长输出溢盘转存（10 MiB 硬上限）与过期清理
     │   └── tool.go                         # 两阶段 Tool 接口、Function[Args]、Environment 与策略
-    ├── tools/                              # [design-tools | REQ-TOOL-01..02, REQ-MEM-01..02, REQ-PROACT-01, REQ-COLLAB-03]
-    │   ├── bundle.go                       # BuildBuiltinTools 内置工具集合装配
-    │   ├── collab/
-    │   │   └── ask_agent.go                # 轻量同步只读专项咨询 ask_agent 工具
-    │   ├── fs/
-    │   │   ├── edit.go                     # write_file（原子写）与 edit_file（精确唯一替换）
-    │   │   ├── read.go                     # read_file 与 list_dir
-    │   │   └── search.go                   # 纯 Go 目录遍历检索（PATH 含 rg 时可选加速）
-    │   ├── memory/
-    │   │   └── tools.go                    # memory_read / memory_write / memory_search / memory_delete
-    │   ├── schedule/
-    │   │   └── tools.go                    # schedule_create / schedule_list / schedule_delete
-    │   ├── shell/
-    │   │   ├── encoding_other.go           # 非 Windows 终端输出解码
-    │   │   ├── encoding_windows.go         # Windows 控制台 UTF-8 编码适配
-    │   │   └── shell.go                    # 宿主机原生终端命令执行与超时截留
-    │   └── web/
-    │       ├── fetch.go                    # 代理兼容 SSRF 防护 web_fetch、HTML 提取与字符集检查
-    │       └── ssrf.go                     # 目标主机/重定向 IP 校验与直连 DialContext 钉扎
+    ├── tools/                              # [design-tools | REQ-TOOL-01..02, REQ-MEM-01..02, REQ-PROACT-01]
+    │   ├── common.go                       # NewBuiltins 内置工具集合装配与共享辅助
+    │   ├── edit_file.go                    # edit_file 精确唯一替换
+    │   ├── list_dir.go                     # list_dir 安全目录列举
+    │   ├── memory.go                       # memory_read / memory_write / memory_search / memory_delete
+    │   ├── read_file.go                    # read_file 安全文本读取
+    │   ├── schedule.go                     # schedule_create / schedule_list / schedule_delete
+    │   ├── search_files.go                 # 纯 Go 目录遍历检索（PATH 含 rg 时可选加速）
+    │   ├── shell.go                        # 宿主机原生终端执行与超时溢盘截留
+    │   ├── shell_encoding_other.go         # 非 Windows 终端输出解码
+    │   ├── shell_encoding_windows.go       # Windows 控制台 UTF-8 编码适配
+    │   ├── web_fetch.go                    # 代理兼容 SSRF 防护 web_fetch、HTML 提取与字符集检查
+    │   └── write_file.go                   # write_file 原子写入
     ├── mcp/                                # [design-mcp | REQ-TOOL-01..02]
     │   ├── manager.go                      # 7x24 服务器监督协程、2s 启动宽限、退避重连与热重载
     │   └── tool.go                         # 远端工具适配、JSON 对象入参校验与 allow/deny glob 过滤
     ├── provider/                           # [design-provider | REQ-MODEL-02, REQ-EXEC-02]
-    │   ├── http.go                         # 共享代理 NewHTTPTransport、路径感知 NormalizeBaseURL 与体积上限
-    │   ├── provider.go                     # Provider 接口、Router、有界流驱动、工具 ID 归一与 CJK 估算
+    │   ├── http.go                         # 共享代理 NewHTTPTransport、HTTPClient 与体积/空闲超时保护
+    │   ├── provider.go                     # Provider 接口、Router、路径感知 NormalizeBaseURL、工具 ID 归一与 CJK 估算
     │   ├── anthropic/
     │   │   ├── decode.go                   # Anthropic Messages 响应与流式事件解码
     │   │   ├── encode.go                   # 能力驱动的缓存、thinkingMode 与结构化输出编码
@@ -139,9 +124,9 @@ backend/
     ├── toolexec/                           # [design-toolexec | REQ-TOOL-01..03]
     │   └── executor.go                     # 两阶段 Prepare 冻结 -> 串行审批 -> 只读并行/写串行 -> 溢盘
     ├── engine/                             # [design-engine | REQ-EXEC-01..04, REQ-COLLAB-01..03, REQ-PROACT-01..02]
-    │   ├── ask.go                          # 同步内存只读 AskAgent 实现
+    │   ├── ask_agent.go                    # 同步内存只读协作工具 ask_agent 实现
     │   ├── engine.go                       # Engine 房间注册表、懒加载驱逐与全局关闭
-    │   ├── floor.go                        # 群聊 FloorController（handoff/freeform/节奏/防循环/抢占）
+    │   ├── floor.go                        # 群聊 FloorController（handoff/节奏/防循环/抢占/[PASS]）
     │   ├── job.go                          # 隔离定时任务 JobRunner 与单行交接投递
     │   ├── loop.go                         # 无状态 ReAct RunLoop 与 trace/run_end 落盘
     │   └── room.go                         # 单协程 Room Actor、roomTask 串行邮箱与非阻塞控制面
@@ -149,20 +134,18 @@ backend/
     │   ├── cron.go                         # 5 段 Cron 解析推进与跨午夜免打扰时段判定
     │   └── scheduler.go                    # 持久化定时唤醒、过期 once 收敛与双冷却主动关怀循环
     ├── channel/                            # [design-channel | REQ-CHAN-01..02, REQ-COLLAB-01..02]
-    │   ├── hub.go                          # 统一 Channel/RoomTransport 接口、分段与多渠道 Hub
-    │   ├── throttle.go                     # ThrottledStream 节流器（1800 字分段、杜绝重复气泡降级）
+    │   ├── channel.go                      # 统一 Channel 接口、SplitChunks 分段与防重复气泡 ThrottledStream
     │   ├── console/
-    │   │   └── console.go                  # 本地终端交互调试通道（praxis chat）
+    │   │   └── console.go                  # 本地终端交互调试通道（praxis chat，支持私聊与群聊模拟）
     │   └── qq/
-    │       ├── anchors.go                  # RoomAnchorPool 被动锚点管理与零丢失借锚点中继策略
     │       ├── client.go                   # TokenProvider、markdown:auto 自动降级、C2C 流式与群发送
-    │       ├── gateway.go                  # WS 长连接、心跳 ACK 看门狗、Resume 与消息去重
-    │       └── pool.go                     # 1..5 QQ 官方机器人 BotPool 并发管理
+    │       ├── gateway.go                  # WS 长连接、心跳 ACK 看门狗、Resume、消息去重与 StripAllMentions
+    │       └── pool.go                     # 1..5 QQ 官方机器人 BotPool 与 RoomAnchorPool 被动锚点池
     ├── daemon/                             # [design-daemon | REQ-CHAN-01..03, REQ-EXEC-01..04, REQ-PROACT-01..02]
     │   ├── controls.go                     # 16 项斜杠控制与显式 /y /n 审批快路径解析处理
     │   ├── ingress.go                      # 主人配对、/bindroom、C2C 防抖与群跨机器人 400ms 去重
     │   └── service.go                      # 守护协调服务、事件投影、主动调度衔接与 /reload 协调
     └── bootstrap/                          # [design-bootstrap | REQ-MODEL-01, REQ-TOOL-01, REQ-HIST-02, NFR-01]
-        ├── app.go                          # 严格无环 DAG 装配、RuntimeSnapshot 原子切换与逆序关闭
+        ├── app.go                          # 严格无环 DAG 装配、原子热重载适配器与逆序关闭
         └── cli.go                          # InitWorkspace / RunDoctor / ReadStatus 入口实现
 ```
