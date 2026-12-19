@@ -1,14 +1,14 @@
 package context
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"hash"
+	"slices"
 
 	"praxis/core"
-	"praxis/internal/provider"
 )
 
 const (
@@ -16,38 +16,12 @@ const (
 	marginPercent        = 2
 	requestReserveTokens = 128
 	nearLimitPercent     = 90
+	imageSlotTokens      = 256
 )
 
-// budgetMargin 计算面向指定模型上下文窗口的估算安全余量。
-func budgetMargin(contextWindow int) int {
-	return max(minMarginTokens, percent(contextWindow, marginPercent))
-}
-
-// availableInputBudget 计算扣除输出预留、安全余量与请求结构开销后，可供输入占用的最大 Token 数。
-func availableInputBudget(contextWindow, maxOutputTokens int) int {
-	return contextWindow - maxOutputTokens - budgetMargin(contextWindow) - requestReserveTokens
-}
-
-// nearLimitTokens 返回高水位软触发阈值（至少 1 token）。
-func nearLimitTokens(availableBudget int) int {
-	return max(1, percent(availableBudget, nearLimitPercent))
-}
-
-// resolveInputBudget 计算扣除输出预留、安全余量与请求结构开销后的可用输入预算。
-// 配置边界已保证 ContextWindow > 0 且 0 < MaxOutputTokens < ContextWindow，此处仅检查动态扣减后是否仍有余量。
-func resolveInputBudget(model core.ModelConfig) (int, error) {
-	availableBudget := availableInputBudget(model.ContextWindow, model.MaxOutputTokens)
-	if availableBudget <= 0 {
-		return 0, resourceLimitError(
-			model.ContextWindow,
-			errors.New("model context window has no available input budget after reserves"),
-		)
-	}
-	return availableBudget, nil
-}
-
-// BudgetCheck 描述单轮上下文预算检查结果，供调用方判定是否需要触发压缩并交接给 CompressOptions。
+// BudgetCheck 描述单轮上下文 Token 预算检查结果，供调用方决定是否触发自动压缩。
 type BudgetCheck struct {
+	ShapeKey         [sha256.Size]byte
 	EstimatedTokens  int
 	AvailableBudget  int
 	NearLimitTokens  int
@@ -55,46 +29,50 @@ type BudgetCheck struct {
 	NeedsCompression bool
 }
 
-// Budget 在单次 ReAct 循环栈帧内维护最近成功请求的实测 input_tokens 前缀锚点。
-// 仅归单次执行协程独占使用，无需内部锁，也不跨 Run 持久化。
+// Budget 维护单次执行内的 O(1) 实测前缀锚点 (shapeKey, anchoredSeq, anchoredLen)。
+// 仅归单次执行协程独占访问，无需锁。
 type Budget struct {
-	shape  [sha256.Size]byte
-	prefix [][sha256.Size]byte
-	input  int
-	valid  bool
+	shapeKey    [sha256.Size]byte
+	anchoredSeq int64
+	anchoredLen int
+	inputTokens int
+	valid       bool
 }
 
-// NewBudget 构造单次 Run 局部使用的上下文预算检查器。
+// NewBudget 构造单次运行局部使用的上下文预算估算器。
 func NewBudget() *Budget {
 	return &Budget{}
 }
 
-// Check 按目标协议口径评估当前上下文的输入 Token 占用并判定是否达到高水位或超出可用预算。
-// shapeKey 由调用方通过 RequestShapeKey(req) 派生并与 Observe 共享；窗口无可用余量或空历史固定开销超窗时直接返回 core.ErrExecutionResourceLimit。
+// Check 按模型窗口、系统提示词、工具目录与当前投影消息评估 Token 占用，并判断是否需触发压缩。
 func (b *Budget) Check(
-	value ModelContext,
-	req provider.Request,
-	shapeKey string,
+	model core.ModelSpec,
+	sysPrompt string,
+	tools []core.ToolDefinition,
+	records []core.TranscriptRecord,
 ) (BudgetCheck, error) {
-	availableBudget, err := resolveInputBudget(req.Model)
+	available, err := resolveInputBudget(model)
 	if err != nil {
 		return BudgetCheck{}, err
 	}
 
-	estimated := b.estimate(value, req, shapeKey)
-	nearLimit := nearLimitTokens(availableBudget)
-	exceeds := estimated > availableBudget
+	shape := ShapeKey(model, sysPrompt, tools)
+	estimated := b.estimate(shape, sysPrompt, tools, records)
+	nearLimit := nearLimitTokens(available)
+	exceeds := estimated > available
 
-	if len(value.Entries) == 0 {
+	if len(records) == 0 {
 		if exceeds {
-			return BudgetCheck{}, resourceLimitError(
-				req.Model.ContextWindow,
+			return BudgetCheck{}, core.NewError(
+				core.ErrInvalidInput,
+				"系统提示词与工具定义超出当前模型上下文窗口限制。",
 				errors.New("fixed system prompt and tool definitions exceed context window"),
 			)
 		}
 		return BudgetCheck{
+			ShapeKey:         shape,
 			EstimatedTokens:  estimated,
-			AvailableBudget:  availableBudget,
+			AvailableBudget:  available,
 			NearLimitTokens:  nearLimit,
 			ExceedsBudget:    false,
 			NeedsCompression: false,
@@ -102,168 +80,210 @@ func (b *Budget) Check(
 	}
 
 	return BudgetCheck{
+		ShapeKey:         shape,
 		EstimatedTokens:  estimated,
-		AvailableBudget:  availableBudget,
+		AvailableBudget:  available,
 		NearLimitTokens:  nearLimit,
 		ExceedsBudget:    exceeds,
 		NeedsCompression: exceeds || estimated >= nearLimit,
 	}, nil
 }
 
-// Observe 使用上游成功响应实测的 input_tokens 刷新前缀锚点与逐条可见内容散列。
-// actualInputTokens 非正数时清空旧锚点，防止无效实测污染后续估算。
-func (b *Budget) Observe(ctx ModelContext, shapeKey string, actualInputTokens int) {
+// Observe 用上游模型实测上报的 input_tokens 刷新 O(1) 前缀锚点。
+// actualInputTokens 非正数时清空旧锚点，防止无效上报污染估算。
+func (b *Budget) Observe(
+	shapeKey [sha256.Size]byte,
+	records []core.TranscriptRecord,
+	actualInputTokens int,
+) {
 	if actualInputTokens <= 0 {
 		b.Reset()
 		return
 	}
-	hashes := make([][sha256.Size]byte, len(ctx.Entries))
-	for i, entry := range ctx.Entries {
-		hashes[i] = visibleEntryHash(entry)
+	var seq int64
+	if len(records) > 0 {
+		seq = records[len(records)-1].Seq
 	}
-	b.shape = shapeHash(ctx.SystemPrompt, shapeKey)
-	b.prefix = hashes
-	b.input = actualInputTokens
+	b.shapeKey = shapeKey
+	b.anchoredSeq = seq
+	b.anchoredLen = len(records)
+	b.inputTokens = actualInputTokens
 	b.valid = true
 }
 
-// Reset 显式清空当前实测前缀锚点，供压缩落盘并切换上下文后调用。
+// Reset 清空当前前缀锚点（通常在上下文压缩落盘后调用）。
 func (b *Budget) Reset() {
-	b.shape = [sha256.Size]byte{}
-	b.prefix = nil
-	b.input = 0
+	b.shapeKey = [sha256.Size]byte{}
+	b.anchoredSeq = 0
+	b.anchoredLen = 0
+	b.inputTokens = 0
 	b.valid = false
 }
 
-// RequestShapeKey 为除 SystemPrompt 与 Messages 外的请求静态轮廓（模型、协议、推理、工具目录与输出结构）生成稳定散列键。
-// 供调用方传给 Budget.Check 与 Budget.Observe 对齐前缀锚点。
-func RequestShapeKey(req provider.Request) string {
+// ShapeKey 对模型规格、系统提示词与按名称排序后的工具定义计算稳定散列键。
+// 当 /reload 或 MCP 重连变更系统提示词或工具列表时，ShapeKey 自动失效并触发重估。
+func ShapeKey(
+	model core.ModelSpec,
+	sysPrompt string,
+	tools []core.ToolDefinition,
+) [sha256.Size]byte {
 	h := sha256.New()
-	writeHashString(h, req.Model.ProviderID)
-	writeHashString(h, string(req.Model.APIFormat))
-	writeHashString(h, req.Model.ModelID)
-	writeHashString(h, req.Model.ReasoningLevel)
-	writeHashString(h, req.Model.Thinking.Mode)
-	writeHashBool(h, req.Model.Thinking.SupportsDisabled)
+	writeHashString(h, model.ProviderID)
+	writeHashString(h, string(model.Protocol))
+	writeHashString(h, model.ModelID)
+	writeHashString(h, model.ReasoningLevel)
+	writeHashString(h, model.Capabilities.ThinkingMode)
+	writeHashString(h, model.Capabilities.ReasoningFormat)
+	writeHashString(h, sysPrompt)
 
-	writeHashInt(h, len(req.Tools))
-	for _, def := range req.Tools {
+	sorted := slices.Clone(tools)
+	slices.SortFunc(sorted, func(a, b core.ToolDefinition) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	writeHashInt(h, len(sorted))
+	for _, def := range sorted {
 		writeHashString(h, def.Name)
 		writeHashString(h, def.Description)
 		writeHashBytes(h, def.InputSchema)
 	}
 
-	writeHashInt(h, len(req.DeferredTools))
-	for _, def := range req.DeferredTools {
-		writeHashString(h, def.Name)
-		writeHashString(h, def.Description)
-		writeHashBytes(h, def.InputSchema)
-	}
-
-	writeHashInt(h, len(req.LoadedTools))
-	for _, name := range req.LoadedTools {
-		writeHashString(h, name)
-	}
-
-	writeHashBool(h, req.OutputSchema != nil)
-	if req.OutputSchema != nil {
-		writeHashString(h, req.OutputSchema.Name)
-		writeHashBytes(h, req.OutputSchema.Schema)
-	}
-
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return hex.EncodeToString(sum[:])
-}
-
-// estimate 优先命中实测前缀锚点并仅增量估算尾部新增条目；发生任何形状或前缀失配时立即清空锚点并回退全量协议估算。
-func (b *Budget) estimate(value ModelContext, req provider.Request, shapeKey string) int {
-	if !b.valid || len(value.Entries) < len(b.prefix) {
-		b.Reset()
-		return estimateRequestTokens(req, value)
-	}
-	if b.shape != shapeHash(value.SystemPrompt, shapeKey) {
-		b.Reset()
-		return estimateRequestTokens(req, value)
-	}
-	for i, expected := range b.prefix {
-		if visibleEntryHash(value.Entries[i]) != expected {
-			b.Reset()
-			return estimateRequestTokens(req, value)
-		}
-	}
-	if len(value.Entries) == len(b.prefix) {
-		return b.input
-	}
-	// 前缀与静态轮廓均命中时，SystemPrompt、工具定义与旧前缀已全部包含在实测 input_tokens 中，仅增量估算新增尾部消息。
-	tailReq := provider.Request{
-		Model:    req.Model,
-		Messages: value.Entries[len(b.prefix):],
-	}
-	return b.input + provider.EstimateTokens(tailReq)
-}
-
-func estimateRequestTokens(baseReq provider.Request, value ModelContext) int {
-	req := baseReq
-	req.SystemPrompt = value.SystemPrompt
-	req.Messages = value.Entries
-	return provider.EstimateTokens(req)
-}
-
-func resourceLimitError(contextWindow int, cause error) error {
-	return core.NewError(
-		core.ErrExecutionResourceLimit,
-		map[string]any{core.ErrParamLimit: contextWindow},
-		cause,
-	)
-}
-
-func shapeHash(systemPrompt, shapeKey string) [sha256.Size]byte {
-	h := sha256.New()
-	writeHashString(h, shapeKey)
-	writeHashString(h, systemPrompt)
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 	return sum
 }
 
-// visibleEntryHash 对参与模型编码的可见条目内容计算散列（ModelContext 已过滤 thinking 块，且忽略时间戳与用量）。
-func visibleEntryHash(entry core.HistoryEntry) [sha256.Size]byte {
-	h := sha256.New()
-	writeHashString(h, string(entry.Kind))
-	role, blocks := provider.DialogueOf(entry)
-	writeHashString(h, string(role))
-	for _, block := range blocks {
-		writeHashString(h, string(block.Kind))
-		switch block.Kind {
-		case core.ContentBlockText:
-			writeHashString(h, block.Text)
-		case core.ContentBlockToolCall:
-			writeHashString(h, block.CallID)
-			writeHashString(h, block.Name)
-			writeHashString(h, block.Input)
-		case core.ContentBlockToolResult:
-			writeHashString(h, block.CallID)
-			writeHashString(h, block.Name)
-			writeHashString(h, block.Text)
-			writeHashBool(h, block.Error != nil)
-			if block.Error != nil {
-				writeHashString(h, block.Error.Code)
-			}
-			writeHashInt(h, len(block.LoadedTools))
-			for _, name := range block.LoadedTools {
-				writeHashString(h, name)
-			}
-		case core.ContentBlockReasoningState:
-			writeHashString(h, block.State.ProviderID)
-			writeHashString(h, string(block.State.Protocol))
-			writeHashString(h, block.State.ModelID)
-			writeHashBytes(h, block.State.Payload)
+// EstimateTextTokens 使用面向中英混排校准的轻量估算器：
+// ASCII 约 0.25 token/字节，非 ASCII（含 CJK 汉字与标点）约 1.2 token/字符。
+func EstimateTextTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+	var asciiBytes int
+	var nonASCII int
+	for _, r := range text {
+		if r < 0x80 {
+			asciiBytes++
+		} else {
+			nonASCII++
 		}
 	}
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return sum
+	return (asciiBytes+3)/4 + (nonASCII*6+4)/5
+}
+
+// EstimateRecordTokens 估算单条转录记录在模型输入中的 Token 占用。
+func EstimateRecordTokens(rec core.TranscriptRecord) int {
+	total := 6
+	if rec.Kind == core.RecordCompact {
+		return total + EstimateTextTokens(rec.Summary)
+	}
+	for _, blk := range rec.Blocks {
+		switch blk.Kind {
+		case core.BlockText:
+			total += EstimateTextTokens(blk.Text)
+		case core.BlockToolCall:
+			total += 10 +
+				EstimateTextTokens(blk.ToolName) +
+				EstimateTextTokens(blk.ToolCallID) +
+				EstimateTextTokens(string(blk.ToolInput))
+		case core.BlockToolResult:
+			total += 10 +
+				EstimateTextTokens(blk.ToolName) +
+				EstimateTextTokens(blk.ToolCallID) +
+				EstimateTextTokens(blk.Text) +
+				EstimateTextTokens(blk.ToolError)
+		case core.BlockImage:
+			total += imageSlotTokens
+		case core.BlockAttachment:
+			total += 32 + EstimateTextTokens(blk.FileName) + EstimateTextTokens(blk.URL)
+		}
+	}
+	return total
+}
+
+// EstimateRecordsTokens 汇总多条转录记录的估算 Token 数。
+func EstimateRecordsTokens(records []core.TranscriptRecord) int {
+	total := 0
+	for _, rec := range records {
+		total += EstimateRecordTokens(rec)
+	}
+	return total
+}
+
+// EstimateToolsTokens 估算工具定义目录的估算 Token 数。
+func EstimateToolsTokens(tools []core.ToolDefinition) int {
+	total := 0
+	for _, def := range tools {
+		total += 12 +
+			EstimateTextTokens(def.Name) +
+			EstimateTextTokens(def.Description) +
+			EstimateTextTokens(string(def.InputSchema))
+	}
+	return total
+}
+
+// EstimateRequestTokens 估算完整模型请求（系统提示词 + 工具定义 + 消息序列）的输入 Token 数。
+func EstimateRequestTokens(
+	sysPrompt string,
+	tools []core.ToolDefinition,
+	records []core.TranscriptRecord,
+) int {
+	return 8 +
+		EstimateTextTokens(sysPrompt) +
+		EstimateToolsTokens(tools) +
+		EstimateRecordsTokens(records)
+}
+
+func (b *Budget) estimate(
+	shape [sha256.Size]byte,
+	sysPrompt string,
+	tools []core.ToolDefinition,
+	records []core.TranscriptRecord,
+) int {
+	if b.matchesAnchor(shape, records) {
+		if len(records) == b.anchoredLen {
+			return b.inputTokens
+		}
+		return b.inputTokens + EstimateRecordsTokens(records[b.anchoredLen:])
+	}
+	b.Reset()
+	return EstimateRequestTokens(sysPrompt, tools, records)
+}
+
+func (b *Budget) matchesAnchor(
+	shape [sha256.Size]byte,
+	records []core.TranscriptRecord,
+) bool {
+	if !b.valid || b.shapeKey != shape || len(records) < b.anchoredLen {
+		return false
+	}
+	if b.anchoredLen == 0 {
+		return true
+	}
+	return records[b.anchoredLen-1].Seq == b.anchoredSeq
+}
+
+func resolveInputBudget(model core.ModelSpec) (int, error) {
+	available := availableInputBudget(model.ContextWindow, model.MaxOutputTokens)
+	if available <= 0 {
+		return 0, core.NewError(
+			core.ErrInvalidInput,
+			"当前模型上下文窗口在预留输出空间后已无可用输入预算。",
+			errors.New("model context window has no available input budget after reserves"),
+		)
+	}
+	return available, nil
+}
+
+func budgetMargin(contextWindow int) int {
+	return max(minMarginTokens, percent(contextWindow, marginPercent))
+}
+
+func availableInputBudget(contextWindow, maxOutputTokens int) int {
+	return contextWindow - maxOutputTokens - budgetMargin(contextWindow) - requestReserveTokens
+}
+
+func nearLimitTokens(availableBudget int) int {
+	return max(1, percent(availableBudget, nearLimitPercent))
 }
 
 func writeHashString(h hash.Hash, value string) {
@@ -282,15 +302,7 @@ func writeHashInt(h hash.Hash, value int) {
 	_, _ = h.Write(buf[:])
 }
 
-func writeHashBool(h hash.Hash, value bool) {
-	if value {
-		_, _ = h.Write([]byte{1})
-		return
-	}
-	_, _ = h.Write([]byte{0})
-}
-
-// percent 按整数运算计算 value 的 ratio%，避免先乘后除导致大数值溢出。
+// percent 按整数安全计算 value 的 ratio%，避免乘法溢出。
 func percent(value, ratio int) int {
 	return value/100*ratio + value%100*ratio/100
 }

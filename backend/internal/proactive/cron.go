@@ -1,4 +1,4 @@
-// Package proactive 提供持久化定时提醒/周期任务调度（标准 5 段 Cron）与遵守免打扰时段的主动关怀心跳引擎。
+// Package proactive 提供纯 Go 5 段 Cron 解析、基于 SQLite 的持久化定时调度器与默认开启的主动关怀心跳循环。
 package proactive
 
 import (
@@ -47,8 +47,8 @@ func ParseCron(expr string) (CronSpec, error) {
 	return spec, nil
 }
 
-// Next 计算严格晚于 after 的下一次触发时间（在 after 所属时区下按分钟精度推进）。
-func (s CronSpec) Next(after time.Time) (time.Time, bool) {
+// NextAfter 计算严格晚于 after 的下一次触发时间（在 after 所属时区下按分钟精度推进）。
+func (s CronSpec) NextAfter(after time.Time) (time.Time, bool) {
 	loc := after.Location()
 	t := after.Truncate(time.Minute).Add(time.Minute)
 	limit := t.AddDate(4, 0, 0)

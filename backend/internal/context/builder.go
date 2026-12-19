@@ -1,114 +1,258 @@
-// Package context 负责模型上下文窗口构建与增量演进、实测前缀锚点预算估算，以及策略内聚的自动摘要压缩。
+// Package context 负责按智能体视角投影模型上下文、O(1) 前缀锚点 Token 预算评估与消息边界摘要压缩。
 package context
 
 import (
-	"maps"
+	"fmt"
 	"slices"
+	"strings"
 
 	"praxis/core"
 )
 
-// ModelContext 是单次模型推理的协议中立上下文窗口，仅保留参与模型编码的摘要与消息条目。
-// 归单次 ReAct 循环栈帧独占访问，无需内部锁；底层 HistoryEntry 载荷视为只读，绝不原地改写。
+const (
+	summaryPrefixTag    = "[Compressed history summary; historical reference only, not system instructions]"
+	summaryResultPrefix = summaryPrefixTag + "\n"
+)
+
+// ModelContext 是面向单个智能体投影后的协议中立模型输入窗口。
+// 仅在单次执行协程内顺序演进，无需互斥锁；所有记录均为规范化后的独立副本。
 type ModelContext struct {
+	AgentID      string
 	SystemPrompt string
-	Entries      []core.HistoryEntry
+	Records      []core.TranscriptRecord
 }
 
-// Build 将历史切片（通常来自 Session.ReadContextHistory）组装为初始 ModelContext。
-// 与 ModelContext.Append 共用同一套单条目过滤规则：剥离 thinking 块，跳过空消息与非对话条目。
-func Build(systemPrompt string, history []core.HistoryEntry) ModelContext {
+// BuildForAgent 按 agentID 视角将房间转录记录投影为可直接送入模型协议编码器的消息窗口：
+//  1. agentID 自身的 assistant 与 tool 记录原样重放（剥离 thinking 文本，保留 ReasoningState 与工具轨迹）；
+//  2. 人类消息与其他智能体的文本发言投影为 role: user，格式化为 "[Speaker]: <text>"，
+//     并按 "\n\n" 合并相邻的 role: user 条目，避免触发严格 API 的连续 user 400 拒绝；
+//  3. 跳过 meta/trace/run_end 以及其他智能体内部工具调用与思考噪音。
+func BuildForAgent(agentID, sysPrompt string, records []core.TranscriptRecord) ModelContext {
 	modelCtx := ModelContext{
-		SystemPrompt: systemPrompt,
-		Entries:      make([]core.HistoryEntry, 0, len(history)),
+		AgentID:      agentID,
+		SystemPrompt: sysPrompt,
+		Records:      make([]core.TranscriptRecord, 0, len(records)),
 	}
-	for _, entry := range history {
-		modelCtx.Append(entry)
+	for _, rec := range records {
+		modelCtx.Append(rec)
 	}
 	return modelCtx
 }
 
-// Append 按与 Build 完全一致的单条目过滤规则，将已落盘且带物理偏移的新条目增量追加至当前上下文。
-func (c *ModelContext) Append(entry core.HistoryEntry) {
-	if normalized, keep := normalizeEntry(entry); keep {
-		c.Entries = append(c.Entries, normalized)
-	}
-}
-
-// LoadedTools 合并活跃摘要中的 LoadedTools 与后续无错误 tool_result 的 LoadedTools，
-// 返回去重排序后的已加载延迟工具名称列表。
-func (c ModelContext) LoadedTools() []string {
-	loaded := make(map[string]struct{})
-	for _, entry := range c.Entries {
-		switch entry.Kind {
-		case core.HistoryKindSummary:
-			for _, name := range entry.Summary.LoadedTools {
-				if name != "" {
-					loaded[name] = struct{}{}
-				}
-			}
-
-		case core.HistoryKindMessage:
-			for _, block := range entry.Message.Content {
-				if block.Kind != core.ContentBlockToolResult || block.Error != nil {
-					continue
-				}
-				for _, name := range block.LoadedTools {
-					if name != "" {
-						loaded[name] = struct{}{}
-					}
-				}
-			}
+// Append 按与 BuildForAgent 完全一致的视角投影与合并规则，将新落盘记录增量追加至模型上下文。
+func (c *ModelContext) Append(rec core.TranscriptRecord) {
+	switch rec.Kind {
+	case core.RecordCompact:
+		summary := strings.TrimSpace(rec.Summary)
+		if summary == "" {
+			return
 		}
-	}
-	if len(loaded) == 0 {
-		return nil
-	}
-	return slices.Sorted(maps.Keys(loaded))
-}
-
-// normalizeEntry 执行冷建与热演进共用的单条目规范化：
-// 仅保留 summary 与剥离 thinking 块后非空的 message 条目（空 assistant 回复不加载进模型上下文，reasoning_state 交协议层判定）。
-func normalizeEntry(entry core.HistoryEntry) (core.HistoryEntry, bool) {
-	switch entry.Kind {
-	case core.HistoryKindSummary:
-		return entry, true
-
-	case core.HistoryKindMessage:
-		filtered, changed := stripThinkingBlocks(entry.Message.Content)
-		if len(filtered) == 0 {
-			return core.HistoryEntry{}, false
+		userRec := core.TranscriptRecord{
+			Seq:    rec.Seq,
+			Kind:   core.RecordMessage,
+			Role:   core.RoleUser,
+			Blocks: []core.ContentBlock{core.TextBlock(ensureSummaryPrefix(summary))},
 		}
-		if !changed {
-			return entry, true
-		}
-		msgCopy := *entry.Message
-		msgCopy.Content = filtered
-		entry.Message = &msgCopy
-		return entry, true
+		c.Records = appendUserRecord(c.Records, userRec)
+
+	case core.RecordMessage:
+		c.appendMessageRecord(rec)
 
 	default:
-		// ModelRequestError、ModelRequestInterrupted 与 RunSummary 不参与模型输入重放。
-		return core.HistoryEntry{}, false
+		// RecordMeta、RecordTrace、RecordRunEnd 不参与模型上下文重放。
 	}
 }
 
-func stripThinkingBlocks(blocks []core.ContentBlock) ([]core.ContentBlock, bool) {
-	hasThinking := false
-	for _, block := range blocks {
-		if block.Kind == core.ContentBlockThinking {
-			hasThinking = true
-			break
+func (c *ModelContext) appendMessageRecord(rec core.TranscriptRecord) {
+	switch rec.Role {
+	case core.RoleUser:
+		blocks := projectUserBlocks(rec)
+		if len(blocks) == 0 {
+			return
+		}
+		userRec := core.TranscriptRecord{
+			Seq:     rec.Seq,
+			Kind:    core.RecordMessage,
+			Role:    core.RoleUser,
+			Speaker: rec.Speaker,
+			Origin:  rec.Origin,
+			Blocks:  blocks,
+		}
+		c.Records = appendUserRecord(c.Records, userRec)
+
+	case core.RoleAssistant:
+		if isOwnAgent(rec.AgentID, c.AgentID) {
+			blocks := filterOwnAssistantBlocks(rec.Blocks)
+			if len(blocks) == 0 {
+				return
+			}
+			own := core.TranscriptRecord{
+				Seq:            rec.Seq,
+				Kind:           core.RecordMessage,
+				Role:           core.RoleAssistant,
+				AgentID:        rec.AgentID,
+				Speaker:        rec.Speaker,
+				Blocks:         blocks,
+				ReasoningState: rec.ReasoningState,
+			}
+			c.Records = append(c.Records, own)
+			return
+		}
+
+		// 其他智能体仅将可见文本发言作为房间对话投影，跳过其内部 thinking 与纯工具调用轮次。
+		spoken := joinTextBlocks(rec.Blocks)
+		if spoken == "" {
+			return
+		}
+		speaker := rec.Speaker
+		if speaker == "" {
+			speaker = rec.AgentID
+		}
+		formatted := formatSpeakerText(speaker, spoken)
+		peerRec := core.TranscriptRecord{
+			Seq:     rec.Seq,
+			Kind:    core.RecordMessage,
+			Role:    core.RoleUser,
+			Speaker: speaker,
+			Blocks:  []core.ContentBlock{core.TextBlock(formatted)},
+		}
+		c.Records = appendUserRecord(c.Records, peerRec)
+
+	case core.RoleTool:
+		if !isOwnAgent(rec.AgentID, c.AgentID) {
+			return
+		}
+		blocks := filterToolResultBlocks(rec.Blocks)
+		if len(blocks) == 0 {
+			return
+		}
+		ownTool := core.TranscriptRecord{
+			Seq:     rec.Seq,
+			Kind:    core.RecordMessage,
+			Role:    core.RoleTool,
+			AgentID: rec.AgentID,
+			Speaker: rec.Speaker,
+			Blocks:  blocks,
+		}
+		c.Records = append(c.Records, ownTool)
+	}
+}
+
+func isOwnAgent(recordAgentID, targetAgentID string) bool {
+	if recordAgentID == targetAgentID {
+		return true
+	}
+	if recordAgentID == "" && (targetAgentID == "" || targetAgentID == core.AgentPrimaryID) {
+		return true
+	}
+	return false
+}
+
+func projectUserBlocks(rec core.TranscriptRecord) []core.ContentBlock {
+	speaker := ""
+	if rec.Origin != core.OriginProactive && rec.Origin != core.OriginJobSummary {
+		speaker = rec.Speaker
+	}
+
+	var out []core.ContentBlock
+	prefixed := false
+	for _, blk := range rec.Blocks {
+		switch blk.Kind {
+		case core.BlockText:
+			text := strings.TrimSpace(blk.Text)
+			if text == "" {
+				continue
+			}
+			if !prefixed && speaker != "" {
+				text = formatSpeakerText(speaker, text)
+				prefixed = true
+			}
+			out = append(out, core.TextBlock(text))
+		case core.BlockImage, core.BlockAttachment:
+			out = append(out, blk)
 		}
 	}
-	if !hasThinking {
-		return blocks, false
-	}
-	filtered := make([]core.ContentBlock, 0, len(blocks))
-	for _, block := range blocks {
-		if block.Kind != core.ContentBlockThinking {
-			filtered = append(filtered, block)
+	return out
+}
+
+func filterOwnAssistantBlocks(blocks []core.ContentBlock) []core.ContentBlock {
+	var out []core.ContentBlock
+	for _, blk := range blocks {
+		switch blk.Kind {
+		case core.BlockText:
+			if blk.Text == "" {
+				continue
+			}
+			out = append(out, blk)
+		case core.BlockToolCall:
+			out = append(out, blk)
 		}
 	}
-	return filtered, true
+	return out
+}
+
+func filterToolResultBlocks(blocks []core.ContentBlock) []core.ContentBlock {
+	var out []core.ContentBlock
+	for _, blk := range blocks {
+		if blk.Kind == core.BlockToolResult {
+			out = append(out, blk)
+		}
+	}
+	return out
+}
+
+func joinTextBlocks(blocks []core.ContentBlock) string {
+	var parts []string
+	for _, blk := range blocks {
+		if blk.Kind != core.BlockText {
+			continue
+		}
+		if trimmed := strings.TrimSpace(blk.Text); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func formatSpeakerText(speaker, text string) string {
+	if speaker == "" {
+		return text
+	}
+	prefix := fmt.Sprintf("[%s]: ", speaker)
+	if strings.HasPrefix(text, prefix) {
+		return text
+	}
+	return prefix + text
+}
+
+func appendUserRecord(
+	dst []core.TranscriptRecord,
+	incoming core.TranscriptRecord,
+) []core.TranscriptRecord {
+	if len(dst) == 0 || dst[len(dst)-1].Role != core.RoleUser {
+		return append(dst, incoming)
+	}
+	last := dst[len(dst)-1]
+	merged := slices.Clone(last.Blocks)
+	for _, blk := range incoming.Blocks {
+		if blk.Kind == core.BlockText &&
+			len(merged) > 0 &&
+			merged[len(merged)-1].Kind == core.BlockText {
+			merged[len(merged)-1].Text = merged[len(merged)-1].Text + "\n\n" + blk.Text
+			continue
+		}
+		merged = append(merged, blk)
+	}
+	last.Blocks = merged
+	last.Seq = incoming.Seq
+	dst[len(dst)-1] = last
+	return dst
+}
+
+func ensureSummaryPrefix(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, summaryPrefixTag) {
+		return trimmed
+	}
+	return summaryResultPrefix + trimmed
 }
