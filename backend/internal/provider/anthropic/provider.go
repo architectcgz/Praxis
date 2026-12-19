@@ -1,5 +1,5 @@
-// Package anthropicmessages 基于 Anthropic 官方 Go SDK 适配 Messages API 的非流式 Complete 与流式 Stream 调用。
-package anthropicmessages
+// Package anthropic 基于 Anthropic 官方 Go SDK 适配 Messages API 的非流式与流式模型调用。
+package anthropic
 
 import (
 	"context"
@@ -9,13 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/anthropics/anthropic-sdk-go/v2"
+	sdk "github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 
 	"praxis/core"
 	"praxis/internal/provider"
-	"praxis/internal/provider/httpclient"
-	"praxis/internal/provider/streaming"
 )
 
 const (
@@ -23,24 +21,20 @@ const (
 	defaultNonStreamingTimeout = 10 * time.Minute
 )
 
-// Config 保存已校验的 Anthropic Messages 服务端点与单次请求凭据。
-type Config struct {
-	BaseURL string
-	APIKey  string
-}
-
-// Provider 实现 Anthropic Messages 的非流式 Complete 与流式 Stream 协议适配。
+// Provider 实现 Anthropic Messages API 的非流式 Complete 与流式 Stream 协议适配。
 type Provider struct {
 	baseURL string
 	apiKey  string
-	client  *httpclient.Client
+	headers map[string]string
+	client  *provider.HTTPClient
 }
 
-// New 使用已校验端点、凭据与共享 HTTP 客户端创建 Anthropic Messages 协议适配器。
-func New(cfg Config, client *httpclient.Client) *Provider {
+// New 按已解析端点凭据与共享 HTTP 客户端构造 Anthropic 协议适配器，满足 provider.Factory 签名。
+func New(cfg provider.EndpointConfig, client *provider.HTTPClient) provider.Provider {
 	return &Provider{
-		baseURL: normalizeBaseURL(cfg.BaseURL),
+		baseURL: normalizeAnthropicBaseURL(cfg.BaseURL),
 		apiKey:  cfg.APIKey,
+		headers: cfg.Headers,
 		client:  client,
 	}
 }
@@ -50,61 +44,65 @@ var _ provider.Provider = (*Provider)(nil)
 // Complete 发起单次非流式 JSON 请求并返回解码后的完整协议中立响应。
 func (p *Provider) Complete(
 	ctx context.Context,
-	request provider.Request,
+	req provider.Request,
 ) (provider.Response, error) {
-	params, allowTools := buildParams(request)
+	params, allowTools := buildParams(req)
 	opts := append(
 		p.requestOptions(p.client.Standard()),
-		// 显式指定非流式超时上限以跳过 SDK 本地拒发检查，移除多余超时提示头，真实超时由外层 ctx 决定。
 		option.WithRequestTimeout(nonStreamingTimeoutCeiling(ctx)),
 		option.WithHeaderDel("X-Stainless-Timeout"),
 	)
-	service := anthropic.NewMessageService(opts...)
+	service := sdk.NewMessageService(opts...)
 	msg, err := service.New(ctx, params)
 	if err != nil {
 		return provider.Response{}, requestError(ctx, err)
 	}
-	return decodeResponse(msg, request.Model, allowTools)
+	return decodeResponse(msg, req.Model, allowTools)
 }
 
-// Stream 发起单次流式 SSE 请求并返回协议中立事件通道。
+// Stream 发起单次流式 SSE 请求并返回有界协议中立事件通道。
 func (p *Provider) Stream(
 	ctx context.Context,
-	request provider.Request,
+	req provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	params, allowTools := buildParams(request)
+	params, allowTools := buildParams(req)
 	opts := append(
 		p.requestOptions(p.client.StreamClient()),
-		// 关闭 SDK 内置 5 分钟流空闲超时，统一由 httpclient.StreamClient 的 1 分钟读空闲超时接管。
 		option.WithStreamIdleTimeout(0),
 	)
-	service := anthropic.NewMessageService(opts...)
+	service := sdk.NewMessageService(opts...)
 	stream := service.NewStreaming(ctx, params)
 	if err := stream.Err(); err != nil {
 		_ = stream.Close()
 		return nil, requestError(ctx, err)
 	}
-	return streaming.Start(ctx, stream, func(emit streaming.EmitFunc) (provider.StopReason, error) {
-		return decodeStream(ctx, stream, request.Model, allowTools, emit)
+	return provider.StartStream(ctx, stream, func(emit provider.EmitFunc) (provider.StopReason, error) {
+		return decodeStream(ctx, stream, req.Model, allowTools, emit)
 	}), nil
 }
 
 func (p *Provider) requestOptions(httpClient *http.Client) []option.RequestOption {
-	return []option.RequestOption{
+	opts := make([]option.RequestOption, 0, 5+len(p.headers))
+	opts = append(
+		opts,
 		option.WithBaseURL(p.baseURL),
 		option.WithHeader("x-api-key", p.apiKey),
 		option.WithHeader("anthropic-version", anthropicVersion),
 		option.WithHTTPClient(httpClient),
 		option.WithMaxRetries(0),
+	)
+	for k, v := range p.headers {
+		opts = append(opts, option.WithHeader(k, v))
 	}
+	return opts
 }
 
-// normalizeBaseURL 去除重复的 /v1 后缀，确保 SDK 拼接 v1/messages 后命中预期端点。
-func normalizeBaseURL(raw string) string {
-	return strings.TrimSuffix(raw, "/v1")
+// normalizeAnthropicBaseURL 去除尾斜杠与重复 /v1 后缀，使 SDK 拼接 v1/messages 后命中正确地址。
+func normalizeAnthropicBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return strings.TrimSuffix(trimmed, "/v1")
 }
 
-// nonStreamingTimeoutCeiling 返回略晚于 ctx 截止时间的超时上限，避免 SDK 子超时与外层竞争或抬升短超时。
 func nonStreamingTimeoutCeiling(ctx context.Context) time.Duration {
 	if deadline, ok := ctx.Deadline(); ok {
 		if remaining := time.Until(deadline); remaining > 0 {
@@ -114,30 +112,30 @@ func nonStreamingTimeoutCeiling(ctx context.Context) time.Duration {
 	return defaultNonStreamingTimeout
 }
 
-// requestError 处理 HTTP 请求与建流阶段的错误：依次处理外层取消、HTTP 非 2xx API 错误与传输/解码错误。
 func requestError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if apiErr, ok := errors.AsType[*anthropic.Error](err); ok {
+	if apiErr, ok := errors.AsType[*sdk.Error](err); ok {
 		return httpError(apiErr)
 	}
-	return httpclient.NonAPIError(err)
+	return provider.ClassifyNonAPIError(err)
 }
 
-func httpError(apiErr *anthropic.Error) error {
-	var params map[string]any
-	if apiErr.StatusCode >= http.StatusBadRequest {
-		params = map[string]any{core.ErrParamHTTPStatus: apiErr.StatusCode}
-	}
+func httpError(apiErr *sdk.Error) error {
 	errType := string(apiErr.Type())
-	retryable := httpclient.IsRetryableHTTPStatus(apiErr.StatusCode) ||
-		httpclient.IsRetryableErrorCode(errType) ||
-		httpclient.IsRetryableErrorCode(string(apiErr.ErrorCode()))
+	retryable := provider.IsRetryableHTTPStatus(apiErr.StatusCode) ||
+		provider.IsRetryableErrorCode(errType) ||
+		provider.IsRetryableErrorCode(string(apiErr.ErrorCode()))
 
-	detail := httpclient.SanitizeErrorText(apiErr.Message)
+	var retryAfter time.Duration
+	if apiErr.Response != nil {
+		retryAfter = provider.ParseRetryAfter(apiErr.Response.Header)
+	}
+
+	detail := provider.SanitizeErrorText(apiErr.Message)
 	if detail == "" {
-		detail = httpclient.SanitizeErrorText(apiErr.RawJSON())
+		detail = provider.SanitizeErrorText(apiErr.RawJSON())
 	}
 	var cause error
 	switch {
@@ -152,5 +150,12 @@ func httpError(apiErr *anthropic.Error) error {
 			http.StatusText(apiErr.StatusCode),
 		)
 	}
-	return httpclient.ProviderError(params, retryable, cause)
+	if apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden {
+		return core.NewError(
+			core.ErrUnauthorized,
+			"模型服务商鉴权失败，请检查 API Key 或访问权限。",
+			cause,
+		)
+	}
+	return provider.UpstreamError(retryable, retryAfter, cause)
 }

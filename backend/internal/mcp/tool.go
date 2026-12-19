@@ -8,26 +8,78 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"praxis/core"
-	"praxis/internal/tools"
+	"praxis/internal/config"
+	"praxis/internal/toolcore"
 )
 
 const (
 	maxModelToolNameLen = 64
+	maxPreviewBytes     = 512
 	emptyObjectSchema   = `{"type":"object","properties":{}}`
 )
 
 var errToolCallTimeout = errors.New("mcp tool call timed out")
 
-// remoteTool 将单个标准 MCP 工具适配为 Praxis 两阶段 tools.Tool 协议实现。
-// 默认延迟加载、串行执行、需人工审批且不可委派；仅当配置显式启用 TrustReadOnly 且工具声明 readOnlyHint 时放宽。
+type remoteToolPolicy struct {
+	serverName    string
+	timeout       time.Duration
+	trustReadOnly bool
+	allowTools    []string
+	denyTools     []string
+}
+
+func newRemoteToolPolicy(cfg config.MCPServerConfig) remoteToolPolicy {
+	return remoteToolPolicy{
+		serverName:    cfg.Name,
+		timeout:       cfg.Timeout,
+		trustReadOnly: cfg.TrustReadOnly,
+		allowTools:    slices.Clone(cfg.AllowTools),
+		denyTools:     slices.Clone(cfg.DenyTools),
+	}
+}
+
+func (p remoteToolPolicy) allowsTool(rawName, modelName string) bool {
+	if len(p.allowTools) > 0 && !matchesGlobList(rawName, modelName, p.allowTools) {
+		return false
+	}
+	if len(p.denyTools) > 0 && matchesGlobList(rawName, modelName, p.denyTools) {
+		return false
+	}
+	return true
+}
+
+func matchesGlobList(rawName, modelName string, patterns []string) bool {
+	for _, rawPattern := range patterns {
+		pattern := strings.TrimSpace(rawPattern)
+		if pattern == "" {
+			continue
+		}
+		if pattern == "*" || pattern == rawName || pattern == modelName {
+			return true
+		}
+		if matched, err := path.Match(pattern, rawName); err == nil && matched {
+			return true
+		}
+		if matched, err := path.Match(pattern, modelName); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+// remoteTool 将单个标准 MCP 工具直接适配为 toolcore.Tool（无延迟加载），
+// 默认保守视为有副作用并需审批，仅当显式开启 TrustReadOnly 且远端声明 readOnlyHint 时标记只读免审批。
 type remoteTool struct {
-	definition tools.ToolDefinition
+	definition core.ToolDefinition
 	rawName    string
 	serverName string
 	timeout    time.Duration
@@ -35,19 +87,25 @@ type remoteTool struct {
 	session    *sdkmcp.ClientSession
 }
 
+var (
+	_ toolcore.Tool           = (*remoteTool)(nil)
+	_ toolcore.ReadOnlyPolicy = (*remoteTool)(nil)
+	_ toolcore.ApprovalPolicy = (*remoteTool)(nil)
+)
+
 func newRemoteTool(
 	policy remoteToolPolicy,
 	session *sdkmcp.ClientSession,
 	spec *sdkmcp.Tool,
+	modelName string,
 ) *remoteTool {
 	readOnly := policy.trustReadOnly && spec.Annotations != nil && spec.Annotations.ReadOnlyHint
-	rawSchema, schemaObj := normalizeInputSchema(spec.InputSchema)
 	return &remoteTool{
-		definition: tools.ToolDefinition{
-			Name:              formatModelToolName(policy.serverName, spec.Name),
-			Description:       formatToolDescription(policy.serverName, spec),
-			InputSchema:       rawSchema,
-			InputSchemaObject: schemaObj,
+		definition: core.ToolDefinition{
+			Name:        modelName,
+			Description: formatToolDescription(policy.serverName, spec),
+			InputSchema: normalizeInputSchema(spec.InputSchema),
+			ReadOnly:    readOnly,
 		},
 		rawName:    spec.Name,
 		serverName: policy.serverName,
@@ -57,52 +115,103 @@ func newRemoteTool(
 	}
 }
 
-func (t *remoteTool) Definition() tools.ToolDefinition { return t.definition }
+func (t *remoteTool) Definition() core.ToolDefinition { return t.definition }
 
-func (t *remoteTool) ExposeInitially() bool { return false }
-
-func (t *remoteTool) ReadOnly() bool { return t.readOnly }
+func (t *remoteTool) IsReadOnly() bool { return t.readOnly }
 
 func (t *remoteTool) RequiresApproval() bool { return !t.readOnly }
 
-func (t *remoteTool) Delegatable() bool { return t.readOnly }
+func (t *remoteTool) NewArguments() any { return new(map[string]any) }
 
-func (t *remoteTool) NewArguments() any { return new(json.RawMessage) }
-
-func (t *remoteTool) Prepare(arguments any, _ tools.Environment) (tools.PreparedCall, *tools.CallError) {
-	rawPtr, ok := arguments.(*json.RawMessage)
-	if !ok || rawPtr == nil {
-		return tools.PreparedCall{}, &tools.CallError{
-			Failure: core.Failure{Code: string(core.ErrInvalidToolCall)},
-			Message: "The tool call arguments are invalid.",
-			Cause:   errors.New("mcp tool arguments type mismatch"),
-		}
+// Prepare 严格校验远端 MCP 调用参数为 JSON 对象（空参数视为 {}，拒绝数组、null 与标量）。
+func (t *remoteTool) Prepare(
+	_ context.Context,
+	_ toolcore.Environment,
+	rawArgs any,
+) (toolcore.PreparedCall, error) {
+	frozen, preview, err := normalizeCallObject(rawArgs)
+	if err != nil {
+		return toolcore.PreparedCall{}, err
 	}
-
-	var compact bytes.Buffer
-	raw := bytes.TrimSpace(*rawPtr)
-	if len(raw) == 0 {
-		compact.WriteString("{}")
-	} else if err := json.Compact(&compact, raw); err != nil {
-		return tools.PreparedCall{}, &tools.CallError{
-			Failure: core.Failure{Code: string(core.ErrInvalidToolCall)},
-			Message: "The tool call arguments must be a valid JSON object.",
-			Cause:   fmt.Errorf("compact mcp tool arguments: %w", err),
-		}
-	}
-
-	frozen := json.RawMessage(bytes.Clone(compact.Bytes()))
-	return tools.PreparedCall{
-		Input: frozen,
-		Execute: func(ctx context.Context) tools.ToolResult {
+	return toolcore.PreparedCall{
+		Summary:    fmt.Sprintf("MCP %s/%s", t.serverName, t.rawName),
+		RawPreview: preview,
+		Execute: func(ctx context.Context) (toolcore.ToolResult, error) {
 			return t.execute(ctx, frozen)
 		},
 	}, nil
 }
 
-func (t *remoteTool) execute(ctx context.Context, args json.RawMessage) tools.ToolResult {
+func normalizeCallObject(rawArgs any) (map[string]any, string, error) {
+	var obj map[string]any
+	switch v := rawArgs.(type) {
+	case *map[string]any:
+		if v == nil {
+			obj = map[string]any{}
+		} else if *v == nil {
+			return nil, "", core.NewError(
+				core.ErrInvalidInput,
+				"MCP 工具参数必须是 JSON 对象。",
+				errors.New("mcp tool arguments cannot be null"),
+			)
+		} else {
+			obj = *v
+		}
+	case map[string]any:
+		if v == nil {
+			obj = map[string]any{}
+		} else {
+			obj = v
+		}
+	case *json.RawMessage:
+		if v == nil || len(bytes.TrimSpace(*v)) == 0 {
+			obj = map[string]any{}
+		} else {
+			if err := toolcore.DecodeArguments(*v, &obj); err != nil {
+				return nil, "", err
+			}
+			if obj == nil {
+				return nil, "", core.NewError(
+					core.ErrInvalidInput,
+					"MCP 工具参数必须是 JSON 对象。",
+					errors.New("mcp tool arguments must be a JSON object"),
+				)
+			}
+		}
+	default:
+		return nil, "", core.NewError(
+			core.ErrInvalidInput,
+			"MCP 工具参数类型无效。",
+			errors.New("mcp tool arguments type mismatch"),
+		)
+	}
+
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return nil, "", core.NewError(
+			core.ErrInvalidInput,
+			"MCP 工具参数无法序列化为合法 JSON 对象。",
+			fmt.Errorf("marshal mcp tool arguments: %w", err),
+		)
+	}
+	preview := truncateUTF8(string(encoded), maxPreviewBytes)
+	return obj, preview, nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := max(maxBytes-3, 0)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}
+
+func (t *remoteTool) execute(ctx context.Context, args map[string]any) (toolcore.ToolResult, error) {
 	if err := ctx.Err(); err != nil {
-		return tools.NewToolInterrupted(core.ToolInterruptCanceled, "Tool execution was canceled.", err)
+		return toolcore.ToolResult{}, core.WrapError(core.ErrorKindOf(err), "", err)
 	}
 
 	callCtx, cancel := context.WithTimeoutCause(ctx, t.timeout, errToolCallTimeout)
@@ -114,25 +223,23 @@ func (t *remoteTool) execute(ctx context.Context, args json.RawMessage) tools.To
 	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return tools.NewToolInterrupted(core.ToolInterruptCanceled, "Tool execution was canceled.", ctxErr)
+			return toolcore.ToolResult{}, core.WrapError(core.ErrorKindOf(ctxErr), "", ctxErr)
 		}
 		if errors.Is(context.Cause(callCtx), errToolCallTimeout) || callCtx.Err() != nil {
-			res := tools.NewToolFailure(
-				core.Failure{Code: string(core.ErrToolTimeout)},
-				fmt.Sprintf("MCP tool %q on server %q timed out after %s.", t.rawName, t.serverName, t.timeout),
+			return toolcore.ToolResult{}, core.NewError(
+				core.ErrTimeout,
+				fmt.Sprintf("MCP 工具 %s/%s 执行超时（%s）。", t.serverName, t.rawName, t.timeout),
+				fmt.Errorf("mcp tool %q on server %q timed out: %w", t.rawName, t.serverName, err),
 			)
-			res.Cause = fmt.Errorf("mcp tool %q on server %q timed out: %w", t.rawName, t.serverName, err)
-			return res
 		}
-		res := tools.NewToolFailure(
-			core.Failure{Code: string(core.ErrToolExecutionFailed)},
-			fmt.Sprintf("MCP tool %q on server %q failed to execute.", t.rawName, t.serverName),
+		return toolcore.ToolResult{}, core.NewError(
+			core.ErrUpstream,
+			fmt.Sprintf("MCP 工具 %s/%s 调用失败。", t.serverName, t.rawName),
+			fmt.Errorf("call mcp tool %q on server %q: %w", t.rawName, t.serverName, err),
 		)
-		res.Cause = fmt.Errorf("call mcp tool %q on server %q: %w", t.rawName, t.serverName, err)
-		return res
 	}
 	if result == nil {
-		return tools.NewToolSuccess("")
+		return toolcore.ToolResult{}, nil
 	}
 
 	text := formatCallResult(result)
@@ -141,14 +248,15 @@ func (t *remoteTool) execute(ctx context.Context, args json.RawMessage) tools.To
 		if msg == "" {
 			msg = fmt.Sprintf("MCP tool %q on server %q returned an error.", t.rawName, t.serverName)
 		}
-		res := tools.NewToolFailure(core.Failure{Code: string(core.ErrToolExecutionFailed)}, msg)
-		res.Cause = fmt.Errorf("mcp tool %q on server %q reported error", t.rawName, t.serverName)
-		return res
+		return toolcore.ToolResult{Text: msg}, core.NewError(
+			core.ErrUpstream,
+			fmt.Sprintf("MCP 工具 %s/%s 返回错误。", t.serverName, t.rawName),
+			fmt.Errorf("mcp tool %q on server %q reported error: %s", t.rawName, t.serverName, msg),
+		)
 	}
-	return tools.NewToolSuccess(text)
+	return toolcore.ToolResult{Text: text}, nil
 }
 
-// formatModelToolName 构造符合模型厂商字符集（^[a-zA-Z0-9_-]{1,64}$）且稳定无碰撞的 MCP 工具名。
 func formatModelToolName(serverName, toolName string) string {
 	cleanServer, serverChanged := sanitizeNameSegment(serverName, "server")
 	cleanTool, toolChanged := sanitizeNameSegment(toolName, "tool")
@@ -209,26 +317,17 @@ func formatToolDescription(serverName string, spec *sdkmcp.Tool) string {
 	return prefix + " " + desc
 }
 
-func emptySchemaPair() (json.RawMessage, map[string]any) {
-	return json.RawMessage(emptyObjectSchema), map[string]any{
-		"type":       "object",
-		"properties": map[string]any{},
-	}
-}
-
-// normalizeInputSchema 确保发往各模型 Provider 的 JSON Schema 为合法对象且包含 type/properties 基础字段，
-// 同时返回原始字节与预解码对象，消除模型请求编码热路径重复反序列化。
-func normalizeInputSchema(raw any) (json.RawMessage, map[string]any) {
+func normalizeInputSchema(raw any) json.RawMessage {
 	if raw == nil {
-		return emptySchemaPair()
+		return json.RawMessage(emptyObjectSchema)
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
-		return emptySchemaPair()
+		return json.RawMessage(emptyObjectSchema)
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(encoded, &schema); err != nil || schema == nil {
-		return emptySchemaPair()
+		return json.RawMessage(emptyObjectSchema)
 	}
 	delete(schema, "$schema")
 	if _, ok := schema["type"]; !ok {
@@ -241,9 +340,9 @@ func normalizeInputSchema(raw any) (json.RawMessage, map[string]any) {
 	}
 	normalized, err := json.Marshal(schema)
 	if err != nil {
-		return emptySchemaPair()
+		return json.RawMessage(emptyObjectSchema)
 	}
-	return json.RawMessage(normalized), schema
+	return json.RawMessage(normalized)
 }
 
 func formatCallResult(result *sdkmcp.CallToolResult) string {

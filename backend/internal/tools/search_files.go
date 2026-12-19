@@ -8,16 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"praxis/core"
 	"praxis/internal/platform"
+	"praxis/internal/toolcore"
 )
 
 const (
@@ -26,10 +29,9 @@ const (
 	searchFilesTimeout           = 30 * time.Second
 	searchFilesExitWait          = time.Second
 	searchFilesMaxLineBytes      = 512
-	searchFilesMaxStderrBytes    = 4096
 	searchFilesMaxJSONLineBytes  = 256 * 1024
-	searchFilesReadBufferBytes   = 32 * 1024
-	searchFilesMaxFileSize       = "10M"
+	searchFilesMaxFileBytes      = 2 << 20
+	searchFilesBinaryProbeBytes  = 8 * 1024
 )
 
 var (
@@ -37,51 +39,74 @@ var (
 	errSearchTimedOut     = errors.New("search_files timed out")
 )
 
-const searchFilesInputSchema = `{
+var skippedSearchDirs = map[string]struct{}{
+	".git":         {},
+	"node_modules": {},
+	"vendor":       {},
+	".hg":          {},
+	".svn":         {},
+	"__pycache__":  {},
+	".venv":        {},
+	"dist":         {},
+	"target":       {},
+}
+
+var searchFilesSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
     "pattern": {
       "type": "string",
       "minLength": 1,
-      "description": "Regex or literal pattern to search for (literal when fixedStrings is true)"
+      "description": "Regex or literal text pattern to search for."
     },
     "path": {
       "type": "string",
-      "description": "Directory or file to search (absolute or relative to the active working directory); defaults to the working directory"
+      "description": "Directory or file to search (absolute or relative to working directory); defaults to '.'."
     },
     "glob": {
       "type": "string",
-      "description": "Optional file path glob filter (for example *.go or !vendor/**)"
+      "description": "Optional filename or relative path glob filter (e.g. '*.go' or '!*_gen.go')."
     },
     "fixedStrings": {
       "type": "boolean",
-      "description": "Treat pattern as a literal string rather than a regular expression when true"
+      "description": "Treat pattern as a literal string rather than a regular expression."
     },
     "ignoreCase": {
       "type": "boolean",
-      "description": "Perform case-insensitive matching when true"
+      "description": "Perform case-insensitive matching."
     },
     "maxResults": {
       "type": "integer",
       "minimum": 1,
-      "maximum": %d,
-      "description": "Maximum number of matching lines to return; defaults to %d and allows up to %d"
+      "maximum": 500,
+      "description": "Maximum matching lines to return (default 100, max 500)."
     }
   },
   "required": ["pattern"],
   "additionalProperties": false
-}`
+}`)
 
-type searchFilesArguments struct {
+type searchFilesArgs struct {
 	Pattern      string `json:"pattern"`
 	Path         string `json:"path"`
 	Glob         string `json:"glob,omitempty"`
 	FixedStrings bool   `json:"fixedStrings,omitzero"`
 	IgnoreCase   bool   `json:"ignoreCase,omitzero"`
-	MaxResults   *int   `json:"maxResults"`
+	MaxResults   *int   `json:"maxResults,omitempty"`
 }
 
-// ResolveRipgrepBinary 解析随应用分发的 ripgrep 二进制路径；优先当前可执行文件同级目录，开发期回退 PATH。
+type searchFilesMatch struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
+type searchFilesOutput struct {
+	Matches   []searchFilesMatch `json:"matches"`
+	Truncated bool               `json:"truncated,omitzero"`
+}
+
+// ResolveRipgrepBinary 探测可选的 ripgrep 快速路径（先查可执行文件同级目录，再查 PATH），缺失时返回空串。
 func ResolveRipgrepBinary() string {
 	binaryName := "rg"
 	if runtime.GOOS == "windows" {
@@ -101,84 +126,421 @@ func ResolveRipgrepBinary() string {
 	return ""
 }
 
-// NewSearchFiles 构造基于随包 ripgrep 的本地只读搜索工具，支持跨目录搜索、免审批并发与委派给子代理。
-func NewSearchFiles(rgPath string) Tool {
-	schema := json.RawMessage(
-		fmt.Sprintf(
-			searchFilesInputSchema,
-			searchFilesMaxResults,
-			searchFilesDefaultMaxResults,
-			searchFilesMaxResults,
-		),
-	)
-	return Function[searchFilesArguments]{
+// NewSearchFiles 构造纯 Go 文本搜索工具（PATH 存在 rg 时优先走 ripgrep 快速路径，无 rg 时自动纯 Go 遍历永不报错）。
+func NewSearchFiles(guard toolcore.PathGuard) toolcore.Tool {
+	return toolcore.Function[searchFilesArgs]{
 		Name: ToolNameSearchFiles,
-		Description: "Preferred read-only code and text search tool powered by bundled ripgrep " +
-			"(faster than shell grep/find/Select-String, approval-free, and safe to run concurrently). " +
-			"Respects .gitignore (including outside git repos) and does not follow symlinks. " +
-			"Relative paths resolve from the current working directory; absolute paths are also supported. Supports glob, " +
-			"fixedStrings, ignoreCase, and maxResults; returns JSON matches with path (relative inside working directory, " +
-			"absolute outside), line, and text.",
-		InputSchema:       schema,
-		InputSchemaObject: decodeStaticSchemaObject(schema),
-		IsReadOnly:        true,
-		SkipApproval:      true,
-		InitiallyExposed:  true,
-		AllowDelegation:   true,
-		DefaultArguments: func() searchFilesArguments {
-			return searchFilesArguments{
+		Description: "Search text or regex matches across files in a directory or single file " +
+			"(read-only, approval-free, skips symlinks and sensitive files).",
+		InputSchema:  searchFilesSchema,
+		ReadOnly:     true,
+		SkipApproval: true,
+		DefaultArgs: func() searchFilesArgs {
+			return searchFilesArgs{
 				Path:       ".",
 				MaxResults: new(searchFilesDefaultMaxResults),
 			}
 		},
-		PrepareArguments: func(args searchFilesArguments, env Environment) (searchFilesArguments, *CallError) {
+		ValidateArgs: func(_ context.Context, env toolcore.Environment, args searchFilesArgs) (searchFilesArgs, error) {
 			if args.Pattern == "" || strings.ContainsRune(args.Pattern, '\x00') {
-				return args, invalidToolCallError(
-					"pattern",
-					"invalid",
-					"search_files requires a non-empty pattern without NUL bytes.",
-					nil,
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"搜索模式 pattern 不能为空且不能包含 NUL 字节。",
+					errors.New("search_files pattern is required"),
 				)
 			}
 			if strings.ContainsAny(args.Glob, "\x00\r\n") {
-				return args, invalidToolCallError(
-					"glob",
-					"invalid",
-					"search_files glob contains invalid characters.",
-					nil,
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"glob 过滤表达式包含非法控制字符。",
+					errors.New("search_files glob contains invalid characters"),
 				)
 			}
-			if args.MaxResults == nil || *args.MaxResults < 1 || *args.MaxResults > searchFilesMaxResults {
-				return args, invalidToolCallError(
-					"maxResults",
-					"invalid",
-					fmt.Sprintf("search_files maxResults must be between 1 and %d.", searchFilesMaxResults),
-					nil,
+			if args.MaxResults == nil {
+				args.MaxResults = new(searchFilesDefaultMaxResults)
+			}
+			if *args.MaxResults < 1 || *args.MaxResults > searchFilesMaxResults {
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					fmt.Sprintf("maxResults 必须在 1 到 %d 之间。", searchFilesMaxResults),
+					fmt.Errorf("search_files maxResults %d out of range", *args.MaxResults),
 				)
 			}
-			// 可选路径：省略时默认当前项目根目录，纯词法规范化为绝对路径并冻结。
-			normalizedPath, pathErr := preparePath(env.WorkDir, args.Path, true)
-			if pathErr != nil {
-				return args, pathErr
+			if strings.TrimSpace(args.Path) == "" {
+				args.Path = "."
 			}
-			args.Path = normalizedPath
+			resolved, err := guard.ResolveRead(env, args.Path)
+			if err != nil {
+				return args, err
+			}
+			args.Path = resolved
 			return args, nil
 		},
-		Execute: func(ctx context.Context, args searchFilesArguments, env Environment) ToolResult {
-			return runSearchFiles(ctx, args, env, rgPath)
+		Execute: func(
+			ctx context.Context,
+			env toolcore.Environment,
+			args searchFilesArgs,
+		) (toolcore.ToolResult, error) {
+			return executeSearchFiles(ctx, env, guard, args)
 		},
 	}
 }
 
-type searchFilesMatch struct {
-	Path string `json:"path"`
-	Line int    `json:"line"`
-	Text string `json:"text"`
+func executeSearchFiles(
+	ctx context.Context,
+	env toolcore.Environment,
+	guard toolcore.PathGuard,
+	args searchFilesArgs,
+) (toolcore.ToolResult, error) {
+	if err := ctx.Err(); err != nil {
+		return toolcore.ToolResult{}, core.WrapError(core.ErrorKindOf(err), "", err)
+	}
+	info, err := os.Stat(args.Path)
+	if err != nil {
+		return toolcore.ToolResult{}, core.NewError(
+			core.ErrNotFound,
+			"搜索目标路径不存在。",
+			fmt.Errorf("stat %q: %w", args.Path, err),
+		)
+	}
+
+	if rgPath := ResolveRipgrepBinary(); rgPath != "" {
+		res, ok, rgErr := tryRipgrepSearch(ctx, env, guard, rgPath, args, info)
+		if ok {
+			return res, rgErr
+		}
+	}
+	return runPureGoSearch(ctx, env, guard, args, info)
 }
 
-type searchFilesOutput struct {
-	Matches   []searchFilesMatch `json:"matches"`
-	Truncated bool               `json:"truncated,omitzero"`
+func tryRipgrepSearch(
+	ctx context.Context,
+	env toolcore.Environment,
+	guard toolcore.PathGuard,
+	rgPath string,
+	args searchFilesArgs,
+	info os.FileInfo,
+) (toolcore.ToolResult, bool, error) {
+	searchDir := args.Path
+	rgTarget := "."
+	if !info.IsDir() {
+		searchDir = filepath.Dir(args.Path)
+		rgTarget = filepath.Base(args.Path)
+	}
+
+	runCtx, cancelCause := context.WithCancelCause(ctx)
+	defer cancelCause(nil)
+	runCtx, cancelTimeout := context.WithTimeoutCause(runCtx, searchFilesTimeout, errSearchTimedOut)
+	defer cancelTimeout()
+
+	rgArgs := []string{
+		"--json",
+		"--no-follow",
+		"--no-require-git",
+		"--color=never",
+		"--max-filesize=2M",
+		"--glob=!.env*",
+	}
+	if args.FixedStrings {
+		rgArgs = append(rgArgs, "--fixed-strings")
+	}
+	if args.IgnoreCase {
+		rgArgs = append(rgArgs, "--ignore-case")
+	}
+	if args.Glob != "" {
+		rgArgs = append(rgArgs, "--glob="+args.Glob)
+	}
+	rgArgs = append(rgArgs, "--", args.Pattern, rgTarget)
+
+	proc := exec.CommandContext(runCtx, rgPath, rgArgs...)
+	proc.Dir = searchDir
+	proc.WaitDelay = searchFilesExitWait
+
+	stdout, err := proc.StdoutPipe()
+	if err != nil {
+		return toolcore.ToolResult{}, false, nil
+	}
+	if err := proc.Start(); err != nil {
+		return toolcore.ToolResult{}, false, nil
+	}
+
+	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, searchDir, env, guard)
+	if truncated {
+		cancelCause(errSearchLimitReached)
+	}
+	_ = stdout.Close()
+	waitErr := proc.Wait()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return toolcore.ToolResult{}, true, core.WrapError(core.ErrorKindOf(ctxErr), "", ctxErr)
+	}
+	if truncated {
+		res, err := jsonResult(searchFilesOutput{
+			Matches:   matches,
+			Truncated: true,
+		})
+		return res, true, err
+	}
+	if errors.Is(context.Cause(runCtx), errSearchTimedOut) {
+		return toolcore.ToolResult{}, true, core.NewError(
+			core.ErrTimeout,
+			"文件搜索超时，请缩小目录范围或使用更精确的过滤条件。",
+			errSearchTimedOut,
+		)
+	}
+	if readErr != nil {
+		return toolcore.ToolResult{}, false, nil
+	}
+	if waitErr != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+			if exitErr.ExitCode() == 1 || (exitErr.ExitCode() == 2 && len(matches) > 0) {
+				res, err := jsonResult(searchFilesOutput{Matches: nonNilMatches(matches)})
+				return res, true, err
+			}
+		}
+		return toolcore.ToolResult{}, false, nil
+	}
+	res, err := jsonResult(searchFilesOutput{Matches: nonNilMatches(matches)})
+	return res, true, err
+}
+
+func runPureGoSearch(
+	ctx context.Context,
+	env toolcore.Environment,
+	guard toolcore.PathGuard,
+	args searchFilesArgs,
+	info os.FileInfo,
+) (toolcore.ToolResult, error) {
+	matcher, err := buildLineMatcher(args.Pattern, args.FixedStrings, args.IgnoreCase)
+	if err != nil {
+		return toolcore.ToolResult{}, core.NewError(
+			core.ErrInvalidInput,
+			"搜索正则表达式语法非法，可修正正则或开启 fixedStrings 进行字面匹配。",
+			fmt.Errorf("compile search regex %q: %w", args.Pattern, err),
+		)
+	}
+
+	runCtx, cancel := context.WithTimeoutCause(ctx, searchFilesTimeout, errSearchTimedOut)
+	defer cancel()
+
+	matches := make([]searchFilesMatch, 0, min(*args.MaxResults, 64))
+	truncated := false
+	searchRoot := args.Path
+	if !info.IsDir() {
+		searchRoot = filepath.Dir(args.Path)
+	}
+
+	scanFile := func(filePath string) error {
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		if _, err := guard.ResolveRead(env, filePath); err != nil {
+			return nil
+		}
+		if args.Glob != "" && !matchesSearchGlob(searchRoot, filePath, args.Glob) {
+			return nil
+		}
+		fileMatches, hitLimit, scanErr := searchSingleFile(
+			runCtx,
+			filePath,
+			env.WorkDir,
+			matcher,
+			*args.MaxResults-len(matches),
+		)
+		if scanErr != nil {
+			return scanErr
+		}
+		matches = append(matches, fileMatches...)
+		if hitLimit || len(matches) >= *args.MaxResults {
+			truncated = true
+			return errSearchLimitReached
+		}
+		return nil
+	}
+
+	var walkErr error
+	if !info.IsDir() {
+		walkErr = scanFile(args.Path)
+	} else {
+		walkErr = filepath.WalkDir(args.Path, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if runCtx.Err() != nil {
+				return runCtx.Err()
+			}
+			if platform.IsLinkMode(d.Type()) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if p != args.Path {
+					if _, skip := skippedSearchDirs[d.Name()]; skip {
+						return filepath.SkipDir
+					}
+					if _, guardErr := guard.ResolveRead(env, p); guardErr != nil {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if strings.HasPrefix(strings.ToLower(d.Name()), ".env") {
+				return nil
+			}
+			return scanFile(p)
+		})
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return toolcore.ToolResult{}, core.WrapError(core.ErrorKindOf(ctxErr), "", ctxErr)
+	}
+	if errors.Is(context.Cause(runCtx), errSearchTimedOut) {
+		return toolcore.ToolResult{}, core.NewError(
+			core.ErrTimeout,
+			"文件搜索超时，请缩小目录范围或使用更精确的过滤条件。",
+			errSearchTimedOut,
+		)
+	}
+	if walkErr != nil && !errors.Is(walkErr, errSearchLimitReached) {
+		return toolcore.ToolResult{}, core.NewError(
+			core.ErrInternal,
+			"执行文件搜索失败。",
+			fmt.Errorf("search files under %q: %w", args.Path, walkErr),
+		)
+	}
+	return jsonResult(searchFilesOutput{
+		Matches:   nonNilMatches(matches),
+		Truncated: truncated,
+	})
+}
+
+func buildLineMatcher(pattern string, fixedStrings, ignoreCase bool) (func(string) bool, error) {
+	if fixedStrings {
+		if ignoreCase {
+			needle := strings.ToLower(pattern)
+			return func(line string) bool {
+				return strings.Contains(strings.ToLower(line), needle)
+			}, nil
+		}
+		return func(line string) bool {
+			return strings.Contains(line, pattern)
+		}, nil
+	}
+	expr := pattern
+	if ignoreCase {
+		expr = "(?i)" + expr
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, err
+	}
+	return re.MatchString, nil
+}
+
+func searchSingleFile(
+	ctx context.Context,
+	filePath string,
+	workDir string,
+	match func(string) bool,
+	remain int,
+) ([]searchFilesMatch, bool, error) {
+	if remain <= 0 {
+		return nil, true, nil
+	}
+	info, err := os.Lstat(filePath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > searchFilesMaxFileBytes {
+		return nil, false, nil
+	}
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, false, nil
+	}
+	defer func() { _ = file.Close() }()
+
+	probe := make([]byte, min(info.Size(), searchFilesBinaryProbeBytes))
+	n, _ := io.ReadFull(file, probe)
+	if bytes.IndexByte(probe[:n], 0) >= 0 {
+		return nil, false, nil
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, false, nil
+	}
+
+	display := formatDisplayPath(filePath, workDir)
+	reader := bufio.NewReaderSize(file, 32*1024)
+	var (
+		found   []searchFilesMatch
+		lineNum int
+	)
+	for {
+		if ctx.Err() != nil {
+			return found, false, ctx.Err()
+		}
+		rawLine, oversized, readErr := readBoundedLine(reader, searchFilesMaxJSONLineBytes)
+		if len(rawLine) > 0 || !errors.Is(readErr, io.EOF) {
+			lineNum++
+			if !oversized && len(rawLine) > 0 {
+				text := strings.TrimRight(string(rawLine), "\r\n")
+				if match(text) {
+					if len(found) >= remain {
+						return found, true, nil
+					}
+					found = append(found, searchFilesMatch{
+						Path: display,
+						Line: lineNum,
+						Text: truncateUTF8(text, searchFilesMaxLineBytes),
+					})
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return found, false, nil
+			}
+			return found, false, nil
+		}
+	}
+}
+
+func matchesSearchGlob(searchRoot, filePath, rawGlob string) bool {
+	negate := false
+	glob := strings.TrimSpace(rawGlob)
+	if strings.HasPrefix(glob, "!") {
+		negate = true
+		glob = strings.TrimPrefix(glob, "!")
+	}
+	if glob == "" {
+		return true
+	}
+	rel, err := filepath.Rel(searchRoot, filePath)
+	if err != nil {
+		rel = filepath.Base(filePath)
+	}
+	relSlash := filepath.ToSlash(rel)
+	base := filepath.Base(filePath)
+
+	matched := false
+	if ok, err := path.Match(glob, base); err == nil && ok {
+		matched = true
+	} else if ok, err := path.Match(glob, relSlash); err == nil && ok {
+		matched = true
+	} else if strings.Contains(glob, "**/") {
+		suffix := strings.TrimPrefix(glob, "**/")
+		if ok, err := path.Match(suffix, base); err == nil && ok {
+			matched = true
+		} else if ok, err := path.Match(suffix, relSlash); err == nil && ok {
+			matched = true
+		}
+	}
+	if negate {
+		return !matched
+	}
+	return matched
 }
 
 type rgJSONEvent struct {
@@ -196,160 +558,23 @@ type rgTextField struct {
 	Text string `json:"text"`
 }
 
-func runSearchFiles(
-	ctx context.Context,
-	args searchFilesArguments,
-	env Environment,
-	rgPath string,
-) ToolResult {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
-	}
-	if rgPath == "" {
-		return toolExecutionFailedResult(
-			"ripgrep executable is not available.",
-			errors.New("ripgrep executable is not available"),
-		)
-	}
-	if info, err := os.Stat(rgPath); err != nil || !info.Mode().IsRegular() {
-		cause := err
-		if cause == nil {
-			cause = errors.New("ripgrep executable is not a regular file")
-		}
-		return toolExecutionFailedResult("ripgrep executable is not available.", cause)
-	}
-	// 执行前实检目标存在且为目录或普通文件：目录直接作 command.Dir 搜 "."，单文件切到父目录搜文件名。
-	targetInfo, pathErr := statTarget(args.Path, pathKindFileOrDir)
-	if pathErr != nil {
-		return pathErr.Result()
-	}
-
-	searchDir := args.Path
-	rgTarget := "."
-	if !targetInfo.IsDir() {
-		searchDir = filepath.Dir(args.Path)
-		rgTarget = filepath.Base(args.Path)
-	}
-
-	runCtx, cancelCause := context.WithCancelCause(ctx)
-	defer cancelCause(nil)
-	runCtx, cancelTimeout := context.WithTimeoutCause(runCtx, searchFilesTimeout, errSearchTimedOut)
-	defer cancelTimeout()
-
-	// 严格使用结构化白名单参数并通过 -- 隔断模式与路径，杜绝透传 --pre 等危险原生标志。
-	rgArgs := []string{
-		"--json",
-		"--no-follow",
-		"--no-require-git",
-		"--color=never",
-		"--max-filesize=" + searchFilesMaxFileSize,
-	}
-	if args.FixedStrings {
-		rgArgs = append(rgArgs, "--fixed-strings")
-	}
-	if args.IgnoreCase {
-		rgArgs = append(rgArgs, "--ignore-case")
-	}
-	if args.Glob != "" {
-		rgArgs = append(rgArgs, "--glob="+args.Glob)
-	}
-	rgArgs = append(rgArgs, "--", args.Pattern, rgTarget)
-
-	command := exec.CommandContext(runCtx, rgPath, rgArgs...)
-	command.Dir = searchDir
-	command.WaitDelay = searchFilesExitWait
-
-	stdout, err := command.StdoutPipe()
-	if err != nil {
-		return toolExecutionFailedResult("Failed to start ripgrep.", fmt.Errorf("open ripgrep stdout: %w", err))
-	}
-	var stderr boundedBuffer
-	stderr.limit = searchFilesMaxStderrBytes
-	command.Stderr = &stderr
-
-	if err := command.Start(); err != nil {
-		return toolExecutionFailedResult("Failed to start ripgrep.", fmt.Errorf("start ripgrep: %w", err))
-	}
-
-	matches, truncated, readErr := readRipgrepMatches(stdout, *args.MaxResults, searchDir, env.WorkDir)
-	if truncated {
-		cancelCause(errSearchLimitReached)
-	}
-	_ = stdout.Close()
-	waitErr := command.Wait()
-
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return NewToolInterrupted(core.ToolInterruptCanceled, toolCanceledMessage, ctxErr)
-	}
-	if truncated {
-		return jsonResult(searchFilesOutput{
-			Matches:   matches,
-			Truncated: true,
-		})
-	}
-	if errors.Is(context.Cause(runCtx), errSearchTimedOut) {
-		return toolTimeoutResult(
-			"The search timed out. Narrow the path, glob, or pattern and try again.",
-			errSearchTimedOut,
-		)
-	}
-	if readErr != nil {
-		return toolExecutionFailedResult(
-			"Failed to read search output.",
-			fmt.Errorf("read ripgrep output: %w", readErr),
-		)
-	}
-	if waitErr != nil {
-		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
-			switch exitErr.ExitCode() {
-			case 1:
-				return jsonResult(searchFilesOutput{
-					Matches: []searchFilesMatch{},
-				})
-			case 2:
-				// 扫描目录时遇到个别无权限或特殊保留名文件会使 rg 返回退出码 2；已收集有效匹配时予以保留。
-				if len(matches) > 0 {
-					return jsonResult(searchFilesOutput{
-						Matches:   matches,
-						Truncated: false,
-					})
-				}
-			}
-		}
-		cause := waitErr
-		if detail := strings.TrimSpace(stderr.String()); detail != "" {
-			cause = fmt.Errorf("ripgrep failed: %s", detail)
-		}
-		message := "Search failed. Verify that pattern is a valid regular expression " +
-			"(or set fixedStrings to true) and that path and glob are valid."
-		if args.FixedStrings {
-			message = "Search failed. Verify that path and glob are valid."
-		}
-		return toolExecutionFailedResult(message, cause)
-	}
-	return jsonResult(searchFilesOutput{
-		Matches:   matches,
-		Truncated: false,
-	})
-}
-
 func readRipgrepMatches(
 	reader io.Reader,
 	maxResults int,
 	searchDir string,
-	projectRoot string,
+	env toolcore.Environment,
+	guard toolcore.PathGuard,
 ) ([]searchFilesMatch, bool, error) {
-	buffered := bufio.NewReaderSize(reader, searchFilesReadBufferBytes)
+	buffered := bufio.NewReaderSize(reader, 32*1024)
 	matches := make([]searchFilesMatch, 0, min(maxResults, 64))
 	for {
 		line, oversized, err := readBoundedLine(buffered, searchFilesMaxJSONLineBytes)
 		if !oversized && len(line) > 0 {
-			match, ok := decodeRipgrepMatchLine(line, searchDir, projectRoot)
-			if ok {
+			if m, ok := decodeRipgrepMatchLine(line, searchDir, env, guard); ok {
 				if len(matches) >= maxResults {
 					return matches, true, nil
 				}
-				matches = append(matches, match)
+				matches = append(matches, m)
 			}
 		}
 		if err != nil {
@@ -361,7 +586,35 @@ func readRipgrepMatches(
 	}
 }
 
-// readBoundedLine 按上限读取单行 JSON 输出；单行超限时丢弃剩余字节直到换行，避免超长压缩行耗尽内存。
+func decodeRipgrepMatchLine(
+	line []byte,
+	searchDir string,
+	env toolcore.Environment,
+	guard toolcore.PathGuard,
+) (searchFilesMatch, bool) {
+	var event rgJSONEvent
+	if err := json.Unmarshal(line, &event); err != nil || event.Type != "match" {
+		return searchFilesMatch{}, false
+	}
+	var data rgMatchData
+	if err := json.Unmarshal(event.Data, &data); err != nil || data.Path.Text == "" {
+		return searchFilesMatch{}, false
+	}
+	absPath := filepath.Clean(data.Path.Text)
+	if !filepath.IsAbs(absPath) {
+		absPath = filepath.Join(searchDir, absPath)
+	}
+	if _, err := guard.ResolveRead(env, absPath); err != nil {
+		return searchFilesMatch{}, false
+	}
+	text := truncateUTF8(strings.TrimRight(data.Lines.Text, "\r\n"), searchFilesMaxLineBytes)
+	return searchFilesMatch{
+		Path: formatDisplayPath(absPath, env.WorkDir),
+		Line: data.LineNumber,
+		Text: text,
+	}, true
+}
+
 func readBoundedLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	var line []byte
 	oversized := false
@@ -388,73 +641,19 @@ func readBoundedLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	}
 }
 
-func decodeRipgrepMatchLine(line []byte, searchDir, projectRoot string) (searchFilesMatch, bool) {
-	var event rgJSONEvent
-	if err := json.Unmarshal(line, &event); err != nil || event.Type != "match" {
-		return searchFilesMatch{}, false
-	}
-	var data rgMatchData
-	if err := json.Unmarshal(event.Data, &data); err != nil || data.Path.Text == "" {
-		return searchFilesMatch{}, false
-	}
-	displayPath := formatSearchDisplayPath(data.Path.Text, searchDir, projectRoot)
-	text := strings.TrimRight(data.Lines.Text, "\r\n")
-	text = truncateUTF8(text, searchFilesMaxLineBytes)
-	return searchFilesMatch{
-		Path: displayPath,
-		Line: data.LineNumber,
-		Text: text,
-	}, true
-}
-
-func formatSearchDisplayPath(rawPath, searchDir, projectRoot string) string {
-	cleaned := filepath.Clean(rawPath)
-	absPath := cleaned
-	if !filepath.IsAbs(absPath) {
-		absPath = filepath.Join(searchDir, cleaned)
-	}
-	absPath = filepath.Clean(absPath)
-	if platform.IsWithinRoot(projectRoot, absPath) {
-		if rel, err := filepath.Rel(projectRoot, absPath); err == nil {
+func formatDisplayPath(absPath, workDir string) string {
+	cleanAbs := filepath.Clean(absPath)
+	if workDir != "" && platform.IsWithinRoot(workDir, cleanAbs) {
+		if rel, err := filepath.Rel(workDir, cleanAbs); err == nil {
 			return filepath.ToSlash(rel)
 		}
 	}
-	return filepath.ToSlash(absPath)
+	return filepath.ToSlash(cleanAbs)
 }
 
-func truncateUTF8(text string, maxBytes int) string {
-	if len(text) <= maxBytes {
-		return text
+func nonNilMatches(matches []searchFilesMatch) []searchFilesMatch {
+	if matches == nil {
+		return []searchFilesMatch{}
 	}
-	end := 0
-	for index := 0; index < len(text) && index < maxBytes; {
-		_, size := utf8.DecodeRuneInString(text[index:])
-		if index+size > maxBytes {
-			break
-		}
-		index += size
-		end = index
-	}
-	return text[:end] + "..."
-}
-
-type boundedBuffer struct {
-	buf   bytes.Buffer
-	limit int
-}
-
-func (b *boundedBuffer) Write(data []byte) (int, error) {
-	if b.buf.Len() < b.limit {
-		remaining := b.limit - b.buf.Len()
-		if len(data) <= remaining {
-			_, _ = b.buf.Write(data)
-		} else {
-			_, _ = b.buf.Write(data[:remaining])
-		}
-	}
-	return len(data), nil
-}
-
-func (b *boundedBuffer) String() string {
-	return b.buf.String()
+	return matches
 }

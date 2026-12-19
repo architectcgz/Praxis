@@ -8,17 +8,8 @@ import (
 
 	"praxis/core"
 	"praxis/internal/memory"
+	"praxis/internal/toolcore"
 )
-
-// MemoryStore 是长期记忆工具消费的最小读写检索接口。
-type MemoryStore interface {
-	ReadProfile() (string, error)
-	WriteProfile(content string, appendMode bool) error
-	ReadNote(name string) (string, error)
-	WriteNote(name, content string, appendMode bool) error
-	ListNotes() ([]memory.NoteInfo, error)
-	Search(query string, limit int) ([]memory.SearchMatch, error)
-}
 
 type memoryReadArgs struct {
 	Target string `json:"target"`
@@ -26,237 +17,322 @@ type memoryReadArgs struct {
 
 type memoryWriteArgs struct {
 	Target  string `json:"target"`
-	Content string `json:"content"`
 	Mode    string `json:"mode,omitempty"`
+	Content string `json:"content,omitempty"`
+	OldText string `json:"oldText,omitempty"`
+	NewText string `json:"newText,omitempty"`
 }
 
 type memorySearchArgs struct {
-	Query string `json:"query"`
-	Limit *int   `json:"limit,omitempty"`
+	Keywords string `json:"query"`
+	Limit    *int   `json:"limit,omitempty"`
+}
+
+type memoryDeleteArgs struct {
+	Target string `json:"target"`
 }
 
 var (
 	memoryReadSchema = json.RawMessage(`{
-		"type": "object",
-		"properties": {
-			"target": {
-				"type": "string",
-				"description": "What to read: 'profile' for the core user profile, 'list' to list all topic notes, or a note slug name (e.g. 'work-notes')."
-			}
-		},
-		"required": ["target"],
-		"additionalProperties": false
-	}`)
+  "type": "object",
+  "properties": {
+    "target": {
+      "type": "string",
+      "description": "What to read: 'list', 'profile', 'room', 'agent', 'note:<slug>', 'room:<id>', or 'agent:<id>'."
+    }
+  },
+  "required": ["target"],
+  "additionalProperties": false
+}`)
 
 	memoryWriteSchema = json.RawMessage(`{
-		"type": "object",
-		"properties": {
-			"target": {
-				"type": "string",
-				"description": "'profile' to update the core user profile, or a lowercase slug name (a-z, 0-9, '-', '_') for a topic note."
-			},
-			"content": {
-				"type": "string",
-				"description": "Markdown content to write or append."
-			},
-			"mode": {
-				"type": "string",
-				"enum": ["overwrite", "append"],
-				"description": "Write mode: 'append' (default for notes) or 'overwrite' (replace entire file)."
-			}
-		},
-		"required": ["target", "content"],
-		"additionalProperties": false
-	}`)
+  "type": "object",
+  "properties": {
+    "target": {
+      "type": "string",
+      "description": "Memory file to update (e.g. 'profile', 'room', 'agent', or 'note:<slug>')."
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["patch", "append", "overwrite"],
+      "description": "Update mode: 'patch' (exact unique oldText->newText), 'append' (default), or 'overwrite'."
+    },
+    "content": {
+      "type": "string",
+      "description": "Markdown content for 'append' or 'overwrite' modes."
+    },
+    "oldText": {
+      "type": "string",
+      "description": "Exact unique text snippet to replace when mode='patch'."
+    },
+    "newText": {
+      "type": "string",
+      "description": "Replacement text when mode='patch' (may be empty to remove oldText)."
+    }
+  },
+  "required": ["target"],
+  "additionalProperties": false
+}`)
 
 	memorySearchSchema = json.RawMessage(`{
-		"type": "object",
-		"properties": {
-			"query": {
-				"type": "string",
-				"description": "Keywords to search across the user profile and all saved memory notes."
-			},
-			"limit": {
-				"type": "integer",
-				"minimum": 1,
-				"maximum": 30,
-				"description": "Maximum number of matching snippets to return (default 10)."
-			}
-		},
-		"required": ["query"],
-		"additionalProperties": false
-	}`)
+  "type": "object",
+  "properties": {
+    "query": {
+      "type": "string",
+      "description": "Keywords (Chinese or English) to search across memory files visible in this scope."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 30,
+      "description": "Maximum number of ranked snippets to return (default 10, max 30)."
+    }
+  },
+  "required": ["query"],
+  "additionalProperties": false
+}`)
+
+	memoryDeleteSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "target": {
+      "type": "string",
+      "description": "Memory file to delete within the current scope (e.g. 'note:<slug>', 'room', or 'agent')."
+    }
+  },
+  "required": ["target"],
+  "additionalProperties": false
+}`)
 )
 
-// NewMemoryTools 构造长期记忆读写与检索工具集（默认直出、免审批，读/搜可委派子代理）。
-func NewMemoryTools(store MemoryStore) []Tool {
-	return []Tool{
-		newMemoryReadTool(store),
-		newMemoryWriteTool(store),
-		newMemorySearchTool(store),
+// NewMemoryTools 构造基于作用域隔离视图的长期记忆读写、检索与删除工具集。
+func NewMemoryTools(resolve MemoryScopeResolver) []toolcore.Tool {
+	return []toolcore.Tool{
+		newMemoryReadTool(resolve),
+		newMemoryWriteTool(resolve),
+		newMemorySearchTool(resolve),
+		newMemoryDeleteTool(resolve),
 	}
 }
 
-func newMemoryReadTool(store MemoryStore) Tool {
-	return Function[memoryReadArgs]{
-		Name: ToolNameMemoryRead,
-		Description: "Read the user's persistent profile, list all saved memory notes, " +
-			"or read a specific memory note by slug name.",
-		InputSchema:       memoryReadSchema,
-		InputSchemaObject: decodeStaticSchemaObject(memoryReadSchema),
-		IsReadOnly:        true,
-		SkipApproval:      true,
-		InitiallyExposed:  true,
-		AllowDelegation:   true,
-		PrepareArguments: func(args memoryReadArgs, _ Environment) (memoryReadArgs, *CallError) {
-			target := strings.ToLower(strings.TrimSpace(args.Target))
-			if target == "" {
-				return args, invalidToolCallError("target", "required", "Target is required ('profile', 'list', or a note slug).", nil)
-			}
-			if target != "profile" && target != "list" && !memory.ValidNoteName(target) {
-				return args, invalidToolCallError("target", "invalid", "Target must be 'profile', 'list', or a lowercase note slug (a-z, 0-9, '-', '_').", nil)
-			}
-			args.Target = target
-			return args, nil
-		},
-		Execute: func(_ context.Context, args memoryReadArgs, _ Environment) ToolResult {
-			switch args.Target {
-			case "profile":
-				content, err := store.ReadProfile()
-				if err != nil {
-					return toolExecutionFailedResult("Failed to read memory profile.", err)
-				}
-				return jsonResult(struct {
-					Target  string `json:"target"`
-					Content string `json:"content"`
-				}{
-					Target:  "profile",
-					Content: content,
-				})
-			case "list":
-				notes, err := store.ListNotes()
-				if err != nil {
-					return toolExecutionFailedResult("Failed to list memory notes.", err)
-				}
-				return jsonResult(struct {
-					Notes []memory.NoteInfo `json:"notes"`
-				}{
-					Notes: notes,
-				})
-			default:
-				content, err := store.ReadNote(args.Target)
-				if err != nil {
-					if errors.Is(err, core.ErrNotFound) {
-						return toolExecutionFailedResult("Memory note does not exist.", err)
-					}
-					return toolExecutionFailedResult("Failed to read memory note.", err)
-				}
-				return jsonResult(struct {
-					Target  string `json:"target"`
-					Content string `json:"content"`
-				}{
-					Target:  args.Target,
-					Content: content,
-				})
-			}
-		},
+func resolveScopedMemory(resolve MemoryScopeResolver, env toolcore.Environment) (*memory.ScopedView, error) {
+	if resolve == nil {
+		return nil, core.NewError(
+			core.ErrInternal,
+			"记忆存储未初始化。",
+			errors.New("memory scope resolver is nil"),
+		)
 	}
+	view := resolve(env)
+	if view == nil {
+		return nil, core.NewError(
+			core.ErrInternal,
+			"无法解析当前会话的记忆作用域。",
+			errors.New("resolved memory scoped view is nil"),
+		)
+	}
+	return view, nil
 }
 
-func newMemoryWriteTool(store MemoryStore) Tool {
-	return Function[memoryWriteArgs]{
-		Name: ToolNameMemoryWrite,
-		Description: "Persist durable user preferences, facts, or topic notes to local long-term memory. " +
-			"Use target='profile' for core facts injected into every conversation, " +
-			"or a lowercase slug name for topic/daily notes.",
-		InputSchema:       memoryWriteSchema,
-		InputSchemaObject: decodeStaticSchemaObject(memoryWriteSchema),
-		Role:              core.AgentRolePrimary,
-		IsReadOnly:        false,
-		SkipApproval:      true,
-		InitiallyExposed:  true,
-		AllowDelegation:   false,
-		PrepareArguments: func(args memoryWriteArgs, _ Environment) (memoryWriteArgs, *CallError) {
-			target := strings.ToLower(strings.TrimSpace(args.Target))
-			if target == "" {
-				return args, invalidToolCallError("target", "required", "Target is required.", nil)
+func newMemoryReadTool(resolve MemoryScopeResolver) toolcore.Tool {
+	return toolcore.Function[memoryReadArgs]{
+		Name:         ToolNameMemoryRead,
+		Description:  "List or read Markdown memory files accessible in the current chat/room/job scope.",
+		InputSchema:  memoryReadSchema,
+		ReadOnly:     true,
+		SkipApproval: true,
+		ValidateArgs: func(_ context.Context, _ toolcore.Environment, args memoryReadArgs) (memoryReadArgs, error) {
+			args.Target = strings.TrimSpace(args.Target)
+			if args.Target == "" {
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"请指定要读取的记忆目标（如 list、profile、room、agent 或 note:<slug>）。",
+					errors.New("memory_read target is required"),
+				)
 			}
-			if target != "profile" && !memory.ValidNoteName(target) {
-				return args, invalidToolCallError("target", "invalid", "Target must be 'profile' or a lowercase slug (a-z, 0-9, '-', '_').", nil)
-			}
-			if strings.TrimSpace(args.Content) == "" {
-				return args, invalidToolCallError("content", "required", "Content cannot be empty.", nil)
-			}
-			mode := strings.ToLower(strings.TrimSpace(args.Mode))
-			if mode == "" {
-				mode = "append"
-			}
-			if mode != "overwrite" && mode != "append" {
-				return args, invalidToolCallError("mode", "invalid", "Mode must be 'overwrite' or 'append'.", nil)
-			}
-			args.Target = target
-			args.Mode = mode
 			return args, nil
 		},
-		Execute: func(_ context.Context, args memoryWriteArgs, _ Environment) ToolResult {
-			appendMode := args.Mode == "append"
-			var err error
-			if args.Target == "profile" {
-				err = store.WriteProfile(args.Content, appendMode)
-			} else {
-				err = store.WriteNote(args.Target, args.Content, appendMode)
-			}
+		Execute: func(_ context.Context, env toolcore.Environment, args memoryReadArgs) (toolcore.ToolResult, error) {
+			view, err := resolveScopedMemory(resolve, env)
 			if err != nil {
-				return toolExecutionFailedResult("Failed to save memory.", err)
+				return toolcore.ToolResult{}, err
+			}
+			if strings.EqualFold(args.Target, "list") {
+				entries, listErr := view.List()
+				if listErr != nil {
+					return toolcore.ToolResult{}, listErr
+				}
+				return jsonResult(struct {
+					Entries []memory.EntryInfo `json:"entries"`
+				}{
+					Entries: entries,
+				})
+			}
+			content, readErr := view.Read(args.Target)
+			if readErr != nil {
+				return toolcore.ToolResult{}, readErr
 			}
 			return jsonResult(struct {
-				Saved  bool   `json:"saved"`
-				Target string `json:"target"`
-				Mode   string `json:"mode"`
+				Target  string `json:"target"`
+				Content string `json:"content"`
 			}{
-				Saved:  true,
-				Target: args.Target,
-				Mode:   args.Mode,
+				Target:  args.Target,
+				Content: content,
 			})
 		},
 	}
 }
 
-func newMemorySearchTool(store MemoryStore) Tool {
-	return Function[memorySearchArgs]{
-		Name: ToolNameMemorySearch,
-		Description: "Search across the user's persistent profile and all saved memory notes by keywords, " +
-			"returning matching snippets.",
-		InputSchema:       memorySearchSchema,
-		InputSchemaObject: decodeStaticSchemaObject(memorySearchSchema),
-		IsReadOnly:        true,
-		SkipApproval:      true,
-		InitiallyExposed:  true,
-		AllowDelegation:   true,
-		PrepareArguments: func(args memorySearchArgs, _ Environment) (memorySearchArgs, *CallError) {
-			q := strings.TrimSpace(args.Query)
-			if q == "" {
-				return args, invalidToolCallError("query", "required", "Search query is required.", nil)
+func newMemoryWriteTool(resolve MemoryScopeResolver) toolcore.Tool {
+	return toolcore.Function[memoryWriteArgs]{
+		Name: ToolNameMemoryWrite,
+		Description: "Persist or update Markdown memory within the active scope using " +
+			"mode='patch' (unique exact replace), 'append', or 'overwrite'.",
+		InputSchema:  memoryWriteSchema,
+		ReadOnly:     false,
+		SkipApproval: true,
+		ValidateArgs: func(_ context.Context, _ toolcore.Environment, args memoryWriteArgs) (memoryWriteArgs, error) {
+			args.Target = strings.TrimSpace(args.Target)
+			if args.Target == "" {
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"请指定要写入的记忆目标。",
+					errors.New("memory_write target is required"),
+				)
 			}
-			args.Query = q
+			mode := memory.WriteMode(strings.ToLower(strings.TrimSpace(args.Mode)))
+			if mode == "" {
+				mode = memory.WriteModeAppend
+			}
+			switch mode {
+			case memory.WriteModePatch:
+				if args.OldText == "" {
+					return args, core.NewError(
+						core.ErrInvalidInput,
+						"patch 模式必须提供非空的 oldText。",
+						errors.New("memory_write patch requires oldText"),
+					)
+				}
+			case memory.WriteModeAppend, memory.WriteModeOverwrite:
+				if strings.TrimSpace(args.Content) == "" {
+					return args, core.NewError(
+						core.ErrInvalidInput,
+						"append 或 overwrite 模式必须提供非空的 content。",
+						errors.New("memory_write content is required"),
+					)
+				}
+			default:
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"mode 仅支持 patch、append 或 overwrite。",
+					errors.New("invalid memory_write mode"),
+				)
+			}
+			args.Mode = string(mode)
+			return args, nil
+		},
+		Execute: func(_ context.Context, env toolcore.Environment, args memoryWriteArgs) (toolcore.ToolResult, error) {
+			view, err := resolveScopedMemory(resolve, env)
+			if err != nil {
+				return toolcore.ToolResult{}, err
+			}
+			res, writeErr := view.Write(memory.WriteRequest{
+				Target:  args.Target,
+				Mode:    memory.WriteMode(args.Mode),
+				Content: args.Content,
+				OldText: args.OldText,
+				NewText: args.NewText,
+			})
+			if writeErr != nil {
+				return toolcore.ToolResult{}, writeErr
+			}
+			return jsonResult(res)
+		},
+	}
+}
+
+func newMemorySearchTool(resolve MemoryScopeResolver) toolcore.Tool {
+	return toolcore.Function[memorySearchArgs]{
+		Name:         ToolNameMemorySearch,
+		Description:  "Search across scoped Markdown memory files by Chinese or English keywords, ranked by relevance.",
+		InputSchema:  memorySearchSchema,
+		ReadOnly:     true,
+		SkipApproval: true,
+		ValidateArgs: func(_ context.Context, _ toolcore.Environment, args memorySearchArgs) (memorySearchArgs, error) {
+			args.Keywords = strings.TrimSpace(args.Keywords)
+			if args.Keywords == "" {
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"检索关键词不能为空。",
+					errors.New("memory_search keywords are required"),
+				)
+			}
 			if args.Limit != nil && (*args.Limit < 1 || *args.Limit > 30) {
-				return args, invalidToolCallError("limit", "out_of_range", "Limit must be between 1 and 30.", nil)
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"limit 必须在 1 到 30 之间。",
+					errors.New("memory_search limit out of range"),
+				)
 			}
 			return args, nil
 		},
-		Execute: func(_ context.Context, args memorySearchArgs, _ Environment) ToolResult {
+		Execute: func(_ context.Context, env toolcore.Environment, args memorySearchArgs) (toolcore.ToolResult, error) {
+			view, err := resolveScopedMemory(resolve, env)
+			if err != nil {
+				return toolcore.ToolResult{}, err
+			}
 			limit := 10
 			if args.Limit != nil {
 				limit = *args.Limit
 			}
-			matches, err := store.Search(args.Query, limit)
-			if err != nil {
-				return toolExecutionFailedResult("Failed to search memory.", err)
+			matches, searchErr := view.Search(args.Keywords, limit)
+			if searchErr != nil {
+				return toolcore.ToolResult{}, searchErr
+			}
+			if matches == nil {
+				matches = []memory.SearchMatch{}
 			}
 			return jsonResult(struct {
 				Matches []memory.SearchMatch `json:"matches"`
 			}{
 				Matches: matches,
+			})
+		},
+	}
+}
+
+func newMemoryDeleteTool(resolve MemoryScopeResolver) toolcore.Tool {
+	return toolcore.Function[memoryDeleteArgs]{
+		Name:         ToolNameMemoryDelete,
+		Description:  "Delete a writable Markdown memory file in the active scope (profile.md cannot be deleted).",
+		InputSchema:  memoryDeleteSchema,
+		ReadOnly:     false,
+		SkipApproval: true,
+		ValidateArgs: func(_ context.Context, _ toolcore.Environment, args memoryDeleteArgs) (memoryDeleteArgs, error) {
+			args.Target = strings.TrimSpace(args.Target)
+			if args.Target == "" {
+				return args, core.NewError(
+					core.ErrInvalidInput,
+					"请指定要删除的记忆目标。",
+					errors.New("memory_delete target is required"),
+				)
+			}
+			return args, nil
+		},
+		Execute: func(_ context.Context, env toolcore.Environment, args memoryDeleteArgs) (toolcore.ToolResult, error) {
+			view, err := resolveScopedMemory(resolve, env)
+			if err != nil {
+				return toolcore.ToolResult{}, err
+			}
+			if delErr := view.Delete(args.Target); delErr != nil {
+				return toolcore.ToolResult{}, delErr
+			}
+			return jsonResult(struct {
+				Deleted bool   `json:"deleted"`
+				Target  string `json:"target"`
+			}{
+				Deleted: true,
+				Target:  args.Target,
 			})
 		},
 	}

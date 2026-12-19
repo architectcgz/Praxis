@@ -1,4 +1,4 @@
-// Package openairesponses 基于 OpenAI 官方 Go SDK 适配 Responses API 的非流式 Complete 与流式 Stream 调用。
+// Package openairesponses 基于 OpenAI 官方 Go SDK 适配 Responses API 的非流式与流式调用。
 package openairesponses
 
 import (
@@ -7,31 +7,24 @@ import (
 	"github.com/openai/openai-go/v4/responses"
 
 	"praxis/internal/provider"
-	"praxis/internal/provider/httpclient"
-	"praxis/internal/provider/openaisdk"
-	"praxis/internal/provider/streaming"
 )
 
 const protocolName = "responses"
-
-// Config 保存已校验的 OpenAI Responses 服务端点与单次请求凭据。
-type Config struct {
-	BaseURL string
-	APIKey  string
-}
 
 // Provider 实现 OpenAI Responses 的非流式 Complete 与流式 Stream 协议适配。
 type Provider struct {
 	baseURL string
 	apiKey  string
-	client  *httpclient.Client
+	headers map[string]string
+	client  *provider.HTTPClient
 }
 
-// New 使用已校验端点、凭据与共享 HTTP 客户端创建 OpenAI Responses 协议适配器。
-func New(cfg Config, client *httpclient.Client) *Provider {
+// New 按已解析端点凭据与共享 HTTP 客户端构造 OpenAI Responses 协议适配器，满足 provider.Factory 签名。
+func New(cfg provider.EndpointConfig, client *provider.HTTPClient) provider.Provider {
 	return &Provider{
-		baseURL: openaisdk.NormalizeBaseURL(cfg.BaseURL),
+		baseURL: provider.NormalizeBaseURL(cfg.BaseURL),
 		apiKey:  cfg.APIKey,
+		headers: cfg.Headers,
 		client:  client,
 	}
 }
@@ -41,32 +34,32 @@ var _ provider.Provider = (*Provider)(nil)
 // Complete 发起单次非流式 JSON 请求并返回解码后的完整协议中立响应。
 func (p *Provider) Complete(
 	ctx context.Context,
-	request provider.Request,
+	req provider.Request,
 ) (provider.Response, error) {
-	params, flags := buildParams(request)
-	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.Standard())
+	params, allowTools := buildParams(req)
+	opts := provider.OpenAIRequestOptions(p.baseURL, p.apiKey, p.headers, p.client.Standard())
 	service := responses.NewResponseService(opts...)
 	resp, err := service.New(ctx, params)
 	if err != nil {
-		return provider.Response{}, openaisdk.RequestError(ctx, protocolName, err)
+		return provider.Response{}, provider.ClassifyOpenAIRequestError(ctx, protocolName, err)
 	}
-	return decodeResponse(resp, request.Model, flags)
+	return decodeResponse(resp, req.Model, allowTools)
 }
 
-// Stream 发起单次流式 SSE 请求并返回协议中立事件通道。
+// Stream 发起单次流式 SSE 请求并返回有界协议中立事件通道。
 func (p *Provider) Stream(
 	ctx context.Context,
-	request provider.Request,
+	req provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	params, flags := buildParams(request)
-	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.StreamClient())
+	params, allowTools := buildParams(req)
+	opts := provider.OpenAIRequestOptions(p.baseURL, p.apiKey, p.headers, p.client.StreamClient())
 	service := responses.NewResponseService(opts...)
 	stream := service.NewStreaming(ctx, params)
 	if err := stream.Err(); err != nil {
 		_ = stream.Close()
-		return nil, openaisdk.RequestError(ctx, protocolName, err)
+		return nil, provider.ClassifyOpenAIRequestError(ctx, protocolName, err)
 	}
-	return streaming.Start(ctx, stream, func(emit streaming.EmitFunc) (provider.StopReason, error) {
-		return decodeStream(ctx, stream, request.Model, flags, emit)
+	return provider.StartStream(ctx, stream, func(emit provider.EmitFunc) (provider.StopReason, error) {
+		return decodeStream(ctx, stream, req.Model, allowTools, emit)
 	}), nil
 }

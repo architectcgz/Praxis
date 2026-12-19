@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"praxis/core"
@@ -12,26 +13,26 @@ import (
 
 var errRequestTimeout = errors.New("model request exceeded total timeout")
 
-// RetryPolicy 定义通用模型重试的最大尝试次数、可选总超时与逐次退避阶梯。
-// RequestTimeout <= 0 表示沿用调用方 ctx 截止时间；重试序号超出阶梯长度时沿用 Backoffs 最后一项。
+// RetryPolicy 定义模型调用重试的最大尝试次数、可选总超时与基础退避阶梯。
+// 每次退避自动叠加 ±20% 随机抖动，并尊重上游 Retry-After 响应头（钳位至 <= 60s）。
 type RetryPolicy struct {
 	MaxAttempts    int
 	RequestTimeout time.Duration
 	Backoffs       []time.Duration
 }
 
-// Retry 按策略驱动单次模型尝试闭包，仅对可重试瞬态故障按阶梯退避重试，并跨全部尝试累加用量与次数。
-// 外层调用方 ctx.Err() 原样透传交由生命周期边界转码；仅当本层派生的 RequestTimeout 超时时就地收敛为
-// ErrExecutionTimeout 并隔离内部 DeadlineExceeded。任何路径返回时，Response 均保真末次尝试的部分产出与累计统计。
+// Retry 驱动单次模型请求闭包，仅对未产生可见流式增量的可重试瞬态故障执行退避重试。
+// 一旦流式回调已向用户输出文本/思考/工具增量，立即禁止静默重试以防止内容重复或错乱。
 func Retry(
 	ctx context.Context,
 	policy RetryPolicy,
 	attempt func(ctx context.Context, retryCount int) (Response, error),
 ) (Response, error) {
 	if err := ctx.Err(); err != nil {
-		return Response{}, err
+		return Response{}, wrapAppError(err)
 	}
 
+	maxAttempts := max(policy.MaxAttempts, 1)
 	timeoutCtx := ctx
 	if policy.RequestTimeout > 0 {
 		var cancel context.CancelFunc
@@ -42,27 +43,23 @@ func Retry(
 	var (
 		lastResp      Response
 		totalAttempts int
-		totalUsage    core.UsageTotals
+		totalUsage    core.Usage
 	)
 
 	finalize := func(err error) (Response, error) {
 		lastResp.Attempts = totalAttempts
 		lastResp.TotalUsage = totalUsage
-		return lastResp, err
+		return lastResp, wrapAppError(err)
 	}
 
 	for retryCount := 0; ; retryCount++ {
 		resp, err := attempt(timeoutCtx, retryCount)
 		lastResp = resp
-		totalAttempts += resp.Attempts
-		totalUsage.AddTotals(resp.TotalUsage)
+		totalAttempts += max(resp.Attempts, 1)
+		totalUsage = totalUsage.Add(resp.TotalUsage)
 
 		if err == nil {
 			return finalize(nil)
-		}
-		// 仅持久化主错压过取消与超时，其余失败一律优先响应外层取消与总超时。
-		if core.CodeOf(err) == core.ErrExecutionStorageError {
-			return finalize(err)
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return finalize(ctxErr)
@@ -70,14 +67,15 @@ func Retry(
 		if errors.Is(context.Cause(timeoutCtx), errRequestTimeout) {
 			return finalize(requestTimeoutError(policy.RequestTimeout, err))
 		}
-		if !provider.IsRetryable(err) || retryCount >= policy.MaxAttempts-1 {
+		// 一旦流式响应已向调用方发出用户可见增量，严禁静默重试。
+		if resp.EmittedVisibleDelta {
+			return finalize(err)
+		}
+		if !provider.IsRetryable(err) || retryCount >= maxAttempts-1 {
 			return finalize(err)
 		}
 
-		var delay time.Duration
-		if len(policy.Backoffs) > 0 {
-			delay = policy.Backoffs[min(retryCount, len(policy.Backoffs)-1)]
-		}
+		delay := computeRetryDelay(policy.Backoffs, retryCount, err)
 		timer := time.NewTimer(delay)
 		select {
 		case <-timeoutCtx.Done():
@@ -97,12 +95,38 @@ func Retry(
 	}
 }
 
+func computeRetryDelay(backoffs []time.Duration, retryCount int, err error) time.Duration {
+	var base time.Duration
+	if len(backoffs) > 0 {
+		base = backoffs[min(retryCount, len(backoffs)-1)]
+	}
+	delay := applyJitter(base)
+	if retryAfter := provider.RetryAfterOf(err); retryAfter > delay {
+		delay = min(retryAfter, provider.MaxRetryAfterDelay)
+	}
+	return delay
+}
+
+// applyJitter 为基础退避时长叠加 ±20% 均匀随机抖动，缓解并发重试雪崩。
+func applyJitter(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	factor := 0.8 + rand.Float64()*0.4
+	return time.Duration(float64(base) * factor)
+}
+
 func requestTimeoutError(limit time.Duration, lastErr error) error {
 	var wrapped error
 	if lastErr == nil {
 		wrapped = fmt.Errorf("model request exceeded %s: %w", limit, errRequestTimeout)
 	} else {
-		wrapped = fmt.Errorf("model request exceeded %s: %w (last error: %v)", limit, errRequestTimeout, lastErr)
+		wrapped = fmt.Errorf(
+			"model request exceeded %s: %w (last error: %v)",
+			limit,
+			errRequestTimeout,
+			lastErr,
+		)
 	}
-	return core.NewError(core.ErrExecutionTimeout, nil, wrapped)
+	return core.NewError(core.ErrTimeout, "模型请求总耗时超时，请稍后重试。", wrapped)
 }

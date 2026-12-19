@@ -1,85 +1,88 @@
-// Package provider 定义统一模型协议抽象接口、请求/响应/流事件契约、用量校验、跨协议工具 ID 映射与体积估算。
+// Package provider 定义统一模型协议接口、请求响应契约、协议路由器、共享 HTTP 传输与流驱动原语。
 package provider
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
-	"slices"
+	"maps"
+	"net/url"
+	"regexp"
+	"strings"
 	"unicode/utf8"
 
 	"praxis/core"
-	"praxis/internal/provider/httpclient"
-	"praxis/internal/tools"
 )
 
-// ToolCall 是 Provider 与调用方共享的协议中立工具调用声明。
+// ToolCall 表示模型返回的单条协议中立工具调用声明。
 type ToolCall struct {
 	ID   string
 	Name string
-	// Arguments 保留模型返回的参数 JSON 原文，合法性在工具准备边界校验。
+	// Arguments 保留模型返回的参数 JSON 原文，由工具准备边界校验合法性。
 	Arguments string
 }
 
-// OutputSchema 定义结构化输出的 Schema 名称、JSON Schema 载荷与预解码对象，不含协议专属字段。
+// OutputSchema 定义结构化 JSON 输出的 Schema 名称、原始字节与预解码对象。
 type OutputSchema struct {
 	Name         string
 	Schema       json.RawMessage
 	SchemaObject map[string]any
 }
 
-// Request 是发送给 Provider 的协议中立单次模型请求，不含 API Key 与业务运行标识；
-// 输出上限统一沿用配置边界已校验的 Model.MaxOutputTokens。
+// Message 表示发送给上游模型协议层的单条对话消息。
+type Message struct {
+	Role           core.MessageRole
+	Blocks         []core.ContentBlock
+	ReasoningState *core.ReasoningState
+}
+
+// Request 是发送给 Provider 的协议中立单次模型请求，工具列表扁平且单次运行期间冻结不变。
 type Request struct {
-	// PromptCacheKey 用于同会话多轮的 Prompt Cache 路由，留空时不发送。
+	// PromptCacheKey 用于同房间、同智能体多轮请求的 Prompt Cache 路由，留空时不发送。
 	PromptCacheKey string
-	Model          core.ModelConfig
+	Model          core.ModelSpec
 	SystemPrompt   string
-	Messages       []core.HistoryEntry
-	Tools          []tools.ToolDefinition
-	DeferredTools  []tools.ToolDefinition
-	LoadedTools    []string
-	// OutputSchema 非空时启用严格 JSON Schema 输出。
-	OutputSchema *OutputSchema
+	Messages       []Message
+	Tools          []core.ToolDefinition
+	OutputSchema   *OutputSchema
 }
 
-// Response 是非流式 Complete 直接返回的完整协议中立模型响应，与流式组装后的语义严格对齐。
+// Response 是非流式 Complete 返回的完整协议中立模型响应，与流式组装结果语义一致。
 type Response struct {
-	Blocks     []core.ContentBlock
-	Text       string
-	ToolCalls  []ToolCall
-	StopReason StopReason
-	Usage      core.Usage
+	Blocks         []core.ContentBlock
+	Text           string
+	ToolCalls      []ToolCall
+	ReasoningState *core.ReasoningState
+	StopReason     StopReason
+	Usage          core.Usage
 }
 
-// StreamEventKind 标识上游 SSE 流解码后的 7 种内部统一流事件类型。
+// StreamEventKind 标识上游 SSE 流解码后的统一流事件类型。
 type StreamEventKind string
 
 const (
-	StreamTextDelta StreamEventKind = "text_delta"
-	// StreamThinkingDelta 承载仅供展示的思考过程增量，不回传模型。
-	StreamThinkingDelta StreamEventKind = "thinking_delta"
-	StreamToolCall      StreamEventKind = "tool_call"
-	// StreamReasoningState 承载协议级推理状态密文，仅限后端同源模型续传，绝不暴露给客户端。
+	StreamTextDelta      StreamEventKind = "text_delta"
+	StreamThinkingDelta  StreamEventKind = "thinking_delta"
+	StreamToolCall       StreamEventKind = "tool_call"
 	StreamReasoningState StreamEventKind = "reasoning_state"
 	StreamUsage          StreamEventKind = "usage"
 	StreamComplete       StreamEventKind = "complete"
 	StreamError          StreamEventKind = "error"
 )
 
-// StopReason 复用核心层统一停止原因枚举，消除跨层转换。
-type StopReason = core.StopReason
+// StopReason 标识统一归一化后的模型停止原因，核心终态与 core.Stop* 保持同值。
+type StopReason string
 
 const (
-	StopCompleted StopReason = core.StopReasonCompleted
-	StopToolCalls StopReason = core.StopReasonToolCalls
-	StopTruncated StopReason = core.StopReasonTruncated
-	StopFiltered  StopReason = core.StopReasonFiltered
-	StopPaused    StopReason = core.StopReasonPaused
-	StopRefused   StopReason = core.StopReasonRefused
-	StopSequence  StopReason = core.StopReasonStopSequence
-	StopUnknown   StopReason = core.StopReasonUnknown
+	StopEndTurn   StopReason = core.StopEndTurn
+	StopToolCalls StopReason = core.StopToolCalls
+	StopMaxTokens StopReason = core.StopMaxTokens
+	StopSequence  StopReason = core.StopSequence
+	StopFiltered  StopReason = "content_filter"
+	StopRefused   StopReason = "refusal"
+	StopPaused    StopReason = "pause_turn"
+	StopUnknown   StopReason = "unknown"
 )
 
 // StreamEvent 是单次流式模型请求产出的协议中立事件。
@@ -91,74 +94,211 @@ type StreamEvent struct {
 	StopReason     StopReason
 	Err            error
 	ReasoningState *core.ReasoningState
-	// OutputIndex 保存上游协议内容块的原始顺序，供流式消费方保序组装。
+	// OutputIndex 保存上游协议内容块的原始序号，供流式消费方保序组装。
 	OutputIndex *int
 }
 
 // Provider 定义模型协议统一抽象接口，每次 Complete 或 Stream 严格只发起一次上游 HTTP 请求。
 type Provider interface {
-	// Complete 发起单次非流式 JSON 请求（stream: false）并直接返回解码后的完整响应。
 	Complete(ctx context.Context, req Request) (Response, error)
-	// Stream 发起单次流式 SSE 请求（stream: true）并返回有界缓冲事件通道。
-	// 调用方提前停止消费时必须取消 ctx 并排空通道直至关闭，以回收连接与协程。
 	Stream(ctx context.Context, req Request) (<-chan StreamEvent, error)
 }
 
-// IsRetryable 判断协议层返回的错误是否可由上层重试包装器按指数退避重试。
-func IsRetryable(err error) bool {
-	return httpclient.IsRetryable(err)
+// EndpointConfig 保存路由至具体协议适配器时注入的端点地址、API 凭据与额外请求头。
+type EndpointConfig struct {
+	BaseURL string
+	APIKey  string
+	Headers map[string]string
 }
 
-// ActiveTools 结合初始工具、延迟工具与已加载列表计算本轮实际激活的排序工具目录。
-func ActiveTools(request Request) []tools.ToolDefinition {
-	if len(request.LoadedTools) == 0 {
-		return request.Tools
-	}
-	definitions := slices.Clone(request.Tools)
-	loaded := make(map[string]bool, len(request.LoadedTools))
-	for _, name := range request.LoadedTools {
-		loaded[name] = true
-	}
-	for _, definition := range request.DeferredTools {
-		if loaded[definition.Name] {
-			definitions = append(definitions, definition)
-		}
-	}
-	slices.SortFunc(definitions, func(left, right tools.ToolDefinition) int {
-		return cmp.Compare(left.Name, right.Name)
-	})
-	return definitions
+// Factory 按已解析的端点凭据与共享 HTTP 客户端构造具体协议适配器。
+type Factory func(cfg EndpointConfig, client *HTTPClient) Provider
+
+// Credentials 提供按服务商 ID 读取 API Key 的最小凭据接口，*core.ModelCatalog 天然实现本接口。
+type Credentials interface {
+	ProviderAPIKey(providerID string) string
 }
 
-// CanReplayReasoningState 判断推理续传状态来源是否与目标 Provider、协议及模型完全一致。
-func CanReplayReasoningState(target core.ModelConfig, state *core.ReasoningState) bool {
+// CredentialsFunc 允许以函数适配动态配置容器（如热重载后的 ModelCatalog）。
+type CredentialsFunc func(providerID string) string
+
+// ProviderAPIKey 实现 Credentials 接口。
+func (f CredentialsFunc) ProviderAPIKey(providerID string) string {
+	return f(providerID)
+}
+
+// Router 无状态并发安全地按协议分派 Complete 与 Stream 请求，仅在请求边界注入凭据与头信息。
+type Router struct {
+	credentials Credentials
+	client      *HTTPClient
+	factories   map[core.Protocol]Factory
+}
+
+// NewRouter 构造无状态模型协议路由器；factories 映射每种受支持协议到对应适配器构造器。
+func NewRouter(
+	credentials Credentials,
+	client *HTTPClient,
+	factories map[core.Protocol]Factory,
+) *Router {
+	return &Router{
+		credentials: credentials,
+		client:      client,
+		factories:   maps.Clone(factories),
+	}
+}
+
+var _ Provider = (*Router)(nil)
+
+// Complete 按目标模型协议路由并执行单次非流式 JSON 请求。
+func (r *Router) Complete(ctx context.Context, req Request) (Response, error) {
+	adapter, err := r.resolve(req.Model)
+	if err != nil {
+		return Response{}, err
+	}
+	return adapter.Complete(ctx, req)
+}
+
+// Stream 按目标模型协议路由并执行单次流式 SSE 请求。
+func (r *Router) Stream(ctx context.Context, req Request) (<-chan StreamEvent, error) {
+	adapter, err := r.resolve(req.Model)
+	if err != nil {
+		return nil, err
+	}
+	return adapter.Stream(ctx, req)
+}
+
+func (r *Router) resolve(target core.ModelSpec) (Provider, error) {
+	if r == nil || r.credentials == nil {
+		return nil, core.NewError(
+			core.ErrInvalidInput,
+			"模型凭据未初始化，请检查配置。",
+			fmt.Errorf("provider credentials store is not configured"),
+		)
+	}
+	apiKey := r.credentials.ProviderAPIKey(target.ProviderID)
+	if apiKey == "" {
+		return nil, core.NewError(
+			core.ErrUnauthorized,
+			fmt.Sprintf("服务商 %s 未配置 API Key，请先在 secrets.env 或 config.yaml 中填写。", target.ProviderID),
+			fmt.Errorf("API key is not configured for provider %q", target.ProviderID),
+		)
+	}
+	factory, ok := r.factories[target.Protocol]
+	if !ok || factory == nil {
+		return nil, ContractError(fmt.Errorf("unsupported model protocol %q", target.Protocol))
+	}
+	return factory(
+		EndpointConfig{
+			BaseURL: target.BaseURL,
+			APIKey:  apiKey,
+			Headers: target.Headers,
+		},
+		r.client,
+	), nil
+}
+
+// NormalizeBaseURL 对 OpenAI 协议族执行路径感知基址规范化：
+// 去除多余尾部斜杠；仅当路径为空或 "/" 时补齐 "/v1/"，其余带自定义版本前缀（如 /v4、/api/paas/v4）原样保留并补齐尾斜杠。
+func NormalizeBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed + "/"
+	}
+	if parsed.Path == "" || parsed.Path == "/" {
+		parsed.Path = "/v1/"
+		return parsed.String()
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/"
+	return parsed.String()
+}
+
+// CanReplayReasoningState 判断推理续传状态来源是否与目标服务商、协议及模型完全匹配且载荷在上限内。
+func CanReplayReasoningState(target core.ModelSpec, state *core.ReasoningState) bool {
 	return state != nil &&
 		state.ProviderID == target.ProviderID &&
-		state.Protocol == target.APIFormat &&
-		state.ModelID == target.ModelID
+		state.Protocol == target.Protocol &&
+		state.ModelID == target.ModelID &&
+		len(state.Payload) > 0 &&
+		len(state.Payload) <= core.MaxReasoningStateBytes
 }
 
-// DialogueOf 提取参与模型编码的历史条目角色与内容块；摘要条目作为 user 角色历史资料参与编码。
-func DialogueOf(entry core.HistoryEntry) (core.MessageRole, []core.ContentBlock) {
-	switch entry.Kind {
-	case core.HistoryKindMessage:
-		return entry.Message.Role, entry.Message.Content
-	case core.HistoryKindSummary:
-		return core.MessageRoleUser, []core.ContentBlock{
-			core.NewTextBlock(entry.Summary.Text),
+var portableToolCallID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
+
+// NormalizeToolCallIDs 为单次模型请求建立确定性的 tool_call_id 规范化映射，不修改原始消息切片。
+// 满足 1..40 字节 ASCII 字母/数字/下划线/连字符的 ID 原样保留，其余映射为无碰撞的 call_<n>。
+func NormalizeToolCallIDs(messages []Message) map[string]string {
+	ids := make(map[string]string)
+	used := make(map[string]bool)
+	for _, msg := range messages {
+		for _, block := range msg.Blocks {
+			if callID, ok := blockToolCallID(block); ok {
+				ids[callID] = callID
+				used[callID] = true
+			}
 		}
+	}
+	sequence := 1
+	for _, msg := range messages {
+		for _, block := range msg.Blocks {
+			callID, ok := blockToolCallID(block)
+			if !ok {
+				continue
+			}
+			if ids[callID] != callID || portableToolCallID.MatchString(callID) {
+				continue
+			}
+			for {
+				encoded := fmt.Sprintf("call_%d", sequence)
+				sequence++
+				if used[encoded] {
+					continue
+				}
+				ids[callID] = encoded
+				used[encoded] = true
+				break
+			}
+		}
+	}
+	return ids
+}
+
+func blockToolCallID(block core.ContentBlock) (string, bool) {
+	switch block.Kind {
+	case core.BlockToolCall, core.BlockToolResult:
+		return block.ToolCallID, true
 	default:
-		return "", nil
+		return "", false
+	}
+}
+
+// DecodeSchemaObject 将工具定义的原始 JSON Schema 解码为对象映射，异常或空值时回退为空对象 Schema。
+func DecodeSchemaObject(raw json.RawMessage) map[string]any {
+	if len(raw) > 0 {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+			return obj
+		}
+	}
+	return map[string]any{
+		"type":       "object",
+		"properties": map[string]any{},
 	}
 }
 
 // EstimateTextTokens 按字符类别估算文本 Token 数：
-// ASCII 字母/空格/制表符每 4 字符计 1 token，其他 ASCII 每 2 字符计 1 token，非 ASCII 字符每字符计 2 token。
+// ASCII 字母/空格/制表符每 4 字符计 1 token，其他 ASCII 每 2 字符计 1 token，非 ASCII（含中日韩）约 1.2 tokens/rune。
 func EstimateTextTokens(text string) int {
 	asciiWord, asciiSymbol, nonASCII := 0, 0, 0
 	for _, value := range text {
 		switch {
-		case 'a' <= value && value <= 'z', 'A' <= value && value <= 'Z', value == ' ', value == '\t':
+		case 'a' <= value && value <= 'z',
+			'A' <= value && value <= 'Z',
+			value == ' ',
+			value == '\t':
 			asciiWord++
 		case value < utf8.RuneSelf:
 			asciiSymbol++
@@ -166,106 +306,45 @@ func EstimateTextTokens(text string) int {
 			nonASCII++
 		}
 	}
-	return (asciiWord+3)/4 + (asciiSymbol+1)/2 + nonASCII*2
+	return (asciiWord+3)/4 + (asciiSymbol+1)/2 + (nonASCII*6+4)/5
 }
 
-// EstimateTokens 按目标协议真实编码口径估算完整请求的输入 Token 体积，供 context 预算评估复用。
-// 跳过所有不回传模型的 thinking 块与跨源不匹配的 reasoning_state，并按协议差异计入工具定义与 OutputSchema。
+// EstimateTokens 按目标协议真实编码口径估算完整请求的输入 Token 体积。
 func EstimateTokens(req Request) int {
 	total := 0
 	if req.SystemPrompt != "" {
 		total += EstimateTextTokens(req.SystemPrompt) + 4
 	}
-
 	ids := NormalizeToolCallIDs(req.Messages)
-	deferredByName := make(map[string]tools.ToolDefinition, len(req.DeferredTools))
-	for _, def := range req.DeferredTools {
-		deferredByName[def.Name] = def
-	}
-	deliveredByResponses := make(map[string]bool)
-
-	for _, entry := range req.Messages {
-		role, blocks := DialogueOf(entry)
-		if role == "" || len(blocks) == 0 {
+	for _, msg := range req.Messages {
+		if msg.Role == "" || len(msg.Blocks) == 0 {
 			continue
 		}
 		total += 4
-		for _, block := range blocks {
+		for _, block := range msg.Blocks {
 			switch block.Kind {
-			case core.ContentBlockThinking:
+			case core.BlockThinking:
 				continue
-			case core.ContentBlockText:
+			case core.BlockText:
 				total += EstimateTextTokens(block.Text)
-			case core.ContentBlockToolCall:
-				total += EstimateTextTokens(ids[block.CallID]) +
-					EstimateTextTokens(block.Name) +
-					EstimateTextTokens(block.Input) + 6
-			case core.ContentBlockToolResult:
-				total += EstimateTextTokens(ids[block.CallID]) + 6
-				if req.Model.APIFormat == core.ProviderProtocolOpenAIResponses &&
-					len(deferredByName) > 0 && block.Name == tools.ToolNameLoadTools {
-					if block.Error == nil {
-						for _, name := range block.LoadedTools {
-							if def, ok := deferredByName[name]; ok {
-								total += estimateToolDefinitionTokens(def)
-								deliveredByResponses[name] = true
-							}
-						}
-					}
-					continue
-				}
-				if req.Model.APIFormat == core.ProviderProtocolAnthropicMessages &&
-					block.Error == nil && len(block.LoadedTools) > 0 {
-					refCount := 0
-					for _, name := range block.LoadedTools {
-						if _, ok := deferredByName[name]; ok {
-							total += EstimateTextTokens(name) + 6
-							refCount++
-						}
-					}
-					if refCount > 0 {
-						continue
-					}
-				}
-				total += EstimateTextTokens(block.Text)
-			case core.ContentBlockReasoningState:
-				if req.Model.APIFormat == core.ProviderProtocolOpenAIChatCompletions {
-					continue
-				}
-				if CanReplayReasoningState(req.Model, block.State) {
-					total += EstimateTextTokens(string(block.State.Payload))
-				}
+			case core.BlockToolCall:
+				total += EstimateTextTokens(ids[block.ToolCallID]) +
+					EstimateTextTokens(block.ToolName) +
+					EstimateTextTokens(string(block.ToolInput)) + 6
+			case core.BlockToolResult:
+				total += EstimateTextTokens(ids[block.ToolCallID]) +
+					EstimateTextTokens(block.Text) + 6
 			}
 		}
-	}
-
-	switch req.Model.APIFormat {
-	case core.ProviderProtocolAnthropicMessages:
-		for _, def := range req.Tools {
-			total += estimateToolDefinitionTokens(def)
-		}
-		for _, def := range req.DeferredTools {
-			total += estimateToolDefinitionTokens(def) + 2
-		}
-	case core.ProviderProtocolOpenAIResponses:
-		for _, def := range req.Tools {
-			total += estimateToolDefinitionTokens(def)
-		}
-		loaded := make(map[string]bool, len(req.LoadedTools))
-		for _, name := range req.LoadedTools {
-			loaded[name] = true
-		}
-		for _, def := range req.DeferredTools {
-			if loaded[def.Name] && !deliveredByResponses[def.Name] {
-				total += estimateToolDefinitionTokens(def)
-			}
-		}
-	default:
-		for _, def := range ActiveTools(req) {
-			total += estimateToolDefinitionTokens(def)
+		if CanReplayReasoningState(req.Model, msg.ReasoningState) {
+			total += EstimateTextTokens(string(msg.ReasoningState.Payload))
 		}
 	}
-
+	for _, def := range req.Tools {
+		total += EstimateTextTokens(def.Name) +
+			EstimateTextTokens(def.Description) +
+			EstimateTextTokens(string(def.InputSchema)) + 8
+	}
 	if req.OutputSchema != nil {
 		total += EstimateTextTokens(req.OutputSchema.Name) +
 			EstimateTextTokens(string(req.OutputSchema.Schema)) + 8
@@ -273,22 +352,21 @@ func EstimateTokens(req Request) int {
 	return total
 }
 
-func estimateToolDefinitionTokens(def tools.ToolDefinition) int {
-	return EstimateTextTokens(def.Name) +
-		EstimateTextTokens(def.Description) +
-		EstimateTextTokens(string(def.InputSchema)) + 8
-}
-
-// ValidateUsage 校验解码后的可选用量计数不包含负数；发现负数时记录脱敏日志并返回 false，防止写入存储边界触发损坏错。
-func ValidateUsage(usage core.Usage, protocol core.ProviderProtocol) bool {
+// ValidateUsage 校验解码后的可选用量计数不包含负数，避免污染统计记录。
+func ValidateUsage(usage core.Usage, protocol core.Protocol) bool {
 	for _, count := range []*int64{
-		usage.InputTokens,
-		usage.OutputTokens,
-		usage.CacheReadInputTokens,
-		usage.CacheCreationInputTokens,
+		usage.Input,
+		usage.Output,
+		usage.CacheRead,
+		usage.CacheWrite,
+		usage.Reasoning,
 	} {
 		if count != nil && *count < 0 {
-			slog.Warn("ignoring invalid model usage", "protocol", string(protocol), "reason", "negative_count")
+			slog.Warn(
+				"ignoring invalid model usage",
+				"protocol", string(protocol),
+				"reason", "negative_count",
+			)
 			return false
 		}
 	}
