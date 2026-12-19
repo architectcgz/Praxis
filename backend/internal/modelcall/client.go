@@ -1,9 +1,10 @@
-// Package modelcall 提供零业务耦合的纯净单次模型请求器（Complete / Stream）、非侵入计时装饰器与通用阶梯退避重试封装。
+// Package modelcall 提供零业务耦合的单次模型请求器、计时装饰器与带抖动和 Retry-After 支持的重试封装。
 package modelcall
 
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -30,19 +31,21 @@ type Delta struct {
 }
 
 // Response 是 Complete、Stream 与 Retry 返回的统一模型响应。
-// 即使调用返回 error，仍完整保真已收集的部分内容块、耗时、末次用量以及跨重试累计用量与尝试次数。
+// 失败路径仍保真已收集的部分内容块、推理状态、耗时与累计用量。
 type Response struct {
-	Blocks     []core.ContentBlock
-	Text       string
-	ToolCalls  []provider.ToolCall
-	StopReason provider.StopReason
-	Timing     *core.Timing
-	Usage      core.Usage
-	Attempts   int
-	TotalUsage core.UsageTotals
+	Blocks              []core.ContentBlock
+	Text                string
+	ToolCalls           []provider.ToolCall
+	ReasoningState      *core.ReasoningState
+	StopReason          provider.StopReason
+	Timings             core.Timings
+	Usage               core.Usage
+	Attempts            int
+	TotalUsage          core.Usage
+	EmittedVisibleDelta bool
 }
 
-// Client 定义纯净的协议中立单次模型请求抽象接口，零重试、零业务事件发射、零历史持久化。
+// Client 定义协议中立单次模型请求抽象接口，零重试、零业务事件发射、零持久化耦合。
 type Client interface {
 	Complete(ctx context.Context, req provider.Request) (Response, error)
 	Stream(ctx context.Context, req provider.Request, onDelta func(Delta)) (Response, error)
@@ -52,12 +55,12 @@ type client struct {
 	provider provider.Provider
 }
 
-// NewClient 构造基于底层协议实现的无状态单次模型请求器，全进程并发安全复用且零计时耦合。
+// NewClient 构造基于底层协议实现的无状态单次模型请求器，并发安全复用。
 func NewClient(p provider.Provider) Client {
 	return client{provider: p}
 }
 
-// WithTiming 以非侵入接口装饰器为任意 Client 叠加单调耗时与首次响应耗时测量。
+// WithTiming 以非侵入装饰器为任意 Client 叠加单调首字延迟（TTFT）与总耗时测量。
 func WithTiming(base Client) Client {
 	return timedClient{base: base}
 }
@@ -73,7 +76,7 @@ func (c timedClient) Complete(ctx context.Context, req provider.Request) (Respon
 		span.FirstResponse()
 	}
 	if resp.Attempts > 0 || err == nil {
-		resp.Timing = span.End()
+		resp.Timings = span.End()
 	}
 	return resp, err
 }
@@ -91,40 +94,37 @@ func (c timedClient) Stream(
 		}
 	})
 	if resp.Attempts > 0 || err == nil {
-		resp.Timing = span.End()
+		resp.Timings = span.End()
 	}
 	return resp, err
 }
 
-// Complete 执行单次非流式模型 JSON 请求，直接透传协议层解码后的有序内容块。
+// Complete 执行单次非流式模型 JSON 请求，直接返回协议层解码结果。
 func (c client) Complete(ctx context.Context, req provider.Request) (Response, error) {
 	if err := ctx.Err(); err != nil {
-		return Response{}, err
+		return Response{}, wrapAppError(err)
 	}
 	raw, err := c.provider.Complete(ctx, req)
-
-	var totalUsage core.UsageTotals
-	totalUsage.Add(raw.Usage)
 	return Response{
-		Blocks:     raw.Blocks,
-		Text:       raw.Text,
-		ToolCalls:  raw.ToolCalls,
-		StopReason: raw.StopReason,
-		Usage:      raw.Usage,
-		Attempts:   1,
-		TotalUsage: totalUsage,
-	}, err
+		Blocks:         raw.Blocks,
+		Text:           raw.Text,
+		ToolCalls:      raw.ToolCalls,
+		ReasoningState: raw.ReasoningState,
+		StopReason:     raw.StopReason,
+		Usage:          raw.Usage,
+		Attempts:       1,
+		TotalUsage:     raw.Usage,
+	}, wrapAppError(err)
 }
 
 // Stream 执行单次流式 SSE 模型请求，实时回调展示增量并按 OutputIndex 保序组装完整响应块。
-// 发生流错误或取消时排空底层事件通道以回收连接，并在返回值中保真已收集的部分块与用量。
 func (c client) Stream(
 	ctx context.Context,
 	req provider.Request,
 	onDelta func(Delta),
 ) (Response, error) {
 	if err := ctx.Err(); err != nil {
-		return Response{}, err
+		return Response{}, wrapAppError(err)
 	}
 
 	streamCtx, cancel := context.WithCancel(ctx)
@@ -132,7 +132,7 @@ func (c client) Stream(
 
 	events, err := c.provider.Stream(streamCtx, req)
 	if err != nil {
-		return Response{Attempts: 1}, err
+		return Response{Attempts: 1}, wrapAppError(err)
 	}
 	defer func() {
 		cancel()
@@ -141,8 +141,10 @@ func (c client) Stream(
 	}()
 
 	var (
-		parts []collectedPart
-		usage core.Usage
+		parts          []collectedPart
+		usage          core.Usage
+		reasoningState *core.ReasoningState
+		emittedVisible bool
 	)
 	for {
 		var (
@@ -151,15 +153,16 @@ func (c client) Stream(
 		)
 		select {
 		case <-ctx.Done():
-			return assembleStreamResponse(parts, usage, ""), ctx.Err()
+			return assembleStreamResponse(parts, reasoningState, usage, "", emittedVisible), wrapAppError(ctx.Err())
 		case event, ok = <-events:
 			if !ok {
-				if ctx.Err() != nil {
-					return assembleStreamResponse(parts, usage, ""), ctx.Err()
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return assembleStreamResponse(parts, reasoningState, usage, "", emittedVisible),
+						wrapAppError(ctxErr)
 				}
-				return assembleStreamResponse(parts, usage, ""), core.NewError(
-					core.ErrExecutionContractError,
-					nil,
+				return assembleStreamResponse(parts, reasoningState, usage, "", emittedVisible), core.NewError(
+					core.ErrUpstream,
+					"模型流式响应异常提前中断，请重试。",
 					errors.New("provider stream closed without a terminal event"),
 				)
 			}
@@ -167,7 +170,8 @@ func (c client) Stream(
 
 		switch event.Kind {
 		case provider.StreamTextDelta:
-			parts = appendTextPart(parts, core.ContentBlockText, event.Text, makeOutputSlot(event.OutputIndex))
+			parts = appendTextPart(parts, core.BlockText, event.Text, makeOutputSlot(event.OutputIndex))
+			emittedVisible = true
 			if onDelta != nil {
 				onDelta(Delta{
 					Kind: DeltaText,
@@ -176,7 +180,8 @@ func (c client) Stream(
 			}
 
 		case provider.StreamThinkingDelta:
-			parts = appendTextPart(parts, core.ContentBlockThinking, event.Text, makeOutputSlot(event.OutputIndex))
+			parts = appendTextPart(parts, core.BlockThinking, event.Text, makeOutputSlot(event.OutputIndex))
+			emittedVisible = true
 			if onDelta != nil {
 				onDelta(Delta{
 					Kind: DeltaThinking,
@@ -186,10 +191,11 @@ func (c client) Stream(
 
 		case provider.StreamToolCall:
 			parts = append(parts, collectedPart{
-				kind:     core.ContentBlockToolCall,
+				kind:     core.BlockToolCall,
 				toolCall: event.ToolCall,
 				slot:     makeOutputSlot(event.OutputIndex),
 			})
+			emittedVisible = true
 			if onDelta != nil {
 				onDelta(Delta{
 					Kind:     DeltaToolCall,
@@ -198,26 +204,24 @@ func (c client) Stream(
 			}
 
 		case provider.StreamReasoningState:
-			parts = append(parts, collectedPart{
-				kind:  core.ContentBlockReasoningState,
-				state: event.ReasoningState,
-				slot:  makeOutputSlot(event.OutputIndex),
-			})
+			if event.ReasoningState != nil {
+				reasoningState = event.ReasoningState
+			}
 
 		case provider.StreamUsage:
 			usage = mergeUsage(usage, event.Usage)
 
 		case provider.StreamComplete:
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return assembleStreamResponse(parts, usage, ""), ctxErr
+				return assembleStreamResponse(parts, reasoningState, usage, "", emittedVisible), wrapAppError(ctxErr)
 			}
-			return assembleStreamResponse(parts, usage, event.StopReason), nil
+			return assembleStreamResponse(parts, reasoningState, usage, event.StopReason, emittedVisible), nil
 
 		case provider.StreamError:
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return assembleStreamResponse(parts, usage, ""), ctxErr
+				return assembleStreamResponse(parts, reasoningState, usage, "", emittedVisible), wrapAppError(ctxErr)
 			}
-			return assembleStreamResponse(parts, usage, ""), event.Err
+			return assembleStreamResponse(parts, reasoningState, usage, "", emittedVisible), wrapAppError(event.Err)
 		}
 	}
 }
@@ -235,16 +239,15 @@ func makeOutputSlot(raw *int) outputSlot {
 }
 
 type collectedPart struct {
-	kind     core.ContentBlockKind
+	kind     core.BlockKind
 	text     *strings.Builder
-	state    *core.ReasoningState
 	toolCall provider.ToolCall
 	slot     outputSlot
 }
 
 func appendTextPart(
 	parts []collectedPart,
-	kind core.ContentBlockKind,
+	kind core.BlockKind,
 	text string,
 	slot outputSlot,
 ) []collectedPart {
@@ -263,8 +266,10 @@ func appendTextPart(
 
 func assembleStreamResponse(
 	parts []collectedPart,
+	reasoningState *core.ReasoningState,
 	usage core.Usage,
 	stopReason provider.StopReason,
+	emittedVisible bool,
 ) Response {
 	if len(parts) > 1 && parts[0].slot.set {
 		slices.SortStableFunc(parts, func(left, right collectedPart) int {
@@ -276,37 +281,34 @@ func assembleStreamResponse(
 	var (
 		textBuf     strings.Builder
 		toolCalls   []provider.ToolCall
-		lastKind    core.ContentBlockKind
+		lastKind    core.BlockKind
 		lastSlot    outputSlot
 		hasLastPart bool
 	)
 	for _, part := range parts {
 		switch part.kind {
-		case core.ContentBlockText:
+		case core.BlockText:
 			text := part.text.String()
 			textBuf.WriteString(text)
-			if hasLastPart && lastKind == core.ContentBlockText && lastSlot == part.slot {
+			if hasLastPart && lastKind == core.BlockText && lastSlot == part.slot {
 				blocks[len(blocks)-1].Text += text
 				continue
 			}
-			blocks = append(blocks, core.NewTextBlock(text))
+			blocks = append(blocks, core.TextBlock(text))
 
-		case core.ContentBlockThinking:
+		case core.BlockThinking:
 			text := part.text.String()
-			if hasLastPart && lastKind == core.ContentBlockThinking && lastSlot == part.slot {
+			if hasLastPart && lastKind == core.BlockThinking && lastSlot == part.slot {
 				blocks[len(blocks)-1].Text += text
 				continue
 			}
-			blocks = append(blocks, core.NewThinkingBlock(text))
+			blocks = append(blocks, core.ThinkingBlock(text))
 
-		case core.ContentBlockReasoningState:
-			blocks = append(blocks, core.NewReasoningStateBlock(part.state))
-
-		case core.ContentBlockToolCall:
-			blocks = append(blocks, core.NewToolCallBlock(
+		case core.BlockToolCall:
+			blocks = append(blocks, core.ToolCallBlock(
 				part.toolCall.ID,
 				part.toolCall.Name,
-				part.toolCall.Arguments,
+				json.RawMessage(part.toolCall.Arguments),
 			))
 			toolCalls = append(toolCalls, part.toolCall)
 		}
@@ -315,31 +317,44 @@ func assembleStreamResponse(
 		hasLastPart = true
 	}
 
-	var totalUsage core.UsageTotals
-	totalUsage.Add(usage)
 	return Response{
-		Blocks:     blocks,
-		Text:       textBuf.String(),
-		ToolCalls:  toolCalls,
-		StopReason: stopReason,
-		Usage:      usage,
-		Attempts:   1,
-		TotalUsage: totalUsage,
+		Blocks:              blocks,
+		Text:                textBuf.String(),
+		ToolCalls:           toolCalls,
+		ReasoningState:      reasoningState,
+		StopReason:          stopReason,
+		Usage:               usage,
+		Attempts:            1,
+		TotalUsage:          usage,
+		EmittedVisibleDelta: emittedVisible,
 	}
 }
 
 func mergeUsage(dst, delta core.Usage) core.Usage {
-	if delta.InputTokens != nil {
-		dst.InputTokens = delta.InputTokens
+	if delta.Input != nil {
+		dst.Input = delta.Input
 	}
-	if delta.OutputTokens != nil {
-		dst.OutputTokens = delta.OutputTokens
+	if delta.Output != nil {
+		dst.Output = delta.Output
 	}
-	if delta.CacheReadInputTokens != nil {
-		dst.CacheReadInputTokens = delta.CacheReadInputTokens
+	if delta.CacheRead != nil {
+		dst.CacheRead = delta.CacheRead
 	}
-	if delta.CacheCreationInputTokens != nil {
-		dst.CacheCreationInputTokens = delta.CacheCreationInputTokens
+	if delta.CacheWrite != nil {
+		dst.CacheWrite = delta.CacheWrite
+	}
+	if delta.Reasoning != nil {
+		dst.Reasoning = delta.Reasoning
 	}
 	return dst
+}
+
+func wrapAppError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*core.AppError](err); ok {
+		return err
+	}
+	return core.WrapError(core.ErrorKindOf(err), "", err)
 }

@@ -1,9 +1,12 @@
-package anthropicmessages
+package anthropic
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"strings"
 
-	"github.com/anthropics/anthropic-sdk-go/v2"
+	sdk "github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
 
 	"praxis/core"
@@ -14,225 +17,216 @@ const (
 	reasoningLevelOff    = "off"
 	thinkingModeAdaptive = "adaptive"
 	thinkingModeEnabled  = "enabled"
+	thinkingModeDisabled = "disabled"
+	thinkingModeOmit     = "omit"
+	structuredPromptJSON = "prompt_json"
 	minThinkingBudget    = 1024
 )
 
-type encodedContext struct {
-	messages   []anthropic.MessageParam
-	referenced map[string]bool
-}
-
 type encodedBlock struct {
 	role       core.MessageRole
-	block      anthropic.ContentBlockParamUnion
+	block      sdk.ContentBlockParamUnion
 	toolResult bool
 }
 
-// buildParams 共享非流式与流式请求编码，构造官方 SDK MessageNewParams。
-func buildParams(request provider.Request) (anthropic.MessageNewParams, bool) {
-	deferredNames := make(map[string]bool, len(request.DeferredTools))
-	for _, tool := range request.DeferredTools {
-		deferredNames[tool.Name] = true
-	}
-	ctxData := encodeMessages(request.Messages, request.Model, deferredNames)
-
-	params := anthropic.MessageNewParams{
-		Model:    anthropic.Model(request.Model.ModelID),
-		Messages: ctxData.messages,
-		System: []anthropic.TextBlockParam{
-			{Text: request.SystemPrompt},
-		},
-		MaxTokens: int64(request.Model.MaxOutputTokens),
-		// 自动缓存随对话增长推进断点，复用工具定义与系统提示词前缀。
-		CacheControl: anthropic.NewCacheControlEphemeralParam(),
+// buildParams 共享非流式与流式请求编码，依据 ModelCapabilities 控制缓存、思考与结构化输出特性。
+func buildParams(req provider.Request) (sdk.MessageNewParams, bool) {
+	caps := req.Model.Capabilities
+	systemPrompt := req.SystemPrompt
+	if req.OutputSchema != nil && strings.EqualFold(caps.StructuredOutput, structuredPromptJSON) {
+		guidance := fmt.Sprintf(
+			"Respond with a single valid JSON object matching schema %q:\n%s",
+			req.OutputSchema.Name,
+			string(req.OutputSchema.Schema),
+		)
+		if systemPrompt == "" {
+			systemPrompt = guidance
+		} else {
+			systemPrompt = systemPrompt + "\n\n" + guidance
+		}
 	}
 
-	// 推理等级已在配置边界校验并固定；enabled 思考预算由协议层按上下文 10% 推算并钳位至 [1024, maxOutputTokens/2]。
-	if reasoning := request.Model.ReasoningLevel; reasoning == reasoningLevelOff {
-		disabled := anthropic.NewThinkingConfigDisabledParam()
-		params.Thinking = anthropic.ThinkingConfigParamUnion{OfDisabled: &disabled}
-	} else {
-		switch request.Model.Thinking.Mode {
-		case thinkingModeAdaptive:
-			params.Thinking = anthropic.ThinkingConfigParamUnion{
-				OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{},
+	params := sdk.MessageNewParams{
+		Model:     sdk.Model(req.Model.ModelID),
+		Messages:  encodeMessages(req.Messages, req.Model),
+		MaxTokens: int64(req.Model.MaxOutputTokens),
+	}
+	if systemPrompt != "" {
+		params.System = []sdk.TextBlockParam{
+			{Text: systemPrompt},
+		}
+	}
+	if caps.PromptCacheEnabled(true) {
+		params.CacheControl = sdk.NewCacheControlEphemeralParam()
+	}
+
+	applyThinking(&params, req.Model)
+
+	if schema := req.OutputSchema; schema != nil && !strings.EqualFold(caps.StructuredOutput, structuredPromptJSON) {
+		schemaObj := schema.SchemaObject
+		if schemaObj == nil {
+			schemaObj = provider.DecodeSchemaObject(schema.Schema)
+		}
+		params.OutputConfig.Format = sdk.JSONOutputFormatParam{
+			Schema: schemaObj,
+		}
+	}
+
+	if len(req.Tools) > 0 {
+		params.Tools = make([]sdk.ToolUnionParam, 0, len(req.Tools))
+		for _, tool := range req.Tools {
+			rawSchema := tool.InputSchema
+			if len(rawSchema) == 0 {
+				rawSchema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
-		case thinkingModeEnabled:
-			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(deriveThinkingBudget(request.Model)))
+			params.Tools = append(params.Tools, sdk.ToolUnionParam{
+				OfTool: &sdk.ToolParam{
+					Name:        tool.Name,
+					Description: sdk.String(tool.Description),
+					InputSchema: param.Override[sdk.ToolInputSchemaParam](rawSchema),
+				},
+			})
 		}
-		if reasoning != "" {
-			params.OutputConfig.Effort = anthropic.OutputConfigEffort(reasoning)
-		}
-	}
-
-	if schema := request.OutputSchema; schema != nil {
-		// 格式与 effort 共用 output_config，仅填充 Format 字段以保留已设置的推理强度。
-		params.OutputConfig.Format = anthropic.JSONOutputFormatParam{
-			Schema: schema.SchemaObject,
-		}
-	}
-
-	totalTools := len(request.Tools) + len(request.DeferredTools)
-	if totalTools > 0 {
-		params.Tools = make([]anthropic.ToolUnionParam, 0, totalTools)
-	}
-	for _, tool := range request.Tools {
-		params.Tools = append(params.Tools, anthropic.ToolUnionParam{
-			OfTool: &anthropic.ToolParam{
-				Name:        tool.Name,
-				Description: anthropic.String(tool.Description),
-				InputSchema: param.Override[anthropic.ToolInputSchemaParam](json.RawMessage(tool.InputSchema)),
-			},
-		})
-	}
-	loadedNames := make(map[string]bool, len(request.LoadedTools))
-	for _, name := range request.LoadedTools {
-		loadedNames[name] = true
-	}
-	// 历史中仍有 tool_reference 的工具顶层保留 defer_loading，无引用的已加载工具直接发送常规定义。
-	for _, tool := range request.DeferredTools {
-		toolParam := &anthropic.ToolParam{
-			Name:        tool.Name,
-			Description: anthropic.String(tool.Description),
-			InputSchema: param.Override[anthropic.ToolInputSchemaParam](json.RawMessage(tool.InputSchema)),
-		}
-		if !loadedNames[tool.Name] || ctxData.referenced[tool.Name] {
-			toolParam.DeferLoading = anthropic.Bool(true)
-		}
-		params.Tools = append(params.Tools, anthropic.ToolUnionParam{OfTool: toolParam})
 	}
 
 	return params, len(params.Tools) > 0
 }
 
-// encodeMessages 将历史块平铺编码并按相邻同角色合并消息；合并后的 user 消息里 tool_result 排在用户文本前。
-func encodeMessages(
-	entries []core.HistoryEntry,
-	target core.ModelConfig,
-	deferred map[string]bool,
-) encodedContext {
-	result := encodedContext{
-		referenced: make(map[string]bool),
+func applyThinking(params *sdk.MessageNewParams, model core.ModelSpec) {
+	mode := strings.ToLower(strings.TrimSpace(model.Capabilities.ThinkingMode))
+	if mode == thinkingModeOmit {
+		return
 	}
-	ids := provider.NormalizeToolCallIDs(entries)
+	reasoning := strings.TrimSpace(model.ReasoningLevel)
+	if reasoning == reasoningLevelOff {
+		if mode != "" {
+			disabled := sdk.NewThinkingConfigDisabledParam()
+			params.Thinking = sdk.ThinkingConfigParamUnion{OfDisabled: &disabled}
+		}
+		return
+	}
+	switch mode {
+	case thinkingModeAdaptive:
+		params.Thinking = sdk.ThinkingConfigParamUnion{
+			OfAdaptive: &sdk.ThinkingConfigAdaptiveParam{},
+		}
+	case thinkingModeEnabled:
+		if model.MaxOutputTokens > minThinkingBudget {
+			params.Thinking = sdk.ThinkingConfigParamOfEnabled(int64(deriveThinkingBudget(model)))
+		}
+	case thinkingModeDisabled:
+		disabled := sdk.NewThinkingConfigDisabledParam()
+		params.Thinking = sdk.ThinkingConfigParamUnion{OfDisabled: &disabled}
+	}
+	if reasoning != "" && mode != thinkingModeDisabled {
+		params.OutputConfig.Effort = sdk.OutputConfigEffort(reasoning)
+	}
+}
 
+func encodeMessages(entries []provider.Message, target core.ModelSpec) []sdk.MessageParam {
+	ids := provider.NormalizeToolCallIDs(entries)
 	var (
+		messages    []sdk.MessageParam
 		currentRole core.MessageRole
-		content     []anthropic.ContentBlockParamUnion
-		toolResults []anthropic.ContentBlockParamUnion
+		content     []sdk.ContentBlockParamUnion
+		toolResults []sdk.ContentBlockParamUnion
 	)
-	flushMessage := func() {
-		if currentRole == "" {
+	flush := func() {
+		if currentRole == "" || (len(content) == 0 && len(toolResults) == 0) {
+			content, toolResults = nil, nil
 			return
 		}
 		if len(toolResults) > 0 {
 			content = append(toolResults, content...)
 		}
-		if currentRole == core.MessageRoleAssistant {
-			result.messages = append(result.messages, anthropic.NewAssistantMessage(content...))
+		if currentRole == core.RoleAssistant {
+			messages = append(messages, sdk.NewAssistantMessage(content...))
 		} else {
-			result.messages = append(result.messages, anthropic.NewUserMessage(content...))
+			messages = append(messages, sdk.NewUserMessage(content...))
 		}
 		content, toolResults = nil, nil
 	}
+	appendBlock := func(item encodedBlock) {
+		if item.role != currentRole {
+			flush()
+			currentRole = item.role
+		}
+		if item.toolResult {
+			toolResults = append(toolResults, item.block)
+		} else {
+			content = append(content, item.block)
+		}
+	}
 
 	for _, entry := range entries {
-		entryRole, blocks := provider.DialogueOf(entry)
-		for _, block := range blocks {
-			encoded, keep := encodeBlock(entryRole, block, target, ids, deferred, result.referenced)
+		if entry.Role == core.RoleAssistant && provider.CanReplayReasoningState(target, entry.ReasoningState) {
+			for _, raw := range unpackReasoningPayloads(entry.ReasoningState.Payload) {
+				appendBlock(encodedBlock{
+					role:  core.RoleAssistant,
+					block: param.Override[sdk.ContentBlockParamUnion](raw),
+				})
+			}
+		}
+		for _, block := range entry.Blocks {
+			encoded, keep := encodeBlock(entry.Role, block, ids)
 			if !keep {
 				continue
 			}
-			if encoded.role != currentRole {
-				flushMessage()
-				currentRole = encoded.role
-			}
-			if encoded.toolResult {
-				toolResults = append(toolResults, encoded.block)
-			} else {
-				content = append(content, encoded.block)
-			}
+			appendBlock(encoded)
 		}
 	}
-	flushMessage()
-	return result
+	flush()
+	return messages
 }
 
 func encodeBlock(
 	entryRole core.MessageRole,
 	block core.ContentBlock,
-	target core.ModelConfig,
 	ids map[string]string,
-	deferred, referenced map[string]bool,
 ) (encodedBlock, bool) {
-	role := core.MessageRoleUser
-	if entryRole == core.MessageRoleAssistant {
-		role = core.MessageRoleAssistant
+	role := core.RoleUser
+	if entryRole == core.RoleAssistant {
+		role = core.RoleAssistant
 	}
 
 	switch block.Kind {
-	case core.ContentBlockThinking:
+	case core.BlockThinking:
 		return encodedBlock{}, false
 
-	case core.ContentBlockText:
-		return encodedBlock{
-			role:  role,
-			block: anthropic.NewTextBlock(block.Text),
-		}, true
-
-	case core.ContentBlockToolCall:
-		input := json.RawMessage(block.Input)
-		var object map[string]json.RawMessage
-		if json.Unmarshal(input, &object) != nil || object == nil {
-			// 历史失败工具调用的参数原文可能为空或非 JSON 对象，重放时回退为空对象以满足 Anthropic 协议。
-			input = json.RawMessage("{}")
-		}
-		return encodedBlock{
-			role:  role,
-			block: anthropic.NewToolUseBlock(ids[block.CallID], input, block.Name),
-		}, true
-
-	case core.ContentBlockToolResult:
-		toolResult := anthropic.ToolResultBlockParam{
-			ToolUseID: ids[block.CallID],
-		}
-		if block.Error != nil {
-			toolResult.IsError = anthropic.Bool(true)
-		}
-		if block.Error == nil && len(block.LoadedTools) > 0 {
-			refs := make([]anthropic.ToolResultBlockParamContentUnion, 0, len(block.LoadedTools))
-			for _, name := range block.LoadedTools {
-				if deferred[name] {
-					refs = append(refs, anthropic.ToolResultBlockParamContentUnion{
-						OfToolReference: &anthropic.ToolReferenceBlockParam{
-							ToolName: name,
-						},
-					})
-					referenced[name] = true
-				}
-			}
-			if len(refs) > 0 {
-				toolResult.Content = refs
-			}
-		}
-		if len(toolResult.Content) == 0 {
-			toolResult.Content = []anthropic.ToolResultBlockParamContentUnion{
-				{OfText: &anthropic.TextBlockParam{Text: block.Text}},
-			}
-		}
-		return encodedBlock{
-			role:       core.MessageRoleUser,
-			block:      anthropic.ContentBlockParamUnion{OfToolResult: &toolResult},
-			toolResult: true,
-		}, true
-
-	case core.ContentBlockReasoningState:
-		if !provider.CanReplayReasoningState(target, block.State) {
+	case core.BlockText:
+		if block.Text == "" {
 			return encodedBlock{}, false
 		}
 		return encodedBlock{
 			role:  role,
-			block: param.Override[anthropic.ContentBlockParamUnion](block.State.Payload),
+			block: sdk.NewTextBlock(block.Text),
+		}, true
+
+	case core.BlockToolCall:
+		input := block.ToolInput
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(input, &obj) != nil || obj == nil {
+			input = json.RawMessage("{}")
+		}
+		return encodedBlock{
+			role:  role,
+			block: sdk.NewToolUseBlock(ids[block.ToolCallID], input, block.ToolName),
+		}, true
+
+	case core.BlockToolResult:
+		toolResult := sdk.ToolResultBlockParam{
+			ToolUseID: ids[block.ToolCallID],
+			Content: []sdk.ToolResultBlockParamContentUnion{
+				{OfText: &sdk.TextBlockParam{Text: block.Text}},
+			},
+		}
+		if !block.ToolOK || block.ToolError != "" {
+			toolResult.IsError = sdk.Bool(true)
+		}
+		return encodedBlock{
+			role:       core.RoleUser,
+			block:      sdk.ContentBlockParamUnion{OfToolResult: &toolResult},
+			toolResult: true,
 		}, true
 
 	default:
@@ -240,8 +234,38 @@ func encodeBlock(
 	}
 }
 
-// deriveThinkingBudget 按上下文窗口的 10% 自动推算 Anthropic enabled 思考预算，并钳位至 [1024, MaxOutputTokens/2]。
-// 配置边界已保证 enabled 模式满足 MaxOutputTokens > 1024，结果恒满足 1024 <= budget < MaxOutputTokens。
-func deriveThinkingBudget(model core.ModelConfig) int {
-	return max(minThinkingBudget, min(model.ContextWindow/10, model.MaxOutputTokens/2))
+func unpackReasoningPayloads(payload json.RawMessage) []json.RawMessage {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err == nil {
+			return items
+		}
+	}
+	return []json.RawMessage{trimmed}
+}
+
+func packReasoningPayloads(items []json.RawMessage) json.RawMessage {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		return bytes.Clone(items[0])
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return bytes.Clone(items[0])
+	}
+	return encoded
+}
+
+func deriveThinkingBudget(model core.ModelSpec) int {
+	upper := max(minThinkingBudget, model.MaxOutputTokens/2)
+	if upper >= model.MaxOutputTokens {
+		upper = model.MaxOutputTokens - 1
+	}
+	return max(minThinkingBudget, min(model.ContextWindow/10, upper))
 }

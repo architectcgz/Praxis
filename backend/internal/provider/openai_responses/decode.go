@@ -12,10 +12,6 @@ import (
 
 	"praxis/core"
 	"praxis/internal/provider"
-	"praxis/internal/provider/httpclient"
-	"praxis/internal/provider/openaisdk"
-	"praxis/internal/provider/streaming"
-	"praxis/internal/tools"
 )
 
 const (
@@ -31,15 +27,13 @@ type partKey struct {
 	partIndex   int
 }
 
-// decodeResponse 解码非流式 Responses 响应并校验 B4 契约与工具声明边界；
-// 失败终态保留已上报合法用量并返回 ProviderError，其余协议违背返回 ContractError。
 func decodeResponse(
 	resp *responses.Response,
-	target core.ModelConfig,
-	flags requestFlags,
+	target core.ModelSpec,
+	allowTools bool,
 ) (provider.Response, error) {
 	if resp == nil {
-		return provider.Response{}, httpclient.ContractError(errors.New("responses returned empty response"))
+		return provider.Response{}, provider.ContractError(errors.New("responses returned empty response"))
 	}
 	if resp.Status == responses.ResponseStatusFailed {
 		return provider.Response{Usage: decodeUsage(resp.Usage)}, upstreamError(
@@ -47,9 +41,9 @@ func decodeResponse(
 			resp.Error.Message,
 		)
 	}
-	decoded, err := decodeSnapshot(resp, decodeUsage(resp.Usage), target, flags)
+	decoded, err := decodeSnapshot(resp, decodeUsage(resp.Usage), target, allowTools)
 	if err != nil {
-		return provider.Response{}, httpclient.ContractError(err)
+		return provider.Response{}, provider.ContractError(err)
 	}
 	return decoded, nil
 }
@@ -57,26 +51,27 @@ func decodeResponse(
 func decodeSnapshot(
 	resp *responses.Response,
 	usage core.Usage,
-	target core.ModelConfig,
-	flags requestFlags,
+	target core.ModelSpec,
+	allowTools bool,
 ) (provider.Response, error) {
 	if resp.Status != responses.ResponseStatusCompleted && resp.Status != responses.ResponseStatusIncomplete {
 		return provider.Response{}, fmt.Errorf("responses unexpected synchronous status %q", resp.Status)
 	}
 
 	completed := resp.Status == responses.ResponseStatusCompleted
-	refused, toolSearchArgs, err := validateOutputItems(resp.Output, completed, flags, nil)
+	refused, err := validateOutputItems(resp.Output, completed, allowTools, nil)
 	if err != nil {
 		return provider.Response{}, err
 	}
 
 	var (
-		blocks    = make([]core.ContentBlock, 0)
-		textBuf   strings.Builder
-		toolCalls []provider.ToolCall
+		blocks           = make([]core.ContentBlock, 0, len(resp.Output))
+		textBuf          strings.Builder
+		toolCalls        []provider.ToolCall
+		reasoningRawList []json.RawMessage
 	)
 	emitTerminal := completed && !refused
-	for index, output := range resp.Output {
+	for _, output := range resp.Output {
 		switch output.Type {
 		case "message":
 			msg := output.AsMessage()
@@ -84,28 +79,23 @@ func decodeSnapshot(
 				text := messagePartText(part)
 				if text != "" {
 					textBuf.WriteString(text)
-					blocks = append(blocks, core.NewTextBlock(text))
+					blocks = append(blocks, core.TextBlock(text))
 				}
 			}
 		case "reasoning":
 			reasoning := output.AsReasoning()
 			for _, summary := range reasoning.Summary {
 				if summary.Text != "" {
-					blocks = append(blocks, core.NewThinkingBlock(summary.Text))
+					blocks = append(blocks, core.ThinkingBlock(summary.Text))
 				}
 			}
 			for _, content := range reasoning.Content {
 				if content.Text != "" {
-					blocks = append(blocks, core.NewThinkingBlock(content.Text))
+					blocks = append(blocks, core.ThinkingBlock(content.Text))
 				}
 			}
 			if emitTerminal && reasoning.EncryptedContent != "" {
-				blocks = append(blocks, core.NewReasoningStateBlock(&core.ReasoningState{
-					ProviderID: target.ProviderID,
-					Protocol:   core.ProviderProtocolOpenAIResponses,
-					ModelID:    target.ModelID,
-					Payload:    json.RawMessage(output.RawJSON()),
-				}))
+				reasoningRawList = append(reasoningRawList, json.RawMessage(output.RawJSON()))
 			}
 		case "function_call":
 			if !emitTerminal {
@@ -117,19 +107,11 @@ func decodeSnapshot(
 				Name:      call.Name,
 				Arguments: call.Arguments,
 			})
-			blocks = append(blocks, core.NewToolCallBlock(call.CallID, call.Name, call.Arguments))
-		case "tool_search_call":
-			if !emitTerminal {
-				continue
-			}
-			call := output.AsToolSearchCall()
-			args := toolSearchArgs[index]
-			toolCalls = append(toolCalls, provider.ToolCall{
-				ID:        call.CallID,
-				Name:      tools.ToolNameLoadTools,
-				Arguments: args,
-			})
-			blocks = append(blocks, core.NewToolCallBlock(call.CallID, tools.ToolNameLoadTools, args))
+			blocks = append(blocks, core.ToolCallBlock(
+				call.CallID,
+				call.Name,
+				json.RawMessage(call.Arguments),
+			))
 		}
 	}
 
@@ -137,31 +119,48 @@ func decodeSnapshot(
 	if err != nil {
 		return provider.Response{}, err
 	}
+	if completed && !refused && len(blocks) == 0 {
+		return provider.Response{}, errors.New("responses returned empty response content")
+	}
+
+	var reasoningState *core.ReasoningState
+	if packed := packReasoningPayloads(reasoningRawList); len(packed) > 0 &&
+		len(packed) <= core.MaxReasoningStateBytes {
+		reasoningState = &core.ReasoningState{
+			ProviderID: target.ProviderID,
+			Protocol:   core.ProtocolOpenAIResponses,
+			ModelID:    target.ModelID,
+			Payload:    packed,
+		}
+	}
+
 	return provider.Response{
-		Blocks:     blocks,
-		Text:       textBuf.String(),
-		ToolCalls:  toolCalls,
-		StopReason: reason,
-		Usage:      usage,
+		Blocks:         blocks,
+		Text:           textBuf.String(),
+		ToolCalls:      toolCalls,
+		ReasoningState: reasoningState,
+		StopReason:     reason,
+		Usage:          usage,
 	}, nil
 }
 
-// decodeStream 逐事件消费官方 SDK SSE 流，实时推送文本与思考增量，并在终态快照到达后释放推理状态与工具调用。
 func decodeStream(
 	ctx context.Context,
 	stream *ssestream.Stream[responses.ResponseStreamEventUnion],
-	target core.ModelConfig,
-	flags requestFlags,
-	emit streaming.EmitFunc,
+	target core.ModelSpec,
+	allowTools bool,
+	emit provider.EmitFunc,
 ) (provider.StopReason, error) {
-	emitted := make(map[partKey]string)
+	emitted := make(map[partKey]*strings.Builder)
 	doneReasoningRaw := make(map[int]json.RawMessage)
 	refused := false
+	hasContent := false
 
 	emitDelta := func(key partKey, delta string, kind provider.StreamEventKind) error {
 		if delta == "" {
 			return nil
 		}
+		hasContent = true
 		outputIndex := key.outputIndex
 		if err := emit(provider.StreamEvent{
 			Kind:        kind,
@@ -170,7 +169,12 @@ func decodeStream(
 		}); err != nil {
 			return err
 		}
-		emitted[key] += delta
+		b := emitted[key]
+		if b == nil {
+			b = &strings.Builder{}
+			emitted[key] = b
+		}
+		b.WriteString(delta)
 		return nil
 	}
 
@@ -178,7 +182,10 @@ func decodeStream(
 		if full == "" {
 			return nil
 		}
-		already := emitted[key]
+		already := ""
+		if b := emitted[key]; b != nil {
+			already = b.String()
+		}
 		if full == already {
 			return nil
 		}
@@ -247,7 +254,7 @@ func decodeStream(
 
 		case "response.failed":
 			resp := event.Response
-			if usage := decodeUsage(resp.Usage); usage.Reported() {
+			if usage := decodeUsage(resp.Usage); usage.HasUsage() {
 				if err := emit(provider.StreamEvent{Kind: provider.StreamUsage, Usage: usage}); err != nil {
 					return "", err
 				}
@@ -262,10 +269,9 @@ func decodeStream(
 				expectedStatus = responses.ResponseStatusIncomplete
 			}
 			if resp.Status != expectedStatus {
-				return "", httpclient.ContractError(errors.New("responses inconsistent terminal status"))
+				return "", provider.ContractError(errors.New("responses inconsistent terminal status"))
 			}
 
-			// 补齐未在 delta 阶段发出的文本/思考后缀。
 			for outputIndex, output := range resp.Output {
 				switch output.Type {
 				case "message":
@@ -320,22 +326,22 @@ func decodeStream(
 				}
 			}
 
-			if usage := decodeUsage(resp.Usage); usage.Reported() {
+			if usage := decodeUsage(resp.Usage); usage.HasUsage() {
 				if err := emit(provider.StreamEvent{Kind: provider.StreamUsage, Usage: usage}); err != nil {
 					return "", err
 				}
 			}
 
-			snapshotRefused, toolSearchArgs, err := validateOutputItems(resp.Output, completed, flags, doneReasoningRaw)
+			snapshotRefused, err := validateOutputItems(resp.Output, completed, allowTools, doneReasoningRaw)
 			if err != nil {
-				return "", httpclient.ContractError(err)
+				return "", provider.ContractError(err)
 			}
 			refused = refused || snapshotRefused
 
 			if !completed {
 				reason, err := resolveStopReason(&resp, false, refused)
 				if err != nil {
-					return "", httpclient.ContractError(err)
+					return "", provider.ContractError(err)
 				}
 				return reason, nil
 			}
@@ -343,7 +349,7 @@ func decodeStream(
 				return provider.StopRefused, nil
 			}
 
-			// 终态校验全部通过后再按 output 顺序释放推理续传密文与完整工具调用。
+			var reasoningRawList []json.RawMessage
 			toolCount := 0
 			for outputIndex, output := range resp.Output {
 				idx := outputIndex
@@ -353,19 +359,7 @@ func decodeStream(
 					if reasoning.EncryptedContent == "" && len(doneReasoningRaw[outputIndex]) == 0 {
 						continue
 					}
-					raw := reasoningPayload(outputIndex, output, doneReasoningRaw)
-					if err := emit(provider.StreamEvent{
-						Kind: provider.StreamReasoningState,
-						ReasoningState: &core.ReasoningState{
-							ProviderID: target.ProviderID,
-							Protocol:   core.ProviderProtocolOpenAIResponses,
-							ModelID:    target.ModelID,
-							Payload:    raw,
-						},
-						OutputIndex: &idx,
-					}); err != nil {
-						return "", err
-					}
+					reasoningRawList = append(reasoningRawList, reasoningPayload(outputIndex, output, doneReasoningRaw))
 				case "function_call":
 					call := output.AsFunctionCall()
 					toolCount++
@@ -380,61 +374,62 @@ func decodeStream(
 					}); err != nil {
 						return "", err
 					}
-				case "tool_search_call":
-					call := output.AsToolSearchCall()
-					toolCount++
-					if err := emit(provider.StreamEvent{
-						Kind: provider.StreamToolCall,
-						ToolCall: provider.ToolCall{
-							ID:        call.CallID,
-							Name:      tools.ToolNameLoadTools,
-							Arguments: toolSearchArgs[outputIndex],
-						},
-						OutputIndex: &idx,
-					}); err != nil {
-						return "", err
-					}
+				}
+			}
+			if !hasContent && toolCount == 0 {
+				return "", provider.ContractError(errors.New("responses stream completed with empty content"))
+			}
+			if packed := packReasoningPayloads(reasoningRawList); len(packed) > 0 &&
+				len(packed) <= core.MaxReasoningStateBytes {
+				if err := emit(provider.StreamEvent{
+					Kind: provider.StreamReasoningState,
+					ReasoningState: &core.ReasoningState{
+						ProviderID: target.ProviderID,
+						Protocol:   core.ProtocolOpenAIResponses,
+						ModelID:    target.ModelID,
+						Payload:    packed,
+					},
+				}); err != nil {
+					return "", err
 				}
 			}
 			if toolCount > 0 {
 				return provider.StopToolCalls, nil
 			}
-			return provider.StopCompleted, nil
+			return provider.StopEndTurn, nil
 		}
 	}
 
 	if err := stream.Err(); err != nil {
-		return "", openaisdk.StreamReadError(ctx, protocolName, err)
+		return "", provider.ClassifyOpenAIStreamError(ctx, protocolName, err)
 	}
-	return "", httpclient.ProviderError(nil, true, errors.New("responses stream ended before terminal event"))
+	return "", provider.UpstreamError(true, 0, errors.New("responses stream ended before terminal event"))
 }
 
 func upstreamError(code, message string) error {
-	retryable := httpclient.IsRetryableErrorCode(code)
-	detail := httpclient.SanitizeErrorText(message)
+	retryable := provider.IsRetryableErrorCode(code)
+	detail := provider.SanitizeErrorText(message)
 	switch {
 	case code != "" && detail != "":
-		return httpclient.ProviderError(nil, retryable, fmt.Errorf("responses upstream error (%s): %s", code, detail))
+		return provider.UpstreamError(retryable, 0, fmt.Errorf("responses upstream error (%s): %s", code, detail))
 	case code != "":
-		return httpclient.ProviderError(nil, retryable, fmt.Errorf("responses upstream error (%s)", code))
+		return provider.UpstreamError(retryable, 0, fmt.Errorf("responses upstream error (%s)", code))
 	case detail != "":
-		return httpclient.ProviderError(nil, retryable, fmt.Errorf("responses upstream error: %s", detail))
+		return provider.UpstreamError(retryable, 0, fmt.Errorf("responses upstream error: %s", detail))
 	default:
-		return httpclient.ProviderError(nil, false, errors.New("responses failed"))
+		return provider.UpstreamError(false, 0, errors.New("responses failed"))
 	}
 }
 
-// validateOutputItems 在交付任何终态输出前统一校验拒答标志、工具声明边界、唯一 call_id 与推理密文大小上限。
 func validateOutputItems(
 	items []responses.ResponseOutputItemUnion,
 	completed bool,
-	flags requestFlags,
+	allowTools bool,
 	doneReasoningRaw map[int]json.RawMessage,
-) (bool, map[int]string, error) {
+) (bool, error) {
 	var (
-		refused        bool
-		seenCalls      = make(map[string]bool)
-		toolSearchArgs = make(map[int]string)
+		refused   bool
+		seenCalls = make(map[string]bool)
 	)
 	for index, output := range items {
 		switch output.Type {
@@ -450,46 +445,24 @@ func validateOutputItems(
 			if completed && (reasoning.EncryptedContent != "" || len(doneReasoningRaw[index]) > 0) {
 				raw := reasoningPayload(index, output, doneReasoningRaw)
 				if len(raw) == 0 || len(raw) > core.MaxReasoningStateBytes {
-					return false, nil, errors.New("responses reasoning state payload exceeds size limit")
+					return false, errors.New("responses reasoning state payload exceeds size limit")
 				}
 			}
 		case "function_call":
-			if !flags.allowTools {
-				return false, nil, errors.New("responses returned function_call when no tools were declared")
+			if !allowTools {
+				return false, errors.New("responses returned function_call when no tools were declared")
 			}
 			call := output.AsFunctionCall()
 			if call.CallID == "" || call.Name == "" {
-				return false, nil, errors.New("responses invalid function call identity")
+				return false, errors.New("responses invalid function call identity")
 			}
 			if seenCalls[call.CallID] {
-				return false, nil, errors.New("responses duplicate call_id")
-			}
-			seenCalls[call.CallID] = true
-		case "tool_search_call":
-			if !flags.allowToolSearch {
-				return false, nil, errors.New("responses returned tool_search_call when tool search was not declared")
-			}
-			call := output.AsToolSearchCall()
-			if call.Execution != responses.ResponseToolSearchCallExecutionClient {
-				return false, nil, fmt.Errorf("responses unsupported tool_search_call execution %q", call.Execution)
-			}
-			if call.CallID == "" {
-				return false, nil, errors.New("responses invalid client tool search call_id")
-			}
-			if seenCalls[call.CallID] {
-				return false, nil, errors.New("responses duplicate call_id")
-			}
-			if completed {
-				compact, err := compactJSONObject(json.RawMessage(call.JSON.Arguments.Raw()))
-				if err != nil {
-					return false, nil, err
-				}
-				toolSearchArgs[index] = compact
+				return false, errors.New("responses duplicate call_id")
 			}
 			seenCalls[call.CallID] = true
 		}
 	}
-	return refused, toolSearchArgs, nil
+	return refused, nil
 }
 
 func reasoningPayload(
@@ -523,11 +496,11 @@ func resolveStopReason(resp *responses.Response, hasToolCalls, refused bool) (pr
 		if hasToolCalls {
 			return provider.StopToolCalls, nil
 		}
-		return provider.StopCompleted, nil
+		return provider.StopEndTurn, nil
 	case responses.ResponseStatusIncomplete:
 		switch resp.IncompleteDetails.Reason {
 		case "max_output_tokens":
-			return provider.StopTruncated, nil
+			return provider.StopMaxTokens, nil
 		case "content_filter":
 			return provider.StopFiltered, nil
 		default:
@@ -542,17 +515,21 @@ func decodeUsage(raw responses.ResponseUsage) core.Usage {
 	var usage core.Usage
 	if raw.JSON.InputTokens.Valid() {
 		v := raw.InputTokens
-		usage.InputTokens = &v
+		usage.Input = &v
 	}
 	if raw.JSON.OutputTokens.Valid() {
 		v := raw.OutputTokens
-		usage.OutputTokens = &v
+		usage.Output = &v
 	}
 	if raw.InputTokensDetails.JSON.CachedTokens.Valid() {
 		v := raw.InputTokensDetails.CachedTokens
-		usage.CacheReadInputTokens = &v
+		usage.CacheRead = &v
 	}
-	if !provider.ValidateUsage(usage, core.ProviderProtocolOpenAIResponses) {
+	if raw.OutputTokensDetails.JSON.ReasoningTokens.Valid() {
+		v := raw.OutputTokensDetails.ReasoningTokens
+		usage.Reasoning = &v
+	}
+	if !provider.ValidateUsage(usage, core.ProtocolOpenAIResponses) {
 		return core.Usage{}
 	}
 	return usage
