@@ -2,363 +2,155 @@
 id: contract-history-jsonl
 layer: contract
 access: read-only
-covers: [REQ-HIST-01, REQ-HIST-02, REQ-HIST-03]
-read_when: 任意生产或消费 Agent 历史日志、冷开恢复、反向分页或累计统计的模块开发时必读。
+covers: [REQ-HIST-01, REQ-HIST-02, REQ-HIST-03, REQ-COLLAB-03]
+depends: [contract-error-protocol]
+read_when: 任意生产、读取、压缩、崩溃恢复或离线分析 v:2 JSONL 对话与定时任务轨迹时必读。
 ---
 
-# Agent 历史日志（JSONL）契约规范
+# 可分析对话轨迹（JSONL `v:2`）契约规范
 
 ## 1. 适用边界与不变量
 
-### 1.1 物理布局
+### 1.1 物理目录布局
 
-每个 Session 下的全部 Agent（主代理与子代理）使用统一目录布局，每个 Agent 独占一份追加式 JSONL 日志文件：
+轨迹文件与 SQLite 运行元数据彻底解耦，统一存于 `~/.praxis/transcripts/`：
 
 ```text
-.praxis/
-├── praxis.db                                 # 项目及会话元数据
-├── sessions/
-│   └── <sessionID>/
-│       └── agents/
-│           └── <agentID>.jsonl               # 单 Agent 历史事实与累计统计文件
-├── praxis.log                                # 应用运行诊断日志
-└── incomplete-tail-*                         # 崩溃半行截断备份
+~/.praxis/
+├── praxis.db                                           # SQLite 运行态元数据（绝不存正文）
+├── transcripts/
+│   ├── c2c/
+│   │   └── seg-0001.jsonl                              # 私聊伴侣房间按 /new 切分的对话段
+│   ├── rooms/
+│   │   └── <roomId>/
+│   │       └── seg-0001.jsonl                          # 群聊多 Agent 房间共享时间线对话段
+│   └── jobs/
+│       └── <scheduleId>/
+│           └── <YYYY-MM-DDTHH-MM-SS>_<runId>.jsonl     # 隔离定时任务独立追踪（用 scheduleId 避开中文/斜杠路径）
+└── logs/
+    └── corrupt/
+        └── <scope>-<ts>.tail                           # 崩溃残留不完整尾行备份（不污染数据根目录）
 ```
 
-### 1.2 职责分工
+### 1.2 核心不变量
 
-| 存储 / 层级 | 职责边界 |
-| --- | --- |
-| `<agentID>.jsonl` | 单个 Agent 的持久化事实明细、静态身份头（第 1 行）与按 Run 结算或空闲主动压缩落盘的增量统计；同时服务模型上下文重放、冷开全量统计汇总与前端分页浏览。 |
-| `praxis.db`（SQLite） | 项目与会话目录见 `design-storage`。不维护跨日志双写的 token 用量、轮次或历史存在标记。 |
-| 运行期内存与实时事件 | 承载 `RunID`、`TurnID`、`RequestID`、流式输出增量、工具等待/审批状态与执行控制句柄；执行结束即释放，不写入 JSONL。 |
-| `praxis.log` | 进程诊断日志（含请求追踪、成功的风险审核记录与故障根因）；不参与历史回放或前端展示。 |
-
-### 1.3 核心不变量
-
-1. **单文件单归属**：文件归属由路径 `sessions/<sessionID>/agents/<agentID>.jsonl` 唯一确定，行内不重复写入 `agent_id`。
-2. **只存事实，不存状态机过程**：不落盘 `RunID`、`TurnID`、`RequestID` 等运行期控制标识，不落盘进行中状态与空生命周期过渡行。
-3. **物理偏移即稳定身份与绝对顺序**：文件严格按 UTF-8 单行 JSON 加 `\n` 顺序追加，永不原地改写。每条记录的起始字节偏移 `offset`（`int64`，非负且严格单调递增）由存储层在写入与读取时赋予，不写入 JSON 正文，直接充当：
-   - 内存条目唯一标识（如压缩期记录 `retainedOffsets`）；
-   - 前端列表 `key`、首屏快照与实时 `history_appended` 的去重键；
-   - 同文件内记录的绝对排序键（不受时间戳精度限制）；
-   - 反向分页游标基础。
-4. **空文件与首行头约定**：
-   - 创建会话和打开空会话不创建历史目录或文件；首次真正写入业务事实时才创建。主文件缺失或 0 字节按无主历史处理，目录缺失按空历史处理。非缺失类错误不降级为空。
-   - 首次写入业务事实前，先在 `offset = 0` 写入 1 行 `agent_meta` 文件头。任何非空 `.jsonl` 文件的第 1 行必须且只能是 `agent_meta`，后续全部行（`offset >= headerEnd`）为业务记录。
+1. **人类可读与 `jq` 直接可分析**：单行紧凑 UTF-8 JSON + `\n`，编码启用 `SetEscapeHTML(false)` 保留干净中文与代码符号，顶级扁平分析字段（`seq`, `kind`, `at`, `runId`, `agentId`, `speaker`, `model`, `latencyMs`, `ttftMs`, `tokens`）支持单行 `jq` 统计 TTFT、缓存命中率（`cacheRead/in`）、工具失败率与群聊可读对话还原。
+2. **单调递增逻辑 `seq` 寻址**：每个段文件内从 `seq: 0`（首行 `meta`）起严格单调递增（`0, 1, 2, ...`）。上下文压缩检查点、预算锚点与消息引用一律使用逻辑 `seq`，彻底解耦于底层文件字节偏移。
+3. **向前兼容解码**：读取入口校验主版本号 `v == 2` 与核心必填字段，**宽容忽略未知扩展字段**，防止未来新增分析字段触发误报 `storage.corrupted`。
+4. **单协程所有权与零 FD 泄漏**：每个活跃房间至多持有 **1 个**打开的 `*os.File` 句柄（由 `Room` 单协程独占写，无写锁竞争），执行 `/new`、房间空闲驱逐或关闭时立即刷盘并关闭；隔离定时任务在 `defer` 立即关闭。
+5. **模型上下文与审计追踪严格分层**：只有 `msg` 与 `compact` 参与 LLM 上下文重建；`trace` 与 `run_end` 仅供优化分析、统计与崩溃恢复边界判定，绝不喂给模型。
 
 ---
 
-## 2. 核心数据结构（6 种扁平条目）
+## 2. 5 种记录类型（`v:2` Schema）
 
-每行是一个扁平 JSON 对象，公共顶层字段固定为 `kind` 和 `at`（UTC RFC3339Nano）。解码入口启用严格模式：拒绝未知字段，拒绝单行尾随非空白字节。
+每行公共头字段：`seq`（`int64`，从 0 递增）、`kind`（5 选 1）、`at`（UTC RFC3339Nano 字符串）。
 
-### 2.1 `agent_meta` —— 文件头（仅允许出现在 `offset == 0`）
-
-记录 Agent 创建时的静态身份，写一次永不修改，用于冷加载时直接恢复 Agent 展示名、角色与归属关系。
+### 2.1 `meta`（固定 `seq: 0`，首行唯一）
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `kind` | `"agent_meta"` | 是 | 固定类型标识。 |
-| `version` | `int` | 是 | 格式版本号，当前为 `1`。 |
-| `at` | `string` | 是 | 创建时间（UTC RFC3339Nano）。 |
-| `role` | `string` | 是 | Agent 角色定位：`"primary"` / `"subagent"`。 |
-| `name` | `string` | 是 | 展示名称（如 `"Leader"`、`"Researcher"`）。 |
-| `definitionId` | `string` | 是 | 绑定的 Agent 定义标识（如 `"primary"`、`"delegate"`）。 |
-| `parentAgentId` | `string` | 否 | 创建者 Agent ID，仅子代理携带。 |
+| `seq` | `0` | 是 | 固定为 `0` |
+| `kind` | `"meta"` | 是 | 文件头标识 |
+| `v` | `2` | 是 | Schema 主版本号，当前固定 `2` |
+| `at` | `string` | 是 | 段创建时间 |
+| `room` | `string` | 是 | 房间 ID（如 `"c2c-main"`、`"room_dev"`）或 `"job:<scheduleId>"` |
+| `roomKind` | `string` | 是 | `"c2c"` / `"group"` / `"job"` |
+| `segment` | `int` | 否 | 对话段号（`c2c`/`group` 必填，`>= 1`） |
+| `workDir` | `string` | 否 | 段创建时的初始工作目录 |
+| `scheduleId` | `string` | 否 | 仅 `job` 携带：定时任务 ID |
+| `scheduleName` | `string` | 否 | 仅 `job` 携带：人类可读任务名称 |
 
-### 2.2 `message` —— 对话与工具交互事实
-
-唯一参与模型对话重放的正文记录，同时供前端展示对话流。
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `kind` | `"message"` | 是 | 固定类型标识。 |
-| `at` | `string` | 是 | 事实接纳时间（UTC RFC3339Nano）。 |
-| `role` | `string` | 是 | 模型对话角色：`"user"` / `"assistant"` / `"tool"`。 |
-| `origin` | `string` | 否 | 省略表示常规人类用户输入；`"directive"` 标识子代理收到的主代理初始委派任务指令。 |
-| `content` | `ContentBlock[]` | 是 | 有序内容块数组（至少 1 项）。 |
-| `model` | `ModelChoice` | 否 | 仅 `role == "assistant"` 携带：生成该回复的模型坐标。 |
-| `stopReason` | `string` | 否 | 仅 `role == "assistant"` 携带：`"completed"` / `"tool_calls"` / `"stop_sequence"` 等。 |
-| `timing` | `Timing` | 否 | 仅 `role == "assistant"` 携带：本次成功模型响应耗时快照（持久化仅保留 `durationMs` 与可选 `firstResponseMs`）。 |
-| `usage` | `Usage` | 否 | 仅 `role == "assistant"` 携带：本次成功模型响应的已知 token 用量。 |
-
-#### `ContentBlock`（按块内 `kind` 判别）
-
-| `kind` | 字段 | 适用角色与职责 |
-| --- | --- | --- |
-| `"text"` | `text: string` | `user` / `assistant` 正文内容；同时参与模型重放与前端渲染。 |
-| `"thinking"` | `text: string` | `assistant` 展示用思考过程；供前端折叠展示，不回传模型。 |
-| `"reasoning_state"` | `state: { providerId, protocol, modelId, payload }` | `assistant` 协议级推理续传状态；仅在同 Provider、同协议、同模型时原样回传，前端投影过滤不暴露。 |
-| `"tool_call"` | `callId: string`, `name: string`, `input: string` | `assistant` 发起的工具调用声明（`input` 为原始 JSON 参数字符串）。 |
-| `"tool_result"` | `callId: string`, `name: string`, `text: string`, `error?: Failure`, `timing?: Timing`, `loadedTools?: string[]` | `tool` 角色的工具回执。同轮全部工具调用按声明顺序打包进同一条 `role == "tool"` 的 `message` 原子写入。`error` 存在即表示工具调用失败；`timing` 持久化仅保留 `durationMs`；`loadedTools` 仅 `load_tools` 成功时携带，用于活跃上下文恢复已加载延迟工具集合。 |
-
-### 2.3 `summary` —— 上下文压缩检查点
-
-既是活跃模型上下文的截断起点，也是前端折叠展示的摘要卡片。
+### 2.2 `msg`（对话与工具交互事实，参与 LLM 重放）
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `kind` | `"summary"` | 是 | 固定类型标识。 |
-| `at` | `string` | 是 | 摘要提交时间（UTC RFC3339Nano）。 |
-| `text` | `string` | 是 | 压缩后的历史摘要正文（模型重放时作为 `user` 角色历史资料提供）。 |
-| `retainedOffsets` | `int64[]` | 否 | 压缩决定原样保留的少量最近历史项物理偏移（如当前本轮输入与最近完整工具对，严格成对不切碎）；重建模型上下文时将其附于本摘要之后，保证热运行与崩溃重启冷开 100% 同构。仅 Run 内自动压缩携带。 |
-| `loadedTools` | `string[]` | 否 | 压缩前完整已加载延迟工具名称集合，确保连续压缩不丢失已加载工具。 |
-| `model` | `ModelChoice` | 否 | 生成摘要所使用的模型坐标。 |
-| `timing` | `Timing` | 否 | 本次压缩整体耗时快照（持久化仅保留 `durationMs` 与可选 `firstResponseMs`）。 |
-| `usage` | `Usage` | 否 | 仅 Run 内自动压缩携带：本次摘要生成请求的合计用量（其请求数与用量已计入所属 Run 并在 `run_summary` 结算）。 |
-| `compaction` | `CompactionStats` | 否 | 仅空闲期主动压缩落盘的独立摘要携带（与 `usage`、`retainedOffsets` 互斥），记录本次独立压缩全部请求与重试的增量统计（`modelRequests`、`usage`），同时标识该行属于独立已闭合结算边界。 |
+| `seq`, `kind`, `at` | 见上 | 是 | `kind == "msg"` |
+| `runId` | `string` | 否 | 所属运行 ID（便于按次聚合分析） |
+| `turn` | `int` | 否 | 本次运行内 ReAct 回合序号（从 1 起） |
+| `role` | `string` | 是 | `"user"` / `"assistant"` / `"tool"` |
+| `agentId` | `string` | 否 | 发言或执行工具的 Agent ID（`assistant`/`tool` 必填） |
+| `speaker` | `string` | 否 | 展示名（如 `"主人"`、`"阿策"`、`"小码"`，用于多 Agent 视角归属与离线阅读） |
+| `origin` | `string` | 否 | `"user"`（默认） / `"proactive"`（主动关怀触发） / `"job_summary"`（定时任务单行交接） / `"handoff"`（群聊接力触发） |
+| `mentions` | `string[]` | 否 | 本条消息显式点名的 Agent ID 列表 |
+| `model` | `string` | 否 | 仅 `assistant`：`"provider/model"` |
+| `reasoningLevel` | `string` | 否 | 仅 `assistant`：推理档位 |
+| `stopReason` | `string` | 否 | 仅 `assistant`：`"completed"` / `"tool_calls"` / `"max_tokens"` 等 |
+| `latencyMs` | `int64` | 否 | 仅 `assistant`：本次模型响应总耗时（毫秒） |
+| `ttftMs` | `int64` | 否 | 仅 `assistant`：首字响应耗时（毫秒） |
+| `tokens` | `TokenUsage` | 否 | 仅 `assistant`：扁平用量 `{"in":*int64,"out":*int64,"cacheRead":*int64,"cacheWrite":*int64}`（省略未上报分项，保留 `&0` 与 `nil` 语义区分） |
+| `skills` | `string[]` | 否 | 仅 `assistant`/`tool`：本次加载的技能名称列表，便于统计技能使用频次 |
+| `blocks` | `ContentBlock[]` | 是 | 至少 1 项有序内容块 |
+| `reasoningState` | `ReasoningState` | 否 | 可选不透明协议续传载荷 `{provider, protocol, model, payload}`，仅同源续传 |
 
-### 2.4 `error` —— 失败的模型请求事实
+**`ContentBlock` 结构（4 种 `type`）**：
+- `{"type":"text","text":"..."}`：人类或助手正文；
+- `{"type":"thinking","text":"..."}`：展示与分析用思考过程（含 `reasoning_content`），不回传模型；
+- `{"type":"tool_call","id":"...","name":"...","input":"<json>"}`：工具调用声明；
+- `{"type":"tool_result","id":"...","name":"...","text":"...","ok":true,"err":{...},"ms":12,"spilledPath":"..."}`：工具回执；同轮全部工具回执按声明顺序打包进单条 `role: "tool"` 原子写入。
 
-正常成功的模型调用不产生 `error` 记录。仅当一次实际模型请求（迭代、摘要或风险审核）执行失败、未能产出正常 `message` / `summary` 时写入 1 条，用于重启后保留失败原因、耗时与失败前已收到的部分流式输出。
-
-> 成功的 `risk_review` 请求不写入对话 JSONL；其审核细节记录在 `praxis.log`，其请求计数与 token 用量计入所属 Run 内存统计并随 `run_summary` 统一落盘。失败请求若在断流前曾收到上游上报用量，仍计入所属 Run 内存统计与 `run_summary`，不挂在单条 `error` 卡片上。
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `kind` | `"error"` | 是 | 固定类型标识。 |
-| `at` | `string` | 是 | 请求结束时间（UTC RFC3339Nano）。 |
-| `stage` | `string` | 是 | 触发阶段：`"iteration"` / `"summary"` / `"risk_review"`。 |
-| `error` | `Failure` | 是 | 结构化失败值 `{ code, params? }`，遵循白名单映射，不存自由错误文本。 |
-| `partial` | `ContentBlock[]` | 否 | 失败前已流式收到的部分内容块（正文或思考块）。 |
-| `timing` | `Timing` | 否 | 本次失败请求耗时快照。 |
-
-### 2.5 `interrupted` —— 中止的模型请求事实
-
-仅当一次实际模型请求（迭代、摘要或风险审核）被主动停止或取消中止、未能产出正常 `message` / `summary` 时写入 1 条。主动中止属于正常控制流终止而非失败，不携带 `Failure`，重点保留中止前已流式输出的部分正文/思考供历史回看（不参与后续模型上下文重放）。
+### 2.3 `compact`（基于 `seq` 的上下文压缩检查点）
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `kind` | `"interrupted"` | 是 | 固定类型标识。 |
-| `at` | `string` | 是 | 请求中止时间（UTC RFC3339Nano）。 |
-| `stage` | `string` | 是 | 触发阶段：`"iteration"` / `"summary"` / `"risk_review"`。 |
-| `partial` | `ContentBlock[]` | 否 | 中止前已流式收到的部分内容块（正文或思考块）。 |
-| `timing` | `Timing` | 否 | 本次中止请求耗时快照。 |
+| `seq`, `kind`, `at` | 见上 | 是 | `kind == "compact"` |
+| `trigger` | `string` | 是 | `"auto"` / `"manual"` |
+| `agentId` | `string` | 否 | 触发或执行本次压缩的 Agent ID |
+| `compactedThroughSeq` | `int64` | 是 | 已摘要收拢的最大 `seq`（含） |
+| `retainedSeqs` | `int64[]` | 否 | 摘要后原样保留的最近完整运行边界内 `seq` 列表（绝不拆分任何 `assistant(tool_call)` 与 `tool` 回执） |
+| `beforeTokens` | `int` | 是 | 压缩前估算 Token 数 |
+| `afterTokens` | `int` | 是 | 压缩后估算 Token 数（必须严格小于 `beforeTokens` 才允许提交） |
+| `flushedMemory` | `bool` | 是 | 压缩前是否成功执行了静默记忆提炼回调 |
+| `model` | `string` | 否 | 执行摘要的模型 `"provider/model"` |
+| `latencyMs` | `int64` | 否 | 摘要模型调用总耗时 |
+| `tokens` | `TokenUsage` | 否 | 摘要模型调用用量 |
+| `summary` | `string` | 是 | 结构化摘要正文（群聊房间必须采用中立第三人称归属表述，禁止第一人称“我”） |
 
-### 2.6 `run_summary` —— 单次执行结算
-
-每次正式 Run 结束时落盘 **1 行**并立即 `Sync()`，仅记录本次执行的终态与单次统计增量（`run`），不重复落盘全历史累计前缀和（全历史累计由冷加载按增量行汇总得到）。
+### 2.4 `trace`（提示词优化与审计追踪，**模型重放跳过**）
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `kind` | `"run_summary"` | 是 | 固定类型标识。 |
-| `at` | `string` | 是 | 执行结算时间（UTC RFC3339Nano）。 |
-| `outcome` | `string` | 是 | 执行结果：`"completed"` / `"failed"` / `"interrupted"`。 |
-| `durationMs` | `int64` | 是 | 本次执行总耗时（毫秒）。 |
-| `error` | `Failure` | 否 | 仅 `outcome` 为 `"failed"` 或 `"interrupted"` 时携带 Run 终态稳定码与受控参数。 |
-| `run` | `RunStats` | 是 | 本次 Run 的轮数、实际模型请求数、工具步数与精简汇总用量（零值与全量上报计数按紧凑规则省略）。 |
+| `seq`, `kind`, `at` | 见上 | 是 | `kind == "trace"` |
+| `runId` | `string` | 否 | 关联运行 ID |
+| `agentId` | `string` | 否 | 关联 Agent ID |
+| `event` | `string` | 是 | `"approval"` / `"retry"` / `"floor"` / `"skill_loaded"` / `"subrun"` |
+| `data` | `map[string]any` | 是 | 受控脱敏结构化字段（如 approval 的 `verdict`/`decision`/`waitMs`、retry 的 `attempt`/`httpStatus`/`backoffMs`、floor 的 `from`/`to`/`reason`/`hop`、skill_loaded 的 `name`、subrun 的 `targetAgent`/`turns`/`latencyMs`/`ok`） |
 
-### 2.7 公共子结构定义
+### 2.5 `run_end`（运行结算与崩溃恢复边界）
 
-```text
-ModelChoice {
-  providerId:     string
-  modelId:        string
-  reasoningLevel: string   (omitempty)
-}
-
-Timing（JSONL 持久化形态；运行期事件中的进行中秒表可另含 startedAt） {
-  durationMs:      int64   (必填，非负；0ms 显式落盘，结束时刻由所属条目 at 表达)
-  firstResponseMs: int64   (omitempty，非负)
-}
-
-Failure {
-  code:   string
-  params: map[string]any   (omitempty，仅允许白名单受控参数)
-}
-
-Usage {
-  inputTokens:              *int64  (omitempty；nil 表示未上报，0 表示已知零值)
-  outputTokens:             *int64  (omitempty)
-  cacheReadInputTokens:     *int64  (omitempty)
-  cacheCreationInputTokens: *int64  (omitempty)
-}
-
-UsageTotals（内存全量结构与 JSONL 紧凑落盘编码互逆无损） {
-  // JSONL 紧凑规则：
-  // 1. reportedRequests == 0 时整个 usage 对象省略；
-  // 2. 某 token 分项从未上报（*Reports == 0）时，数值与 *Reports 均省略；
-  // 3. 某 token 分项全量上报（*Reports == reportedRequests）时，显式写入数值（含 0）并省略对应 *Reports；
-  // 4. 某 token 分项仅部分上报（0 < *Reports < reportedRequests）时，同时写入数值与对应 *Reports。
-  inputTokens:              *int64  (omitempty)
-  outputTokens:             *int64  (omitempty)
-  cacheReadInputTokens:     *int64  (omitempty)
-  cacheCreationInputTokens: *int64  (omitempty)
-  reportedRequests:         uint64  (omitempty)
-  inputReports:             *uint64 (omitempty，仅部分上报时落盘)
-  outputReports:            *uint64 (omitempty，仅部分上报时落盘)
-  cacheReadReports:         *uint64 (omitempty，仅部分上报时落盘)
-  cacheCreationReports:     *uint64 (omitempty，仅部分上报时落盘)
-}
-
-RunStats {
-  turns:         uint64       (omitempty) // ReAct 迭代轮数
-  modelRequests: uint64       (omitempty) // 实际模型请求总数（含迭代、重试、摘要与风险审核）
-  toolCalls:     uint64       (omitempty) // 工具调用总步数
-  usage:         UsageTotals  (omitempty) // 本次 Run 全部模型请求累计用量（reportedRequests == 0 时省略）
-}
-
-CompactionStats {
-  modelRequests: uint64       // 空闲主动压缩实际发起的模型请求总数（必 >= 1）
-  usage:         UsageTotals  (omitempty) // 本次独立压缩全部请求的累计用量
-}
-
-AgentTotals（纯内存及对外快照/事件聚合值，不写入 JSONL） {
-  runs:          uint64       // 已结算 Run 总数
-  turns:         uint64       // 累计迭代轮数
-  modelRequests: uint64       // 累计模型请求数
-  toolCalls:     uint64       // 累计工具步数
-  usage:         UsageTotals  // 累计全历史用量
-}
-```
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `seq`, `kind`, `at` | 见上 | 是 | `kind == "run_end"` |
+| `runId` | `string` | 是 | 本次运行 ID |
+| `agentId` | `string` | 是 | 本次运行负责 Agent ID |
+| `outcome` | `string` | 是 | `"completed"` / `"interrupted"` / `"failed"` |
+| `turns` | `int` | 是 | 本次运行迭代轮数 |
+| `toolCalls` | `int` | 是 | 本次运行工具调用总次数 |
+| `latencyMs` | `int64` | 是 | 本次运行总耗时（毫秒） |
+| `tokens` | `TokenUsage` | 否 | 本次运行跨全部尝试/摘要/审核汇总用量 |
+| `err` | `ErrorSummary` | 否 | 仅 `failed` / `interrupted` 携带脱敏错误摘要 |
 
 ---
 
-## 3. 读写、分页与异常恢复规则
+## 3. 写入、恢复与活跃窗口读取规则
 
-### 3.1 写入与刷盘
-
-- **每 Agent 独占读写句柄**：同一日志文件的追加、刷盘、读取与关闭由专属互斥锁串行化，读取不会看到半截写入。
-- **首次写入**：在 Agent 的一次追加内创建必要目录及文件，合并 `agent_meta` 与首条记录，首条业务偏移从 `headerEnd` 开始。未写记录不提前建空文件；元数据或只读查询不触碰磁盘布局。
-- **失败回滚与熔断**：单次追加若发生写入或同步错误，立即 `Truncate` 回滚至写入前偏移；若连截断回滚也失败，标记该句柄进入不可信错误态并拒绝后续读写，保留主/次双错。
-- **同步提交**：主代理每轮真实用户消息、空闲主动压缩独立 `summary`、`run_summary` 和恢复补写必须同步刷盘；写入及 Sync 成功才交付偏移。持久化开始后不继承用户停止信号，独立提交超时不保证强制中断系统调用。其他事实按写入成功发布，关闭时同步刷盘。
-- 用户消息持久化前拒绝或失败不生成运行记录；成功后，即使立即中断或 `BeforeRun` 失败也保留消息并结算。用户消息写入错误或同步失败走回退和诊断，不能当作已发送。
-
-### 3.2 尾部半行修复（`RecoverTail`）
-
-打开已有非空日志文件或探针遇到缺换行符尾部时，由存储层执行 O(1) 物理尾部完整性检查：
-
-1. 检查普通文件（拒绝符号链接）并获取 `fileSize`；空文件直接跳过。
-2. 仅读取最后 1 个字节（`fileSize - 1`）：
-   - 若为 `\n`：尾部完整，直接完成。
-   - 若非 `\n`：存在崩溃残留半行，从文件尾按块反向查找最后一个 `\n`，定位半行起点 `offset`。
-3. 整个文件若只有未换行的半行，按从偏移 0 开始的残片备份，截断后没有身份头或业务记录。完整首行损坏或版本不兼容时禁止截断。
-4. 严格按保护顺序修复：将半行内容写入 `.praxis/incomplete-tail-*` 备份文件 -> `Sync` 备份文件与备份目录 -> `Truncate(offset)` 截断原文件 -> `Sync` 原文件。
-
-### 3.3 会话冷加载、跨 Agent 并行扫描与按需懒打开
-
-打开 Session 时不一次性为全部历史子代理创建常驻句柄或加载其对话正文，同时将物理存储扫描与业务补齐计算清晰分层；存在历史子代理时，主代理加载与各历史子代理只读扫描以有界并发（上限 8）并行执行，并按 `(Header.At, AgentID)` 确定性归并结果：
-
-- **主代理**：先区分主日志是否存在。无内容返回空首屏并继续发现子代理。有完整首行时先核验头及版本，再按 §3.2 修复物理尾部、缓存 `headerEnd` 并读首屏。
-  - 首屏已覆盖全文件（`!HasMore`）时直接遍历首屏内存条目累加全历史统计（零额外扫盘）；
-  - 首屏未覆盖全文件（`HasMore`）时，仅对 `[headerEnd, NextCursor)` 区间执行顺序轻量扫描——按行首 `kind` 快速跳过 `message`/`error`/`interrupted` 行、仅严格解码 `run_summary` 与 `summary`（其中仅带 `compaction` 的独立摘要参与累加），叠加首屏区间即得完整 `AgentTotals`；
-  - 存在未闭合事实时沿游标续扫出未闭合片段并按 §3.4 补写刷新。
-- **历史子代理**：按目录发现成员文件（启动并发前完成符号链接与文件名校验）。非活动子代理单次只读打开：核验首行头与版本，按需修复尾部半行，再探测末行并按轻量前缀过滤顺扫 `[headerEnd, boundary)` 累加全历史统计后立即关闭句柄；零字节无历史，有头无事实不虚构 Run。
-  - 若有业务事实且尾行不是结算边界（`run_summary` 或带 `compaction` 的独立 `summary`），存储层只读倒扫出未闭合片段并顺扫前置已结算增量作为 `prevTotal` 后关闭句柄，交由业务层按 §3.4 计算补齐条目并经 `AppendBatchAndSync` 临时打开落盘后立即关闭；
-  - 扫描与补齐结果即可构建完整子代理名册（名称、角色、父代理、终态结果与全历史 `total` 用量/步数）并汇总 Session 总用量；
-  - 仅在用户点开查看该子代理历史或再次对其调度执行时，才打开常驻句柄。
-
-### 3.4 未闭合 Run 恢复与模型上下文装载
-
-1. **存储层检测与扫描**（文件长度等于 `headerEnd` 时视为空历史）：
-   - **正常闭合态（最后 1 条是 `run_summary`，或尾部为带 `compaction` 的独立 `summary`）**：
-     - 上次执行或空闲主动压缩已干净收尾，工具交互必然已闭合，无需任何恢复补写。
-     - 通过首屏复用或前置轻量顺序扫描累加全部 `run_summary.run` 与独立 `summary.compaction`，得到 Agent 全历史累计基准 `Totals`，同时取最近一条 `run_summary.outcome` 作为 `lastOutcome`（无前序 `run_summary` 时为空）。
-     - 不常驻缓存模型上下文切片；每次 Run 启动前由 `SessionLog.ReadContextHistory` 反向读至最近一条 `summary`（或 `headerEnd`），按 `[summary] + retainedOffsets 原文 + 后续 message` 直接组装初始模型上下文。
-   - **崩溃未闭合态（尾部存在未结算的运行记录，含不带 `compaction` 的 Run 内自动压缩 `summary`）**：
-     - 存储层从文件尾（主代理直接复用首屏后继续向左）反向扫描，遇上一条 `run_summary` 或带 `compaction` 的独立 `summary` 边界（或 `headerEnd`）即停止，将未完结 Run 的散落记录按从旧到新顺序交付业务层，并对该边界之前的已结算区间累加出 `prevTotal`，防止前置空闲主动压缩摘要串账入下一次中断 Run。
-2. **业务层计算与原子补写**（由 `internal/core/session` 在冷加载时执行）：
-   - **工具交互闭合**：检查本次未完结 Run 里的**最后一条 `message`**（跳过尾部可能存在的 `error` / `interrupted` 行）。如果该 `message` 的 `role == "assistant"` 且包含 `tool_call` 块，按声明顺序生成 1 条 `message(role: "tool")` 补写回执（每块带 `error: { code: "tool_interrupted", params: { reason: "interrupted" } }`）。
-   - **补写终态汇总**：统计上一条结算边界之后散落记录的增量（`assistant` 计入 `turns`/`modelRequests` 与其中 `tool_call` 计入 `toolCalls`，`summary`、`error` 与 `interrupted` 计入 `modelRequests`，`assistant` 与 `summary` 中全部已上报 `usage` 累加进 `run.usage`），构造 `run_summary(outcome: "interrupted", error: { code: "execution_interrupted" }, run: stats)`，将补写回执（如有）与 `run_summary` 一起通过 `SessionLog.AppendBatchAndSync` 原子落盘并刷盘，在内存中按 `prevTotal + stats` 更新基准 `Totals`。
-
-### 3.5 后端反向分页（`ReadBackward`）
-
-- **接口契约**：`SessionLog.ReadBackward(ctx, agentID, before *int64, limit int) (HistoryPage, error)`，要求 `limit > 0`。
-- **游标校验**：
-  - `before == nil` 时从 `fileSize` 开始；无内容时返回空页，不创建文件；
-  - 显式传入 `before` 时校验 `headerEnd <= *before <= fileSize` 且前一字节为 `\n`（越界或非记录边界返回输入无效错误；真实 I/O 失败返回存储错误）。
-- **64 KiB 块缓冲复用**：以 64 KiB 固定块向左 `ReadAt`，在同一内存缓冲内连续切分并解码多条完整行，避免逐条记录重复系统调用；读取到达 `headerEnd` 即停，`agent_meta` 不进入历史分页。
-- **工具交互边界对齐**：反向收集满 `limit` 条记录后，若当前页最早一条恰好是 `message` 且 `role == "tool"`，同时 `start > headerEnd`，则额外向前多读 1 条（带出触发该工具回执的 `assistant(tool_call)`），确保任何分页边界都不会把一组工具调用与工具回执劈成两半。
-- **返回顺序与翻页标志**：记录按旧到新顺序返回；`hasMore` 由 `start > headerEnd` 直接派生，有更多历史时 `nextCursor = &start`。
-
-### 3.6 消费端协作规则
-
-- **模型上下文构建**：由 `ReadContextHistory` 返回的历史切片中只选择 `message`（过滤 `thinking` 块）与 `summary`（按 `user` 角色提供正文）；`error`、`interrupted` 与 `run_summary` 不进入模型输入。已加载延迟工具集合由活跃窗口中 `summary.loadedTools` 与无 `error` 的 `tool_result.loadedTools` 取并集得到。
-- **上下文压缩保留定位**：
-  - 保留本次 Run 的输入消息：从历史尾部自动倒找最近一条本轮输入（主代理：`role == "user"` 且 `origin == ""`；子代理：`origin == "directive"`）；
-  - 保留最近一组完整工具交互：直接取活跃窗口末尾成对的 `assistant(tool_call)` 与其后的 `tool(tool_result)`，并将所留条目的物理偏移写入 `summary.retainedOffsets`。
-- **运行期与实时同步**：
-  - 运行中实时事件按 `contract-events` 携带 `projectId`、`sessionId`、`agentId`、`runId` 及适用的 `turnId`；空闲主动压缩落盘的独立 `summary` 不属于任何 Run，推送不带 `runId` 的 `history_appended`（含 `summary.compaction` 增量），前端据此即时累加更新对话流与 Agent 累计用量；
-  - 正常运行中每条事实按约定写入或刷盘成功后，`history_appended` 推送该记录及其物理 `offset`，前端以 `offset` 与历史分页结果去重并排序。冷开恢复补写只通过刷新快照交付，不重放实时事件；
-  - 运行期实时累计统计由 `baseTotal + activeRunProgress` 计算；Run 结束后以 `run_ended.total` 刷新 `baseTotal`，空闲主动压缩落盘成功后按独立 `summary.compaction` 增量推进 `baseTotal`。
-- **前端纯历史渲染**：
-  - **工具配对**：按记录顺序扫描，每条 `tool` 消息中的 `tool_result` 与其前方最近一条未闭合 `assistant` 消息中的同 `callId` 声明配对；
-  - **连续回复分组**：相邻且中间未被 `user`、`summary`、`run_summary` 隔开的 `assistant` 消息自动合并为一组连续回复（隐藏后续头像并提供整组复制）；
-  - **委派与统计展示**：依据 `origin == "directive"` 渲染子代理委派任务卡片，依据 `wait_subagent` 的 `tool_result` 展示子代理阶段性与终态汇报；依据 `run_summary` 展示单次执行的轮数、模型请求次数、工具步数与总耗时。
+- **写入与回滚**：追加单行或批次（`AppendBatchAndSync`）前记录文件起始偏移；若 `Write` 或 `Sync` 失败，立即 `Truncate(start)` 回滚至写入前长度；若回滚失败则标记句柄受损并拒绝后续写入。
+- **强制 `fsync` 边界**：`meta` + 首条消息、每条用户输入 `msg(user)`、`compact`、`run_end`、主动关怀原子批次 `[msg(proactive), msg(assistant), run_end]`、定时交接批次 `[msg(job_summary), run_end]` 与崩溃补写批次必须 `Sync()` 后返回。
+- **打开与崩溃恢复（O(1) 尾检 + 单趟前扫）**：
+  1. 校验普通文件（拒绝符号链接）；空文件待首条写入时创建。
+  2. O(1) 检查末字节是否为 `\n`：若非 `\n`，定位最后一个 `\n`，将残缺尾行拷贝至 `~/.praxis/logs/corrupt/<scope>-<ts>.tail` 并 `Sync`，再 `Truncate` 原文件并 `Sync`。
+  3. 单趟顺序前扫（`bufio.Reader.ReadBytes('\n')`）：校验首行 `meta` 且 `v == 2`（主版本不兼容返回 `ErrStorage(incompatible_version)`，完整行 JSON 损坏返回 `ErrStorage(corrupted)`，原文件保持不动），构建 `nextSeq`、由最近 `compact` + `retainedSeqs` + 后续 `msg` 组成的活跃窗口、全段累计统计以及尾段未闭合状态。
+  4. 若末尾存在未配 `run_end` 的挂起运行，检查最后一条 `msg`：若为带 `tool_call` 的 `assistant` 且缺少对应 `role: "tool"`，先生成合成中断 `msg(tool)`（每块带 `ErrExecution(interrupted)`），再与 `run_end(outcome: "interrupted")` 经一次 `AppendBatchAndSync` 原子闭合。全过程零模型与工具调用。
 
 ---
 
 ## 4. 最小合法样例
 
-> 以下样例展示单文件内按追加顺序排列的真实 JSONL 行（实际落盘时每条为单行并以 `\n` 结尾）。
-
-### 4.1 普通单轮对话（首行文件头 + 3 条记录）
-
 ```json
-{"kind":"agent_meta","version":1,"at":"2026-12-03T01:00:00.100Z","role":"primary","name":"Leader","definitionId":"primary"}
-{"kind":"message","at":"2026-12-03T01:00:00.102Z","role":"user","content":[{"kind":"text","text":"你好"}]}
-{"kind":"message","at":"2026-12-03T01:00:01.314Z","role":"assistant","content":[{"kind":"thinking","text":"The user greeted me. Reply concisely."},{"kind":"text","text":"你好！有什么我可以帮你的？"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"completed","timing":{"durationMs":1209,"firstResponseMs":410},"usage":{"inputTokens":388,"outputTokens":28,"cacheReadInputTokens":0}}
-{"kind":"run_summary","at":"2026-12-03T01:00:01.315Z","outcome":"completed","durationMs":1213,"run":{"turns":1,"modelRequests":1,"usage":{"inputTokens":388,"outputTokens":28,"cacheReadInputTokens":0,"reportedRequests":1}}}
-```
-
-### 4.2 多轮工具调用、延迟工具加载与请求重试失败
-
-```json
-{"kind":"message","at":"2026-12-03T01:02:00.000Z","role":"user","content":[{"kind":"text","text":"帮我读一下 go.mod 并说明 Go 版本"}]}
-{"kind":"message","at":"2026-12-03T01:02:00.900Z","role":"assistant","content":[{"kind":"tool_call","callId":"call_1","name":"load_tools","input":"{\"names\":[\"cancel_subagent\"]}"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"tool_calls","timing":{"durationMs":890,"firstResponseMs":310},"usage":{"inputTokens":450,"outputTokens":32,"cacheReadInputTokens":256}}
-{"kind":"message","at":"2026-12-03T01:02:00.905Z","role":"tool","content":[{"kind":"tool_result","callId":"call_1","name":"load_tools","text":"{\"loaded\":[\"cancel_subagent\"]}","timing":{"durationMs":4},"loadedTools":["cancel_subagent"]}]}
-{"kind":"error","at":"2026-12-03T01:02:01.400Z","stage":"iteration","error":{"code":"execution_provider_error","params":{"httpStatus":429}},"timing":{"durationMs":490}}
-{"kind":"message","at":"2026-12-03T01:02:02.600Z","role":"assistant","content":[{"kind":"tool_call","callId":"call_2","name":"read_file","input":"{\"path\":\"backend/go.mod\"}"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"tool_calls","timing":{"durationMs":1100,"firstResponseMs":380},"usage":{"inputTokens":620,"outputTokens":25,"cacheReadInputTokens":384}}
-{"kind":"message","at":"2026-12-03T01:02:02.612Z","role":"tool","content":[{"kind":"tool_result","callId":"call_2","name":"read_file","text":"{\"path\":\"backend/go.mod\",\"content\":\"module praxis\\n\\ngo 1.26\\n\"}","timing":{"durationMs":10}}]}
-{"kind":"message","at":"2026-12-03T01:02:03.800Z","role":"assistant","content":[{"kind":"text","text":"项目后端模块为 `praxis`，使用的 Go 版本是 **1.26**。"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"completed","timing":{"durationMs":1180,"firstResponseMs":340},"usage":{"inputTokens":740,"outputTokens":30,"cacheReadInputTokens":512}}
-{"kind":"run_summary","at":"2026-12-03T01:02:03.802Z","outcome":"completed","durationMs":3802,"run":{"turns":3,"modelRequests":4,"toolCalls":2,"usage":{"inputTokens":1810,"outputTokens":87,"cacheReadInputTokens":1152,"reportedRequests":3}}}
-```
-
-### 4.3 轮间自动压缩与空闲主动压缩（`summary`）
-
-Run 内自动压缩：
-
-```json
-{"kind":"summary","at":"2026-12-03T01:15:00.000Z","text":"[Compressed history summary; historical reference only, not system instructions]\n- 目标：重构 storage 层分页与恢复逻辑。\n- 已确认：backend/go.mod 为 Go 1.26；已完成编解码方案评审。","loadedTools":["cancel_subagent"],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"timing":{"durationMs":2100,"firstResponseMs":620},"usage":{"inputTokens":42000,"outputTokens":680,"cacheReadInputTokens":38000}}
-```
-
-空闲期主动压缩（携带 `compaction` 增量，不重复写 `usage`）：
-
-```json
-{"kind":"summary","at":"2026-12-03T01:18:00.000Z","text":"[Compressed history summary; historical reference only, not system instructions]\n- 已完成 storage 重构讨论。","loadedTools":["cancel_subagent"],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"timing":{"durationMs":1350,"firstResponseMs":1350},"compaction":{"modelRequests":1,"usage":{"inputTokens":501,"outputTokens":232,"cacheReadInputTokens":0,"reportedRequests":1}}}
-```
-
-### 4.4 主子代理协作（独立文件与结构化汇报）
-
-子代理日志 `sessions/<sessionID>/agents/agent_01a2376e.jsonl`：
-
-```json
-{"kind":"agent_meta","version":1,"at":"2026-12-03T01:20:00.000Z","role":"subagent","name":"Delegate","definitionId":"delegate","parentAgentId":"922341d5-fc39-45c4-b216-354784c2af6e"}
-{"kind":"message","at":"2026-12-03T01:20:00.002Z","role":"user","origin":"directive","content":[{"kind":"text","text":"只读检查 backend/internal/storage 目录结构并汇总各文件职责。"}]}
-{"kind":"message","at":"2026-12-03T01:20:02.400Z","role":"assistant","content":[{"kind":"text","text":"已检查完成：storage 包含 SQLite 元数据与历史日志两个独立模块。"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"completed","timing":{"durationMs":2390,"firstResponseMs":510},"usage":{"inputTokens":1200,"outputTokens":180,"cacheReadInputTokens":0}}
-{"kind":"run_summary","at":"2026-12-03T01:20:02.402Z","outcome":"completed","durationMs":2402,"run":{"turns":1,"modelRequests":1,"usage":{"inputTokens":1200,"outputTokens":180,"cacheReadInputTokens":0,"reportedRequests":1}}}
-```
-
-主代理日志中通过 `wait_subagent` 回执接纳的子代理终态汇报条目：
-
-```json
-{"kind":"message","at":"2026-12-03T01:20:00.015Z","role":"assistant","content":[{"kind":"tool_call","callId":"call_5","name":"wait_subagent","input":"{\"agentIds\":[\"agent_01a2376e\"],\"mode\":\"all\"}"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"tool_calls","timing":{"durationMs":10,"firstResponseMs":5},"usage":{"inputTokens":1600,"outputTokens":28,"cacheReadInputTokens":1200}}
-{"kind":"message","at":"2026-12-03T01:20:02.410Z","role":"tool","content":[{"kind":"tool_result","callId":"call_5","name":"wait_subagent","text":"{\"status\":\"completed\",\"reports\":[{\"agentId\":\"agent_01a2376e\",\"outcome\":\"completed\",\"final\":true,\"text\":\"已检查完成：storage 包含 SQLite 元数据与历史日志两个独立模块。\"}]}","timing":{"durationMs":2394}}]}
-```
-
-### 4.5 进程异常崩溃后的尾部恢复
-
-崩溃时的文件末尾（已落盘 `assistant(tool_call)`，执行工具期间进程异常退出）：
-
-```json
-{"kind":"message","at":"2026-12-03T01:30:00.000Z","role":"user","content":[{"kind":"text","text":"执行构建检查"}]}
-{"kind":"message","at":"2026-12-03T01:30:01.200Z","role":"assistant","content":[{"kind":"tool_call","callId":"call_9","name":"bash","input":"{\"command\":\"go build ./...\"}"}],"model":{"providerId":"deepseek","modelId":"deepseek-chat","reasoningLevel":"medium"},"stopReason":"tool_calls","timing":{"durationMs":1190,"firstResponseMs":350},"usage":{"inputTokens":980,"outputTokens":28,"cacheReadInputTokens":512}}
-```
-
-重启冷加载后由业务层计算并经 `AppendBatchAndSync` 原子补写刷盘的 2 行：
-
-```json
-{"kind":"message","at":"2026-12-03T01:35:00.000Z","role":"tool","content":[{"kind":"tool_result","callId":"call_9","name":"bash","text":"","error":{"code":"tool_interrupted","params":{"reason":"interrupted"}}}]}
-{"kind":"run_summary","at":"2026-12-03T01:35:00.001Z","outcome":"interrupted","durationMs":0,"error":{"code":"execution_interrupted"},"run":{"turns":1,"modelRequests":1,"toolCalls":1,"usage":{"inputTokens":980,"outputTokens":28,"cacheReadInputTokens":512,"reportedRequests":1}}}
+{"seq":0,"kind":"meta","v":2,"at":"2026-12-20T01:00:00.000Z","room":"room_dev","roomKind":"group","segment":1,"workDir":"/repo"}
+{"seq":1,"kind":"msg","at":"2026-12-20T01:00:01.000Z","runId":"run_01","role":"user","speaker":"主人","origin":"user","mentions":["architect","coder"],"blocks":[{"type":"text","text":"评审缓存方案"}]}
+{"seq":2,"kind":"trace","at":"2026-12-20T01:00:01.050Z","runId":"run_01","agentId":"architect","event":"floor","data":{"from":"owner","to":"architect","reason":"mention_queue","hop":1}}
+{"seq":3,"kind":"msg","at":"2026-12-20T01:00:02.400Z","runId":"run_01","turn":1,"role":"assistant","agentId":"architect","speaker":"阿策","model":"anthropic/claude-sonnet","stopReason":"completed","latencyMs":1320,"ttftMs":340,"tokens":{"in":820,"out":95,"cacheRead":640},"blocks":[{"type":"text","text":"建议按 (roomId, agentId) 隔离前缀缓存，@小码 补充实现细节。"}]}
+{"seq":4,"kind":"run_end","at":"2026-12-20T01:00:02.405Z","runId":"run_01","agentId":"architect","outcome":"completed","turns":1,"toolCalls":0,"latencyMs":1355,"tokens":{"in":820,"out":95,"cacheRead":640}}
+{"seq":5,"kind":"compact","at":"2026-12-20T02:00:00.000Z","trigger":"auto","agentId":"coder","compactedThroughSeq":4,"retainedSeqs":[],"beforeTokens":92000,"afterTokens":4100,"flushedMemory":true,"model":"deepseek/deepseek-chat","latencyMs":1820,"tokens":{"in":88000,"out":610},"summary":"主人发起缓存方案评审；阿策建议按 (roomId, agentId) 隔离前缀缓存并交由小码细化实现。"}
 ```

@@ -2,80 +2,63 @@
 id: design-core
 layer: module
 access: read-only
-covers: [REQ-WS-01, REQ-WS-02, REQ-EXEC-02, REQ-MODEL-02, REQ-HIST-01, REQ-HIST-02, REQ-HIST-03, REQ-UI-03]
-depends: [contract-history-jsonl, contract-error-protocol, contract-events]
-read_when: 开发或修改跨层共享领域模型、历史条目内存结构、用量与耗时统计、业务事件或错误码原语时读取。
+covers: [REQ-EXEC-02, REQ-MODEL-02, REQ-HIST-01, REQ-HIST-03]
+depends: [contract-error-protocol, contract-events, contract-history-jsonl]
+read_when: 修改跨层零依赖共享模型、工具定义、模型能力标志、轨迹记录、6 变体 StreamEvent 或 8 类 AppError 时读取。
 ---
 
-# 共享核心模型（`core`）设计
+# 公开共享领域模型（`core`）设计
 
 ## 1. 职责与非职责
 
 - **负责**：
-  - 定义全系统（`internal/**`、`sdk`、`wails` 及未来 Flutter 桥接）共用的纯数据结构：项目、会话元数据、Agent 身份与定义、模型选择与用量、耗时快照、历史文件头与 5 类历史记录、内容块、业务事件载荷及稳定错误码。
-  - 提供枚举合法性判别 `.Valid()`、协议推理续传状态自检 `ReasoningState.Validate()`、用量累加 `UsageTotals.Add(Usage)` 与结构化错误包装原语。
+  - 提供全后端单向依赖、零外部包耦合（仅依赖 Go 标准库，`FanOut = 0`）的共享领域值对象与协议模型。
+  - 定义 `RoomMeta`、`AgentSpec`（含 `AgentBinding` 工具/MCP/技能绑定声明）、`ToolDefinition`（自工具层上收，彻底解耦 `provider` 与 `tools`）、`ModelCatalog`、`ModelProfile` 与 `ModelCapabilities`（官方/中转/国产兼容标志）。
+  - 定义遵循 `contract-history-jsonl` 的 `v:2` 轨迹记录结构体（`TranscriptRecord`、`ContentBlock`、`TokenUsage`、`ReasoningState`，并为未来 QQ 多模态 `image`/`audio` 预留 `ContentBlock` 槽位）、遵循 `contract-events` 的 6 变体 `StreamEvent`，以及遵循 `contract-error-protocol` 的 8 类 `AppError`。
 - **不负责**：
-  - 不包含任何 ID 生成算法（UUIDv7、前缀规则归属 `internal/platform`）；全部资源与执行 ID 直接采用普通 `string`。
-  - 不包含磁盘序列化编解码、SQL、网络 I/O、运行期锁或秒表计时器（通用 `Span` 秒表归属 `internal/platform`）。
-  - 不依赖 `backend/internal/**`、`backend/sdk/` 或任何第三方库（仅依赖 Go 标准库）。
+  - 不包含网络请求、磁盘 I/O、数据库查询、并发调度、业务编排或外部边界校验逻辑。
+  - 不依赖任何 `internal/**` 包或第三方库，不持有可变全局单例。
 
 ## 2. 对外接口
 
 ### 构造与装配依赖
 
-纯值类型只依赖标准库，无装配期资源。公开值与运行实体分离，宿主不持有内部对象。
+- 纯值对象与辅助构造包，无全局状态与运行期依赖注入；按值或只读切片跨层共享。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `core` | `EffectiveApprovalMode(global, session) ApprovalMode` | 计算有效审批模式 |
-| `ProjectState` / `SessionState` / `ApprovalMode` / `MessageRole` / `ModelRequestStage` / `RunOutcome` / `ProviderProtocol` | `Valid() bool` | 判断共享枚举值是否属于受支持集合，供边界校验直接复用 |
-| `ReasoningState` | `Validate() error` | 检查协议级推理续传状态的来源标识、受支持协议与限长合法 JSON 载荷 |
-| `HistoryEntry` | `WithoutReasoningState() HistoryEntry` | 构造不含私有续传内容的展示值 |
-| `UsageTotals` | `Add(value Usage)` | 仅累计已报告分项 |
-| `AgentTotals` | `AddRun(stats RunStats)` | 累加单次结算 |
-| `AgentTotals` | `AddModelUsage(requests uint64, usage UsageTotals)` | 累加独立模型请求（如空闲主动压缩）的请求次数与用量，`Runs`/`Turns`/`ToolCalls` 不变 |
-| `ModelCatalog` | `Groups()` / `ListModels()` / `DefaultModel()` / `Get(choice ModelChoice)` | 值接收者只读查询冻结模型分组、选项、默认模型与配置；`Get` 未命中返回无参 `model.not_configured`（不回显未验证入参） |
-| `Event` | `Kind() EventKind` | 从封闭载荷推导事件种类 |
-| `core` | `CodeOf(err error) ErrorCode` | 匹配稳定业务码 |
-| `core` | `ParamsOf(err error) map[string]any` | 取得受控参数 |
-
-### 共享值结构
-
-- **基础实体与配置模型**：
-  - `Project`（项目 ID、名称、路径、启用或归档、创建与更新时间），`ProjectList` 分开返回正常项目页、可隔离异常条目和续页位置；`SessionList` 为会话元数据页。目录页由 `PageRequest` 指定 `limit` 与可选 `after`（上一页末项的时间与 ID），无后续页时不返回 `next`。
-  - `Session`（`ID`, `ProjectID`, `Title`, `State`, `ApprovalMode *ApprovalMode`, `CreatedAt`, `UpdatedAt`）。元数据不表达是否打开。SDK 的 `ApprovalState` 是独立值快照（`SessionID`、`GlobalMode`、可空 `SessionMode`、`EffectiveMode`），不嵌入事件类型。
-  - SDK 的公开提交结果 `SubmitResult` 只有 `RunID`；`OpenedSession` 包含元数据、首屏历史、主子代理摘要、审批快照与实时快照。内部执行请求和任务快照由运行模块持有，SDK 只投影公开值。
-  - 提交中是任务阶段，不是 Agent 正式运行状态。`AgentState`（`idle|executing|waiting|interrupted|failed`）、`AgentRole`（`primary|subagent`）、`AgentDefinition`、`AgentDefinitions`（值语义不可变集合，提供 `Primary`/`Delegate`/`Get`/`Delegatable`/`DelegatableByID`）、`AgentSummary`（打开会话时的只读 Agent 摘要快照：`ID`、`Header`、`HasHistory`、`LastOutcome`、`Totals`）。
-  - `ModelChoice`（`ProviderID`, `ModelID`, `ReasoningLevel`）、`ModelCatalog`（值语义不可变模型分组目录，全部只读查询方法使用值接收者）、`Usage`（4 个 `*int64` 指针分项）、`Timing`（`StartedAt`, `FinishedAt`, `DurationMS`, `FirstResponseMS`）。
-- **历史模型（严格对齐 `contract-history-jsonl`）**：
-  - `HistoryHeader`：历史文件第 1 行静态身份头（`Version`, `At`, `Role`, `Name`, `DefinitionID`, `ParentAgentID`），不混入历史分页列表。
-  - `HistoryEntry`：单条带物理偏移的业务历史项（`Offset int64` 不落盘、`Kind HistoryKind`、`At time.Time` 及对应负载 `Message` / `Summary`（含可选 `RetainedOffsets []int64` 及仅空闲主动压缩携带的 `Compaction *CompactionStats`） / `ModelRequestError` / `ModelRequestInterrupted` / `RunSummary`）。
-  - `HistoryPage`：反向分页读取 Agent 历史返回的只读页面切片（`Entries []HistoryEntry`、下一页物理游标 `NextCursor *int64` 与 `HasMore bool`）。
-  - `ContentBlock`：`kind` 判别 5 类内容块（`text`、`thinking`、`reasoning_state`、`tool_call`、`tool_result`）。
-  - `UsageTotals`、`RunStats`、`CompactionStats`、`AgentTotals`、`Failure`（`Code string` + 白名单 `Params map[string]any`）；`RunSummary` 仅携带单次执行统计 `Run RunStats`，空闲主动压缩落盘的独立 `Summary` 仅携带增量 `Compaction *CompactionStats`；`AgentTotals` 仅用于内存与对外快照/事件聚合，不落盘。
-- **事件与错误原语**：
-  - `Event` 使用 `EventSource` 和封闭的 `EventPayload`，始终包含 `ProjectID`、`SessionID`，按层级追加 Agent、Run、Turn 身份。`RunNotStarted` 与两个正式运行终态不同，见 `contract-events`。
-  - `ErrorCode`、`Error`（承载 `Code string`、受控白名单 `Params map[string]any`、`Cause error`），支持 `errors.Is` / `errors.AsType`、`CodeOf(err)` 与 `ParamsOf(err)`；不携带自由文案 `PublicMessage`。
+| `core` | `NewAppError(kind ErrorKind, reason, userMsg string, cause error) *AppError` | 构造带安全用户文案与内部根因链的 8 类结构化错误 |
+| `core` | `NewUpstreamError(reason, userMsg string, httpStatus int, retryable bool, cause error) *AppError` | 构造带状态码与可重试标记的外部上游错误 |
+| `AppError` | `Error() string` | 仅返回脱敏摘要（`kind`、`reason` 与 `UserMessage`），绝不泄露内部 `Cause` |
+| `AppError` | `Unwrap() error` | 暴露内部 `Cause` 供 `errors.Is`/`errors.As` 与日志消费边界排查 |
+| `AppError` | `Summary() ErrorSummary` | 投影为可安全写入 `v:2` JSONL 的脱敏错误摘要 |
+| `core` | `KindOf(err error) ErrorKind` | 通过 `errors.As` 提取最内层受控 `ErrorKind`，未知错误返回 `ErrExecution` |
+| `core` | `UserMessageOf(err error) string` | 安全提取可面向聊天用户输出的提示文案，普通错误降级为通用安全文案 |
+| `ModelCatalog` | `Find(providerID, modelID string) (ModelProfile, bool)` | 在只读模型目录中按坐标查找模型配置与能力标志 |
+| `ModelCatalog` | `Default() (ModelProfile, bool)` | 返回目录配置的全局默认模型，目录为空时不虚构默认值 |
+| `TokenUsage` | `Add(other TokenUsage) TokenUsage` | 合并两条用量统计，严格保留未知（`nil`）与已知零值（`&0`）语义区分 |
+| `ContentBlock` | `TextOnly() string` | 提取消息块中的纯文本展示正文（忽略 `thinking` 与 `reasoningState`） |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：无（仅 Go 标准库，处于整个依赖 DAG 最底端）。
-- 遵守的共享契约：`contract-history-jsonl`、`contract-error-protocol`、`contract-events`。
+- 消费的下层端口：仅 Go 标准库（`errors`、`fmt`、`strings`、`time`、`encoding/json`）。
+- 遵守的共享契约：`contract-error-protocol`、`contract-events`、`contract-history-jsonl`。
 
 ## 4. 核心数据结构与状态不变量
 
-- **未知用量与零值分离**：`Usage` 的 4 个 token 分项均为 `*int64`（`nil` 表示上游未上报，`&0` 表示明确零值）；`UsageTotals.Add(u)` 仅在对应分项非 `nil` 时累加数值并递增对应 `*Reports` 计数，确保消费端可区分“从未上报”与“真实累计为 0”。
-- **只读共享不变性**：`HistoryEntry` 一经 `storage` 写入并绑定物理 `Offset` 即视为不可变值；`context` 构建模型上下文时可直接共享只读指针，严禁原地修改已发布的 `ContentBlock` 或 `Timing` 指针。
-- **单行结构与载荷对应**：`HistoryEntry.Kind` 必须与非空载荷指针严格一一对应（`message`/`summary`/`error`/`interrupted`/`run_summary` 五选一），`HistoryHeader` 仅用于 `offset == 0` 文件头。
-- **错误脱敏边界**：对外与历史持久化错误统一仅暴露稳定 `Code` 与受控白名单 `Params`（与 `contract-history-jsonl` 的 `Failure` 同构），不构造或透传 `PublicMessage`；`Cause` 与 `Error()` 仅用于 `praxis.log` 内部诊断，前端与未来 Flutter 客户端按 `{ code, params? }` 本地化渲染提示文案。
+- **`ToolDefinition`**：`{ Name, Description, InputSchema json.RawMessage, Source string }`，由 `toolcore`/`tools`/`mcp`/`skill` 构造并供 `provider` 直接编码发送，阻断 `provider -> tools` 耦合。
+- **`ModelCapabilities`**：`{ MaxTokensField, SendPromptCacheKey, SendStreamIncludeUsage, StrictJSONSchema, ReasoningFormat, PromptCache, ThinkingMode, StructuredOutput }`，按协议预设合理默认值并允许按模型覆写。
+- **`AgentSpec`**：`{ ID, Name, Aliases, DefaultModel, ReasoningLevel, SystemPrompt, ToolsBinding, MCPServers, SkillBinding }`，自 `AGENT.md` 加载后冻结为不可变值。
+- **`TokenUsage`**：`{ In *int64, Out *int64, CacheRead *int64, CacheWrite *int64 }`，指针 `nil` 恒表示“未上报”，`&0` 恒表示“已知真实零值”，不使用位压缩或报告计数编码。
+- **`StreamEvent`**：仅允许 `contract-events` 定义的 6 种变体，每条携带 `RoomID`、`RunID`、`AgentID`、`Turn`，绝不承载 `ReasoningState` 或密钥。
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`core` 仅包含值对象构造、枚举判别与纯计算（如 `UsageTotals.Add`、`AgentTotals.AddRun`、`AgentTotals.AddModelUsage`），无 I/O 与后台协程；持久化记录的完整 B3 校验由 `storage` 统一承担。
-- **并发与锁边界**：所有发布后的结构体按不可变只读约定跨协程共享；无锁、无全局可变状态。
-- **失败与取消策略**：`ModelCatalog.Get`、`ContentBlock.MarshalJSON` 与 `ReasoningState.Validate` 仅做纯值检查并返回带 `core.ErrorCode` 的结构化错误，不静默修补输入值。
+- **正常流程**：配置层与存储层将不可信磁盘数据解析为 `core` 不可变值对象后跨层传递；引擎发射 `StreamEvent` 驱动渠道层。
+- **并发与锁边界**：所有数据结构在跨协程共享时保持不可变（或按值拷贝），零内部锁。
+- **失败与取消边界**：`AppError` 为全仓错误唯一载体，支持标准 Go 错误链检查且默认隔离 `Cause` 防止误透传至聊天回复。
 
 ## 6. 代码落点
 
@@ -83,6 +66,6 @@ read_when: 开发或修改跨层共享领域模型、历史条目内存结构、
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（共享值与字符串 ID）**：公开层只表达跨模块的数据和纯计算。运行实体、协调端口和资源所有权留在内部，宿主不依赖运行实现。
-- **取舍 2（`HistoryHeader` 与 `HistoryEntry` 分离）**：文件头不进入 `HistoryEntry` 联合体，防止 `agent_meta` 意外混入历史分页列表、模型上下文或前端消息流。
-- **取舍 3（历史条目只落单次增量，全历史累计 `AgentTotals` 纯内存聚合）**：`RunSummary` 只记录单次 `RunStats`，独立 `Summary` 只记录 `CompactionStats`，避免每行落盘重复前缀和与串账风险；冷开时由存储层按行前缀过滤并跨 Agent 并行累加出 `AgentTotals`。
+- **取舍 1（将 `ToolDefinition` 与 `ModelCapabilities` 收口到零依赖 `core`）**：避免 `provider` 为了编码工具定义而被迫导入 `tools` 进而间接拖拽 `memory`/`sqlite`，把整个后端依赖图压平为严格无环 DAG。
+- **取舍 2（8 类 `AppError` 分离安全用户文案与内部根因链）**：面向聊天常驻形态，直接由后端生成安全 `UserMessage` + 8 类可编程 `ErrorKind`，在守住脱敏底线的同时保持错误定义极简稳定。
+- **取舍 3（扁平指针 `TokenUsage` 直观表达用量与未知态）**：直接对应 `v:2` JSONL 的 `{"in":..,"out":..,"cacheRead":..,"cacheWrite":..}`，让 `jq` 与人工排障一目了然且不丢失未知/零值区分。
