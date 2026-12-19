@@ -89,25 +89,16 @@ func NewClient(proxy Proxy) *Client {
 
 // Standard 返回遵循全局代理策略的标准 *http.Client，供非流式模型请求、联网工具与消息通道复用连接池。
 func (c *Client) Standard() *http.Client {
-	if c == nil {
-		return http.DefaultClient
-	}
 	return c.standard
 }
 
 // StreamClient 返回带单次 Read 空闲超时保护的流式 *http.Client，供模型流式请求复用连接池。
 func (c *Client) StreamClient() *http.Client {
-	if c == nil {
-		return http.DefaultClient
-	}
 	return c.stream
 }
 
 // CloseIdleConnections 释放共享传输层上的全部空闲连接。
 func (c *Client) CloseIdleConnections() {
-	if c == nil {
-		return
-	}
 	c.transport.CloseIdleConnections()
 }
 
@@ -219,11 +210,8 @@ func ProviderError(params map[string]any, retryable bool, cause error) error {
 	return core.NewError(core.ErrExecutionProviderError, params, cause)
 }
 
-// NonAPIError 转换非上游 API 业务错误：外层 ctx 中止原样透传，传输断连与流空闲超时转为可重试 provider 错误，其余按契约错误返回。
-func NonAPIError(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
-	}
+// NonAPIError 转换非上游 API 业务错误：传输断连与流空闲超时转为可重试 provider 错误，其余按契约错误返回。
+func NonAPIError(err error) error {
 	if errors.Is(err, errStreamIdleTimeout) {
 		return transportError(err)
 	}

@@ -101,14 +101,16 @@ func NewScheduleTools(mgr ScheduleManager) []Tool {
 
 func newScheduleCreateTool(mgr ScheduleManager) Tool {
 	return Function[scheduleCreateArgs]{
-		Name:             ToolNameScheduleCreate,
-		Description:      "Create a persistent one-time reminder or recurring 5-field cron job that proactively wakes up and messages the user.",
-		InputSchema:      scheduleCreateSchema,
-		Role:             core.AgentRolePrimary,
-		IsReadOnly:       false,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  false,
+		Name: ToolNameScheduleCreate,
+		Description: "Create a persistent one-time reminder or recurring 5-field cron job " +
+			"that proactively wakes up and messages the user.",
+		InputSchema:       scheduleCreateSchema,
+		InputSchemaObject: decodeStaticSchemaObject(scheduleCreateSchema),
+		Role:              core.AgentRolePrimary,
+		IsReadOnly:        false,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   false,
 		PrepareArguments: func(args scheduleCreateArgs, _ Environment) (scheduleCreateArgs, *CallError) {
 			args.Name = strings.TrimSpace(args.Name)
 			args.Kind = strings.ToLower(strings.TrimSpace(args.Kind))
@@ -153,14 +155,15 @@ func newScheduleCreateTool(mgr ScheduleManager) Tool {
 
 func newScheduleListTool(mgr ScheduleManager) Tool {
 	return Function[scheduleListArgs]{
-		Name:             ToolNameScheduleList,
-		Description:      "List all persisted one-time reminders and recurring cron schedules.",
-		InputSchema:      scheduleListSchema,
-		Role:             core.AgentRolePrimary,
-		IsReadOnly:       true,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  false,
+		Name:              ToolNameScheduleList,
+		Description:       "List all persisted one-time reminders and recurring cron schedules.",
+		InputSchema:       scheduleListSchema,
+		InputSchemaObject: decodeStaticSchemaObject(scheduleListSchema),
+		Role:              core.AgentRolePrimary,
+		IsReadOnly:        true,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   false,
 		Execute: func(ctx context.Context, _ scheduleListArgs, _ Environment) ToolResult {
 			items, err := mgr.List(ctx)
 			if err != nil {
@@ -177,14 +180,15 @@ func newScheduleListTool(mgr ScheduleManager) Tool {
 
 func newScheduleDeleteTool(mgr ScheduleManager) Tool {
 	return Function[scheduleDeleteArgs]{
-		Name:             ToolNameScheduleDelete,
-		Description:      "Cancel and permanently delete a scheduled reminder or cron job by ID or exact name.",
-		InputSchema:      scheduleDeleteSchema,
-		Role:             core.AgentRolePrimary,
-		IsReadOnly:       false,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  false,
+		Name:              ToolNameScheduleDelete,
+		Description:       "Cancel and permanently delete a scheduled reminder or cron job by ID or exact name.",
+		InputSchema:       scheduleDeleteSchema,
+		InputSchemaObject: decodeStaticSchemaObject(scheduleDeleteSchema),
+		Role:              core.AgentRolePrimary,
+		IsReadOnly:        false,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   false,
 		PrepareArguments: func(args scheduleDeleteArgs, _ Environment) (scheduleDeleteArgs, *CallError) {
 			args.IDOrName = strings.TrimSpace(args.IDOrName)
 			if args.IDOrName == "" {

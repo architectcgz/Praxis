@@ -25,15 +25,12 @@ type requestFlags struct {
 }
 
 // buildParams 共享非流式与流式请求编码，构造官方 SDK ResponseNewParams。
-func buildParams(request provider.Request) (responses.ResponseNewParams, requestFlags, error) {
+func buildParams(request provider.Request) (responses.ResponseNewParams, requestFlags) {
 	deferredByName := make(map[string]tools.ToolDefinition, len(request.DeferredTools))
 	for _, tool := range request.DeferredTools {
 		deferredByName[tool.Name] = tool
 	}
-	input, delivered, err := encodeMessages(request.SystemPrompt, request.Messages, request.Model, deferredByName)
-	if err != nil {
-		return responses.ResponseNewParams{}, requestFlags{}, err
-	}
+	input, delivered := encodeMessages(request.SystemPrompt, request.Messages, request.Model, deferredByName)
 
 	params := responses.ResponseNewParams{
 		Model:           shared.ResponsesModel(request.Model.ModelID),
@@ -57,15 +54,11 @@ func buildParams(request provider.Request) (responses.ResponseNewParams, request
 		}
 	}
 	if schema := request.OutputSchema; schema != nil {
-		schemaObj, err := provider.DecodeSchemaObject(schema.Schema)
-		if err != nil {
-			return responses.ResponseNewParams{}, requestFlags{}, fmt.Errorf("encode responses output schema: %w", err)
-		}
 		params.Text = responses.ResponseTextConfigParam{
 			Format: responses.ResponseFormatTextConfigUnionParam{
 				OfJSONSchema: &responses.ResponseFormatTextJSONSchemaConfigParam{
 					Name:   schema.Name,
-					Schema: schemaObj,
+					Schema: schema.SchemaObject,
 					Strict: openai.Bool(true),
 				},
 			},
@@ -76,21 +69,13 @@ func buildParams(request provider.Request) (responses.ResponseNewParams, request
 	if len(request.Tools) > 0 {
 		params.Tools = make([]responses.ToolUnionParam, 0, len(request.Tools))
 		for _, tool := range request.Tools {
-			schemaObj, err := provider.DecodeSchemaObject(tool.InputSchema)
-			if err != nil {
-				return responses.ResponseNewParams{}, requestFlags{}, fmt.Errorf(
-					"encode responses tool %q schema: %w",
-					tool.Name,
-					err,
-				)
-			}
 			if len(request.DeferredTools) > 0 && tool.Name == tools.ToolNameLoadTools {
 				allowToolSearch = true
 				params.Tools = append(params.Tools, responses.ToolUnionParam{
 					OfToolSearch: &responses.ToolSearchToolParam{
 						Execution:   responses.ToolSearchToolExecutionClient,
 						Description: openai.String(tool.Description),
-						Parameters:  schemaObj,
+						Parameters:  tool.InputSchemaObject,
 					},
 				})
 				continue
@@ -99,7 +84,7 @@ func buildParams(request provider.Request) (responses.ResponseNewParams, request
 				OfFunction: &responses.FunctionToolParam{
 					Name:        tool.Name,
 					Description: openai.String(tool.Description),
-					Parameters:  schemaObj,
+					Parameters:  tool.InputSchemaObject,
 					Strict:      openai.Bool(false),
 				},
 			})
@@ -114,19 +99,11 @@ func buildParams(request provider.Request) (responses.ResponseNewParams, request
 		if !loadedNames[tool.Name] || delivered[tool.Name] {
 			continue
 		}
-		schemaObj, err := provider.DecodeSchemaObject(tool.InputSchema)
-		if err != nil {
-			return responses.ResponseNewParams{}, requestFlags{}, fmt.Errorf(
-				"encode responses tool %q schema: %w",
-				tool.Name,
-				err,
-			)
-		}
 		params.Tools = append(params.Tools, responses.ToolUnionParam{
 			OfFunction: &responses.FunctionToolParam{
 				Name:        tool.Name,
 				Description: openai.String(tool.Description),
-				Parameters:  schemaObj,
+				Parameters:  tool.InputSchemaObject,
 				Strict:      openai.Bool(false),
 			},
 		})
@@ -135,7 +112,7 @@ func buildParams(request provider.Request) (responses.ResponseNewParams, request
 	return params, requestFlags{
 		allowTools:      len(params.Tools) > 0 || len(delivered) > 0,
 		allowToolSearch: allowToolSearch,
-	}, nil
+	}
 }
 
 // encodeMessages 按原始顺序编码 input items，仅重放与目标模型身份完全一致的推理状态。
@@ -144,7 +121,7 @@ func encodeMessages(
 	entries []core.HistoryEntry,
 	target core.ModelConfig,
 	deferredByName map[string]tools.ToolDefinition,
-) (responses.ResponseInputParam, map[string]bool, error) {
+) (responses.ResponseInputParam, map[string]bool) {
 	input := responses.ResponseInputParam{
 		{
 			OfMessage: &responses.EasyInputMessageParam{
@@ -160,14 +137,10 @@ func encodeMessages(
 	}
 	delivered := make(map[string]bool)
 	ids := provider.NormalizeToolCallIDs(entries)
-	for index, entry := range entries {
-		items, err := encodeEntryItems(entry, target, ids, deferredByName, delivered)
-		if err != nil {
-			return nil, nil, fmt.Errorf("openai responses context entry %d: %w", index, err)
-		}
-		input = append(input, items...)
+	for _, entry := range entries {
+		input = append(input, encodeEntryItems(entry, target, ids, deferredByName, delivered)...)
 	}
-	return input, delivered, nil
+	return input, delivered
 }
 
 func encodeEntryItems(
@@ -176,10 +149,10 @@ func encodeEntryItems(
 	ids map[string]string,
 	deferredByName map[string]tools.ToolDefinition,
 	delivered map[string]bool,
-) ([]responses.ResponseInputItemUnionParam, error) {
+) []responses.ResponseInputItemUnionParam {
 	entryRole, blocks := provider.DialogueOf(entry)
 	if entryRole == "" || len(blocks) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	var (
@@ -225,7 +198,7 @@ func encodeEntryItems(
 		text.Reset()
 	}
 
-	for blockIndex, block := range blocks {
+	for _, block := range blocks {
 		switch block.Kind {
 		case core.ContentBlockThinking:
 			continue
@@ -246,17 +219,13 @@ func encodeEntryItems(
 		}
 
 		flushText()
-		item, keep, err := encodeToolBlock(block, ids, deferredByName, delivered)
-		if err != nil {
-			return nil, fmt.Errorf("block %d: %w", blockIndex, err)
-		}
-		if keep {
+		if item, keep := encodeToolBlock(block, ids, deferredByName, delivered); keep {
 			flushPendingReasoning()
 			items = append(items, item)
 		}
 	}
 	flushText()
-	return items, nil
+	return items
 }
 
 func encodeToolBlock(
@@ -264,7 +233,7 @@ func encodeToolBlock(
 	ids map[string]string,
 	deferredByName map[string]tools.ToolDefinition,
 	delivered map[string]bool,
-) (responses.ResponseInputItemUnionParam, bool, error) {
+) (responses.ResponseInputItemUnionParam, bool) {
 	switch block.Kind {
 	case core.ContentBlockToolCall:
 		if len(deferredByName) > 0 && block.Name == tools.ToolNameLoadTools {
@@ -279,9 +248,9 @@ func encodeToolBlock(
 					CallID:    openai.String(ids[block.CallID]),
 					Arguments: json.RawMessage(args),
 				},
-			}, true, nil
+			}, true
 		}
-		return responses.ResponseInputItemParamOfFunctionCall(block.Input, ids[block.CallID], block.Name), true, nil
+		return responses.ResponseInputItemParamOfFunctionCall(block.Input, ids[block.CallID], block.Name), true
 
 	case core.ContentBlockToolResult:
 		if len(deferredByName) > 0 && block.Name == tools.ToolNameLoadTools {
@@ -292,19 +261,11 @@ func encodeToolBlock(
 					if !ok {
 						continue
 					}
-					schemaObj, err := provider.DecodeSchemaObject(tool.InputSchema)
-					if err != nil {
-						return responses.ResponseInputItemUnionParam{}, false, fmt.Errorf(
-							"encode tool_search_output %q schema: %w",
-							tool.Name,
-							err,
-						)
-					}
 					resolved = append(resolved, responses.ResponseToolSearchOutputItemParamToolUnion{
 						OfFunction: &responses.FunctionToolParam{
 							Name:         tool.Name,
 							Description:  openai.String(tool.Description),
-							Parameters:   schemaObj,
+							Parameters:   tool.InputSchemaObject,
 							Strict:       openai.Bool(false),
 							DeferLoading: openai.Bool(true),
 						},
@@ -319,7 +280,7 @@ func encodeToolBlock(
 					Status:    responses.ResponseToolSearchOutputItemParamStatusCompleted,
 					Tools:     resolved,
 				},
-			}, true, nil
+			}, true
 		}
 		return responses.ResponseInputItemUnionParam{
 			OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
@@ -328,10 +289,10 @@ func encodeToolBlock(
 					OfString: openai.String(block.Text),
 				},
 			},
-		}, true, nil
+		}, true
 
 	default:
-		return responses.ResponseInputItemUnionParam{}, false, nil
+		return responses.ResponseInputItemUnionParam{}, false
 	}
 }
 

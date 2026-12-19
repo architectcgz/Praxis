@@ -78,14 +78,3 @@ func (a *Agent) RecordTotals(totals core.AgentTotals) {
 func (a *Agent) markHasHistory() {
 	a.hasHistory.Store(true)
 }
-
-func (a *Agent) summary() core.AgentSummary {
-	last := a.lastResult.Load()
-	return core.AgentSummary{
-		ID:          a.id,
-		Header:      a.header,
-		HasHistory:  a.hasHistory.Load(),
-		LastOutcome: last.outcome,
-		Totals:      last.totals,
-	}
-}

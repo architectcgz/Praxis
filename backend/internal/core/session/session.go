@@ -1,4 +1,4 @@
-// Package session 管理单次打开会话的四态准入、在途排空、审批发布、主子代理名册及历史读写。
+// Package session 管理单次打开会话的四态准入、在途排空、审批发布、主代理状态及历史读写。
 package session
 
 import (
@@ -12,28 +12,11 @@ import (
 	"praxis/internal/storage/history"
 )
 
-// Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）、历史存储与可选按实例注销回调。
+// Dependencies 提供构造冷开 Session 所需的只读配置（PrimaryName 由调用方保证非空）与历史存储。
 type Dependencies struct {
 	History             *history.Store
 	PrimaryName         string
 	DefaultApprovalMode core.ApprovalMode
-	OnDeregister        func(*Session)
-}
-
-// ApprovalSnapshot 表示会话打开时的审批状态值快照，显式声明全部字段，不匿名嵌入事件载荷。
-type ApprovalSnapshot struct {
-	GlobalMode    core.ApprovalMode
-	SessionMode   *core.ApprovalMode
-	EffectiveMode core.ApprovalMode
-}
-
-// Snapshot 是冷开装载完成后的只读值快照，供 SDK 组合公开的 OpenedSession。
-type Snapshot struct {
-	Session   core.Session
-	Primary   core.AgentSummary
-	Subagents []core.AgentSummary
-	History   core.HistoryPage
-	Approval  ApprovalSnapshot
 }
 
 type lifecycleState uint8
@@ -42,7 +25,6 @@ const (
 	stateOpening lifecycleState = iota + 1
 	stateOpen
 	stateClosing
-	stateDeleting
 	stateClosed
 )
 
@@ -58,54 +40,13 @@ type lifecycleResult struct {
 	err  error
 }
 
-// LifecycleOp 表示一次会话关闭或删除操作句柄，用于 SDK 分离应用托管执行者与请求等待者。
-// 仅 IsLeader() 为 true 的首个调用方负责在应用上下文中调用 Run（计入退出排空）；
-// 其余同类等待者调用 Wait(reqCtx) 共享同一结果，调用方取消仅结束自身等待而不撤销后台执行。
-type LifecycleOp struct {
-	leader bool
-	res    *lifecycleResult
-	run    func(context.Context) error
-	once   sync.Once
-}
-
-// IsLeader 返回当前调用方是否为本次关闭或删除的唯一执行者。
-func (o *LifecycleOp) IsLeader() bool { return o.leader }
-
-// Run 由唯一执行者在应用托管上下文中调用；完成资源释放与按实例注销后关闭完成信号并唤醒所有等待者。
-func (o *LifecycleOp) Run(ctx context.Context) error {
-	if !o.leader {
-		return o.Wait(ctx)
-	}
-	o.once.Do(func() {
-		o.res.err = o.run(ctx)
-		close(o.res.done)
-	})
-	return o.res.err
-}
-
-// Wait 在调用方上下文下等待本次操作彻底完成（含按实例注销）；ctx 取消只结束本次等待。
-func (o *LifecycleOp) Wait(ctx context.Context) error {
-	select {
-	case <-o.res.done:
-		return o.res.err
-	default:
-	}
-	select {
-	case <-o.res.done:
-		return o.res.err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// Session 持有一次打开会话期间的生命周期状态、短操作排空计数、审批覆盖、主子名册与历史日志句柄。
-// mu 仅保护内存状态切换与名册切片，严禁在持锁期间执行 I/O、停运回调、事件投递或等待。
+// Session 持有一次打开会话期间的生命周期状态、短操作排空计数、审批覆盖、主代理与历史日志句柄。
+// mu 仅保护内存状态切换，严禁在持锁期间执行 I/O、事件投递或等待。
 type Session struct {
 	id                  string
 	history             *history.Store
 	primaryName         string
 	defaultApprovalMode core.ApprovalMode
-	onDeregister        func(*Session)
 
 	mu               sync.Mutex
 	state            lifecycleState
@@ -116,9 +57,7 @@ type Session struct {
 	updatingApproval bool
 	op               *lifecycleResult
 	closedRes        *lifecycleResult
-	deletedRes       *lifecycleResult
 	openCloseErr     error
-	subagents        []*Agent
 
 	// 以下字段在 Open 阶段单写发布（或由 Close 接管），进入 stateOpen 后保持只读。
 	log          *history.SessionLog
@@ -134,7 +73,6 @@ func New(id, workDir string, deps Dependencies) *Session {
 		history:             deps.History,
 		primaryName:         deps.PrimaryName,
 		defaultApprovalMode: deps.DefaultApprovalMode,
-		onDeregister:        deps.OnDeregister,
 		state:               stateOpening,
 		openDone:            make(chan struct{}),
 	}
@@ -160,10 +98,8 @@ func (s *Session) SetWorkDir(ctx context.Context, dir string, save func(context.
 		return err
 	}
 	s.mu.Unlock()
-	if save != nil {
-		if err := save(ctx); err != nil {
-			return err
-		}
+	if err := save(ctx); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	if s.state == stateOpen {
@@ -173,37 +109,23 @@ func (s *Session) SetWorkDir(ctx context.Context, dir string, save func(context.
 	return nil
 }
 
-func (s *Session) deregister() {
-	if s.onDeregister != nil {
-		s.onDeregister(s)
-	}
-}
-
-// ConflictReason 返回当前生命周期对应的结构化冲突原因码，供 Project.Register 拒绝重复登记。
-func (s *Session) ConflictReason() string {
-	s.mu.Lock()
-	state := s.state
-	s.mu.Unlock()
-	return conflictReasonForState(state)
-}
-
-// Open 在锁外执行冷加载与未闭合运行恢复；若期间无 Close 接管则发布为 open 并返回首屏快照。
-// 若装载失败且无 Close 重叠，本方法释放已开日志后调用 OnDeregister 注销占位；
-// 若装载期间已有 Close 接管，无论装载成败均由 Close 统一完成释放与注销，本方法不提前移除占位。
-func (s *Session) Open(ctx context.Context, meta core.Session) (Snapshot, error) {
+// Open 在锁外执行冷加载与未闭合运行恢复；若期间无 Close 接管则发布为 open。
+// 若装载失败且无 Close 重叠，本方法释放已开日志并转入 closed；
+// 若装载期间已有 Close 接管，无论装载成败均由 Close 统一完成释放。
+func (s *Session) Open(ctx context.Context, meta core.Session) error {
 	mainID := platform.PrimaryAgentID(s.id)
 	loaded, err := s.history.OpenSession(ctx, s.id, mainID)
 	if err != nil {
 		s.abortOpen(nil)
-		return Snapshot{}, err
+		return err
 	}
 	if err := recoverUnfinished(ctx, mainID, loaded); err != nil {
 		closeErr := loaded.Log.Close(context.Background())
 		s.abortOpen(closeErr)
 		if closeErr != nil {
-			return Snapshot{}, fmt.Errorf("%w (close session log failed: %v)", err, closeErr)
+			return fmt.Errorf("%w (close session log failed: %v)", err, closeErr)
 		}
-		return Snapshot{}, err
+		return err
 	}
 
 	var mainHeader core.HistoryHeader
@@ -226,45 +148,22 @@ func (s *Session) Open(ctx context.Context, meta core.Session) (Snapshot, error)
 		loaded.MainLastOutcome,
 		loaded.MainTotals,
 	)
-	subagents := make([]*Agent, len(loaded.Subagents))
-	subagentSummaries := make([]core.AgentSummary, len(loaded.Subagents))
-	for i, probe := range loaded.Subagents {
-		agent := newAgent(probe.AgentID, probe.Header, probe.HasHistory, probe.LastOutcome, probe.Totals)
-		subagents[i] = agent
-		subagentSummaries[i] = agent.summary()
-	}
 
 	s.mu.Lock()
 	if s.state == stateClosing {
-		// 关闭方已抢先接管：移交已打开日志句柄给关闭方统一关闭并注销，不发布可用快照。
+		// 关闭方已抢先接管：移交已打开日志句柄给关闭方统一关闭，不发布为可用态。
 		s.log = loaded.Log
 		close(s.openDone)
 		s.mu.Unlock()
-		return Snapshot{}, sessionConflictError("closing", fmt.Errorf("session %s is closing", s.id))
+		return sessionConflictError("closing", fmt.Errorf("session %s is closing", s.id))
 	}
 	s.log = loaded.Log
 	s.primary = primary
-	s.subagents = subagents
 	s.setApprovalMode(meta.ApprovalMode)
 	s.state = stateOpen
 	close(s.openDone)
 	s.mu.Unlock()
-
-	var sessionMode *core.ApprovalMode
-	if meta.ApprovalMode != nil {
-		sessionMode = new(*meta.ApprovalMode)
-	}
-	return Snapshot{
-		Session:   meta,
-		Primary:   primary.summary(),
-		Subagents: subagentSummaries,
-		History:   visiblePage(loaded.MainFirstPage),
-		Approval: ApprovalSnapshot{
-			GlobalMode:    s.defaultApprovalMode,
-			SessionMode:   sessionMode,
-			EffectiveMode: core.EffectiveApprovalMode(s.defaultApprovalMode, sessionMode),
-		},
-	}, nil
+	return nil
 }
 
 // Acquire 为 open 实例原子登记一次短操作准入；SDK 须在全部出口调用一次返回的 release 归还计数。
@@ -300,138 +199,46 @@ func (s *Session) BeginInputCommit() error {
 	return nil
 }
 
-// StartClose 接纳一次关闭请求并返回操作句柄：
-// - opening/open：成为唯一执行者（IsLeader == true），SDK 须在应用托管协程中执行 Run；
-// - closing：返回共享结果的等待句柄（IsLeader == false）；
-// - closed：返回等待注销完成的幂等句柄（IsLeader == false）；
-// - deleting：返回 request.conflict。
-func (s *Session) StartClose(stopRuns func(context.Context) error) (*LifecycleOp, error) {
+// Close 同步执行或等待会话关闭完成；并发或重复关闭共享同一关闭结果。
+func (s *Session) Close(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	switch s.state {
 	case stateOpening, stateOpen:
 		wasOpen := s.state == stateOpen
 		res := &lifecycleResult{done: make(chan struct{})}
 		s.state = stateClosing
 		s.op = res
-		return &LifecycleOp{
-			leader: true,
-			res:    res,
-			run: func(ctx context.Context) error {
-				return s.executeClose(ctx, wasOpen, stopRuns, res)
-			},
-		}, nil
+		s.mu.Unlock()
+
+		res.err = s.executeClose(ctx, wasOpen, res)
+		close(res.done)
+		return res.err
 
 	case stateClosing:
-		return &LifecycleOp{
-			leader: false,
-			res:    s.op,
-		}, nil
+		res := s.op
+		s.mu.Unlock()
+		return waitLifecycleResult(ctx, res)
 
 	case stateClosed:
 		res := s.closedRes
+		s.mu.Unlock()
 		if res == nil {
-			res = &lifecycleResult{done: closedChan}
+			return nil
 		}
-		return &LifecycleOp{
-			leader: false,
-			res:    res,
-		}, nil
+		return waitLifecycleResult(ctx, res)
 
 	default:
-		return nil, s.stateConflictErrorLocked()
-	}
-}
-
-// Close 同步执行或等待会话关闭完成（供应用退出等同步关闭路径直接调用）。
-func (s *Session) Close(ctx context.Context, stopRuns func(context.Context) error) error {
-	op, err := s.StartClose(stopRuns)
-	if err != nil {
+		err := s.stateConflictErrorLocked()
+		s.mu.Unlock()
 		return err
 	}
-	if op.IsLeader() {
-		return op.Run(ctx)
-	}
-	return op.Wait(ctx)
 }
 
-// StartDelete 接纳一次删除请求并返回操作句柄：
-// - open：成为唯一执行者，依次排空短操作、停运、关日志并执行 remove；
-// - NewDeleting 尚未启动的删除占位：成为唯一执行者，直接执行 remove；
-// - 已运行中的 deleting（或刚完成删除的 closed）：返回共享结果的等待句柄（IsLeader == false）；
-// - opening/closing/非删除进入的 closed：返回 request.conflict。
-func (s *Session) StartDelete(
-	stopRuns func(context.Context) error,
-	remove func(context.Context) error,
-) (*LifecycleOp, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	switch s.state {
-	case stateOpen:
-		res := &lifecycleResult{done: make(chan struct{})}
-		s.state = stateDeleting
-		s.op = res
-		return &LifecycleOp{
-			leader: true,
-			res:    res,
-			run: func(ctx context.Context) error {
-				return s.executeDelete(ctx, true, stopRuns, remove, res)
-			},
-		}, nil
-
-	case stateDeleting:
-		if s.op == nil {
-			res := &lifecycleResult{done: make(chan struct{})}
-			s.op = res
-			return &LifecycleOp{
-				leader: true,
-				res:    res,
-				run: func(ctx context.Context) error {
-					return s.executeDelete(ctx, false, nil, remove, res)
-				},
-			}, nil
-		}
-		return &LifecycleOp{
-			leader: false,
-			res:    s.op,
-		}, nil
-
-	case stateClosed:
-		if s.deletedRes != nil {
-			return &LifecycleOp{
-				leader: false,
-				res:    s.deletedRes,
-			}, nil
-		}
-		return nil, s.stateConflictErrorLocked()
-
-	default:
-		return nil, s.stateConflictErrorLocked()
-	}
-}
-
-func (s *Session) executeClose(
-	ctx context.Context,
-	wasOpen bool,
-	stopRuns func(context.Context) error,
-	res *lifecycleResult,
-) error {
+func (s *Session) executeClose(ctx context.Context, wasOpen bool, res *lifecycleResult) error {
 	if !wasOpen {
 		<-s.openDone
 	} else {
 		s.waitDrained()
-		if stopRuns != nil {
-			if err := stopRuns(ctx); err != nil {
-				// 停运未确认，Run 仍可能写入日志，恢复为 open 态供后续重试，不注销实例。
-				s.mu.Lock()
-				s.state = stateOpen
-				s.op = nil
-				s.mu.Unlock()
-				return err
-			}
-		}
 	}
 
 	s.mu.Lock()
@@ -443,9 +250,6 @@ func (s *Session) executeClose(
 		closeErr = log.Close(ctx)
 	}
 
-	// 保持 closing 态直至按实例身份注销完成，确保并发关闭共享同一结果且注销先于完成通知。
-	s.deregister()
-
 	s.mu.Lock()
 	s.state = stateClosed
 	s.op = nil
@@ -454,47 +258,18 @@ func (s *Session) executeClose(
 	return closeErr
 }
 
-func (s *Session) executeDelete(
-	ctx context.Context,
-	wasOpen bool,
-	stopRuns func(context.Context) error,
-	remove func(context.Context) error,
-	res *lifecycleResult,
-) error {
-	if wasOpen {
-		s.waitDrained()
-		if err := stopRuns(ctx); err != nil {
-			// 停运未确认且资源仍有效：恢复为 open 并中止删除，不注销实例。
-			s.mu.Lock()
-			s.state = stateOpen
-			s.op = nil
-			s.mu.Unlock()
-			return err
-		}
-
-		if closeErr := s.log.Close(ctx); closeErr != nil {
-			// 日志关闭失败：句柄不可复用，注销实例但不执行持久化数据删除。
-			s.deregister()
-			s.mu.Lock()
-			s.state = stateClosed
-			s.op = nil
-			s.deletedRes = res
-			s.mu.Unlock()
-			return closeErr
-		}
+func waitLifecycleResult(ctx context.Context, res *lifecycleResult) error {
+	select {
+	case <-res.done:
+		return res.err
+	default:
 	}
-
-	removeErr := remove(ctx)
-
-	// 保持 deleting 态直至注销完成，确保并发删除共享同一结果且注销先于完成通知。
-	s.deregister()
-
-	s.mu.Lock()
-	s.state = stateClosed
-	s.op = nil
-	s.deletedRes = res
-	s.mu.Unlock()
-	return removeErr
+	select {
+	case <-res.done:
+		return res.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Session) waitDrained() {
@@ -515,47 +290,25 @@ func (s *Session) waitDrained() {
 // Primary 返回主代理实体。
 func (s *Session) Primary() *Agent { return s.primary }
 
-// RegisterSubagent 先同步落盘子代理首条委派指令（作为子运行开始分界），再将子代理原子登记进名册，
-// 避免首写失败残留幽灵子代理；首条指令由调用方随 subagent_started 发布。
+// RegisterSubagent 同步落盘子代理首条委派指令（作为子运行开始分界）并返回新建子代理实体。
 func (s *Session) RegisterSubagent(
 	ctx context.Context,
 	agentID string,
 	header core.HistoryHeader,
 	directive core.HistoryEntry,
-) (*Agent, core.HistoryEntry, error) {
+) (*Agent, error) {
 	s.mu.Lock()
 	if s.state != stateOpen {
 		err := s.stateConflictErrorLocked()
 		s.mu.Unlock()
-		return nil, core.HistoryEntry{}, err
+		return nil, err
 	}
 	s.mu.Unlock()
 
-	offset, err := s.log.AppendAndSync(ctx, agentID, header, directive)
-	if err != nil {
-		return nil, core.HistoryEntry{}, err
+	if _, err := s.log.AppendAndSync(ctx, agentID, header, directive); err != nil {
+		return nil, err
 	}
-	directive.Offset = offset
-	agent := newAgent(agentID, header, true, "", core.AgentTotals{})
-
-	s.mu.Lock()
-	s.subagents = append(s.subagents, agent)
-	s.mu.Unlock()
-	return agent, directive, nil
-}
-
-func (s *Session) rosterMember(agentID string) (isPrimary bool, found bool) {
-	if s.primary.ID() == agentID {
-		return true, true
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, agent := range s.subagents {
-		if agent.ID() == agentID {
-			return false, true
-		}
-	}
-	return false, false
+	return newAgent(agentID, header, true, "", core.AgentTotals{}), nil
 }
 
 // ApprovalMode 无锁读取当前生效审批模式；会话未设置覆盖时继承全局默认模式。
@@ -636,8 +389,6 @@ func conflictReasonForState(state lifecycleState) string {
 		return "already_open"
 	case stateClosing:
 		return "closing"
-	case stateDeleting:
-		return "deleting"
 	default:
 		return "not_open"
 	}
@@ -657,24 +408,13 @@ func sessionConflictError(reason string, cause error) *core.Error {
 func (s *Session) abortOpen(openCloseErr error) {
 	s.mu.Lock()
 	if s.state == stateClosing {
-		// 关闭方已接管：资源已释放，仅传递可能的关闭错误并唤醒关闭方，由关闭方统一注销占位。
+		// 关闭方已接管：资源已释放，仅传递可能的关闭错误并唤醒关闭方。
 		s.openCloseErr = openCloseErr
 		close(s.openDone)
 		s.mu.Unlock()
 		return
 	}
-	deregRes := &lifecycleResult{done: make(chan struct{})}
 	s.state = stateClosed
-	s.closedRes = deregRes
 	close(s.openDone)
 	s.mu.Unlock()
-
-	s.deregister()
-	close(deregRes.done)
 }
-
-var closedChan = func() chan struct{} {
-	ch := make(chan struct{})
-	close(ch)
-	return ch
-}()

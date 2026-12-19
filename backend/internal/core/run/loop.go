@@ -33,7 +33,6 @@ type loopParams struct {
 }
 
 type turnResult struct {
-	status           core.TurnStatus
 	assistantMessage *core.Message
 	stats            core.RunStats
 	hasToolCalls     bool
@@ -55,17 +54,10 @@ func (l loop) execute(
 		t.params.source.TurnID = platform.NewTurnID()
 		l.emit(core.Event{Source: t.params.source, Payload: core.TurnStarted{}})
 		err := l.executeTurn(ctx, &t, &value, budget)
-		switch {
-		case err == nil:
-			t.result.status = core.TurnStatusCompleted
+		if err == nil {
 			t.result.stats.Turns = 1
-		case interrupted(ctx, err):
-			t.result.status = core.TurnStatusInterrupted
-		default:
-			t.result.status = core.TurnStatusFailed
 		}
 		// 一旦开始，无论有无可用答复，都必须交接已发生的请求和工具开销。
-		l.emit(core.Event{Source: t.params.source, Payload: core.TurnEnded{Status: t.result.status}})
 		recordTurn(t.result)
 		if err != nil {
 			return err

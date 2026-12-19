@@ -33,13 +33,9 @@ func (l loop) executeTurn(ctx context.Context, t *turn, value *modelctx.ModelCon
 	if tokens := resp.Usage.InputTokens; tokens != nil {
 		budget.Observe(*value, shape, int(*tokens))
 	}
-	blocks := resp.Blocks
-	if blocks == nil {
-		blocks = []core.ContentBlock{}
-	}
 	message := core.Message{
 		Role:       core.MessageRoleAssistant,
-		Content:    blocks,
+		Content:    resp.Blocks,
 		Model:      new(req.Model.Choice()),
 		StopReason: resp.StopReason,
 		Timing:     resp.Timing,
@@ -68,8 +64,6 @@ func (l loop) emitDelta(source core.EventSource, d modelcall.Delta) {
 	switch d.Kind {
 	case modelcall.DeltaText:
 		payload = core.TextDelta{Text: d.Text}
-	case modelcall.DeltaThinking:
-		payload = core.ThinkingDelta{Text: d.Text}
 	case modelcall.DeltaToolCall:
 		payload = core.ToolCall{
 			CallID: d.ToolCall.ID,
@@ -113,9 +107,6 @@ func (l loop) prepareRequest(
 		defer cancel()
 		resp, err := p.completeSummary(summaryCtx, p.source.TurnID, req)
 		t.recordUsage(resp)
-		if err != nil {
-			err = normalizeStageTimeout(parentCtx, summaryCtx, core.ModelStageSummary, err)
-		}
 		return modelctx.SummaryResponse{
 			Text:       resp.Text,
 			StopReason: resp.StopReason,

@@ -42,9 +42,31 @@ const (
 
 // ToolDefinition 是 Provider 中立的模型可见工具定义，发布后只读共享。
 type ToolDefinition struct {
-	Name        string
-	Description string
-	InputSchema json.RawMessage
+	Name              string
+	Description       string
+	InputSchema       json.RawMessage
+	InputSchemaObject map[string]any
+}
+
+func newStaticToolDefinition(name, description string, inputSchema json.RawMessage) ToolDefinition {
+	return ToolDefinition{
+		Name:              name,
+		Description:       description,
+		InputSchema:       inputSchema,
+		InputSchemaObject: decodeStaticSchemaObject(inputSchema),
+	}
+}
+
+// decodeStaticSchemaObject 在内置工具构造期一次性解码静态 JSON Schema 对象，消除模型编码热路径重复反序列化。
+func decodeStaticSchemaObject(raw json.RawMessage) map[string]any {
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil {
+		panic(fmt.Sprintf("decode static tool input schema: %v", err))
+	}
+	if object == nil {
+		panic("static tool input schema must be a JSON object")
+	}
+	return object
 }
 
 // ToolResult 是工具执行产出的结构化回执。
@@ -217,14 +239,15 @@ func IsDelegatable(value Tool) bool {
 
 // Function 提供强类型工具声明与两阶段准备适配，零值默认延迟、串行、受审批且不可委派。
 type Function[Arguments any] struct {
-	Name             string
-	Description      string
-	InputSchema      json.RawMessage
-	Role             core.AgentRole
-	IsReadOnly       bool
-	SkipApproval     bool
-	InitiallyExposed bool
-	AllowDelegation  bool
+	Name              string
+	Description       string
+	InputSchema       json.RawMessage
+	InputSchemaObject map[string]any
+	Role              core.AgentRole
+	IsReadOnly        bool
+	SkipApproval      bool
+	InitiallyExposed  bool
+	AllowDelegation   bool
 
 	DefaultArguments func() Arguments
 	PrepareArguments func(Arguments, Environment) (Arguments, *CallError)
@@ -233,9 +256,10 @@ type Function[Arguments any] struct {
 
 func (t Function[Arguments]) Definition() ToolDefinition {
 	return ToolDefinition{
-		Name:        t.Name,
-		Description: t.Description,
-		InputSchema: t.InputSchema,
+		Name:              t.Name,
+		Description:       t.Description,
+		InputSchema:       t.InputSchema,
+		InputSchemaObject: t.InputSchemaObject,
 	}
 }
 

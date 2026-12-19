@@ -41,11 +41,13 @@ func newRemoteTool(
 	spec *sdkmcp.Tool,
 ) *remoteTool {
 	readOnly := policy.trustReadOnly && spec.Annotations != nil && spec.Annotations.ReadOnlyHint
+	rawSchema, schemaObj := normalizeInputSchema(spec.InputSchema)
 	return &remoteTool{
 		definition: tools.ToolDefinition{
-			Name:        formatModelToolName(policy.serverName, spec.Name),
-			Description: formatToolDescription(policy.serverName, spec),
-			InputSchema: normalizeInputSchema(spec.InputSchema),
+			Name:              formatModelToolName(policy.serverName, spec.Name),
+			Description:       formatToolDescription(policy.serverName, spec),
+			InputSchema:       rawSchema,
+			InputSchemaObject: schemaObj,
 		},
 		rawName:    spec.Name,
 		serverName: policy.serverName,
@@ -207,18 +209,26 @@ func formatToolDescription(serverName string, spec *sdkmcp.Tool) string {
 	return prefix + " " + desc
 }
 
-// normalizeInputSchema 确保发往各模型 Provider 的 JSON Schema 为合法对象且包含 type/properties 基础字段。
-func normalizeInputSchema(raw any) json.RawMessage {
+func emptySchemaPair() (json.RawMessage, map[string]any) {
+	return json.RawMessage(emptyObjectSchema), map[string]any{
+		"type":       "object",
+		"properties": map[string]any{},
+	}
+}
+
+// normalizeInputSchema 确保发往各模型 Provider 的 JSON Schema 为合法对象且包含 type/properties 基础字段，
+// 同时返回原始字节与预解码对象，消除模型请求编码热路径重复反序列化。
+func normalizeInputSchema(raw any) (json.RawMessage, map[string]any) {
 	if raw == nil {
-		return json.RawMessage(emptyObjectSchema)
+		return emptySchemaPair()
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
-		return json.RawMessage(emptyObjectSchema)
+		return emptySchemaPair()
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(encoded, &schema); err != nil || schema == nil {
-		return json.RawMessage(emptyObjectSchema)
+		return emptySchemaPair()
 	}
 	delete(schema, "$schema")
 	if _, ok := schema["type"]; !ok {
@@ -231,9 +241,9 @@ func normalizeInputSchema(raw any) json.RawMessage {
 	}
 	normalized, err := json.Marshal(schema)
 	if err != nil {
-		return json.RawMessage(emptyObjectSchema)
+		return emptySchemaPair()
 	}
-	return json.RawMessage(normalized)
+	return json.RawMessage(normalized), schema
 }
 
 func formatCallResult(result *sdkmcp.CallToolResult) string {

@@ -18,13 +18,12 @@ const approvalResource = "approval"
 
 // RunContext 绑定单次主代理 Run 的冻结模型配置、会话实时审批模式、事件回调与业务回调。
 type RunContext struct {
-	WorkDir          string
-	UserInput        string
-	Model            core.ModelConfig
-	ApprovalMode     func() core.ApprovalMode
-	Emit             func(core.Event)
-	CompleteReview   func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error)
-	OnWaitingChanged func(waiting bool)
+	WorkDir        string
+	UserInput      string
+	Model          core.ModelConfig
+	ApprovalMode   func() core.ApprovalMode
+	Emit           func(core.Event)
+	CompleteReview func(ctx context.Context, turnID string, req provider.Request) (modelcall.Response, error)
 }
 
 // PendingInfo 描述当前挂起等待人工裁决的主代理审批单只读摘要。
@@ -133,12 +132,9 @@ func (g *Gate) PendingForRun(sessionID, agentID, runID string) (PendingInfo, boo
 	return PendingInfo{}, false
 }
 
-// Resolve 处理前端提交的主代理单次人工审批裁决。
+// Resolve 处理提交的主代理单次人工审批裁决。
 // 同一 (RunID, CallID) 至多裁决一次并核对 SessionID/AgentID 归属；不存在、归属不匹配、已裁决或已取消时返回 generic.not_found。
-func (g *Gate) Resolve(ctx context.Context, decision Decision) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (g *Gate) Resolve(decision Decision) error {
 	key := pendingKey{
 		runID:  decision.RunID,
 		callID: decision.CallID,
@@ -227,10 +223,6 @@ func (r *RunGate) waitForUserApproval(
 	assessment *riskAssessment,
 	result Result,
 ) (Result, error) {
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-
 	key := pendingKey{
 		runID:  req.Source.RunID,
 		callID: req.CallID,
@@ -242,16 +234,7 @@ func (r *RunGate) waitForUserApproval(
 		toolName:  req.ToolName,
 		decision:  ch,
 	})
-
-	r.run.OnWaitingChanged(true)
-	defer func() {
-		r.gate.removePending(key, ch)
-		r.run.Emit(core.Event{
-			Source:  req.Source,
-			Payload: core.ToolApprovalResolved{CallID: req.CallID},
-		})
-		r.run.OnWaitingChanged(false)
-	}()
+	defer r.gate.removePending(key, ch)
 
 	payload := core.ToolApprovalRequired{
 		CallID: req.CallID,

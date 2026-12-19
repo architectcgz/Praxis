@@ -43,10 +43,7 @@ func (p *Provider) Complete(
 	ctx context.Context,
 	request provider.Request,
 ) (provider.Response, error) {
-	params, allowTools, err := buildParams(request, false)
-	if err != nil {
-		return provider.Response{}, httpclient.ContractError(err)
-	}
+	params, allowTools := buildParams(request, false)
 	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.Standard())
 	service := openai.NewChatCompletionService(opts...)
 	resp, err := service.New(ctx, params)
@@ -61,10 +58,7 @@ func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	params, allowTools, err := buildParams(request, true)
-	if err != nil {
-		return nil, httpclient.ContractError(err)
-	}
+	params, allowTools := buildParams(request, true)
 	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.StreamClient())
 	service := openai.NewChatCompletionService(opts...)
 	stream := service.NewStreaming(ctx, params)

@@ -19,11 +19,10 @@ import (
 
 // NormalizeBaseURL 补齐 OpenAI SDK 要求的 /v1/ 基址后缀，保证原有根地址配置零破坏。
 func NormalizeBaseURL(raw string) string {
-	trimmed := strings.TrimRight(raw, "/")
-	if !strings.HasSuffix(trimmed, "/v1") {
-		trimmed += "/v1"
+	if !strings.HasSuffix(raw, "/v1") {
+		raw += "/v1"
 	}
-	return trimmed + "/"
+	return raw + "/"
 }
 
 // RequestOptions 构造 OpenAI 官方 SDK 单次请求的共享选项（含禁用 SDK 内置重试与本机 HTTP 放行）。
@@ -48,7 +47,7 @@ func RequestError(ctx context.Context, protocol string, err error) error {
 	if apiErr, ok := errors.AsType[*openai.Error](err); ok {
 		return httpError(protocol, apiErr)
 	}
-	return httpclient.NonAPIError(ctx, err)
+	return httpclient.NonAPIError(err)
 }
 
 // StreamReadError 处理 SSE 读流阶段错误：优先透传外层取消，其次解析流内嵌错误帧，其余按断流超时或坏帧归类。
@@ -59,7 +58,7 @@ func StreamReadError(ctx context.Context, protocol string, err error) error {
 	if streamErr, ok := errors.AsType[*ssestream.StreamError](err); ok {
 		return sseErrorFrame(protocol, streamErr)
 	}
-	return httpclient.NonAPIError(ctx, err)
+	return httpclient.NonAPIError(err)
 }
 
 func httpError(protocol string, apiErr *openai.Error) error {

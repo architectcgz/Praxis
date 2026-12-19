@@ -20,8 +20,8 @@ const (
 	heartbeatRecentLimit  = 12
 )
 
-// ExecuteScheduled 在主工作队列中串行执行到点的定时提醒或周期任务，并将结果主动推送给主人。
-func (s *Service) ExecuteScheduled(ctx context.Context, job proactive.Schedule) error {
+// executeScheduled 在主工作队列中串行执行到点的定时提醒或周期任务，并将结果主动推送给主人。
+func (s *Service) executeScheduled(ctx context.Context, job proactive.Schedule) error {
 	s.mu.Lock()
 	ownerID := s.ownerID
 	s.mu.Unlock()
@@ -50,9 +50,9 @@ func (s *Service) ExecuteScheduled(ctx context.Context, job proactive.Schedule) 
 	}
 }
 
-// ExecuteHeartbeat 在空闲且非免打扰时段执行单次轻量关怀判定：
+// executeHeartbeat 在空闲且非免打扰时段执行单次轻量关怀判定：
 // 返回 [NO_REPLY] 时静默结束且不写入主对话历史；决定开口时主动推送并同步写入主对话历史以保持上下文连贯。
-func (s *Service) ExecuteHeartbeat(ctx context.Context) (bool, error) {
+func (s *Service) executeHeartbeat(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	ownerID := s.ownerID
 	sess := s.activeSess
@@ -61,8 +61,7 @@ func (s *Service) ExecuteHeartbeat(ctx context.Context) (bool, error) {
 	s.mu.Unlock()
 
 	if ownerID == "" || sess == nil || busy ||
-		s.rt.Coordinator.SessionStatus(sess.ID()) != run.SessionIdle ||
-		modelChoice.ProviderID == "" || modelChoice.ModelID == "" {
+		s.rt.Coordinator.SessionStatus(sess.ID()) != run.SessionIdle {
 		return false, nil
 	}
 	modelCfg, err := s.rt.Config.Catalog.Get(modelChoice)
@@ -83,9 +82,6 @@ func (s *Service) ExecuteHeartbeat(ctx context.Context) (bool, error) {
 	recent := tailDialogueSnippet(entries, heartbeatRecentLimit)
 
 	loc := s.rt.Config.Settings.Proactive.Location
-	if loc == nil {
-		loc = time.Local
-	}
 	now := time.Now().In(loc)
 
 	var promptBuilder strings.Builder

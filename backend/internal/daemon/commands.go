@@ -32,7 +32,7 @@ func (s *Service) tryHandleApprovalReply(msg channel.InboundMessage, text string
 		return false
 	}
 
-	err := s.rt.Coordinator.ResolveApproval(context.Background(), approval.Decision{
+	err := s.rt.Coordinator.ResolveApproval(approval.Decision{
 		SessionID: pending.SessionID,
 		AgentID:   pending.AgentID,
 		RunID:     pending.RunID,
@@ -54,7 +54,7 @@ func (s *Service) tryHandleApprovalReply(msg channel.InboundMessage, text string
 }
 
 func parseApprovalReply(text string) (approved bool, matched bool) {
-	norm := strings.ToLower(strings.TrimSpace(text))
+	norm := strings.ToLower(text)
 	switch norm {
 	case "同意", "批准", "允许", "确认", "好", "好的", "y", "yes", "ok", "/approve":
 		return true, true
@@ -67,9 +67,6 @@ func parseApprovalReply(text string) (approved bool, matched bool) {
 
 func (s *Service) handleCommand(ctx context.Context, msg channel.InboundMessage, raw string) {
 	parts := strings.Fields(raw)
-	if len(parts) == 0 {
-		return
-	}
 	cmd := strings.ToLower(parts[0])
 	arg := strings.TrimSpace(strings.TrimPrefix(raw, parts[0]))
 
@@ -159,7 +156,7 @@ func (s *Service) cmdNewSession(ctx context.Context) string {
 		if cur != s.rt.Config.Settings.ApprovalMode {
 			mode = &cur
 		}
-		if err := oldSess.Close(ctx, nil); err != nil {
+		if err := oldSess.Close(ctx); err != nil {
 			return "关闭当前对话失败，请稍后重试。"
 		}
 		_ = s.rt.Database.ArchiveSession(ctx, oldSess.ID(), time.Now().UTC())
@@ -256,7 +253,7 @@ func (s *Service) cmdApprovalMode(ctx context.Context, arg string) string {
 	if arg == "" {
 		return fmt.Sprintf("当前高危工具审批模式：%s（可选 ask / auto / bypass）。", sess.ApprovalMode())
 	}
-	mode := core.ApprovalMode(strings.ToLower(strings.TrimSpace(arg)))
+	mode := core.ApprovalMode(strings.ToLower(arg))
 	if !mode.Valid() {
 		return "审批模式仅支持 ask、auto 或 bypass。"
 	}
@@ -345,9 +342,6 @@ func (s *Service) cmdSchedules(ctx context.Context) string {
 		return "当前没有任何定时任务。你可以直接告诉我，比如「明天早上 9 点提醒我开会」。"
 	}
 	loc := s.rt.Config.Settings.Proactive.Location
-	if loc == nil {
-		loc = time.Local
-	}
 	var sb strings.Builder
 	sb.WriteString("当前定时任务：\n")
 	for _, item := range items {

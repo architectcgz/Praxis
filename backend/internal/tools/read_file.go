@@ -68,6 +68,9 @@ type readFileArguments struct {
 
 // NewReadFile 构造本地只读 UTF-8 文件读取工具，支持按 1 基行号区间或 UTF-8 字节偏移分段读取。
 func NewReadFile() Tool {
+	schema := json.RawMessage(
+		fmt.Sprintf(readFileInputSchema, utf8.UTFMax, readFileMaxBytes, readFileDefaultBytes),
+	)
 	return Function[readFileArguments]{
 		Name: ToolNameReadFile,
 		Description: "Preferred tool for reading local UTF-8 regular files (use instead of shell commands like cat/head/tail/sed or Get-Content); " +
@@ -83,13 +86,12 @@ func NewReadFile() Tool {
 				readFileMaxBytes,
 				InlineResultBytes,
 			),
-		InputSchema: json.RawMessage(
-			fmt.Sprintf(readFileInputSchema, utf8.UTFMax, readFileMaxBytes, readFileDefaultBytes),
-		),
-		IsReadOnly:       true,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  true,
+		InputSchema:       schema,
+		InputSchemaObject: decodeStaticSchemaObject(schema),
+		IsReadOnly:        true,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   true,
 		DefaultArguments: func() readFileArguments {
 			return readFileArguments{Limit: new(readFileDefaultBytes)}
 		},

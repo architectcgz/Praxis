@@ -40,9 +40,8 @@ type agentRun struct {
 	input        string
 	tools        *tools.ToolSet
 	authorizer   toolexecution.Authorizer
-	children     *SubagentGroup
+	children     *subagentGroup
 	span         *platform.Span
-	startedAt    time.Time
 	stats        core.RunStats
 	finalText    string
 }
@@ -87,18 +86,17 @@ func (c *Coordinator) newMainRun(
 	authorized := c.deps.Registry.ToolsForRole(core.AgentRolePrimary)
 	r.bindTools(authorized, r.children)
 	r.authorizer = c.deps.ApprovalGate.ForRun(approval.RunContext{
-		WorkDir:          workDir,
-		UserInput:        r.input,
-		Model:            r.model,
-		ApprovalMode:     r.sess.ApprovalMode,
-		Emit:             emit,
-		CompleteReview:   r.complete(core.ModelStageRiskReview),
-		OnWaitingChanged: r.changeWaiting,
+		WorkDir:        workDir,
+		UserInput:      r.input,
+		Model:          r.model,
+		ApprovalMode:   r.sess.ApprovalMode,
+		Emit:           emit,
+		CompleteReview: r.complete(core.ModelStageRiskReview),
 	})
 	return r
 }
 
-func (r *agentRun) bindTools(authorized []tools.Tool, group *SubagentGroup) {
+func (r *agentRun) bindTools(authorized []tools.Tool, group *subagentGroup) {
 	role := r.agent.Header().Role
 	for _, tool := range tools.NewSubagentTools(group) {
 		if tools.AppliesToRole(tool, role) {
@@ -110,15 +108,6 @@ func (r *agentRun) bindTools(authorized []tools.Tool, group *SubagentGroup) {
 
 func (r *agentRun) startClock() {
 	r.span = platform.StartSpan()
-	r.startedAt = r.span.Snapshot().StartedAt
-}
-
-func (r *agentRun) changeWaiting(waiting bool) {
-	state := core.AgentExecuting
-	if waiting {
-		state = core.AgentWaiting
-	}
-	r.emit("", core.AgentStateChanged{State: state})
 }
 
 func (r *agentRun) eventSource(turnID string) core.EventSource {
@@ -137,15 +126,12 @@ func (r *agentRun) emit(turnID string, payload core.EventPayload) {
 func (r *agentRun) execute() MainRunResult {
 	err := r.iterate()
 	if r.children != nil {
-		r.children.CloseAndWait()
+		r.children.closeAndWait()
 	}
 	return r.settle(err)
 }
 
 func (r *agentRun) iterate() error {
-	if err := r.ctx.Err(); err != nil {
-		return err
-	}
 	start := hook.RunStart{
 		SessionID: r.sess.ID(),
 		AgentID:   r.agent.ID(),
@@ -286,8 +272,7 @@ func (r *agentRun) recordAttemptFailure(
 ) error {
 	var entry core.HistoryEntry
 	now := time.Now().UTC()
-	if errors.Is(ctx.Err(), context.Canceled) ||
-		errors.Is(r.ctx.Err(), context.Canceled) ||
+	if errors.Is(r.ctx.Err(), context.Canceled) ||
 		errors.Is(err, context.Canceled) {
 		end.Status = core.ModelRequestStatusInterrupted
 		entry = core.NewModelRequestInterruptedEntry(now, core.ModelRequestInterrupted{

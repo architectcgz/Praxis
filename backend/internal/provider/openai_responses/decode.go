@@ -406,9 +406,6 @@ func decodeStream(
 	if err := stream.Err(); err != nil {
 		return "", openaisdk.StreamReadError(ctx, protocolName, err)
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
 	return "", httpclient.ProviderError(nil, true, errors.New("responses stream ended before terminal event"))
 }
 

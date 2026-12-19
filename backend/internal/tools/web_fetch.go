@@ -18,12 +18,12 @@ import (
 )
 
 const (
-	webFetchMaxBodyBytes  = 2 << 20
-	webFetchDefaultChars  = 16000
-	webFetchMaxChars      = 40000
-	webFetchDefaultSec    = 20
-	webFetchMaxSec        = 60
-	webFetchUserAgent     = "Mozilla/5.0 (compatible; PraxisAssistant/1.0)"
+	webFetchMaxBodyBytes = 2 << 20
+	webFetchDefaultChars = 16000
+	webFetchMaxChars     = 40000
+	webFetchDefaultSec   = 20
+	webFetchMaxSec       = 60
+	webFetchUserAgent    = "Mozilla/5.0 (compatible; PraxisAssistant/1.0)"
 )
 
 type webFetchArgs struct {
@@ -68,13 +68,14 @@ var (
 // NewWebFetch 构造只读联网网页抓取工具，复用到期与代理策略一致的 *http.Client。
 func NewWebFetch(client *http.Client) Tool {
 	return Function[webFetchArgs]{
-		Name:             ToolNameWebFetch,
-		Description:      "Fetch a public HTTP/HTTPS web page or text/JSON resource and return clean readable text.",
-		InputSchema:      webFetchSchema,
-		IsReadOnly:       true,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  true,
+		Name:              ToolNameWebFetch,
+		Description:       "Fetch a public HTTP/HTTPS web page or text/JSON resource and return clean readable text.",
+		InputSchema:       webFetchSchema,
+		InputSchemaObject: decodeStaticSchemaObject(webFetchSchema),
+		IsReadOnly:        true,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   true,
 		PrepareArguments: func(args webFetchArgs, _ Environment) (webFetchArgs, *CallError) {
 			rawURL := strings.TrimSpace(args.URL)
 			parsed, err := url.Parse(rawURL)

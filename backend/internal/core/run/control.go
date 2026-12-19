@@ -41,7 +41,7 @@ func (c *Coordinator) PendingApproval(sessionID string) (approval.PendingInfo, b
 	c.mu.Lock()
 	slot := c.slots[sessionID]
 	var agentID, runID string
-	valid := slot != nil && slot.kind == slotRun && slot.run != nil && slot.stopCause == nil
+	valid := slot != nil && slot.kind == slotRun && slot.stopCause == nil
 	if valid {
 		agentID = slot.agentID
 		runID = slot.runID
@@ -53,17 +53,17 @@ func (c *Coordinator) PendingApproval(sessionID string) (approval.PendingInfo, b
 	return c.deps.ApprovalGate.PendingForRun(sessionID, agentID, runID)
 }
 
-func (c *Coordinator) ResolveApproval(ctx context.Context, decision approval.Decision) error {
+func (c *Coordinator) ResolveApproval(decision approval.Decision) error {
 	c.mu.Lock()
 	slot := c.slots[decision.SessionID]
 	valid := slot != nil && slot.kind == slotRun &&
-		slot.run != nil && slot.stopCause == nil &&
+		slot.stopCause == nil &&
 		slot.agentID == decision.AgentID && slot.runID == decision.RunID
 	c.mu.Unlock()
 	if !valid {
 		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "approval"}, nil)
 	}
-	return c.deps.ApprovalGate.Resolve(ctx, decision)
+	return c.deps.ApprovalGate.Resolve(decision)
 }
 
 // StopActive 按 sessionID 取消当前活跃主任务或主动压缩，不阻塞等待结算，返回是否命中活跃主槽。
@@ -86,55 +86,6 @@ func (c *Coordinator) StopActive(sessionID string) bool {
 	c.mu.Unlock()
 	slot.cancel(cause)
 	return true
-}
-
-// StopRun 精确绑定原任务。锁外仅调用已经捕获的取消函数，不再按会话重新查找。
-func (c *Coordinator) StopRun(ctx context.Context, sessionID, agentID, runID string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	slot := c.slots[sessionID]
-	if slot == nil || slot.kind != slotRun {
-		c.mu.Unlock()
-		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
-	}
-	if slot.agentID == agentID && slot.runID == runID {
-		cause := errMainUserStopped
-		if slot.stopCause == nil {
-			slot.stopCause = cause
-		} else {
-			cause = slot.stopCause
-		}
-		c.mu.Unlock()
-		slot.cancel(cause)
-		return nil
-	}
-	r := slot.run
-	c.mu.Unlock()
-	if r == nil {
-		return core.NewError(core.ErrNotFound, map[string]any{core.ErrParamResource: "agent"}, nil)
-	}
-	return r.children.stop(agentID, runID, errSubagentUserStopped)
-}
-
-// StopSession 只在会话关门并排空短操作后调用；此时若主槽仍存在，均已完成提交，可直接取消并等待释放。
-func (c *Coordinator) StopSession(ctx context.Context, sessionID string) error {
-	c.mu.Lock()
-	slot := c.slots[sessionID]
-	if slot == nil {
-		c.mu.Unlock()
-		return nil
-	}
-	cause := errExecutionCancelled
-	if slot.stopCause == nil {
-		slot.stopCause = cause
-	} else {
-		cause = slot.stopCause
-	}
-	c.mu.Unlock()
-	slot.cancel(cause)
-	return slot.wait(ctx)
 }
 
 func (s *mainSlot) wait(ctx context.Context) error {

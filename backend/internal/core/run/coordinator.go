@@ -79,7 +79,6 @@ type mainSlot struct {
 	sess      *session.Session
 	model     core.ModelConfig
 	stopCause error
-	run       *agentRun
 }
 
 type MainRunRequest struct {
@@ -97,7 +96,6 @@ type MainRunResult struct {
 	FinalText  string
 	Error      *core.Failure
 	Stats      core.RunStats
-	Totals     core.AgentTotals
 	DurationMS int64
 }
 
@@ -161,9 +159,6 @@ func (c *Coordinator) StartMainRun(
 		return nil, err
 	}
 	r := c.newMainRun(slot, req.Prompt, req.ExtraSystemPrompt, emit)
-	c.mu.Lock()
-	slot.run = r
-	c.mu.Unlock()
 	handle := &MainRun{
 		runID: slot.runID,
 		done:  make(chan struct{}),
@@ -243,7 +238,6 @@ func (c *Coordinator) runMain(slot *mainSlot, r *agentRun, input hook.UserInput,
 		c.release(slot)
 		close(handle.done)
 	}()
-	r.emit("", core.RunStarted{StartedAt: r.startedAt})
 	ctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
 	c.deps.Hooks.AfterUserInput(ctx, input)
 	cancel()

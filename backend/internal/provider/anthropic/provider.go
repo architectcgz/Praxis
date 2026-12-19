@@ -52,10 +52,7 @@ func (p *Provider) Complete(
 	ctx context.Context,
 	request provider.Request,
 ) (provider.Response, error) {
-	params, allowTools, err := buildParams(request)
-	if err != nil {
-		return provider.Response{}, httpclient.ContractError(err)
-	}
+	params, allowTools := buildParams(request)
 	opts := append(
 		p.requestOptions(p.client.Standard()),
 		// 显式指定非流式超时上限以跳过 SDK 本地拒发检查，移除多余超时提示头，真实超时由外层 ctx 决定。
@@ -75,10 +72,7 @@ func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	params, allowTools, err := buildParams(request)
-	if err != nil {
-		return nil, httpclient.ContractError(err)
-	}
+	params, allowTools := buildParams(request)
 	opts := append(
 		p.requestOptions(p.client.StreamClient()),
 		// 关闭 SDK 内置 5 分钟流空闲超时，统一由 httpclient.StreamClient 的 1 分钟读空闲超时接管。
@@ -105,10 +99,9 @@ func (p *Provider) requestOptions(httpClient *http.Client) []option.RequestOptio
 	}
 }
 
-// normalizeBaseURL 去除尾部斜杠与重复的 /v1 后缀，确保 SDK 拼接 v1/messages 后命中预期端点。
+// normalizeBaseURL 去除重复的 /v1 后缀，确保 SDK 拼接 v1/messages 后命中预期端点。
 func normalizeBaseURL(raw string) string {
-	trimmed := strings.TrimRight(raw, "/")
-	return strings.TrimSuffix(trimmed, "/v1")
+	return strings.TrimSuffix(raw, "/v1")
 }
 
 // nonStreamingTimeoutCeiling 返回略晚于 ctx 截止时间的超时上限，避免 SDK 子超时与外层竞争或抬升短超时。
@@ -129,7 +122,7 @@ func requestError(ctx context.Context, err error) error {
 	if apiErr, ok := errors.AsType[*anthropic.Error](err); ok {
 		return httpError(apiErr)
 	}
-	return httpclient.NonAPIError(ctx, err)
+	return httpclient.NonAPIError(err)
 }
 
 func httpError(apiErr *anthropic.Error) error {

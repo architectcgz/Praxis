@@ -45,6 +45,7 @@ type patchArguments struct {
 
 // NewApplyPatch 构造仅主代理可用的本地受审批补丁写入工具。
 func NewApplyPatch() Tool {
+	schema := json.RawMessage(fmt.Sprintf(patchInputSchema, applyPatchMaxBytes))
 	return Function[patchArguments]{
 		Name:             ToolNameApplyPatch,
 		Role:             core.AgentRolePrimary,
@@ -53,7 +54,8 @@ func NewApplyPatch() Tool {
 			"The patch must use *** Begin Patch, *** Update File, *** Add File, *** Delete File, and *** End Patch. " +
 			"Optional path sets the base directory (defaults to the current working directory); absolute paths are also allowed. " +
 			"All targets are validated before writing; no file is modified if any target is invalid.",
-		InputSchema: json.RawMessage(fmt.Sprintf(patchInputSchema, applyPatchMaxBytes)),
+		InputSchema:       schema,
+		InputSchemaObject: decodeStaticSchemaObject(schema),
 		DefaultArguments: func() patchArguments {
 			return patchArguments{Path: "."}
 		},

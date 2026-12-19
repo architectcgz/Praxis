@@ -43,10 +43,7 @@ func (p *Provider) Complete(
 	ctx context.Context,
 	request provider.Request,
 ) (provider.Response, error) {
-	params, flags, err := buildParams(request)
-	if err != nil {
-		return provider.Response{}, httpclient.ContractError(err)
-	}
+	params, flags := buildParams(request)
 	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.Standard())
 	service := responses.NewResponseService(opts...)
 	resp, err := service.New(ctx, params)
@@ -61,10 +58,7 @@ func (p *Provider) Stream(
 	ctx context.Context,
 	request provider.Request,
 ) (<-chan provider.StreamEvent, error) {
-	params, flags, err := buildParams(request)
-	if err != nil {
-		return nil, httpclient.ContractError(err)
-	}
+	params, flags := buildParams(request)
 	opts := openaisdk.RequestOptions(p.baseURL, p.apiKey, p.client.StreamClient())
 	service := responses.NewResponseService(opts...)
 	stream := service.NewStreaming(ctx, params)

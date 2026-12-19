@@ -37,12 +37,11 @@ const (
 	outboundTimeout       = 30 * time.Second
 )
 
-// Options 配置常驻守护服务的启动目录、日志输出与可选通道覆盖。
+// Options 配置常驻守护服务的启动目录、通道模式与日志输出。
 type Options struct {
 	DataDir      string
 	ForceConsole bool
 	LogToStderr  bool
-	Channel      channel.Channel
 }
 
 type workKind uint8
@@ -128,8 +127,8 @@ func Open(ctx context.Context, opts Options) (*Service, error) {
 		DataDir:           opts.DataDir,
 		LogToStderr:       opts.LogToStderr,
 		BuildSystemPrompt: svc.buildSystemPrompt,
-		RunScheduled:      svc.ExecuteScheduled,
-		RunHeartbeat:      svc.ExecuteHeartbeat,
+		RunScheduled:      svc.executeScheduled,
+		RunHeartbeat:      svc.executeHeartbeat,
 	})
 	if err != nil {
 		parentCancel()
@@ -138,7 +137,7 @@ func Open(ctx context.Context, opts Options) (*Service, error) {
 	}
 	svc.rt = rt
 
-	svc.ch = selectChannel(opts.Channel, opts.ForceConsole, rt.Config.Channels.QQ, rt.HTTPClient)
+	svc.ch = selectChannel(opts.ForceConsole, rt.Config.Channels.QQ, rt.HTTPClient)
 
 	savedModel, _, _ := rt.Database.GetDaemonState(ctx, stateKeyActiveModel)
 	svc.currentModel = resolveInitialModel(savedModel, rt.Config.Catalog)
@@ -173,7 +172,7 @@ func (s *Service) Run(ctx context.Context) error {
 		_ = s.rt.Proactive.Run(runCtx)
 	})
 
-	chErr := s.ch.Run(runCtx, s.HandleInbound)
+	chErr := s.ch.Run(runCtx, s.handleInbound)
 	cancel()
 	proactiveWG.Wait()
 	return chErr
@@ -210,7 +209,7 @@ func (s *Service) Close(ctx context.Context) error {
 		}
 		s.bgWG.Wait()
 		if sess != nil {
-			if err := sess.Close(budget, nil); err != nil {
+			if err := sess.Close(budget); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -225,12 +224,13 @@ func (s *Service) Close(ctx context.Context) error {
 	return s.closeErr
 }
 
-// HandleInbound 处理来自任意渠道的单条入站消息：认证主人、分发快路径指令/审批，其余进入防抖队列。
-func (s *Service) HandleInbound(msg channel.InboundMessage) {
+// handleInbound 处理来自任意渠道的单条入站消息：认证主人、分发快路径指令/审批，其余进入防抖队列。
+func (s *Service) handleInbound(msg channel.InboundMessage) {
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
 		return
 	}
+	msg.Text = text
 
 	// 1. 主人身份绑定与白名单校验。
 	if !s.authorizeSender(msg, text) {
@@ -310,14 +310,9 @@ func (s *Service) flushDebounce() {
 }
 
 func (s *Service) enqueueDebouncedBatch(batch []channel.InboundMessage) {
-	lines := make([]string, 0, len(batch))
-	for _, m := range batch {
-		if t := strings.TrimSpace(m.Text); t != "" {
-			lines = append(lines, t)
-		}
-	}
-	if len(lines) == 0 {
-		return
+	lines := make([]string, len(batch))
+	for i, m := range batch {
+		lines[i] = m.Text
 	}
 	last := batch[len(batch)-1]
 	s.enqueueWork(queuedWork{
@@ -623,11 +618,7 @@ func (d *runDisplay) handleEvent(ev core.Event) {
 }
 
 func (s *Service) buildSystemPrompt(workDir string) string {
-	loc := s.rt.Config.Settings.Proactive.Location
-	if loc == nil {
-		loc = time.Local
-	}
-	now := time.Now().In(loc)
+	now := time.Now().In(s.rt.Config.Settings.Proactive.Location)
 
 	var sb strings.Builder
 	sb.WriteString(s.rt.Config.Agents.Primary().Instructions)
@@ -765,7 +756,7 @@ func (s *Service) initOwner(ctx context.Context) error {
 		s.ownerID = console.OwnerID
 		return nil
 	}
-	if cfgOwner := strings.TrimSpace(s.rt.Config.Channels.QQ.OwnerOpenID); cfgOwner != "" {
+	if cfgOwner := s.rt.Config.Channels.QQ.OwnerOpenID; cfgOwner != "" {
 		s.ownerID = cfgOwner
 		return nil
 	}
@@ -818,7 +809,7 @@ func (s *Service) createAndOpenSession(
 
 func (s *Service) openSession(ctx context.Context, meta core.Session) (*session.Session, error) {
 	sess := session.New(meta.ID, meta.WorkDir, s.rt.Session)
-	if _, err := sess.Open(ctx, meta); err != nil {
+	if err := sess.Open(ctx, meta); err != nil {
 		return nil, err
 	}
 	return sess, nil
@@ -865,14 +856,10 @@ func (s *Service) printStartupBanner() {
 }
 
 func selectChannel(
-	override channel.Channel,
 	forceConsole bool,
 	qqCfg config.QQChannelConfig,
 	httpClient *http.Client,
 ) channel.Channel {
-	if override != nil {
-		return override
-	}
 	if forceConsole {
 		return console.New(os.Stdin, os.Stdout)
 	}

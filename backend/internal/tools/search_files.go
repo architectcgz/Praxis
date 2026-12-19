@@ -103,6 +103,14 @@ func ResolveRipgrepBinary() string {
 
 // NewSearchFiles 构造基于随包 ripgrep 的本地只读搜索工具，支持跨目录搜索、免审批并发与委派给子代理。
 func NewSearchFiles(rgPath string) Tool {
+	schema := json.RawMessage(
+		fmt.Sprintf(
+			searchFilesInputSchema,
+			searchFilesMaxResults,
+			searchFilesDefaultMaxResults,
+			searchFilesMaxResults,
+		),
+	)
 	return Function[searchFilesArguments]{
 		Name: ToolNameSearchFiles,
 		Description: "Preferred read-only code and text search tool powered by bundled ripgrep " +
@@ -111,18 +119,12 @@ func NewSearchFiles(rgPath string) Tool {
 			"Relative paths resolve from the current working directory; absolute paths are also supported. Supports glob, " +
 			"fixedStrings, ignoreCase, and maxResults; returns JSON matches with path (relative inside working directory, " +
 			"absolute outside), line, and text.",
-		InputSchema: json.RawMessage(
-			fmt.Sprintf(
-				searchFilesInputSchema,
-				searchFilesMaxResults,
-				searchFilesDefaultMaxResults,
-				searchFilesMaxResults,
-			),
-		),
-		IsReadOnly:       true,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  true,
+		InputSchema:       schema,
+		InputSchemaObject: decodeStaticSchemaObject(schema),
+		IsReadOnly:        true,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   true,
 		DefaultArguments: func() searchFilesArguments {
 			return searchFilesArguments{
 				Path:       ".",

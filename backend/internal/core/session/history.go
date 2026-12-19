@@ -2,42 +2,12 @@ package session
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"time"
 
 	"praxis/core"
 	"praxis/internal/storage/history"
 )
-
-// ReadHistoryPage 读取已打开会话指定名册成员的展示历史分页：
-// 仅对名册内历史子代理按需懒打开，拒绝未登记文件及大小写别名；
-// 调用方（SDK）须持有 Acquire 短操作资格以覆盖从懒打开到读取结束的整个区间。
-func (s *Session) ReadHistoryPage(
-	ctx context.Context,
-	agentID string,
-	before *int64,
-	limit int,
-) (core.HistoryPage, error) {
-	isPrimary, ok := s.rosterMember(agentID)
-	if !ok {
-		return core.HistoryPage{}, core.NewError(
-			core.ErrNotFound,
-			map[string]any{core.ErrParamResource: "agent"},
-			fmt.Errorf("agent %s is not in session %s roster", agentID, s.id),
-		)
-	}
-	if !isPrimary {
-		if err := s.log.OpenAgentLogFile(ctx, agentID); err != nil {
-			return core.HistoryPage{}, err
-		}
-	}
-	page, err := s.log.ReadBackward(ctx, agentID, before, limit)
-	if err != nil {
-		return core.HistoryPage{}, err
-	}
-	return visiblePage(page), nil
-}
 
 // ReadContextHistory 回扫已注册运行中 Agent 的活跃模型上下文历史（含最近 summary 与 retainedOffsets），
 // 保留同源续传状态，不对已注册运行中的 Agent 重复做名册校验。
@@ -129,15 +99,6 @@ func (s *Session) AppendProactiveExchangeAndSync(
 	totals.AddRun(runStats)
 	s.primary.RecordSettlement(core.RunOutcomeCompleted, totals)
 	return nil
-}
-
-func visiblePage(page core.HistoryPage) core.HistoryPage {
-	entries := make([]core.HistoryEntry, len(page.Entries))
-	for i, entry := range page.Entries {
-		entries[i] = entry.WithoutReasoningState()
-	}
-	page.Entries = entries
-	return page
 }
 
 // recoverUnfinished 在冷开独占历史句柄期间逐 Agent 补齐未闭合片段与中断汇总；

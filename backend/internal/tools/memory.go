@@ -99,13 +99,15 @@ func NewMemoryTools(store MemoryStore) []Tool {
 
 func newMemoryReadTool(store MemoryStore) Tool {
 	return Function[memoryReadArgs]{
-		Name:             ToolNameMemoryRead,
-		Description:      "Read the user's persistent profile, list all saved memory notes, or read a specific memory note by slug name.",
-		InputSchema:      memoryReadSchema,
-		IsReadOnly:       true,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  true,
+		Name: ToolNameMemoryRead,
+		Description: "Read the user's persistent profile, list all saved memory notes, " +
+			"or read a specific memory note by slug name.",
+		InputSchema:       memoryReadSchema,
+		InputSchemaObject: decodeStaticSchemaObject(memoryReadSchema),
+		IsReadOnly:        true,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   true,
 		PrepareArguments: func(args memoryReadArgs, _ Environment) (memoryReadArgs, *CallError) {
 			target := strings.ToLower(strings.TrimSpace(args.Target))
 			if target == "" {
@@ -163,14 +165,17 @@ func newMemoryReadTool(store MemoryStore) Tool {
 
 func newMemoryWriteTool(store MemoryStore) Tool {
 	return Function[memoryWriteArgs]{
-		Name:             ToolNameMemoryWrite,
-		Description:      "Persist durable user preferences, facts, or topic notes to local long-term memory. Use target='profile' for core facts injected into every conversation, or a lowercase slug name for topic/daily notes.",
-		InputSchema:      memoryWriteSchema,
-		Role:             core.AgentRolePrimary,
-		IsReadOnly:       false,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  false,
+		Name: ToolNameMemoryWrite,
+		Description: "Persist durable user preferences, facts, or topic notes to local long-term memory. " +
+			"Use target='profile' for core facts injected into every conversation, " +
+			"or a lowercase slug name for topic/daily notes.",
+		InputSchema:       memoryWriteSchema,
+		InputSchemaObject: decodeStaticSchemaObject(memoryWriteSchema),
+		Role:              core.AgentRolePrimary,
+		IsReadOnly:        false,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   false,
 		PrepareArguments: func(args memoryWriteArgs, _ Environment) (memoryWriteArgs, *CallError) {
 			target := strings.ToLower(strings.TrimSpace(args.Target))
 			if target == "" {
@@ -219,13 +224,15 @@ func newMemoryWriteTool(store MemoryStore) Tool {
 
 func newMemorySearchTool(store MemoryStore) Tool {
 	return Function[memorySearchArgs]{
-		Name:             ToolNameMemorySearch,
-		Description:      "Search across the user's persistent profile and all saved memory notes by keywords, returning matching snippets.",
-		InputSchema:      memorySearchSchema,
-		IsReadOnly:       true,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		AllowDelegation:  true,
+		Name: ToolNameMemorySearch,
+		Description: "Search across the user's persistent profile and all saved memory notes by keywords, " +
+			"returning matching snippets.",
+		InputSchema:       memorySearchSchema,
+		InputSchemaObject: decodeStaticSchemaObject(memorySearchSchema),
+		IsReadOnly:        true,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		AllowDelegation:   true,
 		PrepareArguments: func(args memorySearchArgs, _ Environment) (memorySearchArgs, *CallError) {
 			q := strings.TrimSpace(args.Query)
 			if q == "" {

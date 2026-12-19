@@ -222,9 +222,6 @@ func decodeStream(
 	if err := stream.Err(); err != nil {
 		return "", streamReadError(ctx, err)
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
 	return "", httpclient.ProviderError(nil, true, errors.New("anthropic stream ended before message_stop"))
 }
 
@@ -447,7 +444,7 @@ func streamReadError(ctx context.Context, err error) error {
 	if apiErr, ok := errors.AsType[*anthropic.Error](err); ok {
 		return sseError(apiErr)
 	}
-	return httpclient.NonAPIError(ctx, err)
+	return httpclient.NonAPIError(err)
 }
 
 func sseError(apiErr *anthropic.Error) error {

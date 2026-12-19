@@ -2,47 +2,6 @@ package core
 
 import "time"
 
-// EventKind 标识运行期向外推送的全部 17 种业务事件类型。
-type EventKind string
-
-// Run 生命周期与 Agent 状态事件（4 种）。
-const (
-	EventRunStarted           EventKind = "run_started"
-	EventRunEnded             EventKind = "run_ended"
-	EventRunExitedUncommitted EventKind = "run_exited_uncommitted"
-	EventAgentStateChanged    EventKind = "agent_state_changed"
-)
-
-// 子代理协作事件（2 种）。
-const (
-	EventSubagentStarted  EventKind = "subagent_started"
-	EventSubagentReleased EventKind = "subagent_released"
-)
-
-// 运行期流式活动与主代理审批事件（11 种）。
-const (
-	EventTurnStarted          EventKind = "turn_started"
-	EventTurnEnded            EventKind = "turn_ended"
-	EventModelRequestStarted  EventKind = "model_request_started"
-	EventModelRequestEnded    EventKind = "model_request_ended"
-	EventTextDelta            EventKind = "text_delta"
-	EventThinkingDelta        EventKind = "thinking_delta"
-	EventToolCall             EventKind = "tool_call"
-	EventToolStarted          EventKind = "tool_started"
-	EventToolApprovalRequired EventKind = "tool_approval_required"
-	EventToolApprovalResolved EventKind = "tool_approval_resolved"
-	EventToolResult           EventKind = "tool_result"
-)
-
-// TurnStatus 标识单轮 ReAct 回合的结束状态。
-type TurnStatus string
-
-const (
-	TurnStatusCompleted   TurnStatus = "completed"
-	TurnStatusFailed      TurnStatus = "failed"
-	TurnStatusInterrupted TurnStatus = "interrupted"
-)
-
 // ModelRequestStatus 标识单次模型请求结束事件的状态。
 type ModelRequestStatus string
 
@@ -74,90 +33,17 @@ type EventSource struct {
 	TurnID    string `json:"turnId,omitempty"`
 }
 
-// EventPayload 由本包封闭定义，全部业务事件载荷均实现该接口。
-type EventPayload interface {
-	eventKind() EventKind
-}
+// EventPayload 表示业务事件载荷，具体取值由本包事件结构体定义。
+type EventPayload any
 
-// Event 是 Go 核心与 SDK 间投递的不可变业务事件。
+// Event 是运行期向调用方回调投递的不可变业务事件。
 type Event struct {
 	Source  EventSource
 	Payload EventPayload
 }
 
-// Kind 返回事件载荷对应的稳定事件类型标识；Payload 为 nil 时返回空字符串。
-func (e Event) Kind() EventKind {
-	if e.Payload == nil {
-		return ""
-	}
-	return e.Payload.eventKind()
-}
-
-// RunStarted 通知目标 Agent 的新 Run 已准入并启动。
-type RunStarted struct {
-	StartedAt time.Time `json:"startedAt"`
-}
-
-func (RunStarted) eventKind() EventKind { return EventRunStarted }
-
-// RunEnded 通知终态 run_summary 刷盘成功并携带本次与全历史累计统计。
-type RunEnded struct {
-	StartedAt  time.Time   `json:"startedAt"`
-	EndedAt    time.Time   `json:"endedAt"`
-	DurationMS int64       `json:"durationMs"`
-	State      AgentState  `json:"state"`
-	Outcome    RunOutcome  `json:"outcome"`
-	Error      *Failure    `json:"error,omitempty"`
-	Run        RunStats    `json:"run"`
-	Total      AgentTotals `json:"total"`
-}
-
-func (RunEnded) eventKind() EventKind { return EventRunEnded }
-
-// RunExitedUncommitted 通知终态 run_summary 写盘失败但执行槽已安全释放。
-type RunExitedUncommitted struct {
-	State AgentState `json:"state"`
-	Error Failure    `json:"error"`
-}
-
-func (RunExitedUncommitted) eventKind() EventKind { return EventRunExitedUncommitted }
-
-// AgentStateChanged 通知 Agent 在 executing 与 waiting 状态间切换。
-type AgentStateChanged struct {
-	State AgentState `json:"state"`
-}
-
-func (AgentStateChanged) eventKind() EventKind { return EventAgentStateChanged }
-
-// SubagentStarted 通知新子代理已完成登记并携带初始委派历史。
-type SubagentStarted struct {
-	Name           string         `json:"name"`
-	DefinitionID   string         `json:"definitionId"`
-	CreatedAt      time.Time      `json:"createdAt"`
-	ParentAgentID  string         `json:"parentAgentId"`
-	ParentRunID    string         `json:"parentRunId"`
-	CallID         string         `json:"callId"`
-	InitialHistory []HistoryEntry `json:"initialHistory"`
-}
-
-func (SubagentStarted) eventKind() EventKind { return EventSubagentStarted }
-
-// SubagentReleased 通知子代理已结束并从当次主 Run 活跃集合释放。
-type SubagentReleased struct{}
-
-func (SubagentReleased) eventKind() EventKind { return EventSubagentReleased }
-
 // TurnStarted 通知新一轮 ReAct 回合开始。
 type TurnStarted struct{}
-
-func (TurnStarted) eventKind() EventKind { return EventTurnStarted }
-
-// TurnEnded 通知当前 ReAct 回合结束并闭合对应的 TurnStarted。
-type TurnEnded struct {
-	Status TurnStatus `json:"status"`
-}
-
-func (TurnEnded) eventKind() EventKind { return EventTurnEnded }
 
 // ModelRequestStarted 通知单次模型请求（迭代、摘要或风险审核）开始。
 type ModelRequestStarted struct {
@@ -167,8 +53,6 @@ type ModelRequestStarted struct {
 	Model      ModelChoice       `json:"model"`
 	StartedAt  time.Time         `json:"startedAt"`
 }
-
-func (ModelRequestStarted) eventKind() EventKind { return EventModelRequestStarted }
 
 // ModelRequestEnded 通知单次模型请求结束并刷新运行期进度与失败原因。
 type ModelRequestEnded struct {
@@ -181,21 +65,10 @@ type ModelRequestEnded struct {
 	Error      *Failure           `json:"error,omitempty"`
 }
 
-func (ModelRequestEnded) eventKind() EventKind { return EventModelRequestEnded }
-
 // TextDelta 转发模型流式正文增量。
 type TextDelta struct {
 	Text string `json:"text"`
 }
-
-func (TextDelta) eventKind() EventKind { return EventTextDelta }
-
-// ThinkingDelta 转发模型流式展示用思考增量。
-type ThinkingDelta struct {
-	Text string `json:"text"`
-}
-
-func (ThinkingDelta) eventKind() EventKind { return EventThinkingDelta }
 
 // ToolCall 转发模型发起的完整工具调用声明。
 type ToolCall struct {
@@ -204,15 +77,11 @@ type ToolCall struct {
 	Input  string `json:"input"`
 }
 
-func (ToolCall) eventKind() EventKind { return EventToolCall }
-
 // ToolStarted 通知工具通过权限与审批门控正式开始执行。
 type ToolStarted struct {
 	CallID string `json:"callId"`
 	Timing Timing `json:"timing"`
 }
-
-func (ToolStarted) eventKind() EventKind { return EventToolStarted }
 
 // ToolApprovalRequired 仅由主代理触发，携带冻结参数原文与可选 AI 风险提示请求人工审批。
 type ToolApprovalRequired struct {
@@ -224,15 +93,6 @@ type ToolApprovalRequired struct {
 	AIRiskReason string       `json:"aiRiskReason,omitempty"`
 }
 
-func (ToolApprovalRequired) eventKind() EventKind { return EventToolApprovalRequired }
-
-// ToolApprovalResolved 通知对应待审批卡片已完成裁决或随取消失效。
-type ToolApprovalResolved struct {
-	CallID string `json:"callId"`
-}
-
-func (ToolApprovalResolved) eventKind() EventKind { return EventToolApprovalResolved }
-
 // ToolResult 实时推送单个工具执行完毕后的结构化回执。
 type ToolResult struct {
 	CallID string   `json:"callId"`
@@ -241,5 +101,3 @@ type ToolResult struct {
 	Error  *Failure `json:"error,omitempty"`
 	Timing *Timing  `json:"timing,omitempty"`
 }
-
-func (ToolResult) eventKind() EventKind { return EventToolResult }

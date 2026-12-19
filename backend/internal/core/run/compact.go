@@ -54,7 +54,7 @@ func (o *Compaction) Wait(ctx context.Context) (CompactResult, error) {
 }
 
 // StartCompaction 在持有会话短操作资格时同步占槽并启动主代理主动上下文压缩，
-// 保证与 StartMainRun 互斥且可被 StopActive / StopSession / Shutdown 立即取消并等待收尾。
+// 保证与 StartMainRun 互斥且可被 StopActive / Shutdown 立即取消并等待收尾。
 func (c *Coordinator) StartCompaction(
 	ctx context.Context,
 	sess *session.Session,

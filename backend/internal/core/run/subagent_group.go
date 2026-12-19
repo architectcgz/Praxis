@@ -15,7 +15,7 @@ import (
 	"praxis/internal/tools"
 )
 
-// parentRun 冻结 SubagentGroup 所需的主任务只读上下文与最小委派校验入口，避免持有可变 *agentRun 形成循环引用。
+// parentRun 冻结 subagentGroup 所需的主任务只读上下文与最小委派校验入口，避免持有可变 *agentRun 形成循环引用。
 type parentRun struct {
 	deps               runDeps
 	agents             core.AgentDefinitions
@@ -27,8 +27,8 @@ type parentRun struct {
 	validateDelegation func([]string) ([]tools.Tool, *tools.CallError)
 }
 
-// SubagentGroup 只服务本次主任务；工具执行器在返回前排空全部调用，因此关组时没有在途的派发。
-type SubagentGroup struct {
+// subagentGroup 只服务本次主任务；工具执行器在返回前排空全部调用，因此关组时没有在途的派发。
+type subagentGroup struct {
 	parent  parentRun
 	mu      sync.Mutex
 	closed  bool
@@ -46,15 +46,15 @@ type subagentSlot struct {
 	done   chan struct{}
 }
 
-func newSubagentGroup(parent parentRun) *SubagentGroup {
-	return &SubagentGroup{
+func newSubagentGroup(parent parentRun) *subagentGroup {
+	return &subagentGroup{
 		parent: parent,
 		slots:  make(map[string]*subagentSlot),
 		signal: make(chan struct{}),
 	}
 }
 
-func (g *SubagentGroup) ListSubagentDefinitions() []tools.SubagentDefinition {
+func (g *subagentGroup) ListSubagentDefinitions() []tools.SubagentDefinition {
 	defs := g.parent.agents.Delegatable()
 	result := make([]tools.SubagentDefinition, 0, len(defs))
 	for _, def := range defs {
@@ -67,7 +67,7 @@ func (g *SubagentGroup) ListSubagentDefinitions() []tools.SubagentDefinition {
 	return result
 }
 
-func (g *SubagentGroup) ListSubagents() []tools.SubagentInfo {
+func (g *subagentGroup) ListSubagents() []tools.SubagentInfo {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	result := make([]tools.SubagentInfo, 0, len(g.order))
@@ -77,8 +77,8 @@ func (g *SubagentGroup) ListSubagents() []tools.SubagentInfo {
 	return result
 }
 
-func (g *SubagentGroup) StartSubagent(
-	ctx context.Context, callID string, a tools.SubagentAssignment,
+func (g *subagentGroup) StartSubagent(
+	ctx context.Context, _ string, a tools.SubagentAssignment,
 ) (tools.SubagentStartedResult, error) {
 	parent := g.parent
 	definition := parent.agents.Delegate()
@@ -135,7 +135,7 @@ func (g *SubagentGroup) StartSubagent(
 		Content: []core.ContentBlock{core.NewTextBlock(a.Task)},
 	})
 	id := platform.NewSubagentID()
-	agent, first, err := parent.sess.RegisterSubagent(ctx, id, header, directive)
+	agent, err := parent.sess.RegisterSubagent(ctx, id, header, directive)
 	if err != nil {
 		g.mu.Lock()
 		g.active--
@@ -172,15 +172,6 @@ func (g *SubagentGroup) StartSubagent(
 	g.slots[id] = slot
 	g.order = append(g.order, id)
 	g.mu.Unlock()
-	r.emit("", core.SubagentStarted{
-		Name:           name,
-		DefinitionID:   definition.ID,
-		CreatedAt:      now,
-		ParentAgentID:  parent.agentID,
-		ParentRunID:    parent.id,
-		CallID:         callID,
-		InitialHistory: []core.HistoryEntry{first},
-	})
 	go g.execute(slot)
 	return tools.SubagentStartedResult{
 		AgentID:      id,
@@ -190,10 +181,9 @@ func (g *SubagentGroup) StartSubagent(
 	}, nil
 }
 
-func (g *SubagentGroup) execute(slot *subagentSlot) {
+func (g *subagentGroup) execute(slot *subagentSlot) {
 	defer close(slot.done)
 	r := slot.run
-	r.emit("", core.RunStarted{StartedAt: r.startedAt})
 	res := r.execute()
 	slot.cancel(errExecutionCancelled)
 	g.mu.Lock()
@@ -217,37 +207,21 @@ func (g *SubagentGroup) execute(slot *subagentSlot) {
 		Error:   res.Error,
 	})
 	g.mu.Unlock()
-	r.emit("", core.SubagentReleased{})
 }
 
-func (g *SubagentGroup) CancelSubagent(agentID string) bool {
-	return g.cancel(agentID, "", errExecutionCancelled)
-}
-
-func (g *SubagentGroup) stop(id, runID string, cause error) error {
-	if !g.cancel(id, runID, cause) {
-		return core.NewError(
-			core.ErrNotFound,
-			map[string]any{core.ErrParamResource: "agent"},
-			fmt.Errorf("active subagent %q run %q not found", id, runID),
-		)
-	}
-	return nil
-}
-
-func (g *SubagentGroup) cancel(id, runID string, cause error) bool {
+func (g *subagentGroup) CancelSubagent(agentID string) bool {
 	g.mu.Lock()
-	slot := g.slots[id]
-	if slot == nil || !slot.info.Active || (runID != "" && slot.info.RunID != runID) {
+	slot := g.slots[agentID]
+	if slot == nil || !slot.info.Active {
 		g.mu.Unlock()
 		return false
 	}
 	g.mu.Unlock()
-	slot.cancel(cause)
+	slot.cancel(errExecutionCancelled)
 	return true
 }
 
-func (g *SubagentGroup) ReportToMain(ctx context.Context, agentID, runID, text string) error {
+func (g *subagentGroup) ReportToMain(ctx context.Context, agentID, runID, text string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -265,14 +239,14 @@ func (g *SubagentGroup) ReportToMain(ctx context.Context, agentID, runID, text s
 	return nil
 }
 
-func (g *SubagentGroup) reportLocked(report tools.SubagentReport) {
+func (g *subagentGroup) reportLocked(report tools.SubagentReport) {
 	g.reports = append(g.reports, report)
 	close(g.signal)
 	g.signal = make(chan struct{})
 }
 
 // WaitSubagents 只在整次等待满足时取走报告。超时保留已到达的部分，多个等待者不能重复消费。
-func (g *SubagentGroup) WaitSubagents(
+func (g *subagentGroup) WaitSubagents(
 	ctx context.Context, ids []string, all bool,
 ) ([]tools.SubagentReport, error) {
 	wanted := make(map[string]bool, len(ids))
@@ -298,7 +272,7 @@ func (g *SubagentGroup) WaitSubagents(
 	}
 }
 
-func (g *SubagentGroup) takeReportsLocked(wanted map[string]bool, all bool) ([]tools.SubagentReport, bool, error) {
+func (g *subagentGroup) takeReportsLocked(wanted map[string]bool, all bool) ([]tools.SubagentReport, bool, error) {
 	// 以当前槽位 Active 作为是否仍在运行的唯一判据，避免非终态进展或历史终态报告误判运行中任务已结束。
 	hasActive := false
 	for id := range wanted {
@@ -330,8 +304,8 @@ func (g *SubagentGroup) takeReportsLocked(wanted map[string]bool, all bool) ([]t
 	return result, true, nil
 }
 
-// CloseAndWait 连已结算但还在投递释放事件的子任务也要等完，确保主终态是最后一个任务终态。
-func (g *SubagentGroup) CloseAndWait() {
+// closeAndWait 等待全部子任务取消并结算完毕，确保主任务在子任务全部退出后再写终态。
+func (g *subagentGroup) closeAndWait() {
 	g.mu.Lock()
 	g.closed = true
 	slots := make([]*subagentSlot, 0, len(g.slots))

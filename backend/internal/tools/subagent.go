@@ -96,42 +96,42 @@ type subagentToolSpec struct {
 
 var (
 	specListSubagents = subagentToolSpec{
-		definition: ToolDefinition{
-			Name: ToolNameListSubagents,
-			Description: "List status summaries of all active and finished subagents in the current main run " +
+		definition: newStaticToolDefinition(
+			ToolNameListSubagents,
+			"List status summaries of all active and finished subagents in the current main run "+
 				"(agentId, runId, name, definitionId, state, outcome, and active).",
-			InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-		},
+			[]byte(`{"type":"object","properties":{},"additionalProperties":false}`),
+		),
 		role:            core.AgentRolePrimary,
 		exposeInitially: true,
 	}
 	specStartSubagent = subagentToolSpec{
-		definition: ToolDefinition{
-			Name: ToolNameStartSubagent,
-			Description: "Asynchronously start an isolated, least-privilege read-only subagent for a focused task. " +
-				"definitionId is optional (defaults to delegate; use list_subagent_definitions to inspect options). " +
-				"allowedTools must explicitly list authorized read-only, approval-free delegatable tools " +
-				"(or [] for none). " +
+		definition: newStaticToolDefinition(
+			ToolNameStartSubagent,
+			"Asynchronously start an isolated, least-privilege read-only subagent for a focused task. "+
+				"definitionId is optional (defaults to delegate; use list_subagent_definitions to inspect options). "+
+				"allowedTools must explicitly list authorized read-only, approval-free delegatable tools "+
+				"(or [] for none). "+
 				"Subagents are bound to the current main run and are canceled when the main run ends or stops.",
-			InputSchema: []byte(
-				`{"type":"object","properties":{` +
-					`"name":{"type":"string","description":"Optional display name for the subagent"},` +
-					`"definitionId":{"type":"string",` +
-					`"description":"Optional role definition ID; defaults to delegate"},` +
-					`"task":{"type":"string",` +
-					`"description":"Clear, self-contained description of the delegated task"},` +
-					`"allowedTools":{"type":"array","items":{"type":"string"},` +
-					`"description":"Authorized read-only, approval-free tools granted to the subagent"}` +
+			[]byte(
+				`{"type":"object","properties":{`+
+					`"name":{"type":"string","description":"Optional display name for the subagent"},`+
+					`"definitionId":{"type":"string",`+
+					`"description":"Optional role definition ID; defaults to delegate"},`+
+					`"task":{"type":"string",`+
+					`"description":"Clear, self-contained description of the delegated task"},`+
+					`"allowedTools":{"type":"array","items":{"type":"string"},`+
+					`"description":"Authorized read-only, approval-free tools granted to the subagent"}`+
 					`},"required":["task","allowedTools"],"additionalProperties":false}`,
 			),
-		},
+		),
 		role:            core.AgentRolePrimary,
 		exposeInitially: true,
 	}
 	specWaitSubagent = subagentToolSpec{
-		definition: ToolDefinition{
-			Name: ToolNameWaitSubagent,
-			Description: fmt.Sprintf(
+		definition: newStaticToolDefinition(
+			ToolNameWaitSubagent,
+			fmt.Sprintf(
 				"Wait for specified subagents to deliver progress or final reports. "+
 					"mode=any returns on the first new report or once all finish; "+
 					"mode=all waits until all targets finish. "+
@@ -139,50 +139,50 @@ var (
 					"and does not cancel running subagents.",
 				waitSubagentTimeout/time.Second,
 			),
-			InputSchema: []byte(
-				`{"type":"object","properties":{` +
-					`"agentIds":{"type":"array","minItems":1,"items":{"type":"string"},` +
-					`"description":"List of target subagent agentIds to wait for"},` +
-					`"mode":{"type":"string","enum":["any","all"],"description":"Wait mode: any or all"}` +
+			[]byte(
+				`{"type":"object","properties":{`+
+					`"agentIds":{"type":"array","minItems":1,"items":{"type":"string"},`+
+					`"description":"List of target subagent agentIds to wait for"},`+
+					`"mode":{"type":"string","enum":["any","all"],"description":"Wait mode: any or all"}`+
 					`},"required":["agentIds","mode"],"additionalProperties":false}`,
 			),
-		},
+		),
 		role:            core.AgentRolePrimary,
 		exposeInitially: true,
 	}
 	specListSubagentDefinitions = subagentToolSpec{
-		definition: ToolDefinition{
-			Name: ToolNameListSubagentDefinitions,
-			Description: "List delegatable subagent role definition summaries (id, name, and optional description, " +
+		definition: newStaticToolDefinition(
+			ToolNameListSubagentDefinitions,
+			"List delegatable subagent role definition summaries (id, name, and optional description, "+
 				"without full instructions) for choosing start_subagent definitionId.",
-			InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-		},
+			[]byte(`{"type":"object","properties":{},"additionalProperties":false}`),
+		),
 		role: core.AgentRolePrimary,
 	}
 	specCancelSubagent = subagentToolSpec{
-		definition: ToolDefinition{
-			Name: ToolNameCancelSubagent,
-			Description: "Cancel an active subagent in the current main run that is no longer needed; " +
+		definition: newStaticToolDefinition(
+			ToolNameCancelSubagent,
+			"Cancel an active subagent in the current main run that is no longer needed; "+
 				"to change direction, cancel first and start a new subagent.",
-			InputSchema: []byte(
-				`{"type":"object","properties":{` +
-					`"agentId":{"type":"string","description":"Target subagent agentId"}` +
+			[]byte(
+				`{"type":"object","properties":{`+
+					`"agentId":{"type":"string","description":"Target subagent agentId"}`+
 					`},"required":["agentId"],"additionalProperties":false}`,
 			),
-		},
+		),
 		role: core.AgentRolePrimary,
 	}
 	specReportToMain = subagentToolSpec{
-		definition: ToolDefinition{
-			Name: ToolNameReportToMain,
-			Description: "Send an intermediate plain-text progress report to the main agent for wait_subagent. " +
+		definition: newStaticToolDefinition(
+			ToolNameReportToMain,
+			"Send an intermediate plain-text progress report to the main agent for wait_subagent. "+
 				"Final outcomes on completion, failure, or cancellation are reported automatically; do not duplicate.",
-			InputSchema: []byte(
-				`{"type":"object","properties":{` +
-					`"text":{"type":"string","description":"Plain-text intermediate progress update"}` +
+			[]byte(
+				`{"type":"object","properties":{`+
+					`"text":{"type":"string","description":"Plain-text intermediate progress update"}`+
 					`},"required":["text"],"additionalProperties":false}`,
 			),
-		},
+		),
 		role:            core.AgentRoleSubagent,
 		exposeInitially: true,
 	}
@@ -215,49 +215,53 @@ func SubagentDescriptors(role core.AgentRole) []ToolDescriptor {
 func NewSubagentTools(host SubagentRuntime) []Tool {
 	return []Tool{
 		Function[struct{}]{
-			Name:             specListSubagents.definition.Name,
-			Description:      specListSubagents.definition.Description,
-			InputSchema:      specListSubagents.definition.InputSchema,
-			Role:             specListSubagents.role,
-			InitiallyExposed: specListSubagents.exposeInitially,
-			IsReadOnly:       true,
-			SkipApproval:     true,
+			Name:              specListSubagents.definition.Name,
+			Description:       specListSubagents.definition.Description,
+			InputSchema:       specListSubagents.definition.InputSchema,
+			InputSchemaObject: specListSubagents.definition.InputSchemaObject,
+			Role:              specListSubagents.role,
+			InitiallyExposed:  specListSubagents.exposeInitially,
+			IsReadOnly:        true,
+			SkipApproval:      true,
 			Execute: func(_ context.Context, _ struct{}, _ Environment) ToolResult {
 				return jsonResult(map[string][]SubagentInfo{"subagents": host.ListSubagents()})
 			},
 		},
 		Function[SubagentAssignment]{
-			Name:             specStartSubagent.definition.Name,
-			Description:      specStartSubagent.definition.Description,
-			InputSchema:      specStartSubagent.definition.InputSchema,
-			Role:             specStartSubagent.role,
-			InitiallyExposed: specStartSubagent.exposeInitially,
-			SkipApproval:     true,
-			PrepareArguments: prepareStartSubagentArguments,
+			Name:              specStartSubagent.definition.Name,
+			Description:       specStartSubagent.definition.Description,
+			InputSchema:       specStartSubagent.definition.InputSchema,
+			InputSchemaObject: specStartSubagent.definition.InputSchemaObject,
+			Role:              specStartSubagent.role,
+			InitiallyExposed:  specStartSubagent.exposeInitially,
+			SkipApproval:      true,
+			PrepareArguments:  prepareStartSubagentArguments,
 			Execute: func(ctx context.Context, args SubagentAssignment, env Environment) ToolResult {
 				return startSubagent(ctx, host, env.CallID, args)
 			},
 		},
 		Function[waitSubagentArguments]{
-			Name:             specWaitSubagent.definition.Name,
-			Description:      specWaitSubagent.definition.Description,
-			InputSchema:      specWaitSubagent.definition.InputSchema,
-			Role:             specWaitSubagent.role,
-			InitiallyExposed: specWaitSubagent.exposeInitially,
-			SkipApproval:     true,
-			PrepareArguments: prepareWaitSubagentArguments,
+			Name:              specWaitSubagent.definition.Name,
+			Description:       specWaitSubagent.definition.Description,
+			InputSchema:       specWaitSubagent.definition.InputSchema,
+			InputSchemaObject: specWaitSubagent.definition.InputSchemaObject,
+			Role:              specWaitSubagent.role,
+			InitiallyExposed:  specWaitSubagent.exposeInitially,
+			SkipApproval:      true,
+			PrepareArguments:  prepareWaitSubagentArguments,
 			Execute: func(ctx context.Context, args waitSubagentArguments, _ Environment) ToolResult {
 				return waitForSubagents(ctx, host, args)
 			},
 		},
 		Function[struct{}]{
-			Name:             specListSubagentDefinitions.definition.Name,
-			Description:      specListSubagentDefinitions.definition.Description,
-			InputSchema:      specListSubagentDefinitions.definition.InputSchema,
-			Role:             specListSubagentDefinitions.role,
-			InitiallyExposed: specListSubagentDefinitions.exposeInitially,
-			IsReadOnly:       true,
-			SkipApproval:     true,
+			Name:              specListSubagentDefinitions.definition.Name,
+			Description:       specListSubagentDefinitions.definition.Description,
+			InputSchema:       specListSubagentDefinitions.definition.InputSchema,
+			InputSchemaObject: specListSubagentDefinitions.definition.InputSchemaObject,
+			Role:              specListSubagentDefinitions.role,
+			InitiallyExposed:  specListSubagentDefinitions.exposeInitially,
+			IsReadOnly:        true,
+			SkipApproval:      true,
 			Execute: func(_ context.Context, _ struct{}, _ Environment) ToolResult {
 				return jsonResult(map[string][]SubagentDefinition{
 					"definitions": host.ListSubagentDefinitions(),
@@ -265,12 +269,13 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			},
 		},
 		Function[cancelSubagentArguments]{
-			Name:             specCancelSubagent.definition.Name,
-			Description:      specCancelSubagent.definition.Description,
-			InputSchema:      specCancelSubagent.definition.InputSchema,
-			Role:             specCancelSubagent.role,
-			InitiallyExposed: specCancelSubagent.exposeInitially,
-			SkipApproval:     true,
+			Name:              specCancelSubagent.definition.Name,
+			Description:       specCancelSubagent.definition.Description,
+			InputSchema:       specCancelSubagent.definition.InputSchema,
+			InputSchemaObject: specCancelSubagent.definition.InputSchemaObject,
+			Role:              specCancelSubagent.role,
+			InitiallyExposed:  specCancelSubagent.exposeInitially,
+			SkipApproval:      true,
 			PrepareArguments: func(args cancelSubagentArguments, _ Environment) (cancelSubagentArguments, *CallError) {
 				if strings.TrimSpace(args.AgentID) == "" {
 					return args, invalidToolCallError(
@@ -300,12 +305,13 @@ func NewSubagentTools(host SubagentRuntime) []Tool {
 			},
 		},
 		Function[reportToMainArguments]{
-			Name:             specReportToMain.definition.Name,
-			Description:      specReportToMain.definition.Description,
-			InputSchema:      specReportToMain.definition.InputSchema,
-			Role:             specReportToMain.role,
-			InitiallyExposed: specReportToMain.exposeInitially,
-			SkipApproval:     true,
+			Name:              specReportToMain.definition.Name,
+			Description:       specReportToMain.definition.Description,
+			InputSchema:       specReportToMain.definition.InputSchema,
+			InputSchemaObject: specReportToMain.definition.InputSchemaObject,
+			Role:              specReportToMain.role,
+			InitiallyExposed:  specReportToMain.exposeInitially,
+			SkipApproval:      true,
 			PrepareArguments: func(args reportToMainArguments, _ Environment) (reportToMainArguments, *CallError) {
 				if strings.TrimSpace(args.Text) == "" {
 					return args, invalidToolCallError("text", "required", "report_to_main requires text.", nil)

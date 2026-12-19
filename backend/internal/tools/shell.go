@@ -184,18 +184,20 @@ func powerShellDescription(edition PowerShellEdition, exposeInitially bool) stri
 }
 
 func newShellTool(spec shellRunnerSpec) Tool {
+	schema := json.RawMessage(fmt.Sprintf(
+		shellInputSchema,
+		spec.maxCommandBytes,
+		shellMaxTimeoutSeconds,
+		shellDefaultTimeoutSeconds,
+		spec.commandFieldDesc,
+	))
 	return Function[shellArguments]{
-		Name:             spec.toolName,
-		Role:             core.AgentRolePrimary,
-		InitiallyExposed: spec.exposeInitially,
-		Description:      spec.description,
-		InputSchema: json.RawMessage(fmt.Sprintf(
-			shellInputSchema,
-			spec.maxCommandBytes,
-			shellMaxTimeoutSeconds,
-			shellDefaultTimeoutSeconds,
-			spec.commandFieldDesc,
-		)),
+		Name:              spec.toolName,
+		Role:              core.AgentRolePrimary,
+		InitiallyExposed:  spec.exposeInitially,
+		Description:       spec.description,
+		InputSchema:       schema,
+		InputSchemaObject: decodeStaticSchemaObject(schema),
 		DefaultArguments: func() shellArguments {
 			return shellArguments{
 				Path:    ".",

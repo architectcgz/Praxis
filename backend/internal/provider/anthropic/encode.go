@@ -2,7 +2,6 @@ package anthropicmessages
 
 import (
 	"encoding/json"
-	"fmt"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	"github.com/anthropics/anthropic-sdk-go/v2/packages/param"
@@ -30,7 +29,7 @@ type encodedBlock struct {
 }
 
 // buildParams 共享非流式与流式请求编码，构造官方 SDK MessageNewParams。
-func buildParams(request provider.Request) (anthropic.MessageNewParams, bool, error) {
+func buildParams(request provider.Request) (anthropic.MessageNewParams, bool) {
 	deferredNames := make(map[string]bool, len(request.DeferredTools))
 	for _, tool := range request.DeferredTools {
 		deferredNames[tool.Name] = true
@@ -67,13 +66,9 @@ func buildParams(request provider.Request) (anthropic.MessageNewParams, bool, er
 	}
 
 	if schema := request.OutputSchema; schema != nil {
-		schemaObj, err := provider.DecodeSchemaObject(schema.Schema)
-		if err != nil {
-			return anthropic.MessageNewParams{}, false, fmt.Errorf("encode anthropic output schema: %w", err)
-		}
 		// 格式与 effort 共用 output_config，仅填充 Format 字段以保留已设置的推理强度。
 		params.OutputConfig.Format = anthropic.JSONOutputFormatParam{
-			Schema: schemaObj,
+			Schema: schema.SchemaObject,
 		}
 	}
 
@@ -107,7 +102,7 @@ func buildParams(request provider.Request) (anthropic.MessageNewParams, bool, er
 		params.Tools = append(params.Tools, anthropic.ToolUnionParam{OfTool: toolParam})
 	}
 
-	return params, len(params.Tools) > 0, nil
+	return params, len(params.Tools) > 0
 }
 
 // encodeMessages 将历史块平铺编码并按相邻同角色合并消息；合并后的 user 消息里 tool_result 排在用户文本前。

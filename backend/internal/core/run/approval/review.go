@@ -67,11 +67,17 @@ type reviewResult struct {
 }
 
 func newReviewFormat() reviewFormat {
+	raw := json.RawMessage(fmt.Sprintf(riskReviewSchema, reviewTargetReasonChars))
+	var schemaObj map[string]any
+	if err := json.Unmarshal(raw, &schemaObj); err != nil || schemaObj == nil {
+		panic(fmt.Sprintf("decode static risk review schema: %v", err))
+	}
 	return reviewFormat{
 		prompt: fmt.Sprintf(riskReviewPrompt, reviewTargetReasonChars),
 		schema: provider.OutputSchema{
-			Name:   "risk_assessment",
-			Schema: json.RawMessage(fmt.Sprintf(riskReviewSchema, reviewTargetReasonChars)),
+			Name:         "risk_assessment",
+			Schema:       raw,
+			SchemaObject: schemaObj,
 		},
 	}
 }
@@ -94,13 +100,6 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewResult, 
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return result, ctxErr
-		}
-		if errors.Is(context.Cause(reviewCtx), errReviewTimeout) && core.CodeOf(err) != core.ErrExecutionTimeout {
-			err = core.NewError(
-				core.ErrExecutionTimeout,
-				map[string]any{core.ErrParamStage: string(core.ModelStageRiskReview)},
-				fmt.Errorf("%w: %v", errReviewTimeout, err),
-			)
 		}
 		r.logReviewFallback(req, result.attempts, "model review request failed", err)
 		return result, nil

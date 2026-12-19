@@ -1,7 +1,6 @@
 package openaichat
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/openai/openai-go/v4"
@@ -14,7 +13,7 @@ import (
 const reasoningLevelOff = "off"
 
 // buildParams 共享非流式与流式请求编码，仅在流式模式下附加 stream_options.include_usage。
-func buildParams(request provider.Request, stream bool) (openai.ChatCompletionNewParams, bool, error) {
+func buildParams(request provider.Request, stream bool) (openai.ChatCompletionNewParams, bool) {
 	params := openai.ChatCompletionNewParams{
 		Model:               shared.ChatModel(request.Model.ModelID),
 		Messages:            encodeMessages(request.SystemPrompt, request.Messages),
@@ -34,15 +33,11 @@ func buildParams(request provider.Request, stream bool) (openai.ChatCompletionNe
 		params.ReasoningEffort = shared.ReasoningEffort(reasoning)
 	}
 	if schema := request.OutputSchema; schema != nil {
-		schemaObj, err := provider.DecodeSchemaObject(schema.Schema)
-		if err != nil {
-			return openai.ChatCompletionNewParams{}, false, fmt.Errorf("encode openai chat output schema: %w", err)
-		}
 		params.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
 			OfJSONSchema: &shared.ResponseFormatJSONSchemaParam{
 				JSONSchema: shared.ResponseFormatJSONSchemaJSONSchemaParam{
 					Name:   schema.Name,
-					Schema: schemaObj,
+					Schema: schema.SchemaObject,
 					Strict: openai.Bool(true),
 				},
 			},
@@ -53,22 +48,14 @@ func buildParams(request provider.Request, stream bool) (openai.ChatCompletionNe
 	if len(activeTools) > 0 {
 		params.Tools = make([]openai.ChatCompletionToolUnionParam, 0, len(activeTools))
 		for _, tool := range activeTools {
-			schemaObj, err := provider.DecodeSchemaObject(tool.InputSchema)
-			if err != nil {
-				return openai.ChatCompletionNewParams{}, false, fmt.Errorf(
-					"encode openai chat tool %q schema: %w",
-					tool.Name,
-					err,
-				)
-			}
 			params.Tools = append(params.Tools, openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{
 				Name:        tool.Name,
 				Description: openai.String(tool.Description),
-				Parameters:  shared.FunctionParameters(schemaObj),
+				Parameters:  shared.FunctionParameters(tool.InputSchemaObject),
 			}))
 		}
 	}
-	return params, len(activeTools) > 0, nil
+	return params, len(activeTools) > 0
 }
 
 // encodeMessages 编码系统提示词与历史消息，跳过 thinking 与不回传的 reasoning_state。

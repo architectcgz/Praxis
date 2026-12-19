@@ -12,11 +12,10 @@ import (
 )
 
 var (
-	// 区分主/子精准用户停止与退出、关页或主子级联取消；子任务上下文由主任务派生，
-	// 独立哨兵使主任务停止级联到子任务时自动归类为 execution_cancelled，不与子任务被精准停止混淆。
-	errMainUserStopped     = errors.New("main run stopped by user")
-	errSubagentUserStopped = errors.New("subagent run stopped by user")
-	errExecutionCancelled  = errors.New("run cancelled by lifecycle")
+	// 区分主任务用户停止与退出、关页或主子级联取消；子任务上下文由主任务派生，
+	// 仅主任务在命中 errMainUserStopped 时归类为 request_canceled，子任务级联取消统一归类为 execution_cancelled。
+	errMainUserStopped    = errors.New("main run stopped by user")
+	errExecutionCancelled = errors.New("run cancelled by lifecycle")
 	// 隔离内部模型阶段超时与外层调用方上下文超时，避免子 context.DeadlineExceeded 外泄至外层边界。
 	errStageTimeout = errors.New("model stage exceeded timeout")
 )
@@ -33,13 +32,10 @@ func (r *agentRun) settle(err error) MainRunResult {
 		DurationMS: timing.DurationMS,
 		Run:        stats,
 	}
-	state := core.AgentIdle
 	if interrupted(r.ctx, err) {
-		state = core.AgentInterrupted
 		summary.Outcome = core.RunOutcomeInterrupted
 		summary.Error = &core.Failure{Code: string(r.cancelCode())}
 	} else if err != nil {
-		state = core.AgentFailed
 		summary.Outcome = core.RunOutcomeFailed
 		summary.Error = new(runFailure(err, "", r.cancelCode(), core.ErrExecutionFailed))
 		slog.Warn("run failed", "run", r.id, "code", summary.Error.Code)
@@ -51,21 +47,10 @@ func (r *agentRun) settle(err error) MainRunResult {
 	if committed {
 		totals = nextTotals
 		r.agent.RecordSettlement(summary.Outcome, totals)
-		r.emit("", core.RunEnded{
-			StartedAt:  timing.StartedAt,
-			EndedAt:    timing.FinishedAt,
-			DurationMS: timing.DurationMS,
-			State:      state,
-			Outcome:    summary.Outcome,
-			Error:      summary.Error,
-			Run:        stats,
-			Total:      totals,
-		})
 	} else {
 		slog.Error("run settlement failed", "run", r.id, "error", writeErr)
 		summary.Outcome = core.RunOutcomeFailed
 		summary.Error = &core.Failure{Code: string(core.ErrExecutionStorageError)}
-		r.emit("", core.RunExitedUncommitted{State: core.AgentFailed, Error: *summary.Error})
 	}
 	result := hook.RunResult{
 		SessionID:   r.sess.ID(),
@@ -92,17 +77,12 @@ func (r *agentRun) settle(err error) MainRunResult {
 		FinalText:  r.finalText,
 		Error:      summary.Error,
 		Stats:      stats,
-		Totals:     totals,
 		DurationMS: timing.DurationMS,
 	}
 }
 
 func (r *agentRun) cancelCode() core.ErrorCode {
-	expected := errSubagentUserStopped
-	if r.children != nil {
-		expected = errMainUserStopped
-	}
-	if errors.Is(context.Cause(r.ctx), expected) {
+	if r.children != nil && errors.Is(context.Cause(r.ctx), errMainUserStopped) {
 		return core.ErrRequestCanceled
 	}
 	return core.ErrExecutionCancelled
@@ -186,7 +166,7 @@ func normalizeStageTimeout(
 	stage core.ModelRequestStage,
 	err error,
 ) error {
-	if err == nil || isStorageError(err) {
+	if isStorageError(err) {
 		return err
 	}
 	if parentErr := parentCtx.Err(); parentErr != nil {
@@ -234,10 +214,8 @@ func stageTimeoutError(stage core.ModelRequestStage, stageCtx context.Context, e
 }
 
 func stageTimeoutCause(stageCtx context.Context) error {
-	if stageCtx != nil {
-		if cause := context.Cause(stageCtx); cause != nil && !errors.Is(cause, context.DeadlineExceeded) {
-			return cause
-		}
+	if cause := context.Cause(stageCtx); cause != nil && !errors.Is(cause, context.DeadlineExceeded) {
+		return cause
 	}
 	return errStageTimeout
 }

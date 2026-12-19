@@ -1,11 +1,10 @@
-// Package provider 定义统一模型协议抽象接口、请求/响应/流事件契约、用量校验、Schema 对象解码、跨协议工具 ID 映射与体积估算。
+// Package provider 定义统一模型协议抽象接口、请求/响应/流事件契约、用量校验、跨协议工具 ID 映射与体积估算。
 package provider
 
 import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"slices"
 	"unicode/utf8"
@@ -23,10 +22,11 @@ type ToolCall struct {
 	Arguments string
 }
 
-// OutputSchema 定义结构化输出的 Schema 名称与 JSON Schema 载荷，不含协议专属字段。
+// OutputSchema 定义结构化输出的 Schema 名称、JSON Schema 载荷与预解码对象，不含协议专属字段。
 type OutputSchema struct {
-	Name   string
-	Schema json.RawMessage
+	Name         string
+	Schema       json.RawMessage
+	SchemaObject map[string]any
 }
 
 // Request 是发送给 Provider 的协议中立单次模型请求，不含 API Key 与业务运行标识；
@@ -277,18 +277,6 @@ func estimateToolDefinitionTokens(def tools.ToolDefinition) int {
 	return EstimateTextTokens(def.Name) +
 		EstimateTextTokens(def.Description) +
 		EstimateTextTokens(string(def.InputSchema)) + 8
-}
-
-// DecodeSchemaObject 将 JSON Schema 字节解码为顶层对象映射，拒绝 null 或非对象载荷。
-func DecodeSchemaObject(raw json.RawMessage) (map[string]any, error) {
-	var object map[string]any
-	if err := json.Unmarshal(raw, &object); err != nil {
-		return nil, err
-	}
-	if object == nil {
-		return nil, fmt.Errorf("JSON schema must be an object")
-	}
-	return object, nil
 }
 
 // ValidateUsage 校验解码后的可选用量计数不包含负数；发现负数时记录脱敏日志并返回 false，防止写入存储边界触发损坏错。

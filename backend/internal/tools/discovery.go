@@ -13,42 +13,47 @@ type listedTool struct {
 	Loaded      bool   `json:"loaded"`
 }
 
+var (
+	listToolsDef = newStaticToolDefinition(
+		ToolNameListTools,
+		"List tools authorized for this run, including name, description, delegatable, and loaded. "+
+			"Tools with loaded=false must be loaded via load_tools before calling in subsequent turns; "+
+			"delegatable=true indicates read-only, approval-free tools that may be granted to subagents.",
+		[]byte(`{"type":"object","properties":{},"additionalProperties":false}`),
+	)
+	loadToolsDef = newStaticToolDefinition(
+		ToolNameLoadTools,
+		"Atomically load deferred tools authorized for this run by name. "+
+			"Pass a non-empty array of tool names to make them callable from the next turn; "+
+			"the whole batch is rejected if any tool name is unavailable.",
+		[]byte(
+			`{"type":"object","properties":{"names":{"type":"array","minItems":1,`+
+				`"items":{"type":"string"},"description":"List of deferred tool names to load"}},`+
+				`"required":["names"],"additionalProperties":false}`,
+		),
+	)
+)
+
 // listToolsDefinition 返回系统内置元工具 list_tools 的只读定义。
 func listToolsDefinition() ToolDefinition {
-	return ToolDefinition{
-		Name: ToolNameListTools,
-		Description: "List tools authorized for this run, including name, description, delegatable, and loaded. " +
-			"Tools with loaded=false must be loaded via load_tools before calling in subsequent turns; " +
-			"delegatable=true indicates read-only, approval-free tools that may be granted to subagents.",
-		InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`),
-	}
+	return listToolsDef
 }
 
 // loadToolsDefinition 返回系统内置元工具 load_tools 的只读定义。
 func loadToolsDefinition() ToolDefinition {
-	return ToolDefinition{
-		Name: ToolNameLoadTools,
-		Description: "Atomically load deferred tools authorized for this run by name. " +
-			"Pass a non-empty array of tool names to make them callable from the next turn; " +
-			"the whole batch is rejected if any tool name is unavailable.",
-		InputSchema: []byte(
-			`{"type":"object","properties":{"names":{"type":"array","minItems":1,` +
-				`"items":{"type":"string"},"description":"List of deferred tool names to load"}},` +
-				`"required":["names"],"additionalProperties":false}`,
-		),
-	}
+	return loadToolsDef
 }
 
 // newListTools 构造绑定当前工具目录快照的 list_tools 系统元工具。
 func newListTools(list func() []listedTool) Tool {
-	definition := listToolsDefinition()
 	return Function[struct{}]{
-		Name:             definition.Name,
-		Description:      definition.Description,
-		InputSchema:      definition.InputSchema,
-		IsReadOnly:       true,
-		SkipApproval:     true,
-		InitiallyExposed: true,
+		Name:              listToolsDef.Name,
+		Description:       listToolsDef.Description,
+		InputSchema:       listToolsDef.InputSchema,
+		InputSchemaObject: listToolsDef.InputSchemaObject,
+		IsReadOnly:        true,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
 		Execute: func(_ context.Context, _ struct{}, _ Environment) ToolResult {
 			return jsonResult(listToolsResult{Tools: list()})
 		},
@@ -57,14 +62,14 @@ func newListTools(list func() []listedTool) Tool {
 
 // newLoadTools 构造原子加载延迟工具的 load_tools 系统元工具；load 须返回去重升序的工具列表。
 func newLoadTools(load func([]string) ([]Tool, *CallError)) Tool {
-	definition := loadToolsDefinition()
 	return Function[loadToolsArguments]{
-		Name:             definition.Name,
-		Description:      definition.Description,
-		InputSchema:      definition.InputSchema,
-		SkipApproval:     true,
-		InitiallyExposed: true,
-		PrepareArguments: prepareLoadToolsArguments,
+		Name:              loadToolsDef.Name,
+		Description:       loadToolsDef.Description,
+		InputSchema:       loadToolsDef.InputSchema,
+		InputSchemaObject: loadToolsDef.InputSchemaObject,
+		SkipApproval:      true,
+		InitiallyExposed:  true,
+		PrepareArguments:  prepareLoadToolsArguments,
 		Execute: func(_ context.Context, args loadToolsArguments, _ Environment) ToolResult {
 			loadedTools, callErr := load(args.Names)
 			if callErr != nil {

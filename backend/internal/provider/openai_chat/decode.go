@@ -172,9 +172,6 @@ func decodeStream(
 	if err := stream.Err(); err != nil {
 		return "", openaisdk.StreamReadError(ctx, protocolName, err)
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
 	if finishReason == "" {
 		return "", httpclient.ProviderError(
 			nil,
