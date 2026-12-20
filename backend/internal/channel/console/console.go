@@ -147,7 +147,7 @@ func (c *Channel) Send(_ context.Context, target channel.OutboundTarget, text st
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	speaker := displaySpeaker(target)
+	speaker := displaySpeaker(target.AgentName, target.AgentID)
 	if target.ReplyAnchor == "" {
 		if speaker != "" {
 			_, err := fmt.Fprintf(c.out, "\n[%s 主动消息]\n%s\n\n> ", speaker, text)
@@ -168,7 +168,7 @@ func (c *Channel) Send(_ context.Context, target channel.OutboundTarget, text st
 func (c *Channel) BeginStream(_ context.Context, target channel.OutboundTarget) (channel.StreamWriter, error) {
 	return &consoleStream{
 		ch:      c,
-		speaker: displaySpeaker(target),
+		speaker: displaySpeaker(target.AgentName, target.AgentID),
 	}, nil
 }
 
@@ -178,11 +178,11 @@ func (c *Channel) printPrompt() {
 	_, _ = fmt.Fprint(c.out, "> ")
 }
 
-func displaySpeaker(target channel.OutboundTarget) string {
-	if name := strings.TrimSpace(target.AgentName); name != "" {
+func displaySpeaker(agentName, agentID string) string {
+	if name := strings.TrimSpace(agentName); name != "" {
 		return name
 	}
-	return strings.TrimSpace(target.AgentID)
+	return strings.TrimSpace(agentID)
 }
 
 // parseLeadingAgentMention 解析本地调试输入开头的 "@agent 正文" 前缀；无合法前缀时原样返回。

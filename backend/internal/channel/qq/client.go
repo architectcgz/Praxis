@@ -25,10 +25,11 @@ import (
 const (
 	// MaxMessageRunes 是 QQ 开放平台单条文本或流式消息的安全字符上限。
 	MaxMessageRunes = 1800
-	// PassiveAnchorTTL 是被动回复 msg_id 的本地安全有效期（预留 30 秒缓冲应对时钟偏差）。
-	PassiveAnchorTTL = 4*time.Minute + 30*time.Second
-	// MaxPassiveReplies 是单个被动回复 msg_id 允许的最大回复次数（msg_seq 1..5）。
-	MaxPassiveReplies = 5
+
+	// passiveAnchorTTL 是被动回复 msg_id 的本地安全有效期（预留 30 秒缓冲应对时钟偏差）。
+	passiveAnchorTTL = 4*time.Minute + 30*time.Second
+	// maxPassiveReplies 是单个被动回复 msg_id 允许的最大回复次数（msg_seq 1..5）。
+	maxPassiveReplies = 5
 
 	tokenEndpoint      = "https://bots.qq.com/app/getAppAccessToken"
 	prodAPIBase        = "https://api.bot.qq.com"
@@ -40,23 +41,23 @@ const (
 )
 
 var (
-	// ErrPassiveAnchorUnavailable 表示当前不存在未过期且有剩余配额的被动回复锚点。
-	ErrPassiveAnchorUnavailable = errors.New("qq passive anchor expired or exhausted")
-	// ErrStreamTextTooLong 表示流式帧文本超出了 QQ 单条消息字符上限。
-	ErrStreamTextTooLong = errors.New("qq stream message exceeds max rune limit")
+	// errPassiveAnchorUnavailable 表示当前不存在未过期且有剩余配额的被动回复锚点。
+	errPassiveAnchorUnavailable = errors.New("qq passive anchor expired or exhausted")
+	// errStreamTextTooLong 表示流式帧文本超出了 QQ 单条消息字符上限。
+	errStreamTextTooLong = errors.New("qq stream message exceeds max rune limit")
 )
 
 type apiError struct {
-	StatusCode int
-	Code       int
-	Message    string
+	statusCode int
+	code       int
+	message    string
 }
 
 func (e *apiError) Error() string {
-	if e.Code != 0 || e.Message != "" {
-		return fmt.Sprintf("qq api HTTP %d (code %d): %s", e.StatusCode, e.Code, e.Message)
+	if e.code != 0 || e.message != "" {
+		return fmt.Sprintf("qq api HTTP %d (code %d): %s", e.statusCode, e.code, e.message)
 	}
-	return fmt.Sprintf("qq api returned HTTP %d", e.StatusCode)
+	return fmt.Sprintf("qq api returned HTTP %d", e.statusCode)
 }
 
 func isAPIRejection(err error) bool {
@@ -64,36 +65,36 @@ func isAPIRejection(err error) bool {
 	return ok
 }
 
-// TokenProvider 负责单个 QQ 机器人的 AppAccessToken 缓存、5 分钟提前续期与无锁 I/O 单飞刷新。
-type TokenProvider struct {
+// tokenProvider 负责单个 QQ 机器人的 AppAccessToken 缓存、5 分钟提前续期与无锁 I/O 单飞刷新。
+type tokenProvider struct {
 	appID        string
 	clientSecret string
 	httpClient   *http.Client
 
 	mu       sync.Mutex
-	token    string
+	tokenVal string
 	expiry   time.Time
 	inflight chan struct{}
 }
 
-// NewTokenProvider 构造指定 QQ 机器人凭据的访问令牌提供器。
-func NewTokenProvider(appID, clientSecret string, httpClient *http.Client) *TokenProvider {
+// newTokenProvider 构造指定 QQ 机器人凭据的访问令牌提供器。
+func newTokenProvider(appID, clientSecret string, httpClient *http.Client) *tokenProvider {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	return &TokenProvider{
+	return &tokenProvider{
 		appID:        appID,
 		clientSecret: clientSecret,
 		httpClient:   httpClient,
 	}
 }
 
-// Token 返回未临期的缓存访问令牌；到期前 5 分钟自动单飞刷新，持有锁期间不执行网络 I/O。
-func (p *TokenProvider) Token(ctx context.Context) (string, error) {
+// token 返回未临期的缓存访问令牌；到期前 5 分钟自动单飞刷新，持有锁期间不执行网络 I/O。
+func (p *tokenProvider) token(ctx context.Context) (string, error) {
 	for {
 		p.mu.Lock()
-		if p.token != "" && time.Now().Add(tokenRefreshMargin).Before(p.expiry) {
-			tok := p.token
+		if p.tokenVal != "" && time.Now().Add(tokenRefreshMargin).Before(p.expiry) {
+			tok := p.tokenVal
 			p.mu.Unlock()
 			return tok, nil
 		}
@@ -115,7 +116,7 @@ func (p *TokenProvider) Token(ctx context.Context) (string, error) {
 
 		p.mu.Lock()
 		if err == nil {
-			p.token = tok
+			p.tokenVal = tok
 			p.expiry = time.Now().Add(ttl)
 		}
 		p.inflight = nil
@@ -128,17 +129,17 @@ func (p *TokenProvider) Token(ctx context.Context) (string, error) {
 	}
 }
 
-// Invalidate 使过期的访问令牌失效；若传入 staleToken，仅在缓存令牌与之匹配时清空，避免误清刚刷新的令牌。
-func (p *TokenProvider) Invalidate(staleToken string) {
+// invalidate 使过期的访问令牌失效；若传入 staleToken，仅在缓存令牌与之匹配时清空，避免误清刚刷新的令牌。
+func (p *tokenProvider) invalidate(staleToken string) {
 	p.mu.Lock()
-	if staleToken == "" || p.token == staleToken {
-		p.token = ""
+	if staleToken == "" || p.tokenVal == staleToken {
+		p.tokenVal = ""
 		p.expiry = time.Time{}
 	}
 	p.mu.Unlock()
 }
 
-func (p *TokenProvider) fetchToken(ctx context.Context) (string, time.Duration, error) {
+func (p *tokenProvider) fetchToken(ctx context.Context) (string, time.Duration, error) {
 	reqBody, err := json.Marshal(struct {
 		AppID        string `json:"appId"`
 		ClientSecret string `json:"clientSecret"`
@@ -193,12 +194,12 @@ type passiveSlot struct {
 	usedSeq    int
 }
 
-// Client 封装单个 QQ 官方机器人的 v2 HTTP API 客户端、Markdown 能力探测缓存与被动回复配额跟踪。
-type Client struct {
+// client 封装单个 QQ 官方机器人的 v2 HTTP API 客户端、Markdown 能力探测缓存与被动回复配额跟踪。
+type client struct {
 	cfg        config.QQBotConfig
 	apiBase    string
 	httpClient *http.Client
-	tokens     *TokenProvider
+	tokens     *tokenProvider
 
 	markdownDisabled atomic.Bool
 
@@ -207,8 +208,8 @@ type Client struct {
 	passiveOrder []string
 }
 
-// NewClient 构造单个 QQ 官方机器人客户端实例。
-func NewClient(cfg config.QQBotConfig, httpClient *http.Client) *Client {
+// newClient 构造单个 QQ 官方机器人客户端实例。
+func newClient(cfg config.QQBotConfig, httpClient *http.Client) *client {
 	apiBase := prodAPIBase
 	if cfg.Sandbox {
 		apiBase = sandboxAPIBase
@@ -216,11 +217,11 @@ func NewClient(cfg config.QQBotConfig, httpClient *http.Client) *Client {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	c := &Client{
+	c := &client{
 		cfg:          cfg,
 		apiBase:      apiBase,
 		httpClient:   httpClient,
-		tokens:       NewTokenProvider(cfg.AppID, cfg.ClientSecret, httpClient),
+		tokens:       newTokenProvider(cfg.AppID, cfg.ClientSecret, httpClient),
 		passiveSlots: make(map[string]*passiveSlot),
 	}
 	if cfg.Markdown == config.QQMarkdownOff {
@@ -229,17 +230,11 @@ func NewClient(cfg config.QQBotConfig, httpClient *http.Client) *Client {
 	return c
 }
 
-// BotID 返回机器人配置 ID。
-func (c *Client) BotID() string { return c.cfg.ID }
+// botID 返回机器人配置 ID。
+func (c *client) botID() string { return c.cfg.ID }
 
-// AgentID 返回机器人绑定的智能体 ID。
-func (c *Client) AgentID() string { return c.cfg.AgentID }
-
-// Config 返回当前机器人的只读配置副本。
-func (c *Client) Config() config.QQBotConfig { return c.cfg }
-
-// RecordInboundMsg 记录入站消息 ID 的本地接收时间，供被动回复窗口（4m30s / 5 次）校验使用。
-func (c *Client) RecordInboundMsg(msgID string, receivedAt time.Time) {
+// recordInboundMsg 记录入站消息 ID 的本地接收时间，供被动回复窗口（4m30s / 5 次）校验使用。
+func (c *client) recordInboundMsg(msgID string, receivedAt time.Time) {
 	if msgID == "" {
 		return
 	}
@@ -257,8 +252,8 @@ func (c *Client) RecordInboundMsg(msgID string, receivedAt time.Time) {
 	})
 }
 
-// ReservePassiveSeq 为指定 msgID 申请下一个被动回复序号（1..5）；若锚点过期或耗尽则返回 false。
-func (c *Client) ReservePassiveSeq(msgID string) (int, bool) {
+// reservePassiveSeq 为指定 msgID 申请下一个被动回复序号（1..5）；若锚点过期或耗尽则返回 false。
+func (c *client) reservePassiveSeq(msgID string) (int, bool) {
 	if msgID == "" {
 		return 0, false
 	}
@@ -275,15 +270,15 @@ func (c *Client) ReservePassiveSeq(msgID string) (int, bool) {
 		c.insertPassiveSlotLocked(msgID, slot)
 		return 1, true
 	}
-	if now.Sub(slot.receivedAt) >= PassiveAnchorTTL || slot.usedSeq >= MaxPassiveReplies {
+	if now.Sub(slot.receivedAt) >= passiveAnchorTTL || slot.usedSeq >= maxPassiveReplies {
 		return 0, false
 	}
 	slot.usedSeq++
 	return slot.usedSeq, true
 }
 
-// AdvancePassiveSeq 将指定 msgID 的已用序号同步至不低于 seq，保持与 RoomAnchorPool 状态一致。
-func (c *Client) AdvancePassiveSeq(msgID string, seq int) {
+// advancePassiveSeq 将指定 msgID 的已用序号同步至不低于 seq，保持与 roomAnchorPool 状态一致。
+func (c *client) advancePassiveSeq(msgID string, seq int) {
 	if msgID == "" || seq <= 0 {
 		return
 	}
@@ -303,8 +298,8 @@ func (c *Client) AdvancePassiveSeq(msgID string, seq int) {
 	}
 }
 
-// UsedPassiveSeq 返回指定 msgID 当前已消耗的被动回复序号。
-func (c *Client) UsedPassiveSeq(msgID string) int {
+// usedPassiveSeq 返回指定 msgID 当前已消耗的被动回复序号。
+func (c *client) usedPassiveSeq(msgID string) int {
 	if msgID == "" {
 		return 0
 	}
@@ -316,7 +311,7 @@ func (c *Client) UsedPassiveSeq(msgID string) int {
 	return 0
 }
 
-func (c *Client) insertPassiveSlotLocked(msgID string, slot *passiveSlot) {
+func (c *client) insertPassiveSlotLocked(msgID string, slot *passiveSlot) {
 	if len(c.passiveOrder) >= passiveCacheCap {
 		oldest := c.passiveOrder[0]
 		c.passiveOrder = c.passiveOrder[1:]
@@ -326,7 +321,7 @@ func (c *Client) insertPassiveSlotLocked(msgID string, slot *passiveSlot) {
 	c.passiveOrder = append(c.passiveOrder, msgID)
 }
 
-func (c *Client) shouldTryMarkdown() bool {
+func (c *client) shouldTryMarkdown() bool {
 	if c.cfg.Markdown == config.QQMarkdownOff {
 		return false
 	}
@@ -336,7 +331,7 @@ func (c *Client) shouldTryMarkdown() bool {
 	return !c.markdownDisabled.Load()
 }
 
-func (c *Client) recordMarkdownRejection() {
+func (c *client) recordMarkdownRejection() {
 	if c.cfg.Markdown == config.QQMarkdownAuto {
 		if !c.markdownDisabled.Swap(true) {
 			slog.Info("qq markdown rejected in auto mode; caching plain text fallback", "botId", c.cfg.ID)
@@ -344,8 +339,8 @@ func (c *Client) recordMarkdownRejection() {
 	}
 }
 
-// SendC2C 向指定单聊 user_openid 发送消息；被动锚点过期或耗尽时平滑降级为主动单聊推送。
-func (c *Client) SendC2C(ctx context.Context, openID, text, replyAnchor string) error {
+// sendC2C 向指定单聊 user_openid 发送消息；被动锚点过期或耗尽时平滑降级为主动单聊推送。
+func (c *client) sendC2C(ctx context.Context, openID, text, replyAnchor string) error {
 	openID = strings.TrimSpace(openID)
 	if openID == "" {
 		return errors.New("qq c2c open_id is empty")
@@ -359,7 +354,7 @@ func (c *Client) SendC2C(ctx context.Context, openID, text, replyAnchor string) 
 		msgID := ""
 		seq := 0
 		if replyAnchor != "" {
-			if reserved, ok := c.ReservePassiveSeq(replyAnchor); ok {
+			if reserved, ok := c.reservePassiveSeq(replyAnchor); ok {
 				msgID = replyAnchor
 				seq = reserved
 			} else {
@@ -375,7 +370,7 @@ func (c *Client) SendC2C(ctx context.Context, openID, text, replyAnchor string) 
 		var retrySeq func() (int, bool)
 		if msgID != "" {
 			retrySeq = func() (int, bool) {
-				return c.ReservePassiveSeq(msgID)
+				return c.reservePassiveSeq(msgID)
 			}
 		}
 		if err := c.sendMessageChunk(ctx, false, openID, chunk, msgID, seq, retrySeq); err != nil {
@@ -392,8 +387,8 @@ func (c *Client) SendC2C(ctx context.Context, openID, text, replyAnchor string) 
 	return nil
 }
 
-// SendGroup 向指定群聊 group_openid 发送消息；锚点失效时仅在 allowProactiveFallback 为 true 时走主动推送。
-func (c *Client) SendGroup(
+// sendGroup 向指定群聊 group_openid 发送消息；锚点失效时仅在 allowProactiveFallback 为 true 时走主动推送。
+func (c *client) sendGroup(
 	ctx context.Context,
 	groupOpenID string,
 	text string,
@@ -411,9 +406,9 @@ func (c *Client) SendGroup(
 	proactiveUsed := false
 	for _, chunk := range chunks {
 		if replyAnchor != "" {
-			if seq, ok := c.ReservePassiveSeq(replyAnchor); ok {
+			if seq, ok := c.reservePassiveSeq(replyAnchor); ok {
 				retrySeq := func() (int, bool) {
-					return c.ReservePassiveSeq(replyAnchor)
+					return c.reservePassiveSeq(replyAnchor)
 				}
 				if err := c.sendGroupPassiveChunk(ctx, groupOpenID, chunk, replyAnchor, seq, retrySeq); err != nil {
 					return err
@@ -422,7 +417,7 @@ func (c *Client) SendGroup(
 			}
 		}
 		if !allowProactiveFallback {
-			return ErrPassiveAnchorUnavailable
+			return errPassiveAnchorUnavailable
 		}
 		if !proactiveUsed && replyAnchor != "" {
 			slog.Warn(
@@ -445,7 +440,7 @@ func (c *Client) SendGroup(
 	return nil
 }
 
-func (c *Client) sendGroupPassiveChunk(
+func (c *client) sendGroupPassiveChunk(
 	ctx context.Context,
 	groupOpenID string,
 	chunk string,
@@ -456,20 +451,20 @@ func (c *Client) sendGroupPassiveChunk(
 	return c.sendMessageChunk(ctx, true, groupOpenID, chunk, msgID, seq, reserveRetrySeq)
 }
 
-func (c *Client) sendGroupProactiveChunk(ctx context.Context, groupOpenID, chunk string) error {
+func (c *client) sendGroupProactiveChunk(ctx context.Context, groupOpenID, chunk string) error {
 	return c.sendMessageChunk(ctx, true, groupOpenID, chunk, "", 0, nil)
 }
 
-// BeginC2CStream 为带有效被动锚点的单聊消息开启 C2C 原生流式输出句柄；关闭流式或锚点失效时返回 nil。
-func (c *Client) BeginC2CStream(_ context.Context, openID, replyAnchor string) (channel.StreamWriter, error) {
+// beginC2CStream 为带有效被动锚点的单聊消息开启 C2C 原生流式输出句柄；关闭流式或锚点失效时返回 nil。
+func (c *client) beginC2CStream(openID, replyAnchor string) channel.StreamWriter {
 	openID = strings.TrimSpace(openID)
 	replyAnchor = strings.TrimSpace(replyAnchor)
 	if !c.cfg.Stream || openID == "" || replyAnchor == "" {
-		return nil, nil
+		return nil
 	}
-	seq, ok := c.ReservePassiveSeq(replyAnchor)
+	seq, ok := c.reservePassiveSeq(replyAnchor)
 	if !ok {
-		return nil, nil
+		return nil
 	}
 	contentType := "text"
 	if c.shouldTryMarkdown() {
@@ -481,7 +476,7 @@ func (c *Client) BeginC2CStream(_ context.Context, openID, replyAnchor string) (
 		msgID:       replyAnchor,
 		msgSeq:      seq,
 		contentType: contentType,
-	}, nil
+	}
 }
 
 type qqMarkdown struct {
@@ -496,7 +491,7 @@ type qqMessageRequest struct {
 	MsgSeq   int         `json:"msg_seq,omitempty"`
 }
 
-func (c *Client) sendMessageChunk(
+func (c *client) sendMessageChunk(
 	ctx context.Context,
 	isGroup bool,
 	targetOpenID string,
@@ -546,13 +541,13 @@ func (c *Client) sendMessageChunk(
 	})
 }
 
-func (c *Client) postC2CMessage(ctx context.Context, openID string, payload qqMessageRequest) error {
+func (c *client) postC2CMessage(ctx context.Context, openID string, payload qqMessageRequest) error {
 	endpoint := fmt.Sprintf("%s/v2/users/%s/messages", c.apiBase, url.PathEscape(openID))
 	_, err := c.doAPI(ctx, http.MethodPost, endpoint, payload)
 	return err
 }
 
-func (c *Client) postGroupMessage(ctx context.Context, groupOpenID string, payload qqMessageRequest) error {
+func (c *client) postGroupMessage(ctx context.Context, groupOpenID string, payload qqMessageRequest) error {
 	endpoint := fmt.Sprintf("%s/v2/groups/%s/messages", c.apiBase, url.PathEscape(groupOpenID))
 	_, err := c.doAPI(ctx, http.MethodPost, endpoint, payload)
 	return err
@@ -574,7 +569,7 @@ type c2cStreamResponse struct {
 }
 
 type c2cStream struct {
-	client      *Client
+	client      *client
 	openID      string
 	msgID       string
 	msgSeq      int
@@ -593,7 +588,7 @@ func (s *c2cStream) Finish(ctx context.Context, finalText string) error {
 
 func (s *c2cStream) push(ctx context.Context, text string, inputState int) error {
 	if utf8.RuneCountInString(text) > MaxMessageRunes {
-		return ErrStreamTextTooLong
+		return errStreamTextTooLong
 	}
 	body, err := s.postFrame(ctx, text, inputState)
 	if err != nil && s.index == 0 && s.contentType == "markdown" && ctx.Err() == nil && isAPIRejection(err) {
@@ -642,17 +637,17 @@ func (s *c2cStream) postFrame(ctx context.Context, text string, inputState int) 
 	return s.client.doAPI(ctx, http.MethodPost, endpoint, payload)
 }
 
-func (c *Client) doAPI(ctx context.Context, method, endpoint string, payload any) ([]byte, error) {
+func (c *client) doAPI(ctx context.Context, method, endpoint string, payload any) ([]byte, error) {
 	body, status, usedToken, err := c.doAPIOnce(ctx, method, endpoint, payload)
 	if status == http.StatusUnauthorized {
-		c.tokens.Invalidate(usedToken)
+		c.tokens.invalidate(usedToken)
 		body, _, _, err = c.doAPIOnce(ctx, method, endpoint, payload)
 	}
 	return body, err
 }
 
-func (c *Client) doAPIOnce(ctx context.Context, method, endpoint string, payload any) ([]byte, int, string, error) {
-	token, err := c.tokens.Token(ctx)
+func (c *client) doAPIOnce(ctx context.Context, method, endpoint string, payload any) ([]byte, int, string, error) {
+	token, err := c.tokens.token(ctx)
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -694,9 +689,9 @@ func (c *Client) doAPIOnce(ctx context.Context, method, endpoint string, payload
 		}
 		_ = json.Unmarshal(respBody, &parsed)
 		return respBody, resp.StatusCode, token, &apiError{
-			StatusCode: resp.StatusCode,
-			Code:       parsed.Code,
-			Message:    parsed.Message,
+			statusCode: resp.StatusCode,
+			code:       parsed.Code,
+			message:    parsed.Message,
 		}
 	}
 	return respBody, resp.StatusCode, token, nil

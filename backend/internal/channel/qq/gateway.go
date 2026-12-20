@@ -55,9 +55,6 @@ type wsReady struct {
 type qqAttachment struct {
 	ContentType string `json:"content_type"`
 	Filename    string `json:"filename"`
-	Height      int    `json:"height"`
-	Width       int    `json:"width"`
-	Size        int64  `json:"size"`
 	URL         string `json:"url"`
 }
 
@@ -89,8 +86,8 @@ type gatewaySession struct {
 	dedup     *msgDedup
 }
 
-// Run 维持单个 QQ 官方机器人 WebSocket 长连接、心跳 ACK 看门狗、断线重连与事件分发，直至 ctx 取消。
-func (c *Client) Run(ctx context.Context, onMessage func(channel.InboundMessage)) error {
+// run 维持单个 QQ 官方机器人 WebSocket 长连接、心跳 ACK 看门狗、断线重连与事件分发，直至 ctx 取消。
+func (c *client) run(ctx context.Context, onMessage func(channel.InboundMessage)) error {
 	state := &gatewaySession{
 		dedup: newMsgDedup(dedupCapacity),
 	}
@@ -126,7 +123,7 @@ func (c *Client) Run(ctx context.Context, onMessage func(channel.InboundMessage)
 	}
 }
 
-func (c *Client) runGatewayOnce(
+func (c *client) runGatewayOnce(
 	ctx context.Context,
 	state *gatewaySession,
 	onMessage func(channel.InboundMessage),
@@ -135,7 +132,7 @@ func (c *Client) runGatewayOnce(
 	if err != nil {
 		return err
 	}
-	token, err := c.tokens.Token(ctx)
+	token, err := c.tokens.token(ctx)
 	if err != nil {
 		return err
 	}
@@ -310,7 +307,7 @@ func (c *Client) runGatewayOnce(
 	}
 }
 
-func (c *Client) handleDispatch(
+func (c *client) handleDispatch(
 	eventType string,
 	raw json.RawMessage,
 	state *gatewaySession,
@@ -338,11 +335,11 @@ func (c *Client) handleDispatch(
 		if msgID == "" || openID == "" || (text == "" && len(attachments) == 0) {
 			return
 		}
-		if !state.dedup.Mark(msgID) {
+		if !state.dedup.mark(msgID) {
 			return
 		}
 		now := time.Now()
-		c.RecordInboundMsg(msgID, now)
+		c.recordInboundMsg(msgID, now)
 		receivedAt := parseEventTimestamp(ev.Timestamp, now.UTC())
 		slog.Info(
 			"qq inbound c2c message",
@@ -379,11 +376,11 @@ func (c *Client) handleDispatch(
 		if msgID == "" || groupID == "" || memberID == "" || (text == "" && len(attachments) == 0) {
 			return
 		}
-		if !state.dedup.Mark(msgID) {
+		if !state.dedup.mark(msgID) {
 			return
 		}
 		now := time.Now()
-		c.RecordInboundMsg(msgID, now)
+		c.recordInboundMsg(msgID, now)
 		receivedAt := parseEventTimestamp(ev.Timestamp, now.UTC())
 		slog.Info(
 			"qq inbound group message",
@@ -432,12 +429,8 @@ func convertAttachments(raw []qqAttachment) []channel.Attachment {
 		}
 		out = append(out, channel.Attachment{
 			Kind:     attachmentKind(mime),
-			MimeType: mime,
 			URL:      u,
 			FileName: name,
-			Size:     item.Size,
-			Width:    item.Width,
-			Height:   item.Height,
 		})
 	}
 	return out
@@ -546,7 +539,7 @@ func normalizeHorizontalSpace(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (c *Client) fetchGatewayURL(ctx context.Context) (string, error) {
+func (c *client) fetchGatewayURL(ctx context.Context) (string, error) {
 	body, err := c.doAPI(ctx, http.MethodGet, c.apiBase+"/gateway", nil)
 	if err != nil {
 		return "", fmt.Errorf("fetch qq gateway url: %w", err)
@@ -585,7 +578,7 @@ func newMsgDedup(capacity int) *msgDedup {
 	}
 }
 
-func (d *msgDedup) Mark(id string) bool {
+func (d *msgDedup) mark(id string) bool {
 	if _, exists := d.set[id]; exists {
 		return false
 	}

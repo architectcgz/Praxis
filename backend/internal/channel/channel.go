@@ -15,15 +15,11 @@ const (
 	streamUpdateTimeout     = 15 * time.Second
 )
 
-// Attachment 描述入站消息携带的附件元数据，供后续多模态扩展消费。
+// Attachment 描述入站消息携带的附件元数据。
 type Attachment struct {
 	Kind     string
-	MimeType string
 	URL      string
 	FileName string
-	Size     int64
-	Width    int
-	Height   int
 }
 
 // InboundMessage 表示任意聊天渠道收到的标准化入站消息。
