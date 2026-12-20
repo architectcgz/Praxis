@@ -37,7 +37,7 @@ read_when: 修改薄入站路由器 daemon、主人配对与 /bindroom、跨机�
 | --- | --- | --- |
 | `Service` | `HandleInbound(ctx context.Context, msg channel.InboundMessage)` | 渠道统一入站入口：执行认证/配对 -> 锚点采集 -> 快路径审批/斜杠 -> C2C 防抖或群 400ms 去重 -> 投递 `Engine` |
 | `Service` | `HandleEvent(ev core.StreamEvent)` | 消费 `Engine` 发射的 6 变体事件：驱动 C2C `ThrottledStream`、群聊按 `AgentID` 缓冲发送、审批提示与屏障标记 |
-| `Service` | `DispatchScheduledJob(ctx context.Context, job sqlite.Schedule) error` | 供 `proactive.Scheduler` 回调触发 `Engine.RunScheduledJob` 并将结果推送至目标房间 |
+| `Service` | `DispatchScheduledJob(ctx context.Context, job sqlite.Schedule) error` | 供 `proactive.Scheduler` 回调触发 `Engine.RunJob` 并将结果推送至目标房间 |
 | `Service` | `DispatchHeartbeat(ctx context.Context) (bool, error)` | 供 `proactive.Scheduler` 回调触发 `Engine.SubmitHeartbeat` 并在非静默时推送至主人 C2C |
 | `Service` | `Shutdown(ctx context.Context) error` | 清空全部未触发的防抖与去重定时器，停止新入站投递并闭合活跃流句柄 |
 
@@ -60,7 +60,7 @@ read_when: 修改薄入站路由器 daemon、主人配对与 /bindroom、跨机�
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常群聊多 `@` 入站流程**：`BotA/BotB 分别收到 GROUP_AT_MESSAGE_CREATE -> 各自核验 room_bindings 与 owner_member_id -> 各自 RecordGroupAnchor 写入 RoomAnchorPool -> 按 (roomID, "owner", cleanText) 合并 400ms 窗口 -> 到期后向 Engine.SubmitUserTurn 提交单次 UserTurn(MentionedAgents=[A, B])`。
+- **正常群聊多 `@` 入站流程**：`BotA/BotB 分别收到 GROUP_AT_MESSAGE_CREATE -> 各自核验 room_bindings 与 owner_member_id -> 各自调用 BotPool.HarvestAnchor 刷新被动锚点 -> 按 (roomID, "owner", cleanText) 合并 400ms 窗口 -> 到期后向 Engine.SubmitUserTurn 提交单次 UserTurn(MentionedAgents=[A, B])`。
 - **并发与锁边界**：`Service` 内部分别以极短互斥锁保护防抖/去重定时器映射、活跃流式写入器映射与短期绑定码表；调用 `Engine`、`Channel` 或 `ReloadFunc` 均在锁外执行。
 - **失败与取消边界**：单条入站或事件处理内部捕获异常并记日志一次；向用户回发错误一律调用 `core.UserMessageOf(err)`；`/reload` 校验失败时原子保持旧快照不变并向用户返回具体配置报错提示。
 

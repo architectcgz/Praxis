@@ -32,7 +32,6 @@ const (
 // BuiltinOptions 汇总组装标准内置工具集所需的外部依赖与路径护栏。
 type BuiltinOptions struct {
 	PathGuard   toolcore.PathGuard
-	Shell       ShellSpec
 	Proxy       provider.Proxy
 	MemoryScope MemoryScopeResolver
 	Schedules   ScheduleService
@@ -40,10 +39,7 @@ type BuiltinOptions struct {
 
 // NewBuiltins 按给定依赖一次性构造全套标准内置工具（未提供的可选能力如 Memory/Schedules 自动跳过）。
 func NewBuiltins(opts BuiltinOptions) []toolcore.Tool {
-	shellSpec := opts.Shell
-	if shellSpec.Path == "" {
-		shellSpec = detectShell()
-	}
+	spec := detectShell()
 	list := []toolcore.Tool{
 		newReadFile(opts.PathGuard),
 		newWriteFile(opts.PathGuard),
@@ -52,8 +48,8 @@ func NewBuiltins(opts BuiltinOptions) []toolcore.Tool {
 		newSearchFiles(opts.PathGuard),
 		newWebFetch(opts.Proxy),
 	}
-	if shellSpec.Path != "" {
-		list = append(list, newShell(shellSpec))
+	if spec.path != "" {
+		list = append(list, newShell(spec))
 	}
 	if opts.MemoryScope != nil {
 		list = append(list, NewMemoryTools(opts.MemoryScope)...)

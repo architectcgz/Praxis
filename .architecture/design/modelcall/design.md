@@ -33,7 +33,7 @@ read_when: 修改纯净模型调用接口 Complete/Stream、非侵入计时装�
 | `Client`（接口） | `Complete(ctx context.Context, req provider.Request) (Response, error)` | 非流式单次请求，适用于上下文摘要、风险审核与群聊轻量路由 |
 | `Client`（接口） | `Stream(ctx context.Context, req provider.Request, onDelta func(Delta)) (Response, error)` | 流式单次请求，经 `onDelta` 回调实时增量并按 `OutputIndex` 保序组装完整块 |
 | `modelcall` | `WithTiming(base Client) Client` | 非侵入计时装饰器，填充 `Response.LatencyMs` 与 `Response.TTFTMs` |
-| `modelcall` | `Retry(ctx context.Context, policy RetryPolicy, attempt func(ctx context.Context, attemptIndex int) (Response, bool, error)) (Response, error)` | 通用退避重试执行器；闭包返回 `emittedUserDelta bool`，一旦已发射用户可见增量则立即禁止静默重试 |
+| `modelcall` | `Retry(ctx context.Context, policy RetryPolicy, attempt func(ctx context.Context) (Response, error)) (Response, error)` | 通用退避重试执行器；依据 `Response.EmittedVisibleDelta` 判定，一旦已发射用户可见增量则立即禁止静默重试 |
 
 ## 3. 依赖契约
 
@@ -51,8 +51,8 @@ read_when: 修改纯净模型调用接口 Complete/Stream、非侵入计时装�
 
 - **正常与重试流程**：
   1. 若 `policy.TotalTimeout > 0` 则派生带超时子上下文；
-  2. 执行 `attempt(attemptCtx, i)` 并累计 `Attempts` 与 `TotalUsage`；
-  3. 成功即返回；失败时按优先级检查：存储主错（`ErrStorage`）立即透传 -> 外层取消/超时收敛为 `ErrExecution(canceled | timeout)` -> 若 `emittedUserDelta == true` 或 `!provider.IsRetryable(err)` 或已达 `MaxAttempts` 则直接返回原 `*core.AppError`；
+  2. 执行 `attempt(timeoutCtx)` 并累计 `Attempts` 与 `TotalUsage`；
+  3. 成功即返回；失败时按优先级检查：存储主错（`ErrStorage`）立即透传 -> 外层取消/超时收敛为 `ErrExecution(canceled | timeout)` -> 若 `resp.EmittedVisibleDelta == true` 或 `!provider.IsRetryable(err)` 或已达 `MaxAttempts` 则直接返回原 `*core.AppError`；
   4. 计算等待时间：优先取上游 `Retry-After`（封顶 `60s`），否则取阶梯退避基数叠加 `+/-20%` 抖动，等待期间持续监听 `ctx.Done()`。
 - **并发与锁边界**：无任何共享可变状态，零内部锁。
 - **失败与取消边界**：调用方取消 `ctx` 时 `Stream` 必须排空底层 `ProviderEvent` 通道直至关闭，防止连接与 goroutine 泄漏；所有返回错误均保持规范 `*core.AppError`。
@@ -63,5 +63,5 @@ read_when: 修改纯净模型调用接口 Complete/Stream、非侵入计时装�
 
 ## 7. 关键取舍（前提与边界）
 
-- **取舍 1（流式尝试显式上报 `emittedUserDelta` 阻断中途静默重试）**：首字到达前的 429/连接重置安全重试对用户无感知；首字输出后的断流若静默重试会造成流式聊天体验错乱，显式区分两类时机最为干净。
+- **取舍 1（流式尝试通过 `Response.EmittedVisibleDelta` 阻断中途静默重试）**：首字到达前的 429/连接重置安全重试对用户无感知；首字输出后的断流若静默重试会造成流式聊天体验错乱，显式区分两类时机最为干净。
 - **取舍 2（退避叠加随机抖动并尊重封顶 `Retry-After`）**：避免多房间或定时任务同时遇上游限流时发生惊群同步重试，同时防止异常大的 `Retry-After` 让用户无限干等。

@@ -404,8 +404,8 @@ func UpstreamError(retryable bool, retryAfter time.Duration, cause error) error 
 	return core.NewError(core.ErrUpstream, msg, inner)
 }
 
-// TimeoutError 构造可重试的上游响应或流式空闲超时错误（core.ErrTimeout）。
-func TimeoutError(cause error) error {
+// timeoutError 构造可重试的上游响应或流式空闲超时错误（core.ErrTimeout）。
+func timeoutError(cause error) error {
 	inner := retryMetaError{
 		retryable: true,
 		cause:     cause,
@@ -420,7 +420,7 @@ func ClassifyNonAPIError(err error) error {
 		return nil
 	}
 	if errors.Is(err, errStreamIdleTimeout) {
-		return TimeoutError(isolateTransportContextErr(err))
+		return timeoutError(isolateTransportContextErr(err))
 	}
 	if errors.Is(err, errResponseBodyTooLarge) {
 		return ContractError(err)
@@ -445,7 +445,7 @@ func ClassifyNonAPIError(err error) error {
 	}
 	if netErr, ok := errors.AsType[net.Error](err); ok {
 		if netErr.Timeout() {
-			return TimeoutError(isolateTransportContextErr(err))
+			return timeoutError(isolateTransportContextErr(err))
 		}
 		return UpstreamError(true, 0, isolateTransportContextErr(err))
 	}
@@ -473,7 +473,7 @@ func classifyURLError(urlErr *url.Error) error {
 		return UpstreamError(false, 0, urlErr)
 	}
 	if urlErr.Timeout() {
-		return TimeoutError(isolateTransportContextErr(urlErr))
+		return timeoutError(isolateTransportContextErr(urlErr))
 	}
 	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) {
 		return UpstreamError(true, 0, isolateTransportContextErr(urlErr))

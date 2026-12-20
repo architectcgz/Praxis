@@ -18,7 +18,7 @@ read_when: 修改内置文件、纯 Go 检索、宿主机终端、防 SSRF 联�
     - `tools/web`：`web_fetch`（代理兼容的 SSRF 防护、HTML 文本提取、字符集与二进制内容拒收、响应体大小上限）及可选可插拔 `web_search`；
     - `tools/memory`：`memory_read`、`memory_write`（支持 `append`/`overwrite`/`patch`）、`memory_search`、`memory_delete`（全部通过 `Environment.Memory` 作用域视图执行，结构性隔离私聊与群聊）；
     - `tools/schedule`：`schedule_create`、`schedule_list`、`schedule_delete`（在 `Prepare` 完成 Cron/绝对时间/延迟与时区校验，严格脱敏错误）；
-    - `tools/collab`：`ask_agent`（可选轻量同步只读专项咨询，通过注入回调在内存隔离运行目标 Agent 的只读回合）。
+    - `ask_agent`（归属 `backend/internal/engine/ask_agent.go`）：可选轻量同步只读专项咨询工具，由 `engine.NewAskAgentTool() (toolcore.Tool, func(*Engine))` 构造并在装配期与内置工具一并注册。
 - **不负责**：
   - 不负责 `Tool` 接口、注册表、路径守卫或溢盘底层机制（归属 `design-toolcore`）。
   - 不负责审批裁决、工具批并发调度或 `SKILL.md` / `MCP` 管理（分别归属 `design-approval`、`design-toolexec`、`design-skill`、`design-mcp`）。
@@ -28,24 +28,20 @@ read_when: 修改内置文件、纯 Go 检索、宿主机终端、防 SSRF 联�
 
 ### 构造与装配依赖
 
-- `BuildBuiltinTools(deps Dependencies) []toolcore.Tool`
-  - 注入依赖：`ScheduleStore`（定时任务仓储端口）、`HTTPTransport`（复用 `provider.NewHTTPTransport` 代理传输）、`AskAgentFunc`（可选，由 `engine` 提供的同步只读咨询回调）；记忆视图与工作目录、路径守卫在单次调用期从 `toolcore.Environment` 获取。
+- `NewBuiltins(opts BuiltinOptions) []toolcore.Tool`
+  - 注入依赖：`PathGuard`（路径护栏）、`Proxy`（复用 `provider.NewHTTPTransport` 代理传输）、`MemoryScope`（可选 `MemoryScopeResolver`）与 `Schedules`（可选 `ScheduleService`）；宿主机原生 Shell 在包内自动探测；`ask_agent` 由 `engine.NewAskAgentTool() (toolcore.Tool, func(*Engine))` 提供并由装配层一并注册。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `tools` | `BuildBuiltinTools(deps Dependencies) []toolcore.Tool` | 装配返回全部内置工具列表供 `toolcore.NewRegistry` 一次性注册 |
-| `fs` | `NewFSTools() []toolcore.Tool` | 构造 `read_file`、`write_file`、`edit_file`、`list_dir` 与纯 Go `search_files` |
-| `shell` | `NewShellTool() toolcore.Tool` | 构造跨平台宿主机原生 `shell` 工具（自动处理 Windows 控制台 UTF-8 解码与超时） |
-| `web` | `NewWebFetchTool(transport *http.Transport) toolcore.Tool` | 构造代理兼容的 SSRF 安全 `web_fetch` 工具 |
-| `memory` | `NewMemoryTools() []toolcore.Tool` | 构造经 `Environment.Memory` 执行的 4 个作用域记忆工具 |
-| `schedule` | `NewScheduleTools(store SchedulePort) []toolcore.Tool` | 构造 3 个定时任务管理工具，在 `Prepare` 完成调度参数校验 |
-| `collab` | `NewAskAgentTool(fn AskAgentFunc) toolcore.Tool` | 构造同步只读咨询工具 `ask_agent(agentId, task)` |
+| `tools` | `NewBuiltins(opts BuiltinOptions) []toolcore.Tool` | 一次性构造标准内置工具集（文件、纯 Go 检索、代理安全 `web_fetch`、自动探测 `shell`、可选记忆与 `schedule_*` 定时任务工具）供 `toolcore.NewRegistry` 注册 |
+| `tools` | `NewMemoryTools(resolve MemoryScopeResolver) []toolcore.Tool` | 构造经 `MemoryScopeResolver` 解析作用域视图的 4 个记忆工具，供 `NewBuiltins` 与预压缩记忆提炼复用 |
+| `engine` | `NewAskAgentTool() (toolcore.Tool, func(*Engine))` | 在 `engine` 包内构造同步只读咨询工具 `ask_agent(agentId, task)` 及延迟绑定句柄，由装配层并入内置工具集 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`、`backend/internal/toolcore`、`backend/internal/memory`、`backend/internal/platform`、`backend/internal/provider`（仅复用 `NewHTTPTransport`）、`backend/internal/proactive`（Cron 校验原语）。
+- 消费的下层端口：`backend/core`、`backend/internal/toolcore`、`backend/internal/memory`、`backend/internal/platform`、`backend/internal/provider`（仅复用 `NewHTTPTransport` 与 `Proxy`）。
 - 遵守的共享契约：`contract-error-protocol`、`contract-validation`（B5 工具参数校验与 B6 路径守卫/SSRF 边界）。
 
 ## 4. 核心数据结构与状态不变量
@@ -75,7 +71,7 @@ read_when: 修改内置文件、纯 Go 检索、宿主机终端、防 SSRF 联�
 
 ## 6. 代码落点
 
-- 根路径：`backend/internal/tools/`（含 `fs/`、`shell/`、`web/`、`memory/`、`schedule/`、`collab/`，具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
+- 根路径：`backend/internal/tools/`（`ask_agent` 位于 `backend/internal/engine/ask_agent.go`，具体文件清单与职责映射统一以 `.architecture/directory.md` 为准）。
 
 ## 7. 关键取舍（前提与边界）
 

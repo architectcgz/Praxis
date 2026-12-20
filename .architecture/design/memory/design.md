@@ -44,7 +44,7 @@ read_when: 修改长期记忆目录结构、ScopedView 隐私强隔离、原子 
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/internal/platform`（`ValidSlug`、`ResolveInRoot`）、Go 标准库。
+- 消费的下层端口：`backend/internal/platform`（`NormalizePath`、`IsWithinRoot`、`LstatFile`、`IsLinkMode`、`SyncDir`、`IsWindowsReservedName`）、Go 标准库。
 - 遵守的共享契约：`contract-error-protocol`（`ErrPermission`、`ErrInvalid`、`ErrNotFound`、`ErrStorage`）、`contract-validation`（B3 持久化名合法性与普通文件检查）。
 
 ## 4. 核心数据结构与状态不变量

@@ -13,9 +13,9 @@ read_when: 修改 UUIDv7 ID 生成、安全资源名校验、跨平台路径规�
 
 - **负责**：
   - 提供全后端共用的时间有序 UUIDv7 标识生成与安全资源名校验（阻断路径穿越与 Windows 保留设备名）。
-  - 提供跨平台路径规范化与子树防逃逸原语（`NormalizePath`、`PathKey`、`ResolveInRoot`），严格使用 `filepath.Rel` 与符号链接实检，禁用 `strings.HasPrefix`。
+  - 提供跨平台路径规范化与子树防逃逸原语（`NormalizePath`、`PathKey`、`IsWithinRoot`、`LstatDir`/`LstatFile`），严格使用 `filepath.Rel` 与符号链接实检，禁用 `strings.HasPrefix`。
   - 提供用户级数据目录单实例非阻塞文件锁（Unix `flock` / Windows 文件句柄独占锁）。
-  - 提供 `~/.praxis/praxis.log` 结构化单行 JSON 脱敏诊断日志器（敏感键自动 `[REDACTED]`、单条截断、按体积自动轮转）。
+  - 提供 `~/.praxis/praxis.log` 结构化单行 JSON 脱敏诊断日志器（敏感键自动 `[REDACTED]`、单条截断、按体积自动轮转）与 UTF-8/符文安全截断辅助（`TruncateUTF8`、`TruncateRunes`）。
   - 提供单调时钟秒表 `Span`，统一测量模型首次响应（TTFT）、单工具耗时与整次运行耗时。
 - **不负责**：
   - 不承担业务路径访问策略（如拒绝 `~/.praxis/`、放行绑定技能目录归属 `toolcore.PathGuard`）。
@@ -25,7 +25,7 @@ read_when: 修改 UUIDv7 ID 生成、安全资源名校验、跨平台路径规�
 
 ### 构造与装配依赖
 
-- ID、路径与保留名校验均为无状态纯函数，导出哨兵错误 `ErrInvalidPath`、`ErrPathOutsideRoot`、`ErrPathNotFound`、`ErrSymlinkNotAllowed`。
+- ID、路径与保留名校验均为无状态纯函数，导出哨兵错误 `ErrInvalidPath`、`ErrPathNotFound`、`ErrSymlinkNotAllowed`、`ErrNotDirectory`、`ErrNotRegularFile`。
 - `AcquireInstanceLock(lockPath string) (*InstanceLock, error)`：启动首步获取数据目录独占锁，退出末尾释放。
 - `OpenLogger(logPath string) (*Logger, error)`：打开脱敏轮转日志并注册为默认 `slog.Logger`。
 
@@ -38,7 +38,9 @@ read_when: 修改 UUIDv7 ID 生成、安全资源名校验、跨平台路径规�
 | `platform` | `IsWindowsReservedName(name string) bool` | 大小写不敏感判断 `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9` |
 | `platform` | `PathKey(path string) string` | 生成跨平台路径等价键（Windows 统一盘符大小写，Unix 保留原大小写） |
 | `platform` | `NormalizePath(baseDir, rawPath string) (string, error)` | 将相对路径锚定至 `baseDir` 并返回干净绝对路径，拒绝控制字符与歧义路径 |
-| `platform` | `ResolveInRoot(root, targetPath string) (string, error)` | 解析真实路径、拒绝符号链接并用 `filepath.Rel` 严格核验目标位于 `root` 子树内 |
+| `platform` | `IsWithinRoot(root, candidate string) bool` | 用 `filepath.Rel` 按路径段与卷标核验 `candidate` 位于 `root` 子树内，禁用 `strings.HasPrefix` |
+| `platform` | `TruncateUTF8(s string, maxBytes int) string` | 按最大 UTF-8 字节数安全截断字符串并附加省略号，避免切裂多字节字符 |
+| `platform` | `TruncateRunes(s string, maxRunes int) string` | 按最大 Unicode 符文数安全截断字符串，超限时附加省略号 |
 | `platform` | `AcquireInstanceLock(lockPath string) (*InstanceLock, error)` | 非阻塞获取用户级单实例文件锁，冲突返回 `ErrConflict(instance_locked)` |
 | `InstanceLock` | `Release() error` | 解锁并关闭单实例锁文件句柄 |
 | `platform` | `OpenLogger(path string) (*Logger, error)` | 打开或创建 `0600` 权限诊断日志文件，启用键名脱敏与 10 MiB / 3 份轮转 |

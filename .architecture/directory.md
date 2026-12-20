@@ -55,7 +55,7 @@ backend/
     │   ├── lock_unix.go                    # Unix 非阻塞单实例文件锁
     │   ├── lock_windows.go                 # Windows 非阻塞单实例文件锁
     │   ├── logging.go                      # praxis.log 脱敏轮转结构化日志器
-    │   ├── path.go                         # PathKey、NormalizePath 与 ResolveInRoot 防逃逸原语
+    │   ├── path.go                         # PathKey、NormalizePath、IsWithinRoot 与 Lstat 防逃逸原语
     │   └── timing.go                       # 单调时钟秒表 Span（TTFTMS / TotalMS）
     ├── config/                             # [design-config | REQ-MODEL-01..02, REQ-CHAN-01, REQ-MEM-01]
     │   ├── agents.go                       # agents/*/AGENT.md YAML frontmatter 与正文解析校验

@@ -4,7 +4,7 @@ layer: module
 access: read-only
 covers: [REQ-MODEL-02, REQ-EXEC-02]
 depends: [contract-error-protocol, contract-events, contract-validation, design-core]
-read_when: 修改官方与第三方中转/国产大模型协议适配、ModelCapabilities 能力开关、NormalizeBaseURL、CJK Token 估算或共享代理传输时读取。
+read_when: 修改官方与第三方中转/国产大模型协议适配、ModelCapabilities 能力开关、NormalizeBaseURL 或共享代理传输时读取。
 ---
 
 # 多协议模型适配层（`provider`）设计
@@ -13,7 +13,7 @@ read_when: 修改官方与第三方中转/国产大模型协议适配、ModelCap
 
 - **负责**：
   - 统一抽象与路由三大模型协议（`openai_chat`、`openai_responses`、`anthropic`），支持官方 API、自定义路径前缀的第三方聚合中转站及国产思考模型（DeepSeek-R1、Qwen3、GLM、Kimi 等）。
-  - 折叠路由、有界事件流通道、路径感知 `NormalizeBaseURL`、跨协议工具 ID 归一化、中英文准确 Token 估算及共享代理 `http.Transport` 构造至根包 `provider`，下设 3 个干净协议子包（总计 4 个包）。
+  - 折叠路由、有界事件流通道、路径感知 `NormalizeBaseURL`、跨协议工具 ID 归一化及共享代理 `http.Transport` 构造至根包 `provider`，下设 3 个干净协议子包（总计 4 个包）。
   - 依据 `core.ModelCapabilities` 精细开关各协议特性（令牌上限字段、Prompt Cache、流式用量、严格 Schema、`reasoning_content` 解码与同回合续传、Anthropic thinking 与结构化输出），并在解码层对常见第三方中转偏差做宽容归一。
   - 在 B4 边界强制响应体上限（8 MiB）、空内容块契约拦截、使用 `strings.Builder` 线性拼接流式工具参数，以及区分瞬态可重试与确定性不可重试错误（如 Bad URL / TLS `x509`）。
 - **不负责**：
@@ -35,7 +35,6 @@ read_when: 修改官方与第三方中转/国产大模型协议适配、ModelCap
 | `Provider`（接口） | `Stream(ctx context.Context, req Request) (<-chan ProviderEvent, error)` | 发起单次流式 SSE 请求，返回有界通道（缓冲 16），结束必关闭 |
 | `provider` | `NewHTTPTransport(cfg ProxyConfig) (*http.Transport, error)` | 按 `environment`/`direct`/`explicit` 构造共享 HTTP 传输（含合理连接与 TLS 超时） |
 | `provider` | `NormalizeBaseURL(raw string, defaultSuffix string) (string, error)` | 路径感知 URL 规范化：去除尾 `/`，仅当路径为空或 `/` 时追加 `/v1/`，原样保留 `/v4`、`/api/paas/v4`、`/compatible-mode/v1` 等中转路径 |
-| `provider` | `EstimateTextTokens(text string) int` | 中英文均衡 Token 估算（CJK 字符按 `(nonASCII*6+4)/5` 约 1.2 tokens/字，ASCII 按约 0.25 tokens/字节） |
 | `provider` | `IsRetryable(err error) bool` | 判断错误是否为瞬态可重试上游错误（读 `AppError.Retryable`，明确排除确定性 `*url.Error` 与 TLS `x509`） |
 
 ## 3. 依赖契约
@@ -67,4 +66,3 @@ read_when: 修改官方与第三方中转/国产大模型协议适配、ModelCap
 
 - **取舍 1（4 包精简结构聚合公共路由与流驱动）**：将路由、有界流驱动与通用 HTTP/URL 辅助直接收口进根包 `provider`，三大协议各自独占子包，减少碎片化跳转且对外仅暴露极简接口。
 - **取舍 2（能力标志 `ModelCapabilities` 驱动协议编码）**：国内外中转站与模型迭代极快，通过按协议预设 + `config.yaml` 单模型覆写即可灵活适配新模型，无需按厂商名硬编码分支或重编译代码。
-- **取舍 3（将中文估算权重调整为 ~1.2 tokens/字）**：真实主流分词器下中文接近 1.0-1.3 tokens/字，修正过高估算避免中文长对话过早无谓压缩。

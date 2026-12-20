@@ -3,7 +3,7 @@ id: design-context
 layer: module
 access: read-only
 covers: [REQ-EXEC-04, REQ-COLLAB-01, REQ-MEM-01]
-depends: [contract-history-jsonl, contract-error-protocol, design-core, design-provider, design-modelcall]
+depends: [contract-history-jsonl, contract-error-protocol, design-core, design-platform]
 read_when: 修改多 Agent 分视角上下文投影 BuildForAgent、连续 user 消息合并、O(1) seq 预算锚点、消息边界压缩或预压缩记忆提炼时读取。
 ---
 
@@ -24,8 +24,8 @@ read_when: 修改多 Agent 分视角上下文投影 BuildForAgent、连续 user 
 ### 构造与装配依赖
 
 - `NewBudget() *Budget`：每个 `Room` 持有独立无锁预算追踪器（由 `Room` 单协程使用）。
-- `NewCompressor(client modelcall.Client, beforeCompact BeforeCompactFunc) *Compressor`
-  - 注入依赖：`modelcall.Client`（执行摘要模型请求）、`BeforeCompactFunc`（可选预压缩静默记忆提炼回调，30s 超时且失败非致命）。
+- `NewCompressor(summarize SummaryFunc, beforeCompact BeforeCompactFunc) *Compressor`
+  - 注入依赖：`SummaryFunc`（由上层适配的摘要模型非流式调用回调）、`BeforeCompactFunc`（可选预压缩静默记忆提炼回调，30s 超时且失败非致命）。
 
 ### 方法清单
 
@@ -38,7 +38,7 @@ read_when: 修改多 Agent 分视角上下文投影 BuildForAgent、连续 user 
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`、`backend/internal/provider`（`Message`、`EstimateTextTokens`）、`backend/internal/modelcall`（`Client`、`Retry`）。
+- 消费的下层端口：`backend/core`、`backend/internal/platform`、Go 标准库（摘要模型调用通过回调注入，包内自带中英文 Token 估算，不依赖 `provider` 或 `modelcall`）。
 - 遵守的共享契约：`contract-history-jsonl`（消费 `compact`/`msg` 并产出新 `compact`）、`contract-error-protocol`（必留超限返回 `ErrExecution(resource_limit)`）。
 
 ## 4. 核心数据结构与状态不变量

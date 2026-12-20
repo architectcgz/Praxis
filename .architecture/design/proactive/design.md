@@ -13,7 +13,7 @@ read_when: 修改 5 段 Cron 解析、过期一次性任务收敛、隔离定时
 
 - **负责**：
   - 提供标准 5 段 Cron 表达式解析、校验、下次触发时刻推进与免打扰时段（`HH:MM-HH:MM`，支持跨午夜）判定原语。
-  - 驱动持久化定时任务调度循环：按 SQLite `schedules` 表中最近的 `next_run_at` 精确休眠唤醒（任务增删时即时唤醒重算），对超过 `missedOnceTtlMinutes`（默认 30 分钟）的过期一次性任务自动跳过停用（释放活跃同名占用），对正常到点任务原子推进下次时刻并派发至隔离执行回调（`Engine.RunScheduledJob`）。
+  - 驱动持久化定时任务调度循环：按 SQLite `schedules` 表中最近的 `next_run_at` 精确休眠唤醒（任务增删时即时唤醒重算），对超过 `missedOnceTtlMinutes`（默认 30 分钟）的过期一次性任务自动跳过停用（释放活跃同名占用），对正常到点任务原子推进下次时刻并派发至隔离执行回调（`Engine.RunJob`）。
   - 驱动**默认开启**的主动关怀心跳循环：检查免打扰时段、当日发送上限以及**双冷却条件**（同时满足 `now - last_user_chat_at >= minIdleMinutes` 且 `now - last_heartbeat_at >= cooldownMinutes`，默认均为 180 分钟），达标后触发私聊关怀回调，仅在实际发出主动消息后原子递增日计数并刷新 `last_heartbeat_at`。
 - **不负责**：
   - 不直接持有聊天渠道句柄、不直接拼装提示词或调用模型（通过最小执行与推送回调与 `engine` / `daemon` 解耦）。

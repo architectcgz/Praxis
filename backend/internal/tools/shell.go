@@ -29,42 +29,42 @@ const (
 
 var errShellTimedOut = errors.New("shell execution timed out")
 
-// ShellKind 标识宿主机探测到的原生 Shell 形态，用于决定调用参数与语法提示。
-type ShellKind uint8
+// shellKind 标识宿主机探测到的原生 Shell 形态，用于决定调用参数与语法提示。
+type shellKind uint8
 
 const (
-	ShellBash ShellKind = iota + 1
-	ShellPOSIX
-	ShellPowerShellCore
-	ShellPowerShellDesktop
+	shellBash shellKind = iota + 1
+	shellPOSIX
+	shellPowerShellCore
+	shellPowerShellDesktop
 )
 
-// ShellSpec 描述宿主机可用原生 Shell 的可执行文件路径与形态。
-type ShellSpec struct {
-	Path string
-	Kind ShellKind
+// shellSpec 描述宿主机可用原生 Shell 的可执行文件路径与形态。
+type shellSpec struct {
+	path string
+	kind shellKind
 }
 
-func detectShell() ShellSpec {
+func detectShell() shellSpec {
 	if runtime.GOOS == "windows" {
 		if p, err := exec.LookPath("pwsh.exe"); err == nil {
-			return ShellSpec{Path: p, Kind: ShellPowerShellCore}
+			return shellSpec{path: p, kind: shellPowerShellCore}
 		}
 		if p, err := exec.LookPath("powershell.exe"); err == nil {
-			return ShellSpec{Path: p, Kind: ShellPowerShellDesktop}
+			return shellSpec{path: p, kind: shellPowerShellDesktop}
 		}
 		if p, err := exec.LookPath("bash.exe"); err == nil {
-			return ShellSpec{Path: p, Kind: ShellBash}
+			return shellSpec{path: p, kind: shellBash}
 		}
-		return ShellSpec{}
+		return shellSpec{}
 	}
 	if p, err := exec.LookPath("bash"); err == nil {
-		return ShellSpec{Path: p, Kind: ShellBash}
+		return shellSpec{path: p, kind: shellBash}
 	}
 	if p, err := exec.LookPath("sh"); err == nil {
-		return ShellSpec{Path: p, Kind: ShellPOSIX}
+		return shellSpec{path: p, kind: shellPOSIX}
 	}
-	return ShellSpec{}
+	return shellSpec{}
 }
 
 const shellSchemaTemplate = `{
@@ -106,8 +106,8 @@ type shellOutput struct {
 	TimedOut    bool   `json:"timedOut,omitzero"`
 }
 
-func newShell(spec ShellSpec) toolcore.Tool {
-	maxBytes := maxScriptBytes(spec.Kind)
+func newShell(spec shellSpec) toolcore.Tool {
+	maxBytes := maxScriptBytes(spec.kind)
 	schema := json.RawMessage(fmt.Sprintf(
 		shellSchemaTemplate,
 		maxBytes,
@@ -116,7 +116,7 @@ func newShell(spec ShellSpec) toolcore.Tool {
 	))
 	return toolcore.Function[shellArgs]{
 		Name:         ToolNameShell,
-		Description:  describeShell(spec.Kind),
+		Description:  describeShell(spec.kind),
 		InputSchema:  schema,
 		ReadOnly:     false,
 		SkipApproval: false,
@@ -174,7 +174,7 @@ func newShell(spec ShellSpec) toolcore.Tool {
 			return args, nil
 		},
 		DescribeCall: func(args shellArgs) (string, string) {
-			summary := fmt.Sprintf("shell (%s) in %s", shellLabel(spec.Kind), args.Path)
+			summary := fmt.Sprintf("shell (%s) in %s", shellLabel(spec.kind), args.Path)
 			preview := platform.TruncateUTF8(strings.TrimSpace(args.Script), 320)
 			return summary, preview
 		},
@@ -189,12 +189,12 @@ func executeShellScript(
 	roomID string,
 	spill *toolcore.OutputSpill,
 	args shellArgs,
-	spec ShellSpec,
+	spec shellSpec,
 ) (toolcore.ToolResult, error) {
 	if err := ctx.Err(); err != nil {
 		return toolcore.ToolResult{}, core.WrapError(core.ErrorKindOf(err), "", err)
 	}
-	if spec.Path == "" {
+	if spec.path == "" {
 		return toolcore.ToolResult{}, core.NewError(
 			core.ErrInternal,
 			"当前宿主机未找到可用的 Shell 可执行程序。",
@@ -298,7 +298,7 @@ func executeShellScript(
 				return toolcore.ToolResult{}, core.NewError(
 					core.ErrInternal,
 					"启动宿主机 Shell 进程失败。",
-					fmt.Errorf("start shell %q: %w", spec.Path, runErr),
+					fmt.Errorf("start shell %q: %w", spec.path, runErr),
 				)
 			}
 			out.ExitCode = new(exitErr.ExitCode())
@@ -322,38 +322,38 @@ func executeShellScript(
 	return res, nil
 }
 
-func buildShellExec(ctx context.Context, spec ShellSpec, script string) *exec.Cmd {
-	switch spec.Kind {
-	case ShellPowerShellCore, ShellPowerShellDesktop:
-		return exec.CommandContext(ctx, spec.Path, "-NoProfile", "-NonInteractive", "-Command", script)
-	case ShellBash:
-		return exec.CommandContext(ctx, spec.Path, "--noprofile", "--norc", "-c", script)
+func buildShellExec(ctx context.Context, spec shellSpec, script string) *exec.Cmd {
+	switch spec.kind {
+	case shellPowerShellCore, shellPowerShellDesktop:
+		return exec.CommandContext(ctx, spec.path, "-NoProfile", "-NonInteractive", "-Command", script)
+	case shellBash:
+		return exec.CommandContext(ctx, spec.path, "--noprofile", "--norc", "-c", script)
 	default:
-		return exec.CommandContext(ctx, spec.Path, "-c", script)
+		return exec.CommandContext(ctx, spec.path, "-c", script)
 	}
 }
 
-func maxScriptBytes(kind ShellKind) int {
-	if kind == ShellPowerShellCore || kind == ShellPowerShellDesktop {
+func maxScriptBytes(kind shellKind) int {
+	if kind == shellPowerShellCore || kind == shellPowerShellDesktop {
 		return powerShellMaxScriptBytes
 	}
 	return bashMaxScriptBytes
 }
 
-func shellLabel(kind ShellKind) string {
+func shellLabel(kind shellKind) string {
 	switch kind {
-	case ShellPowerShellCore:
+	case shellPowerShellCore:
 		return "pwsh"
-	case ShellPowerShellDesktop:
+	case shellPowerShellDesktop:
 		return "powershell"
-	case ShellBash:
+	case shellBash:
 		return "bash"
 	default:
 		return "sh"
 	}
 }
 
-func describeShell(kind ShellKind) string {
+func describeShell(kind shellKind) string {
 	var b strings.Builder
 	b.WriteString(
 		"Run local shell scripts for builds, checks, git, or tasks without a dedicated tool; " +
@@ -361,14 +361,14 @@ func describeShell(kind ShellKind) string {
 			"and search_files for routine file work. Requires explicit approval. ",
 	)
 	switch kind {
-	case ShellPowerShellCore:
+	case shellPowerShellCore:
 		b.WriteString("Native shell: PowerShell 7+ (pwsh), supporting && and || operators. ")
-	case ShellPowerShellDesktop:
+	case shellPowerShellDesktop:
 		b.WriteString(
 			"Native shell: Windows PowerShell 5.1 (powershell.exe); avoid && or || operators " +
 				"(use ; with $? or if statements instead). ",
 		)
-	case ShellBash:
+	case shellBash:
 		b.WriteString("Native shell: Bash (--noprofile --norc). ")
 	default:
 		b.WriteString("Native shell: POSIX sh. ")

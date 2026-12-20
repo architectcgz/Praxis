@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 
 	"praxis/core"
 )
@@ -287,26 +286,6 @@ func DecodeSchemaObject(raw json.RawMessage) map[string]any {
 		"type":       "object",
 		"properties": map[string]any{},
 	}
-}
-
-// EstimateTextTokens 按字符类别估算文本 Token 数：
-// ASCII 字母/空格/制表符每 4 字符计 1 token，其他 ASCII 每 2 字符计 1 token，非 ASCII（含中日韩）约 1.2 tokens/rune。
-func EstimateTextTokens(text string) int {
-	asciiWord, asciiSymbol, nonASCII := 0, 0, 0
-	for _, value := range text {
-		switch {
-		case 'a' <= value && value <= 'z',
-			'A' <= value && value <= 'Z',
-			value == ' ',
-			value == '\t':
-			asciiWord++
-		case value < utf8.RuneSelf:
-			asciiSymbol++
-		default:
-			nonASCII++
-		}
-	}
-	return (asciiWord+3)/4 + (asciiSymbol+1)/2 + (nonASCII*6+4)/5
 }
 
 // ValidateUsage 校验解码后的可选用量计数不包含负数，避免污染统计记录。

@@ -13,7 +13,7 @@ read_when: 修改两阶段 Tool 协议、工具注册表、单次 Run 冻结平�
 
 - **负责**：
   - 定义底层纯净的**两阶段 `Tool` 协议**（`Definition`、`Prepare(ctx, env, rawJSON) -> PreparedCall{Preview, Execute}`）、泛型辅助构造 `Function[Args]`、统一结果 `ToolResult`、执行环境 `Environment` 与保守安全策略标记（`ReadOnly`、`RequiresApproval`）。
-  - 提供线程安全、按源分槽的 `Registry`：静态冻结 `builtins` + 互斥锁保护的动态外部源（如 `mcp:<server>` 的 `ReplaceSource` 整槽原子替换），并通过 `SnapshotForAgent(binding)` 产出**确定性排序的不可变平面 `ToolSet`**（内置工具按名排序在前，外部源工具按源名与工具名排序在后；无延迟发现层）。
+  - 提供线程安全、按源分槽的 `Registry`：静态冻结 `builtins` + 互斥锁保护的动态外部源（如 `mcp:<server>` 的 `ReplaceSource` 整槽原子替换），并通过 `Snapshot(filter, mcpServers, extra...)` 产出**确定性排序的不可变平面 `ToolSet`**（顺序恒为内置工具升序 -> 绑定外部工具升序 -> `extra` 升序；无延迟发现层），另提供 `NewToolSet(tools...)` 构造独立临时快照。
   - 提供 `PathGuard` 安全路径守卫：默认阻断整个 `~/.praxis/` 数据根目录以及 `~/.ssh/**`、`~/.aws/**`、`**/.env*` 等敏感凭据路径，仅对当前 Agent 绑定的 `skillDir` 与 `<DataRoot>/tmp/tool-output/` 开放受控只读放行。
   - 提供 `OutputSpill` 超长工具输出溢盘器：超过行内阈值时自动转存至 `<DataRoot>/tmp/tool-output/`，受单次调用硬上限（默认 `10 MiB`）保护并支持按周期清理过期文件。
 - **不负责**：
@@ -37,7 +37,8 @@ read_when: 修改两阶段 Tool 协议、工具注册表、单次 Run 冻结平�
 | `Tool`（接口） | `Prepare(ctx, env Environment, rawArgs string) (PreparedCall, error)` | 在 B5 边界解析并校验模型 JSON 参数，产出冻结执行预览与闭环 `Execute` 函数 |
 | `toolcore` | `NewFunction[Args any](spec FunctionSpec[Args]) Tool` | 泛型包装器，统一完成 JSON 反序列化与 B5 参数校验样板 |
 | `Registry` | `ReplaceSource(source string, tools []Tool)` | 原子整槽替换外部来源（如 `mcp:github`）的全部工具，不影响已冻结的活跃 Run |
-| `Registry` | `SnapshotForAgent(binding core.AgentBinding, hasSkills bool, readOnlyOnly bool) *ToolSet` | 按 Agent 绑定规则过滤并生成确定性排序的不可变平面 `ToolSet`（`readOnlyOnly` 供 `ask_agent` 使用） |
+| `Registry` | `Snapshot(filter core.ToolFilter, mcpServers []string, extra ...Tool) *ToolSet` | 按工具过滤规则与绑定 MCP 服务列表冻结确定性排序的不可变平面 `ToolSet`（内置升序 -> 绑定外部升序 -> `extra` 升序） |
+| `toolcore` | `NewToolSet(tools ...Tool) *ToolSet` | 按名称去重并升序冻结独立工具集合，供不依赖注册表的临时运行或子调用（如 `ask_agent`）使用 |
 | `ToolSet` | `Definitions() []core.ToolDefinition` | 返回排序冻结的扁平工具定义切片，直接送入 `provider.Request` 保障前缀缓存稳定 |
 | `ToolSet` | `Lookup(name string) (Tool, bool)` | 在当前 Run 授权集合内 O(1) 查找工具，未命中即阻断越权调用 |
 | `PathGuard` | `CheckRead(baseDir, rawPath string) (string, error)` | 校验并解析可读路径：拦截数据根目录与敏感凭据路径，放行绑定技能目录与溢盘目录只读 |
@@ -58,7 +59,7 @@ read_when: 修改两阶段 Tool 协议、工具注册表、单次 Run 冻结平�
 
 ## 5. 关键流程与并发/异常边界
 
-- **正常流程**：`Registry.SnapshotForAgent -> provider 发送 ToolSet.Definitions() -> 模型返回 tool_call -> ToolSet.Lookup -> Tool.Prepare -> （按需审批）-> PreparedCall.Execute -> OutputSpill.Capture`。
+- **正常流程**：`Registry.Snapshot（或 NewToolSet）-> provider 发送 ToolSet.Definitions() -> 模型返回 tool_call -> ToolSet.Lookup -> Tool.Prepare -> （按需审批）-> PreparedCall.Execute -> OutputSpill.Capture`。
 - **并发与锁边界**：`Registry` 仅对动态外部源表持短读写锁；`ToolSet`、`PathGuard` 构造后完全只读无锁；`OutputSpill` 每次写入独占独立 `callID` 命名文件无竞争。
 - **失败与取消边界**：参数非合法 JSON 或字段校验失败在 `Prepare` 返回 `ErrInvalid(invalid_args)`；越权或敏感路径在 `Prepare`/`Check*` 返回 `ErrPermission`；超硬上限磁盘写入优雅截断并在结果中显式标注截断，写盘失败归 `ErrStorage(spill_failed)`。
 
