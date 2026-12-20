@@ -29,7 +29,8 @@ type partKey struct {
 
 func decodeResponse(
 	resp *responses.Response,
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
 	allowTools bool,
 ) (provider.Response, error) {
 	if resp == nil {
@@ -41,7 +42,7 @@ func decodeResponse(
 			resp.Error.Message,
 		)
 	}
-	decoded, err := decodeSnapshot(resp, decodeUsage(resp.Usage), target, allowTools)
+	decoded, err := decodeSnapshot(resp, providerID, modelID, allowTools)
 	if err != nil {
 		return provider.Response{}, provider.ContractError(err)
 	}
@@ -50,8 +51,8 @@ func decodeResponse(
 
 func decodeSnapshot(
 	resp *responses.Response,
-	usage core.Usage,
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
 	allowTools bool,
 ) (provider.Response, error) {
 	if resp.Status != responses.ResponseStatusCompleted && resp.Status != responses.ResponseStatusIncomplete {
@@ -127,9 +128,9 @@ func decodeSnapshot(
 	if packed := packReasoningPayloads(reasoningRawList); len(packed) > 0 &&
 		len(packed) <= core.MaxReasoningStateBytes {
 		reasoningState = &core.ReasoningState{
-			ProviderID: target.ProviderID,
+			ProviderID: providerID,
 			Protocol:   core.ProtocolOpenAIResponses,
-			ModelID:    target.ModelID,
+			ModelID:    modelID,
 			Payload:    packed,
 		}
 	}
@@ -140,14 +141,15 @@ func decodeSnapshot(
 		ToolCalls:      toolCalls,
 		ReasoningState: reasoningState,
 		StopReason:     reason,
-		Usage:          usage,
+		Usage:          decodeUsage(resp.Usage),
 	}, nil
 }
 
 func decodeStream(
 	ctx context.Context,
 	stream *ssestream.Stream[responses.ResponseStreamEventUnion],
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
 	allowTools bool,
 	emit provider.EmitFunc,
 ) (provider.StopReason, error) {
@@ -384,9 +386,9 @@ func decodeStream(
 				if err := emit(provider.StreamEvent{
 					Kind: provider.StreamReasoningState,
 					ReasoningState: &core.ReasoningState{
-						ProviderID: target.ProviderID,
+						ProviderID: providerID,
 						Protocol:   core.ProtocolOpenAIResponses,
-						ModelID:    target.ModelID,
+						ModelID:    modelID,
 						Payload:    packed,
 					},
 				}); err != nil {

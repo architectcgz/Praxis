@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"praxis/core"
+	"praxis/internal/platform"
 )
 
 const maxRawPreviewBytes = 512
@@ -81,7 +82,7 @@ type Function[Args any] struct {
 	ReadOnly     bool
 	SkipApproval bool
 	DefaultArgs  func() Args
-	DescribeCall func(Args, Environment) (summary, rawPreview string)
+	DescribeCall func(Args) (summary, rawPreview string)
 	ValidateArgs func(context.Context, Environment, Args) (Args, error)
 	Execute      func(context.Context, Environment, Args) (ToolResult, error)
 }
@@ -139,7 +140,7 @@ func (f Function[Args]) Prepare(
 
 	var summary, preview string
 	if f.DescribeCall != nil {
-		summary, preview = f.DescribeCall(args, env)
+		summary, preview = f.DescribeCall(args)
 	} else {
 		summary = f.Name
 		preview = marshalPreview(args)
@@ -200,24 +201,5 @@ func marshalPreview(v any) string {
 		return ""
 	}
 	text := string(bytes.TrimSpace(buf.Bytes()))
-	return truncateUTF8(text, maxRawPreviewBytes)
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	const ellipsis = "..."
-	if maxBytes <= len(ellipsis) {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		return s[:cut]
-	}
-	cut := maxBytes - len(ellipsis)
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + ellipsis
+	return platform.TruncateUTF8(text, maxRawPreviewBytes)
 }

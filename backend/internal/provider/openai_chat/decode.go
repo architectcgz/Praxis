@@ -25,13 +25,15 @@ type streamedToolCall struct {
 
 func decodeResponse(
 	resp *openai.ChatCompletion,
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
+	reasoningFormat string,
 	allowTools bool,
 ) (provider.Response, error) {
 	if resp == nil {
 		return provider.Response{}, provider.ContractError(errors.New("openai chat returned empty response"))
 	}
-	decoded, err := decodeCompletion(resp, target, allowTools)
+	decoded, err := decodeCompletion(resp, providerID, modelID, reasoningFormat, allowTools)
 	if err != nil {
 		return provider.Response{}, provider.ContractError(err)
 	}
@@ -40,7 +42,9 @@ func decodeResponse(
 
 func decodeCompletion(
 	resp *openai.ChatCompletion,
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
+	reasoningFormat string,
 	allowTools bool,
 ) (provider.Response, error) {
 	if len(resp.Choices) == 0 {
@@ -118,7 +122,7 @@ func decodeCompletion(
 		Blocks:         blocks,
 		Text:           textBuf.String(),
 		ToolCalls:      toolCalls,
-		ReasoningState: buildReasoningState(target, reasoningText),
+		ReasoningState: buildReasoningState(providerID, modelID, reasoningFormat, reasoningText),
 		StopReason:     reason,
 		Usage:          decodeUsage(resp.Usage),
 	}, nil
@@ -127,7 +131,9 @@ func decodeCompletion(
 func decodeStream(
 	ctx context.Context,
 	stream *ssestream.Stream[openai.ChatCompletionChunk],
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
+	reasoningFormat string,
 	allowTools bool,
 	emit provider.EmitFunc,
 ) (provider.StopReason, error) {
@@ -234,7 +240,7 @@ func decodeStream(
 		return provider.StopRefused, nil
 	}
 
-	if state := buildReasoningState(target, reasoningBuf.String()); state != nil {
+	if state := buildReasoningState(providerID, modelID, reasoningFormat, reasoningBuf.String()); state != nil {
 		if err := emit(provider.StreamEvent{
 			Kind:           provider.StreamReasoningState,
 			ReasoningState: state,
@@ -304,11 +310,16 @@ func extractReasoningExtra(extras map[string]respjson.Field) string {
 	return ""
 }
 
-func buildReasoningState(target core.ModelSpec, reasoningText string) *core.ReasoningState {
+func buildReasoningState(
+	providerID string,
+	modelID string,
+	reasoningFormat string,
+	reasoningText string,
+) *core.ReasoningState {
 	if reasoningText == "" {
 		return nil
 	}
-	if strings.EqualFold(strings.TrimSpace(target.Capabilities.ReasoningFormat), reasoningFormatNone) {
+	if strings.EqualFold(strings.TrimSpace(reasoningFormat), reasoningFormatNone) {
 		return nil
 	}
 	encoded, err := json.Marshal(reasoningText)
@@ -316,9 +327,9 @@ func buildReasoningState(target core.ModelSpec, reasoningText string) *core.Reas
 		return nil
 	}
 	return &core.ReasoningState{
-		ProviderID: target.ProviderID,
+		ProviderID: providerID,
 		Protocol:   core.ProtocolOpenAIChat,
-		ModelID:    target.ModelID,
+		ModelID:    modelID,
 		Payload:    encoded,
 	}
 }

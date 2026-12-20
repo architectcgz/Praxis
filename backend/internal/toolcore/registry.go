@@ -14,8 +14,27 @@ import (
 type ToolSet struct {
 	tools  []Tool
 	defs   []core.ToolDefinition
-	names  []string
 	byName map[string]Tool
+}
+
+// NewToolSet 按名称去重并升序冻结独立工具集合，适用于不依赖注册表的临时运行或子调用。
+func NewToolSet(tools ...Tool) *ToolSet {
+	return buildToolSet(dedupeAndSortTools(tools))
+}
+
+func buildToolSet(selected []Tool) *ToolSet {
+	defs := make([]core.ToolDefinition, len(selected))
+	byName := make(map[string]Tool, len(selected))
+	for i, tool := range selected {
+		defItem := tool.Definition()
+		defs[i] = defItem
+		byName[defItem.Name] = tool
+	}
+	return &ToolSet{
+		tools:  selected,
+		defs:   defs,
+		byName: byName,
+	}
 }
 
 // Definitions 返回冻结的工具定义切片；调用方不得原地修改返回值。
@@ -33,22 +52,6 @@ func (s *ToolSet) Lookup(name string) (Tool, bool) {
 	}
 	tool, ok := s.byName[name]
 	return tool, ok
-}
-
-// Names 返回冻结的工具名列表；调用方不得原地修改返回值。
-func (s *ToolSet) Names() []string {
-	if s == nil {
-		return nil
-	}
-	return s.names
-}
-
-// Len 返回快照中包含的工具总数。
-func (s *ToolSet) Len() int {
-	if s == nil {
-		return 0
-	}
-	return len(s.tools)
 }
 
 // Tools 返回冻结的只读工具切片；调用方不得原地修改返回值。
@@ -88,27 +91,15 @@ func (r *Registry) ReplaceSource(source string, tools []Tool) {
 	r.mu.Unlock()
 }
 
-// SourceNames 返回当前已注册且非空的外部工具来源名称列表（升序）。
-func (r *Registry) SourceNames() []string {
-	r.mu.RLock()
-	names := make([]string, 0, len(r.sources))
-	for name := range r.sources {
-		names = append(names, name)
-	}
-	r.mu.RUnlock()
-	slices.Sort(names)
-	return names
-}
-
-// SnapshotForAgent 按智能体定义过滤并冻结单次运行工具集：
+// Snapshot 按工具过滤规则与绑定 MCP 服务列表冻结单次运行工具集：
 // 顺序恒为「内置工具升序 -> 绑定外部工具升序 -> extra 升序」，保障 Prompt Cache 前缀稳定。
-func (r *Registry) SnapshotForAgent(def core.AgentDefinition, extra ...Tool) *ToolSet {
+func (r *Registry) Snapshot(filter core.ToolFilter, mcpServers []string, extra ...Tool) *ToolSet {
 	seen := make(map[string]struct{}, len(r.builtins)+len(extra)+8)
 	selected := make([]Tool, 0, len(r.builtins)+len(extra))
 
 	for _, tool := range r.builtins {
 		name := tool.Definition().Name
-		if !allowedByFilter(name, def.Tools) {
+		if !allowedByFilter(name, filter) {
 			continue
 		}
 		if _, dup := seen[name]; dup {
@@ -118,7 +109,7 @@ func (r *Registry) SnapshotForAgent(def core.AgentDefinition, extra ...Tool) *To
 		selected = append(selected, tool)
 	}
 
-	externals := r.collectBoundExternals(def.MCPServers, def.Tools.Deny)
+	externals := r.collectBoundExternals(mcpServers, filter.Deny)
 	for _, tool := range externals {
 		name := tool.Definition().Name
 		if _, dup := seen[name]; dup {
@@ -138,21 +129,7 @@ func (r *Registry) SnapshotForAgent(def core.AgentDefinition, extra ...Tool) *To
 		selected = append(selected, tool)
 	}
 
-	defs := make([]core.ToolDefinition, len(selected))
-	names := make([]string, len(selected))
-	byName := make(map[string]Tool, len(selected))
-	for i, tool := range selected {
-		defItem := tool.Definition()
-		defs[i] = defItem
-		names[i] = defItem.Name
-		byName[defItem.Name] = tool
-	}
-	return &ToolSet{
-		tools:  selected,
-		defs:   defs,
-		names:  names,
-		byName: byName,
-	}
+	return buildToolSet(selected)
 }
 
 func (r *Registry) collectBoundExternals(boundServers, denyPatterns []string) []Tool {

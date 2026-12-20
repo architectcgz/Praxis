@@ -38,8 +38,7 @@ func NewOutputSpill(root string) *OutputSpill {
 	}
 }
 
-// RoomDir 返回指定房间的工具输出转存子目录。
-func (s *OutputSpill) RoomDir(roomID string) string {
+func (s *OutputSpill) roomDir(roomID string) string {
 	safeRoom := roomID
 	if !platform.ValidResourceName(safeRoom) {
 		safeRoom = "misc"
@@ -61,7 +60,7 @@ func (s *OutputSpill) BoundResult(roomID string, result ToolResult) (ToolResult,
 		truncated = true
 	}
 
-	filePath, written, err := writeSpillFile(s.RoomDir(roomID), payload)
+	filePath, written, err := writeSpillFile(s.roomDir(roomID), payload)
 	if err != nil {
 		return ToolResult{}, core.NewError(
 			core.ErrInternal,
@@ -78,7 +77,7 @@ func (s *OutputSpill) BoundResult(roomID string, result ToolResult) (ToolResult,
 // NewWriter 构造支持流式写入（如 shell stdout/stderr）的自动溢盘写入器，强制执行 10 MiB 磁盘硬上限。
 func (s *OutputSpill) NewWriter(roomID string) *SpillWriter {
 	return &SpillWriter{
-		dir: s.RoomDir(roomID),
+		dir: s.roomDir(roomID),
 	}
 }
 

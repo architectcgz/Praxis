@@ -166,22 +166,6 @@ func (d *Database) UpdateRoomModel(ctx context.Context, roomID, model string, at
 	)
 }
 
-// UpdateRoomMembers 更新群聊房间成员智能体 ID 列表。
-func (d *Database) UpdateRoomMembers(ctx context.Context, roomID string, members []string, at time.Time) error {
-	membersJSON, err := marshalMembers(members)
-	if err != nil {
-		return core.NewError(core.ErrInternal, "编码房间成员列表失败。", err)
-	}
-	return d.execRoomUpdate(
-		ctx,
-		`UPDATE rooms SET members_json = ?, updated_at = ? WHERE id = ?`,
-		"update room members",
-		membersJSON,
-		ensureNano(at),
-		roomID,
-	)
-}
-
 // AdvanceRoomSegment 原子递增房间的活跃转录分段号（用于 /new）并返回新分段号。
 func (d *Database) AdvanceRoomSegment(ctx context.Context, roomID string, at time.Time) (int, error) {
 	var nextSegment int
@@ -212,11 +196,6 @@ func (d *Database) TouchRoom(ctx context.Context, roomID string, at time.Time) e
 		ensureNano(at),
 		roomID,
 	)
-}
-
-// DeleteRoom 删除指定房间并级联清理其外部渠道绑定。
-func (d *Database) DeleteRoom(ctx context.Context, roomID string) error {
-	return d.execRoomUpdate(ctx, `DELETE FROM rooms WHERE id = ?`, "delete room", roomID)
 }
 
 // UpsertRoomBinding 写入或更新 (channel_type, bot_id, external_chat_id) -> room_id 的渠道绑定。
@@ -318,26 +297,6 @@ func (d *Database) ListRoomBindings(ctx context.Context, roomID string) ([]core.
 		return nil, d.mapErr(ctx, "iterate room bindings", err)
 	}
 	return list, nil
-}
-
-// DeleteRoomBinding 移除指定的外部渠道房间绑定。
-func (d *Database) DeleteRoomBinding(
-	ctx context.Context,
-	channelType string,
-	botID string,
-	externalChatID string,
-) error {
-	_, err := d.db.ExecContext(
-		ctx,
-		`DELETE FROM room_bindings WHERE channel_type = ? AND bot_id = ? AND external_chat_id = ?`,
-		channelType,
-		botID,
-		externalChatID,
-	)
-	if err != nil {
-		return d.mapErr(ctx, "delete room binding", err)
-	}
-	return nil
 }
 
 func (d *Database) execRoomUpdate(ctx context.Context, stmt, action string, args ...any) error {

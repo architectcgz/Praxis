@@ -170,7 +170,7 @@ func EnsureDefaults(ctx context.Context, root DataRoot) error {
 	if err := ctx.Err(); err != nil {
 		return core.WrapError(core.ErrorKindOf(err), "", err)
 	}
-	if err := root.EnsureDirectories(); err != nil {
+	if err := root.ensureDirectories(); err != nil {
 		return err
 	}
 

@@ -74,8 +74,7 @@ type readFileOutput struct {
 	EncodingWarning string `json:"encodingWarning,omitempty"`
 }
 
-// NewReadFile 构造基于 PathGuard 的本地只读文件读取工具，支持行区间/字节偏移读取与非 UTF-8 兜底。
-func NewReadFile(guard toolcore.PathGuard) toolcore.Tool {
+func newReadFile(guard toolcore.PathGuard) toolcore.Tool {
 	return toolcore.Function[readFileArgs]{
 		Name: ToolNameReadFile,
 		Description: "Read a local regular file by 1-based line range (startLine/endLine) " +

@@ -67,8 +67,7 @@ func ResolveDataRoot(override string) (DataRoot, error) {
 	}, nil
 }
 
-// EnsureDirectories 创建数据根目录与全部标准子目录（权限 0700）。
-func (d DataRoot) EnsureDirectories() error {
+func (d DataRoot) ensureDirectories() error {
 	dirs := []string{
 		d.Root,
 		d.AgentsDir,

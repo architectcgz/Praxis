@@ -43,8 +43,7 @@ type writeFileArgs struct {
 	CreateDirs *bool  `json:"createDirs,omitempty"`
 }
 
-// NewWriteFile 构造原子写文件工具（临时文件 + Sync + Rename），受 PathGuard.ResolveWrite 与审批门控保护。
-func NewWriteFile(guard toolcore.PathGuard) toolcore.Tool {
+func newWriteFile(guard toolcore.PathGuard) toolcore.Tool {
 	return toolcore.Function[writeFileArgs]{
 		Name:         ToolNameWriteFile,
 		Description:  "Create or atomically overwrite a local UTF-8 text file. Requires approval.",
@@ -69,7 +68,7 @@ func NewWriteFile(guard toolcore.PathGuard) toolcore.Tool {
 					fmt.Errorf("write_file content exceeds %d bytes", writeFileMaxBytes),
 				)
 			}
-			resolved, err := guard.ResolveWrite(env, args.Path)
+			resolved, err := guard.ResolveWrite(env.WorkDir, env.DataRoot, args.Path)
 			if err != nil {
 				return args, err
 			}
@@ -79,9 +78,9 @@ func NewWriteFile(guard toolcore.PathGuard) toolcore.Tool {
 			}
 			return args, nil
 		},
-		DescribeCall: func(args writeFileArgs, _ toolcore.Environment) (string, string) {
+		DescribeCall: func(args writeFileArgs) (string, string) {
 			summary := fmt.Sprintf("write_file %s (%d bytes)", args.Path, len(args.Content))
-			preview := truncateUTF8(args.Content, 320)
+			preview := platform.TruncateUTF8(args.Content, 320)
 			return summary, preview
 		},
 		Execute: func(ctx context.Context, _ toolcore.Environment, args writeFileArgs) (toolcore.ToolResult, error) {

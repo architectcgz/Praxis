@@ -78,16 +78,6 @@ func (c QQConfig) BotByID(id string) (QQBotConfig, bool) {
 	return QQBotConfig{}, false
 }
 
-// BotForAgent 查找绑定到指定智能体的已启用 QQ 机器人。
-func (c QQConfig) BotForAgent(agentID string) (QQBotConfig, bool) {
-	for _, bot := range c.Bots {
-		if bot.Enabled && bot.AgentID == agentID {
-			return bot, true
-		}
-	}
-	return QQBotConfig{}, false
-}
-
 // ApprovalConfig 保存交互式工具审批门控的超时、白名单与自动审核模型参数。
 type ApprovalConfig struct {
 	Mode           core.ApprovalMode
@@ -193,12 +183,16 @@ type Snapshot struct {
 
 // Holder 以 atomic.Pointer 包装不可变配置快照，支持热路径无锁读取与 /reload 原子切换。
 type Holder struct {
+	root    DataRoot
 	current atomic.Pointer[Snapshot]
 }
 
 // NewHolder 用初始只读配置快照构造热重载容器。
 func NewHolder(initial *Snapshot) *Holder {
 	h := &Holder{}
+	if initial != nil {
+		h.root = initial.Root
+	}
 	h.current.Store(initial)
 	return h
 }
@@ -211,8 +205,7 @@ func (h *Holder) Get() *Snapshot {
 	return h.current.Load()
 }
 
-// Swap 原子替换当前生效的配置快照。
-func (h *Holder) Swap(next *Snapshot) {
+func (h *Holder) swap(next *Snapshot) {
 	if h == nil || next == nil {
 		return
 	}
@@ -220,12 +213,12 @@ func (h *Holder) Swap(next *Snapshot) {
 }
 
 // Reload 从磁盘重新加载并校验全部配置，仅在完全通过后原子切换当前快照。
-func (h *Holder) Reload(ctx context.Context, root DataRoot) (*Snapshot, error) {
-	next, err := Load(ctx, root)
+func (h *Holder) Reload(ctx context.Context) (*Snapshot, error) {
+	next, err := Load(ctx, h.root)
 	if err != nil {
 		return nil, err
 	}
-	h.Swap(next)
+	h.swap(next)
 	return next, nil
 }
 

@@ -125,21 +125,6 @@ func (l *Logger) Slog() *slog.Logger {
 	return l.slog
 }
 
-// Info 写入 INFO 级别单行 JSON 诊断日志。
-func (l *Logger) Info(msg string, attrs ...any) {
-	l.slog.Info(msg, attrs...)
-}
-
-// Warn 写入 WARN 级别单行 JSON 诊断日志。
-func (l *Logger) Warn(msg string, attrs ...any) {
-	l.slog.Warn(msg, attrs...)
-}
-
-// Error 写入 ERROR 级别单行 JSON 诊断日志。
-func (l *Logger) Error(msg string, attrs ...any) {
-	l.slog.Error(msg, attrs...)
-}
-
 // Close 刷盘并关闭底层诊断日志文件；重复关闭幂等返回 nil，关闭后写入静默丢弃。
 func (l *Logger) Close() error {
 	return l.sink.close()
@@ -276,7 +261,7 @@ func sanitizeAttr(groups []string, attr slog.Attr, maxFieldBytes int) slog.Attr 
 		case slog.LevelKey:
 			return attr
 		case slog.MessageKey:
-			return slog.String(attr.Key, truncateUTF8(attr.Value.String(), maxFieldBytes))
+			return slog.String(attr.Key, truncateUTF8WithSuffix(attr.Value.String(), maxFieldBytes, truncatedSuffix))
 		}
 	}
 	if attr.Key != "" && isSensitiveKey(attr.Key) {
@@ -285,7 +270,7 @@ func sanitizeAttr(groups []string, attr slog.Attr, maxFieldBytes int) slog.Attr 
 	val := attr.Value.Resolve()
 	switch val.Kind() {
 	case slog.KindString:
-		return slog.String(attr.Key, truncateUTF8(val.String(), maxFieldBytes))
+		return slog.String(attr.Key, truncateUTF8WithSuffix(val.String(), maxFieldBytes, truncatedSuffix))
 	case slog.KindGroup:
 		subAttrs := val.Group()
 		nextGroups := groups
@@ -302,7 +287,7 @@ func sanitizeAttr(groups []string, attr slog.Attr, maxFieldBytes int) slog.Attr 
 		}
 	case slog.KindAny:
 		if err, ok := val.Any().(error); ok && err != nil {
-			return slog.String(attr.Key, truncateUTF8(err.Error(), maxFieldBytes))
+			return slog.String(attr.Key, truncateUTF8WithSuffix(err.Error(), maxFieldBytes, truncatedSuffix))
 		}
 	}
 	return slog.Attr{
@@ -340,20 +325,40 @@ var sensitiveKeyNeedles = []string{
 	"bearer",
 }
 
-func truncateUTF8(s string, maxBytes int) string {
+// TruncateUTF8 按最大 UTF-8 字节数截断字符串并附加省略号，避免切裂多字节字符。
+func TruncateUTF8(s string, maxBytes int) string {
+	return truncateUTF8WithSuffix(s, maxBytes, "...")
+}
+
+// TruncateRunes 按最大 Unicode 字符数截断字符串，超限时附加省略号。
+func TruncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func truncateUTF8WithSuffix(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	if maxBytes <= len(truncatedSuffix) {
+	if maxBytes <= len(suffix) {
 		cut := maxBytes
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--
 		}
 		return s[:cut]
 	}
-	cut := maxBytes - len(truncatedSuffix)
+	cut := maxBytes - len(suffix)
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + truncatedSuffix
+	return s[:cut] + suffix
 }

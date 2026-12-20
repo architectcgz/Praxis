@@ -309,49 +309,6 @@ func EstimateTextTokens(text string) int {
 	return (asciiWord+3)/4 + (asciiSymbol+1)/2 + (nonASCII*6+4)/5
 }
 
-// EstimateTokens 按目标协议真实编码口径估算完整请求的输入 Token 体积。
-func EstimateTokens(req Request) int {
-	total := 0
-	if req.SystemPrompt != "" {
-		total += EstimateTextTokens(req.SystemPrompt) + 4
-	}
-	ids := NormalizeToolCallIDs(req.Messages)
-	for _, msg := range req.Messages {
-		if msg.Role == "" || len(msg.Blocks) == 0 {
-			continue
-		}
-		total += 4
-		for _, block := range msg.Blocks {
-			switch block.Kind {
-			case core.BlockThinking:
-				continue
-			case core.BlockText:
-				total += EstimateTextTokens(block.Text)
-			case core.BlockToolCall:
-				total += EstimateTextTokens(ids[block.ToolCallID]) +
-					EstimateTextTokens(block.ToolName) +
-					EstimateTextTokens(string(block.ToolInput)) + 6
-			case core.BlockToolResult:
-				total += EstimateTextTokens(ids[block.ToolCallID]) +
-					EstimateTextTokens(block.Text) + 6
-			}
-		}
-		if CanReplayReasoningState(req.Model, msg.ReasoningState) {
-			total += EstimateTextTokens(string(msg.ReasoningState.Payload))
-		}
-	}
-	for _, def := range req.Tools {
-		total += EstimateTextTokens(def.Name) +
-			EstimateTextTokens(def.Description) +
-			EstimateTextTokens(string(def.InputSchema)) + 8
-	}
-	if req.OutputSchema != nil {
-		total += EstimateTextTokens(req.OutputSchema.Name) +
-			EstimateTextTokens(string(req.OutputSchema.Schema)) + 8
-	}
-	return total
-}
-
 // ValidateUsage 校验解码后的可选用量计数不包含负数，避免污染统计记录。
 func ValidateUsage(usage core.Usage, protocol core.Protocol) bool {
 	for _, count := range []*int64{

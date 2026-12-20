@@ -115,7 +115,12 @@ func NewMemoryTools(resolve MemoryScopeResolver) []toolcore.Tool {
 	}
 }
 
-func resolveScopedMemory(resolve MemoryScopeResolver, env toolcore.Environment) (*memory.ScopedView, error) {
+func resolveScopedMemory(
+	resolve MemoryScopeResolver,
+	kind core.RoomKind,
+	roomID string,
+	agentID string,
+) (*memory.ScopedView, error) {
 	if resolve == nil {
 		return nil, core.NewError(
 			core.ErrInternal,
@@ -123,7 +128,7 @@ func resolveScopedMemory(resolve MemoryScopeResolver, env toolcore.Environment) 
 			errors.New("memory scope resolver is nil"),
 		)
 	}
-	view := resolve(env)
+	view := resolve(kind, roomID, agentID)
 	if view == nil {
 		return nil, core.NewError(
 			core.ErrInternal,
@@ -153,7 +158,7 @@ func newMemoryReadTool(resolve MemoryScopeResolver) toolcore.Tool {
 			return args, nil
 		},
 		Execute: func(_ context.Context, env toolcore.Environment, args memoryReadArgs) (toolcore.ToolResult, error) {
-			view, err := resolveScopedMemory(resolve, env)
+			view, err := resolveScopedMemory(resolve, env.RoomKind, env.RoomID, env.AgentID)
 			if err != nil {
 				return toolcore.ToolResult{}, err
 			}
@@ -232,7 +237,7 @@ func newMemoryWriteTool(resolve MemoryScopeResolver) toolcore.Tool {
 			return args, nil
 		},
 		Execute: func(_ context.Context, env toolcore.Environment, args memoryWriteArgs) (toolcore.ToolResult, error) {
-			view, err := resolveScopedMemory(resolve, env)
+			view, err := resolveScopedMemory(resolve, env.RoomKind, env.RoomID, env.AgentID)
 			if err != nil {
 				return toolcore.ToolResult{}, err
 			}
@@ -277,7 +282,7 @@ func newMemorySearchTool(resolve MemoryScopeResolver) toolcore.Tool {
 			return args, nil
 		},
 		Execute: func(_ context.Context, env toolcore.Environment, args memorySearchArgs) (toolcore.ToolResult, error) {
-			view, err := resolveScopedMemory(resolve, env)
+			view, err := resolveScopedMemory(resolve, env.RoomKind, env.RoomID, env.AgentID)
 			if err != nil {
 				return toolcore.ToolResult{}, err
 			}
@@ -320,7 +325,7 @@ func newMemoryDeleteTool(resolve MemoryScopeResolver) toolcore.Tool {
 			return args, nil
 		},
 		Execute: func(_ context.Context, env toolcore.Environment, args memoryDeleteArgs) (toolcore.ToolResult, error) {
-			view, err := resolveScopedMemory(resolve, env)
+			view, err := resolveScopedMemory(resolve, env.RoomKind, env.RoomID, env.AgentID)
 			if err != nil {
 				return toolcore.ToolResult{}, err
 			}

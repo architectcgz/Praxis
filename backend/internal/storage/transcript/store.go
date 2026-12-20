@@ -58,8 +58,7 @@ type RoomLog struct {
 	nextSeq int64
 }
 
-// RoomSegmentPath 按房间类型与分段号计算规范 JSONL 路径。
-func (s *Store) RoomSegmentPath(kind core.RoomKind, roomID string, segment int) (string, error) {
+func (s *Store) roomSegmentPath(kind core.RoomKind, roomID string, segment int) (string, error) {
 	if segment < 1 {
 		return "", core.NewError(
 			core.ErrInvalidInput,
@@ -89,8 +88,7 @@ func (s *Store) RoomSegmentPath(kind core.RoomKind, roomID string, segment int) 
 	}
 }
 
-// JobTracePath 按定时任务 ID、触发时间与运行 ID 计算隔离任务轨迹文件路径。
-func (s *Store) JobTracePath(scheduleID, runID string, at time.Time) (string, error) {
+func (s *Store) jobTracePath(scheduleID, runID string, at time.Time) (string, error) {
 	if !platform.ValidResourceName(scheduleID) {
 		return "", core.NewError(
 			core.ErrInvalidInput,
@@ -113,12 +111,17 @@ func (s *Store) JobTracePath(scheduleID, runID string, at time.Time) (string, er
 }
 
 // OpenRoomLog 打开或新建房间分段文件：执行 O(1) 尾部换行恢复与单趟线性扫描，保持单句柄打开。
-func (s *Store) OpenRoomLog(meta core.RoomMeta) (*RoomLog, OpenedSegment, error) {
-	seg := meta.ActiveSegment
+func (s *Store) OpenRoomLog(
+	kind core.RoomKind,
+	roomID string,
+	workDir string,
+	segment int,
+) (*RoomLog, OpenedSegment, error) {
+	seg := segment
 	if seg < 1 {
 		seg = 1
 	}
-	path, err := s.RoomSegmentPath(meta.Kind, meta.ID, seg)
+	path, err := s.roomSegmentPath(kind, roomID, seg)
 	if err != nil {
 		return nil, OpenedSegment{}, err
 	}
@@ -164,7 +167,7 @@ func (s *Store) OpenRoomLog(meta core.RoomMeta) (*RoomLog, OpenedSegment, error)
 	corruptBackup := ""
 	size := info.Size()
 	if size > 0 {
-		corruptBackup, size, err = s.recoverPartialTail(file, meta.ID, size)
+		corruptBackup, size, err = s.recoverPartialTail(file, roomID, size)
 		if err != nil {
 			return nil, OpenedSegment{}, err
 		}
@@ -176,10 +179,10 @@ func (s *Store) OpenRoomLog(meta core.RoomMeta) (*RoomLog, OpenedSegment, error)
 			Kind:     core.RecordMeta,
 			Version:  core.TranscriptVersion,
 			At:       time.Now().UTC(),
-			RoomID:   meta.ID,
-			RoomKind: meta.Kind,
+			RoomID:   roomID,
+			RoomKind: kind,
 			Segment:  seg,
-			WorkDir:  meta.WorkDir,
+			WorkDir:  workDir,
 		}
 		if err := writeSingleLineSync(file, header); err != nil {
 			return nil, OpenedSegment{}, core.NewError(
@@ -236,7 +239,7 @@ func (s *Store) WriteJobRecords(
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	path, err := s.JobTracePath(scheduleID, runID, at)
+	path, err := s.jobTracePath(scheduleID, runID, at)
 	if err != nil {
 		return "", err
 	}
@@ -314,60 +317,6 @@ func (s *Store) WriteJobRecords(
 		)
 	}
 	return path, nil
-}
-
-// ReadRecords 只读顺序解析指定 JSONL 转录文件的全部记录，供诊断与检查工具使用。
-func (s *Store) ReadRecords(path string) ([]core.TranscriptRecord, error) {
-	if _, err := platform.LstatFile(path); err != nil {
-		if errors.Is(err, platform.ErrPathNotFound) {
-			return nil, core.NewError(core.ErrNotFound, "对话记录文件不存在。", err)
-		}
-		return nil, core.NewError(core.ErrInternal, "无法检查对话记录文件。", err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, core.NewError(core.ErrInternal, "打开对话记录文件失败。", err)
-	}
-	defer func() { _ = file.Close() }()
-
-	reader := bufio.NewReader(file)
-	var records []core.TranscriptRecord
-	lineNum := 0
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			lineNum++
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
-				var rec core.TranscriptRecord
-				if err := json.Unmarshal(trimmed, &rec); err != nil {
-					return nil, core.NewError(
-						core.ErrInternal,
-						"对话记录文件格式损坏。",
-						fmt.Errorf("decode %q line %d: %w", path, lineNum, err),
-					)
-				}
-				records = append(records, rec)
-			}
-		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
-			return nil, core.NewError(core.ErrInternal, "读取对话记录文件失败。", readErr)
-		}
-	}
-	return records, nil
-}
-
-// Path 返回当前打开转录文件的绝对路径。
-func (l *RoomLog) Path() string {
-	return l.path
-}
-
-// NextSeq 返回下一条待写入记录将分配的单调递增序号。
-func (l *RoomLog) NextSeq() int64 {
-	return l.nextSeq
 }
 
 // Append 追加写入单条记录（不立即 fsync），写入失败时自动截断回滚至起始偏移。

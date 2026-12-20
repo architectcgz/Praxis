@@ -432,20 +432,20 @@ func (v *ScopedView) PromptBlock(budgetBytes int) string {
 	switch v.kind {
 	case scopeC2C, scopeJob:
 		addIfNonEmpty("Owner Profile (profile.md)", v.store.profilePath)
-		if ValidSlug(v.agentID) {
+		if validSlug(v.agentID) {
 			addIfNonEmpty(
 				fmt.Sprintf("Agent Memory (agents/%s.md)", v.agentID),
 				filepath.Join(v.store.agentsDir, v.agentID+".md"),
 			)
 		}
 	case scopeGroupRoom:
-		if ValidSlug(v.roomID) {
+		if validSlug(v.roomID) {
 			addIfNonEmpty(
 				fmt.Sprintf("Room Memory (rooms/%s.md)", v.roomID),
 				filepath.Join(v.store.roomsDir, v.roomID+".md"),
 			)
 		}
-		if ValidSlug(v.agentID) {
+		if validSlug(v.agentID) {
 			addIfNonEmpty(
 				fmt.Sprintf("Agent Memory (agents/%s.md)", v.agentID),
 				filepath.Join(v.store.agentsDir, v.agentID+".md"),
@@ -503,13 +503,13 @@ func (v *ScopedView) resolveTarget(raw string, requireWrite bool) (resolvedTarge
 		return v.resolveProfile(requireWrite)
 
 	case lower == "agent":
-		return v.resolveAgent(v.agentID, requireWrite)
+		return v.resolveAgent(v.agentID)
 
 	case strings.HasPrefix(lower, "agent:"):
-		return v.resolveAgent(strings.TrimPrefix(lower, "agent:"), requireWrite)
+		return v.resolveAgent(strings.TrimPrefix(lower, "agent:"))
 
 	case strings.HasPrefix(lower, "agents/"):
-		return v.resolveAgent(strings.TrimPrefix(lower, "agents/"), requireWrite)
+		return v.resolveAgent(strings.TrimPrefix(lower, "agents/"))
 
 	case lower == "room":
 		return v.resolveRoom(v.roomID, requireWrite)
@@ -562,7 +562,7 @@ func (v *ScopedView) resolveNote(slug string, requireWrite bool) (resolvedTarget
 	if v.kind == scopeGroupRoom {
 		return resolvedTarget{}, unauthorizedMemoryErr("群聊房间严禁访问主人私人笔记 notes/*.md。", "group room cannot access notes")
 	}
-	if !ValidSlug(slug) {
+	if !validSlug(slug) {
 		return resolvedTarget{}, core.NewError(
 			core.ErrInvalidInput,
 			fmt.Sprintf("记忆笔记名称 %q 格式非法，仅支持小写字母、数字、连字符与下划线。", slug),
@@ -582,7 +582,7 @@ func (v *ScopedView) resolveNote(slug string, requireWrite bool) (resolvedTarget
 }
 
 func (v *ScopedView) resolveRoom(roomID string, requireWrite bool) (resolvedTarget, error) {
-	if !ValidSlug(roomID) {
+	if !validSlug(roomID) {
 		return resolvedTarget{}, core.NewError(
 			core.ErrInvalidInput,
 			fmt.Sprintf("房间记忆标识 %q 格式非法。", roomID),
@@ -615,8 +615,8 @@ func (v *ScopedView) resolveRoom(roomID string, requireWrite bool) (resolvedTarg
 	}
 }
 
-func (v *ScopedView) resolveAgent(agentID string, _ bool) (resolvedTarget, error) {
-	if !ValidSlug(agentID) {
+func (v *ScopedView) resolveAgent(agentID string) (resolvedTarget, error) {
+	if !validSlug(agentID) {
 		return resolvedTarget{}, core.NewError(
 			core.ErrInvalidInput,
 			fmt.Sprintf("智能体记忆标识 %q 格式非法。", agentID),
@@ -646,7 +646,7 @@ func (v *ScopedView) accessibleFilesLocked() []resolvedTarget {
 				continue
 			}
 			slug, ok := strings.CutSuffix(entry.Name(), ".md")
-			if !ok || !ValidSlug(slug) {
+			if !ok || !validSlug(slug) {
 				continue
 			}
 			files = append(files, resolvedTarget{
@@ -667,7 +667,7 @@ func (v *ScopedView) accessibleFilesLocked() []resolvedTarget {
 		})
 		appendDir(v.store.notesDir, "note:", true, true)
 		appendDir(v.store.roomsDir, "room:", false, false)
-		if ValidSlug(v.agentID) {
+		if validSlug(v.agentID) {
 			files = append(files, resolvedTarget{
 				canonical: "agent:" + v.agentID,
 				path:      filepath.Join(v.store.agentsDir, v.agentID+".md"),
@@ -676,7 +676,7 @@ func (v *ScopedView) accessibleFilesLocked() []resolvedTarget {
 			})
 		}
 	case scopeGroupRoom:
-		if ValidSlug(v.roomID) {
+		if validSlug(v.roomID) {
 			files = append(files, resolvedTarget{
 				canonical: "room:" + v.roomID,
 				path:      filepath.Join(v.store.roomsDir, v.roomID+".md"),
@@ -684,7 +684,7 @@ func (v *ScopedView) accessibleFilesLocked() []resolvedTarget {
 				deletable: true,
 			})
 		}
-		if ValidSlug(v.agentID) {
+		if validSlug(v.agentID) {
 			files = append(files, resolvedTarget{
 				canonical: "agent:" + v.agentID,
 				path:      filepath.Join(v.store.agentsDir, v.agentID+".md"),
@@ -699,7 +699,7 @@ func (v *ScopedView) accessibleFilesLocked() []resolvedTarget {
 			writable:  false,
 		})
 		appendDir(v.store.notesDir, "note:", false, false)
-		if ValidSlug(v.agentID) {
+		if validSlug(v.agentID) {
 			files = append(files, resolvedTarget{
 				canonical: "agent:" + v.agentID,
 				path:      filepath.Join(v.store.agentsDir, v.agentID+".md"),
@@ -711,8 +711,8 @@ func (v *ScopedView) accessibleFilesLocked() []resolvedTarget {
 	return files
 }
 
-// ValidSlug 校验合法的记忆文件标识（小写字母或数字开头，仅含小写字母、数字、连字符与下划线）。
-func ValidSlug(name string) bool {
+// validSlug 校验合法的记忆文件标识（小写字母或数字开头，仅含小写字母、数字、连字符与下划线）。
+func validSlug(name string) bool {
 	if len(name) == 0 || len(name) > maxSlugLen {
 		return false
 	}

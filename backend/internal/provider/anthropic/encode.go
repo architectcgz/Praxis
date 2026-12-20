@@ -30,7 +30,7 @@ type encodedBlock struct {
 }
 
 // buildParams 共享非流式与流式请求编码，依据 ModelCapabilities 控制缓存、思考与结构化输出特性。
-func buildParams(req provider.Request) (sdk.MessageNewParams, bool) {
+func buildParams(req provider.Request) sdk.MessageNewParams {
 	caps := req.Model.Capabilities
 	systemPrompt := req.SystemPrompt
 	if req.OutputSchema != nil && strings.EqualFold(caps.StructuredOutput, structuredPromptJSON) {
@@ -56,7 +56,7 @@ func buildParams(req provider.Request) (sdk.MessageNewParams, bool) {
 			{Text: systemPrompt},
 		}
 	}
-	if caps.PromptCacheEnabled(true) {
+	if caps.PromptCacheEnabled() {
 		params.CacheControl = sdk.NewCacheControlEphemeralParam()
 	}
 
@@ -89,7 +89,7 @@ func buildParams(req provider.Request) (sdk.MessageNewParams, bool) {
 		}
 	}
 
-	return params, len(params.Tools) > 0
+	return params
 }
 
 func applyThinking(params *sdk.MessageNewParams, model core.ModelSpec) {
@@ -112,7 +112,8 @@ func applyThinking(params *sdk.MessageNewParams, model core.ModelSpec) {
 		}
 	case thinkingModeEnabled:
 		if model.MaxOutputTokens > minThinkingBudget {
-			params.Thinking = sdk.ThinkingConfigParamOfEnabled(int64(deriveThinkingBudget(model)))
+			budget := deriveThinkingBudget(model.ContextWindow, model.MaxOutputTokens)
+			params.Thinking = sdk.ThinkingConfigParamOfEnabled(int64(budget))
 		}
 	case thinkingModeDisabled:
 		disabled := sdk.NewThinkingConfigDisabledParam()
@@ -262,10 +263,10 @@ func packReasoningPayloads(items []json.RawMessage) json.RawMessage {
 	return encoded
 }
 
-func deriveThinkingBudget(model core.ModelSpec) int {
-	upper := max(minThinkingBudget, model.MaxOutputTokens/2)
-	if upper >= model.MaxOutputTokens {
-		upper = model.MaxOutputTokens - 1
+func deriveThinkingBudget(contextWindow, maxOutputTokens int) int {
+	upper := max(minThinkingBudget, maxOutputTokens/2)
+	if upper >= maxOutputTokens {
+		upper = maxOutputTokens - 1
 	}
-	return max(minThinkingBudget, min(model.ContextWindow/10, upper))
+	return max(minThinkingBudget, min(contextWindow/10, upper))
 }

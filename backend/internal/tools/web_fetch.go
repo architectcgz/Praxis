@@ -82,10 +82,7 @@ type webFetchArgs struct {
 	TimeoutSeconds *int   `json:"timeoutSeconds,omitempty"`
 }
 
-// NewWebFetch 构造代理安全的只读网页抓取工具：
-// 请求前与每次重定向均校验目标主机及解析 IP 远离内网/回环/元数据网段；
-// 直连模式启用 DialContext IP 固定防 DNS 重绑定，代理模式不破坏本地 127.0.0.1 代理。
-func NewWebFetch(proxy provider.Proxy) toolcore.Tool {
+func newWebFetch(proxy provider.Proxy) toolcore.Tool {
 	fetcher := newSafeWebFetcher(proxy)
 	return toolcore.Function[webFetchArgs]{
 		Name:         ToolNameWebFetch,
@@ -122,9 +119,7 @@ func NewWebFetch(proxy provider.Proxy) toolcore.Tool {
 }
 
 type safeWebFetcher struct {
-	proxied *http.Transport
-	direct  *http.Transport
-	client  *http.Client
+	client *http.Client
 }
 
 func newSafeWebFetcher(proxy provider.Proxy) *safeWebFetcher {
@@ -132,30 +127,27 @@ func newSafeWebFetcher(proxy provider.Proxy) *safeWebFetcher {
 	direct := provider.NewHTTPTransport(provider.Proxy{Mode: provider.ProxyModeDirect})
 	direct.DialContext = safeDirectDialContext
 
-	f := &safeWebFetcher{
-		proxied: proxied,
-		direct:  direct,
-	}
-	f.client = &http.Client{
-		Transport: proxyAwareSSRFTransport{
-			proxied: proxied,
-			direct:  direct,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= webFetchMaxRedirects {
-				return core.NewError(
-					core.ErrInvalidInput,
-					"网页重定向次数过多（超过 5 次）。",
-					errors.New("too many redirects"),
-				)
-			}
-			if _, err := validatePublicTargetURL(req.Context(), req.URL.String()); err != nil {
-				return err
-			}
-			return nil
+	return &safeWebFetcher{
+		client: &http.Client{
+			Transport: proxyAwareSSRFTransport{
+				proxied: proxied,
+				direct:  direct,
+			},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= webFetchMaxRedirects {
+					return core.NewError(
+						core.ErrInvalidInput,
+						"网页重定向次数过多（超过 5 次）。",
+						errors.New("too many redirects"),
+					)
+				}
+				if _, err := validatePublicTargetURL(req.Context(), req.URL.String()); err != nil {
+					return err
+				}
+				return nil
+			},
 		},
 	}
-	return f
 }
 
 type proxyAwareSSRFTransport struct {

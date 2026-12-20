@@ -26,7 +26,7 @@ type RetryPolicy struct {
 func Retry(
 	ctx context.Context,
 	policy RetryPolicy,
-	attempt func(ctx context.Context, retryCount int) (Response, error),
+	attempt func(ctx context.Context) (Response, error),
 ) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, wrapAppError(err)
@@ -53,7 +53,7 @@ func Retry(
 	}
 
 	for retryCount := 0; ; retryCount++ {
-		resp, err := attempt(timeoutCtx, retryCount)
+		resp, err := attempt(timeoutCtx)
 		lastResp = resp
 		totalAttempts += max(resp.Attempts, 1)
 		totalUsage = totalUsage.Add(resp.TotalUsage)

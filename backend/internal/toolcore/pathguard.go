@@ -69,13 +69,13 @@ func (g PathGuard) ResolveRead(env Environment, rawPath string) (string, error) 
 }
 
 // ResolveWrite 解析写入路径（支持尚不存在的目标叶文件或子目录），严格拒绝写入 DataRoot 与敏感路径。
-func (g PathGuard) ResolveWrite(env Environment, rawPath string) (string, error) {
-	normalized, err := normalizeToolPath(env.WorkDir, rawPath)
+func (g PathGuard) ResolveWrite(workDir, dataRoot, rawPath string) (string, error) {
+	normalized, err := normalizeToolPath(workDir, rawPath)
 	if err != nil {
 		return "", err
 	}
 	sensitive := g.effectiveSensitiveDirs()
-	dataRoots := expandPathVariants(env.DataRoot)
+	dataRoots := expandPathVariants(dataRoot)
 
 	// 写入场景绝不放行任何 DataRoot 例外（技能目录与输出转存目录均为只读）。
 	if err := checkAccess(normalized, sensitive, dataRoots, nil, true); err != nil {
@@ -206,11 +206,10 @@ func collectReadCarveOuts(env Environment) []string {
 	for _, dir := range env.AllowedSkillDirs {
 		add(dir)
 	}
-	if strings.TrimSpace(env.DataRoot) != "" {
-		add(filepath.Join(env.DataRoot, "tmp", "tool-output"))
-	}
 	if env.Spill != nil && strings.TrimSpace(env.Spill.Root) != "" {
 		add(env.Spill.Root)
+	} else if strings.TrimSpace(env.DataRoot) != "" {
+		add(filepath.Join(env.DataRoot, "tmp", "tool-output"))
 	}
 	return allowed
 }

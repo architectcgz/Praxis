@@ -213,14 +213,6 @@ func (d *Database) SetStates(ctx context.Context, pairs map[string]string) error
 	return nil
 }
 
-// DeleteState 删除指定 daemon_state 键（不存在时视作成功）。
-func (d *Database) DeleteState(ctx context.Context, key string) error {
-	if _, err := d.db.ExecContext(ctx, `DELETE FROM daemon_state WHERE key = ?`, key); err != nil {
-		return d.mapErr(ctx, fmt.Sprintf("delete daemon_state %q", key), err)
-	}
-	return nil
-}
-
 func configureAndMigrate(ctx context.Context, db *sql.DB, dbPath string) error {
 	pragmas := []string{
 		`PRAGMA foreign_keys = ON`,
