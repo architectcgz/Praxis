@@ -27,13 +27,16 @@ read_when: 修改 Engine 房间注册、单协程 Room 邮箱任务调度、群�
 ### 构造与装配依赖
 
 - `NewEngine(deps Dependencies) *Engine`
-  - 注入依赖：`SnapshotGetter`（无锁读取 `RuntimeSnapshot`）、`modelcall.Client`、`*toolcore.Registry`、`*toolexec.Executor`、`*approval.Gate`、`*context.Compressor`、`*memory.Store`、`*skill.Catalog`、`*transcript.Store`、`*sqlite.DB`、`EventSink`（事件投递回调）。
+  - 注入依赖（`Dependencies`）：`Config *config.Holder`、`DB *sqlite.Database`、`Transcripts *transcript.Store`、`Tools *toolcore.Registry`、`Model ModelCaller`、`Approval *approval.Gate`、`Executor *toolexec.Executor`（独占工具输出溢盘器）、`Compressor *context.Compressor`（已绑定预压缩记忆刷盘回调）、`PromptBuilder AgentPromptBuilder`；群聊空闲回收阈值固定为 `15min`。
+- `NewAskAgentTool() (toolcore.Tool, func(*Engine))`
+  - 构造同步只读协作工具 `ask_agent` 及其引擎绑定函数：工具先注册进工具注册表，`NewEngine` 返回后且任何房间运行前调用绑定函数一次。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `Engine` | `SubmitUserTurn(ctx context.Context, roomID string, turn UserTurn) error` | 确保房间已打开并向其串行邮箱投递用户发言任务；若为群房间同时立刻抢占清空剩余排队接力 |
+| `Engine` | `CreateGroupRoom(ctx context.Context, alias string) (core.RoomMeta, error)` | 以全部已配置智能体为成员、全局工作目录为初始目录创建新群聊房间 |
 | `Engine` | `SubmitHeartbeat(ctx context.Context, tick HeartbeatTick) (sent bool, text string, err error)` | 向 `c2c-main` 投递主动关怀检查；房间忙碌则立刻静默跳过，返回 `[NO_REPLY]` 不写轨迹，发送时原子批次落盘 |
 | `Engine` | `CompactRoom(ctx context.Context, roomID, focus string) (CompactStats, error)` | 向房间投递 `CompactSegment` 手动压缩任务并返回压缩前后估算 Token |
 | `Engine` | `ResetRoomSegment(ctx context.Context, roomID string) (int, error)` | 向房间投递 `ResetSegment`（`/new`），先执行预压缩记忆提炼，关闭旧段 FD 并开启下一段 |
@@ -42,8 +45,8 @@ read_when: 修改 Engine 房间注册、单协程 Room 邮箱任务调度、群�
 | `Engine` | `UpdateRoomModel(ctx context.Context, roomID, modelRef, reasoning string) error` | 持久化更新房间运行期活跃模型覆写，不干扰当前在途回合 |
 | `Engine` | `CancelRoom(roomID string) bool` | 非阻塞控制面：立即取消活跃 Run `ctx`、清空群聊排队接力并撤销房间全部待审批 |
 | `Engine` | `RoomStatus(roomID string) RoomStatus` | 非阻塞读取房间实时状态（`Idle` / `Running` / `WaitingApproval` / `Compacting`）、模型、目录与累计统计 |
-| `Engine` | `RunScheduledJob(ctx context.Context, job ScheduledJobInput) (JobResult, error)` | 独立协程隔离执行定时任务，落盘独立轨迹并在完成后向目标房间投递 `DeliverJobSummary` |
-| `Engine` | `AskAgent(ctx context.Context, req AskAgentRequest) (string, error)` | 同步内存只读专项咨询（限定只读工具、禁递归、禁审批、随父 `ctx` 同生共死） |
+| `Engine` | `RunJob(ctx context.Context, schedule core.Schedule, deliver JobDeliverFunc) error` | 独立协程隔离执行定时任务，落盘独立轨迹、调用 `deliver` 外部推送并向目标房间投递 `DeliverJobSummary` |
+| `ask_agent` 工具 | `Execute(ctx context.Context, env toolcore.Environment, args askAgentArgs) (toolcore.ToolResult, error)` | 同步内存只读专项咨询（限定只读工具、禁递归、禁审批、随父 `ctx` 同生共死） |
 | `Engine` | `Shutdown(ctx context.Context) error` | 取消所有房间与定时任务，串行排空 `CloseRoom` 关闭全部打开的 JSONL 文件句柄 |
 
 ## 3. 依赖契约
@@ -54,7 +57,7 @@ read_when: 修改 Engine 房间注册、单协程 Room 邮箱任务调度、群�
 ## 4. 核心数据结构与状态不变量
 
 - **`roomTask` 联合任务类型（零 CQRS 命名）**：
-  - `UserTurn`（用户私聊或群聊输入，含 `MentionedAgents`、`AvailablePassiveSlots`）
+  - `UserTurn`（用户私聊或群聊输入：`Text`、`MentionedAgents`、`OnEvent`）
   - `HeartbeatTick`（私聊主动关怀检查）
   - `CompactSegment`（手动 `/compact`）
   - `ResetSegment`（`/new` 切段）

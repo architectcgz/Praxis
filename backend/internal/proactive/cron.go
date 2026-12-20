@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// CronSpec 表示已校验解析的标准 5 段 Cron 表达式（分 时 日 月 周）。
-type CronSpec struct {
+// cronSpec 表示已校验解析的标准 5 段 Cron 表达式（分 时 日 月 周）。
+type cronSpec struct {
 	minute [60]bool
 	hour   [24]bool
 	dom    [32]bool // 1..31
@@ -20,35 +20,35 @@ type CronSpec struct {
 	dowAny bool
 }
 
-// ParseCron 解析标准 5 段 Cron 表达式，支持 *、*/step、a-b、a-b/step 与逗号列表；周日接受 0 或 7。
-func ParseCron(expr string) (CronSpec, error) {
+// parseCron 解析标准 5 段 Cron 表达式，支持 *、*/step、a-b、a-b/step 与逗号列表；周日接受 0 或 7。
+func parseCron(expr string) (cronSpec, error) {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
-		return CronSpec{}, errors.New("cron expression must have exactly 5 fields (minute hour day month weekday)")
+		return cronSpec{}, errors.New("cron expression must have exactly 5 fields (minute hour day month weekday)")
 	}
-	var spec CronSpec
+	var spec cronSpec
 	if err := parseCronField(fields[0], 0, 59, false, spec.minute[:]); err != nil {
-		return CronSpec{}, fmt.Errorf("cron minute: %w", err)
+		return cronSpec{}, fmt.Errorf("cron minute: %w", err)
 	}
 	if err := parseCronField(fields[1], 0, 23, false, spec.hour[:]); err != nil {
-		return CronSpec{}, fmt.Errorf("cron hour: %w", err)
+		return cronSpec{}, fmt.Errorf("cron hour: %w", err)
 	}
 	spec.domAny = fields[2] == "*"
 	if err := parseCronField(fields[2], 1, 31, false, spec.dom[:]); err != nil {
-		return CronSpec{}, fmt.Errorf("cron day-of-month: %w", err)
+		return cronSpec{}, fmt.Errorf("cron day-of-month: %w", err)
 	}
 	if err := parseCronField(fields[3], 1, 12, false, spec.month[:]); err != nil {
-		return CronSpec{}, fmt.Errorf("cron month: %w", err)
+		return cronSpec{}, fmt.Errorf("cron month: %w", err)
 	}
 	spec.dowAny = fields[4] == "*"
 	if err := parseCronField(fields[4], 0, 7, true, spec.dow[:]); err != nil {
-		return CronSpec{}, fmt.Errorf("cron day-of-week: %w", err)
+		return cronSpec{}, fmt.Errorf("cron day-of-week: %w", err)
 	}
 	return spec, nil
 }
 
-// NextAfter 计算严格晚于 after 的下一次触发时间（在 after 所属时区下按分钟精度推进）。
-func (s CronSpec) NextAfter(after time.Time) (time.Time, bool) {
+// nextAfter 计算严格晚于 after 的下一次触发时间（在 after 所属时区下按分钟精度推进）。
+func (s cronSpec) nextAfter(after time.Time) (time.Time, bool) {
 	loc := after.Location()
 	t := after.Truncate(time.Minute).Add(time.Minute)
 	limit := t.AddDate(4, 0, 0)
@@ -75,7 +75,7 @@ func (s CronSpec) NextAfter(after time.Time) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (s CronSpec) matchDay(t time.Time) bool {
+func (s cronSpec) matchDay(t time.Time) bool {
 	domMatch := s.dom[t.Day()]
 	dowMatch := s.dow[int(t.Weekday())]
 	if s.domAny && s.dowAny {
@@ -148,8 +148,8 @@ func parseCronField(raw string, minVal, maxVal int, wrapSunday bool, dst []bool)
 	return nil
 }
 
-// InQuietHours 判断 now 是否落在 HH:MM-HH:MM 免打扰区间内（支持跨午夜如 23:00-08:30）。
-func InQuietHours(now time.Time, window string) bool {
+// inQuietHours 判断 now 是否落在 HH:MM-HH:MM 免打扰区间内（支持跨午夜如 23:00-08:30）。
+func inQuietHours(now time.Time, window string) bool {
 	window = strings.TrimSpace(window)
 	if window == "" {
 		return false

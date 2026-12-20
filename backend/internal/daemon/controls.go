@@ -16,12 +16,14 @@ import (
 	"praxis/internal/skill"
 )
 
-// handleControl 路由并执行全部 16 项显式斜杠控制与高危审批裁决指令。
+// mcpErrorMaxRunes 限制 /mcp 状态列表中单条断连错误的展示字符数。
+const mcpErrorMaxRunes = 120
+
+// handleControl 路由并执行全部 16 项显式斜杠控制与高危审批裁决指令，结果回复至 target。
 func (s *Service) handleControl(
 	ctx context.Context,
 	roomID string,
-	isGroup bool,
-	msg channel.InboundMessage,
+	target channel.OutboundTarget,
 	raw string,
 ) {
 	fields := strings.Fields(raw)
@@ -54,7 +56,7 @@ func (s *Service) handleControl(
 	case "/schedules":
 		reply = s.controlSchedules(ctx, fields[1:])
 	case "/bindroom":
-		reply = s.controlBindRoom(ctx, isGroup, fields[1:])
+		reply = s.controlBindRoom(ctx, target.IsGroup, fields[1:])
 	case "/mcp":
 		reply = s.controlMCP(fields[1:])
 	case "/skills":
@@ -64,7 +66,7 @@ func (s *Service) handleControl(
 	case "/reload":
 		reply = s.controlReload(ctx)
 	case "/status":
-		reply = s.controlStatus(ctx, roomID, isGroup)
+		reply = s.controlStatus(ctx, roomID, target.IsGroup)
 	default:
 		reply = fmt.Sprintf("未知控制指令 %s，发送 /help 查看可用指令。", verb)
 	}
@@ -74,7 +76,7 @@ func (s *Service) handleControl(
 	}
 	sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
 	defer cancel()
-	_ = s.sendReply(sendCtx, msg.ReplyTo(), reply)
+	_ = s.sendReply(sendCtx, target, reply)
 }
 
 func controlsHelpText() string {
@@ -252,7 +254,7 @@ func (s *Service) controlApprovalMode(ctx context.Context, roomID, arg string) s
 		if err != nil {
 			return core.UserMessageOf(err)
 		}
-		effective := s.effectiveApprovalMode(meta)
+		effective := s.effectiveApprovalMode(meta.ApprovalMode)
 		source := "全局默认"
 		if meta.ApprovalMode != nil {
 			source = "房间覆盖"
@@ -386,11 +388,7 @@ func (s *Service) controlBindRoom(ctx context.Context, isGroup bool, args []stri
 		if !errors.Is(err, core.ErrNotFound) {
 			return core.UserMessageOf(err)
 		}
-		workDir := ""
-		if snap := s.snapshot(); snap != nil {
-			workDir = snap.WorkDir
-		}
-		room, err = s.deps.Engine.CreateGroupRoom(ctx, alias, nil, workDir)
+		room, err = s.deps.Engine.CreateGroupRoom(ctx, alias)
 		if err != nil {
 			return core.UserMessageOf(err)
 		}
@@ -398,7 +396,7 @@ func (s *Service) controlBindRoom(ctx context.Context, isGroup bool, args []stri
 		return fmt.Sprintf("别名 %q 已被非群聊房间占用，请换一个别名。", alias)
 	}
 
-	ticket, err := s.issueRoomBindTicket(room)
+	ticket, err := s.issueRoomBindTicket(room.ID, room.Alias)
 	if err != nil {
 		return "生成群聊绑定码失败，请稍后重试。"
 	}
@@ -464,7 +462,7 @@ func (s *Service) controlMCP(args []string) string {
 	for _, st := range statuses {
 		line := fmt.Sprintf("- %s [%s | %s | 工具 %d]", st.Name, st.Transport, st.State, st.ToolCount)
 		if st.State == mcp.StateDisconnected && st.LastError != "" {
-			line += fmt.Sprintf(" 错误: %s", truncateControlText(st.LastError, 120))
+			line += fmt.Sprintf(" 错误: %s", platform.TruncateRunes(strings.TrimSpace(st.LastError), mcpErrorMaxRunes))
 		}
 		b.WriteString(line + "\n")
 	}
@@ -494,7 +492,7 @@ func (s *Service) controlSkills(ctx context.Context, roomID string) string {
 		if !ok {
 			continue
 		}
-		bound := store.CatalogForAgent(agent, meta.WorkDir, connectedMCPs)
+		bound := store.CatalogForAgent(agent.ID, agent.Skills, agent.MCPServers, meta.WorkDir, connectedMCPs)
 		total += len(bound)
 		fmt.Fprintf(&b, "[%s (@%s)] (%d 项)\n", agent.Name, agent.ID, len(bound))
 		if len(bound) == 0 {
@@ -615,7 +613,7 @@ func (s *Service) controlStatus(ctx context.Context, roomID string, isGroup bool
 	roomLabel := roomID
 	if metaErr == nil {
 		workDir = meta.WorkDir
-		approvalMode = string(s.effectiveApprovalMode(meta))
+		approvalMode = string(s.effectiveApprovalMode(meta.ApprovalMode))
 		segment = meta.ActiveSegment
 		if len(meta.Members) > 0 {
 			membersText = strings.Join(meta.Members, ", ")
@@ -671,7 +669,7 @@ func (s *Service) controlStatus(ctx context.Context, roomID string, isGroup bool
 	fmt.Fprintf(&b, "- MCP 服务: %d/%d 已连接 | 启用定时任务: %d\n", connectedMCP, totalMCP, activeSchedules)
 	fmt.Fprintf(&b, "- 主动关怀: %s", hbText)
 	if isGroup && s.deps.QQPool != nil {
-		slots := s.deps.QQPool.Anchors().RemainingSlots(roomID)
+		slots := s.deps.QQPool.RemainingAnchorSlots(roomID)
 		fmt.Fprintf(&b, "\n- 群聊可用被动锚点槽位: %d", slots)
 	}
 	return b.String()
@@ -684,9 +682,9 @@ func (s *Service) roomMeta(ctx context.Context, roomID string) (core.RoomMeta, e
 	return s.deps.DB.GetRoom(ctx, roomID)
 }
 
-func (s *Service) effectiveApprovalMode(meta core.RoomMeta) core.ApprovalMode {
-	if meta.ApprovalMode != nil && meta.ApprovalMode.Valid() {
-		return *meta.ApprovalMode
+func (s *Service) effectiveApprovalMode(override *core.ApprovalMode) core.ApprovalMode {
+	if override != nil && override.Valid() {
+		return *override
 	}
 	if snap := s.snapshot(); snap != nil && snap.Approval.Mode.Valid() {
 		return snap.Approval.Mode
@@ -699,12 +697,4 @@ func (s *Service) proactiveLocation() *time.Location {
 		return snap.Proactive.Location
 	}
 	return time.Local
-}
-
-func truncateControlText(s string, maxRunes int) string {
-	runes := []rune(strings.TrimSpace(s))
-	if len(runes) <= maxRunes {
-		return string(runes)
-	}
-	return string(runes[:maxRunes]) + "..."
 }

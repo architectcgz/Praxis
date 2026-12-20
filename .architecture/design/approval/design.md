@@ -34,7 +34,7 @@ read_when: 修改本地安全白名单、5 分钟超时审批门控、提示发�
 | `Gate` | `MarkPromptDelivered(roomID, approvalID string, deliveredAt time.Time)` | 渠道成功发出审批提示后记录屏障时间戳，防止此前消息误触发审批 |
 | `Gate` | `Resolve(roomID, approvalID string, allow bool, receivedAt time.Time) error` | 供 `daemon` 快路径提交主人的显式 `/y` / `/n` 裁决（支持 `approvalID` 为空时匹配该房间唯一待决项） |
 | `Gate` | `CancelRoom(roomID string)` | 房间 `/stop` 或关闭时立即取消该房间全部待决审批 |
-| `Gate` | `PendingForRoom(roomID string) []PendingInfo` | 返回当前房间等待确认的审批摘要供 `/status` 查询 |
+| `Gate` | `FirstPendingForRoom(roomID string) *core.PendingApproval` | 返回当前房间最早创建的待确认审批项副本供 `/status` 查询，无挂起项时返回 `nil` |
 | `Gate` | `UpdateConfig(cfg ApprovalConfig)` | `/reload` 热重载本地白名单、超时与 `reviewModel` 配置 |
 
 ## 3. 依赖契约

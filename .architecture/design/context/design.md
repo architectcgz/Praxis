@@ -31,7 +31,7 @@ read_when: 修改多 Agent 分视角上下文投影 BuildForAgent、连续 user 
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `context` | `BuildForAgent(req BuildRequest) ([]provider.Message, error)` | 将 `compact` + 活跃 `msg` 投影为指定 `agentID` 的模型消息序列，合并连续 `user` 文本并跳过其他 Agent 内部工具杂讯 |
+| `context` | `BuildForAgent(agentID string, records []core.TranscriptRecord) ModelContext` | 将 `compact` + 活跃 `msg` 投影为指定 `agentID` 的模型消息序列，合并连续 `user` 文本并跳过其他 Agent 内部工具杂讯 |
 | `Budget` | `Evaluate(input BudgetInput) BudgetReport` | O(1) 结合 `(shapeKey, anchoredSeq)` 与新增记录估算总 Token，判断是否需要触发自动压缩或已超必留上限 |
 | `Budget` | `Anchor(shapeKey string, lastSeq int64, actualInputTokens int)` | 在模型返回实测输入用量后推进 O(1) 锚点 |
 | `Compressor` | `Compress(ctx context.Context, req CompressRequest) (CompressResult, error)` | 执行 `BeforeCompact` 提炼、按运行边界选定 `retainedSeqs`、调用摘要模型并校验 `afterTokens < beforeTokens` |

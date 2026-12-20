@@ -136,7 +136,7 @@ func RunDoctor(ctx context.Context, dataDir string) DoctorReport {
 		add("config", CheckFail, loadErr.Error())
 	} else {
 		add("config", CheckPass, fmt.Sprintf("loaded %s cleanly", root.ConfigFile))
-		inspectLoadedSnapshot(snap, root, add)
+		inspectLoadedSnapshot(snap, add)
 	}
 
 	db, dbErr := sqlite.Open(ctx, root.DatabaseFile)
@@ -162,7 +162,6 @@ func RunDoctor(ctx context.Context, dataDir string) DoctorReport {
 
 func inspectLoadedSnapshot(
 	snap *config.Snapshot,
-	root config.DataRoot,
 	add func(name string, status CheckStatus, detail string),
 ) {
 	if _, err := platform.LstatDir(snap.WorkDir); err != nil {
@@ -199,7 +198,7 @@ func inspectLoadedSnapshot(
 		add("agents", CheckPass, fmt.Sprintf("%d agent(s): %s", len(names), strings.Join(names, ", ")))
 	}
 
-	skillStore := skill.NewStore(root.Root, snap.Skills.TrustedWorkspaces)
+	skillStore := skill.NewStore(snap.Root.Root, snap.Skills.TrustedWorkspaces)
 	discovered := skillStore.Discover(core.AgentPrimaryID, snap.WorkDir)
 	add(
 		"skills",

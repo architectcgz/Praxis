@@ -82,8 +82,6 @@ type CompressResult struct {
 	Changed          bool
 	Record           core.TranscriptRecord
 	Retained         []core.TranscriptRecord
-	BeforeTokens     int
-	AfterTokens      int
 	LastCompactedSeq int64
 }
 
@@ -136,8 +134,6 @@ func (c *Compressor) Compress(
 	if opts.LastCompactedSeq > 0 && maxSeq <= opts.LastCompactedSeq && !opts.Budget.ExceedsBudget {
 		return CompressResult{
 			Changed:          false,
-			BeforeTokens:     opts.Budget.EstimatedTokens,
-			AfterTokens:      opts.Budget.EstimatedTokens,
 			LastCompactedSeq: opts.LastCompactedSeq,
 		}, nil
 	}
@@ -145,7 +141,7 @@ func (c *Compressor) Compress(
 	available := opts.Budget.AvailableBudget
 	if available <= 0 {
 		var err error
-		available, err = resolveInputBudget(opts.Model)
+		available, err = resolveInputBudget(opts.Model.ContextWindow, opts.Model.MaxOutputTokens)
 		if err != nil {
 			return CompressResult{}, err
 		}
@@ -166,13 +162,11 @@ func (c *Compressor) Compress(
 		}
 		return CompressResult{
 			Changed:          false,
-			BeforeTokens:     estimated,
-			AfterTokens:      estimated,
 			LastCompactedSeq: maxSeq,
 		}, nil
 	}
 
-	baseline, err := prepareSummaryBaseline(opts.AgentID, opts.SystemPrompt, opts.Tools, opts.Model, available)
+	baseline, err := prepareSummaryBaseline(opts.SystemPrompt, opts.Tools, opts.Model.MaxOutputTokens, available)
 	if err != nil {
 		return CompressResult{}, err
 	}
@@ -209,7 +203,6 @@ func (c *Compressor) Compress(
 		baseline,
 		available,
 		nearLimit,
-		estimated,
 	)
 	if !fitted {
 		if opts.Budget.ExceedsBudget || afterTokens > available {
@@ -221,8 +214,6 @@ func (c *Compressor) Compress(
 		}
 		return CompressResult{
 			Changed:          false,
-			BeforeTokens:     estimated,
-			AfterTokens:      estimated,
 			LastCompactedSeq: maxSeq,
 		}, nil
 	}
@@ -230,7 +221,7 @@ func (c *Compressor) Compress(
 	rec := buildCompactRecord(
 		"auto",
 		opts.AgentID,
-		opts.Model,
+		opts.Model.Ref(),
 		maxSeq,
 		retained,
 		estimated,
@@ -242,8 +233,6 @@ func (c *Compressor) Compress(
 		Changed:          true,
 		Record:           rec,
 		Retained:         retained,
-		BeforeTokens:     estimated,
-		AfterTokens:      afterTokens,
 		LastCompactedSeq: maxSeq,
 	}, nil
 }
@@ -259,12 +248,12 @@ func (c *Compressor) Compact(
 		return CompactResult{}, err
 	}
 
-	available, err := resolveInputBudget(opts.Model)
+	available, err := resolveInputBudget(opts.Model.ContextWindow, opts.Model.MaxOutputTokens)
 	if err != nil {
 		return CompactResult{}, err
 	}
-	projected := BuildForAgent(opts.AgentID, opts.SystemPrompt, rawRecords)
-	beforeTokens := EstimateRequestTokens(opts.SystemPrompt, opts.Tools, projected.Records)
+	projected := BuildForAgent(opts.AgentID, rawRecords)
+	beforeTokens := estimateRequestTokens(opts.SystemPrompt, opts.Tools, projected.Records)
 
 	if !hasCompactableMessages(rawRecords) {
 		return CompactResult{
@@ -274,7 +263,7 @@ func (c *Compressor) Compact(
 		}, nil
 	}
 
-	baseline, err := prepareSummaryBaseline(opts.AgentID, opts.SystemPrompt, opts.Tools, opts.Model, available)
+	baseline, err := prepareSummaryBaseline(opts.SystemPrompt, opts.Tools, opts.Model.MaxOutputTokens, available)
 	if err != nil {
 		return CompactResult{}, err
 	}
@@ -309,19 +298,14 @@ func (c *Compressor) Compact(
 	}
 
 	maxSeq := maxRecordSeq(rawRecords)
-	compactRec := buildCompactRecord(
-		"manual",
-		opts.AgentID,
-		opts.Model,
-		maxSeq,
-		nil,
-		beforeTokens,
-		0,
-		flushed,
-		gen,
-	)
-	afterCtx := BuildForAgent(opts.AgentID, opts.SystemPrompt, []core.TranscriptRecord{compactRec})
-	afterTokens := EstimateRequestTokens(opts.SystemPrompt, opts.Tools, afterCtx.Records)
+	summaryOnly := []core.TranscriptRecord{
+		{
+			Kind:    core.RecordCompact,
+			Summary: gen.text,
+		},
+	}
+	afterCtx := BuildForAgent(opts.AgentID, summaryOnly)
+	afterTokens := estimateRequestTokens(opts.SystemPrompt, opts.Tools, afterCtx.Records)
 	if afterTokens > available {
 		return CompactResult{}, core.NewError(
 			core.ErrInvalidInput,
@@ -329,7 +313,17 @@ func (c *Compressor) Compact(
 			fmt.Errorf("manual compact (%d) exceeds available budget (%d)", afterTokens, available),
 		)
 	}
-	compactRec.AfterTokens = afterTokens
+	compactRec := buildCompactRecord(
+		"manual",
+		opts.AgentID,
+		opts.Model.Ref(),
+		maxSeq,
+		nil,
+		beforeTokens,
+		afterTokens,
+		flushed,
+		gen,
+	)
 
 	return CompactResult{
 		Changed:       true,
@@ -366,18 +360,18 @@ type summaryBaseline struct {
 }
 
 func prepareSummaryBaseline(
-	agentID string,
 	sysPrompt string,
 	tools []core.ToolDefinition,
-	model core.ModelSpec,
+	maxOutputTokens int,
 	available int,
 ) (summaryBaseline, error) {
 	placeholder := core.TranscriptRecord{
 		Kind:    core.RecordCompact,
 		Summary: summaryResultPrefix,
 	}
-	proj := BuildForAgent(agentID, sysPrompt, []core.TranscriptRecord{placeholder})
-	baseTokens := EstimateRequestTokens(sysPrompt, tools, proj.Records)
+	// 摘要占位记录投影不依赖智能体视角，故以空 agentID 投影。
+	proj := BuildForAgent("", []core.TranscriptRecord{placeholder})
+	baseTokens := estimateRequestTokens(sysPrompt, tools, proj.Records)
 	if baseTokens >= available {
 		return summaryBaseline{}, core.NewError(
 			core.ErrInvalidInput,
@@ -386,7 +380,7 @@ func prepareSummaryBaseline(
 		)
 	}
 	target := max(1, percent(available, targetUsagePercent))
-	limit := min(maxSummaryTokens, model.MaxOutputTokens, target, available-baseTokens)
+	limit := min(maxSummaryTokens, maxOutputTokens, target, available-baseTokens)
 	return summaryBaseline{
 		tokens:       baseTokens,
 		summaryLimit: limit,
@@ -411,7 +405,7 @@ func generateRollingSummary(
 ) (generatedSummary, error) {
 	span := platform.StartSpan()
 	sysPrompt := buildSummarySystemPrompt(roomKind, promptTarget, focus)
-	sysTokens := EstimateTextTokens(sysPrompt) + 32
+	sysTokens := estimateTextTokens(sysPrompt) + 32
 
 	items := formatRecordsForSummary(records)
 	if len(items) == 0 {
@@ -433,7 +427,7 @@ func generateRollingSummary(
 			return generatedSummary{}, err
 		}
 
-		headerBudget := sysTokens + EstimateTextTokens(summary) + 64
+		headerBudget := sysTokens + estimateTextTokens(summary) + 64
 		chunkBudget := chunkInputLimit - headerBudget
 		if chunkBudget < 128 {
 			return generatedSummary{}, core.NewError(
@@ -580,7 +574,7 @@ func formatMessageForSummary(rec core.TranscriptRecord) string {
 // takeRecordChunk 严格按消息记录边界打包一个不超限的分片；
 // 仅当单条记录自身超过 chunkBudget 时，对该单条纯文本按 UTF-8 字符边界切分，绝不跨记录切碎 JSON。
 func takeRecordChunk(items []string, chunkBudget int) (string, int) {
-	firstTokens := EstimateTextTokens(items[0])
+	firstTokens := estimateTextTokens(items[0])
 	if firstTokens > chunkBudget {
 		head, tail := splitOversizedItem(items[0], chunkBudget)
 		if tail != "" {
@@ -594,7 +588,7 @@ func takeRecordChunk(items []string, chunkBudget int) (string, int) {
 	used := 0
 	consumed := 0
 	for i, item := range items {
-		cost := EstimateTextTokens(item) + 4
+		cost := estimateTextTokens(item) + 4
 		if i > 0 && used+cost > chunkBudget {
 			break
 		}
@@ -653,8 +647,8 @@ func selectCleanRetention(
 	baseline summaryBaseline,
 	available int,
 	nearLimit int,
-	estimated int,
 ) ([]core.TranscriptRecord, bool, int) {
+	estimated := opts.Budget.EstimatedTokens
 	msgs := messageRecordsOnly(rawRecords)
 	candidates := buildCleanRetentionCandidates(msgs)
 
@@ -678,8 +672,8 @@ func selectCleanRetention(
 		trial := make([]core.TranscriptRecord, 0, 1+len(cand))
 		trial = append(trial, summaryPlaceholder)
 		trial = append(trial, cand...)
-		proj := BuildForAgent(opts.AgentID, opts.SystemPrompt, trial)
-		after := EstimateRequestTokens(opts.SystemPrompt, opts.Tools, proj.Records)
+		proj := BuildForAgent(opts.AgentID, trial)
+		after := estimateRequestTokens(opts.SystemPrompt, opts.Tools, proj.Records)
 		lastAfter = after
 
 		if after > available {
@@ -785,7 +779,7 @@ func isToolPairComplete(records []core.TranscriptRecord) bool {
 func buildCompactRecord(
 	trigger string,
 	agentID string,
-	model core.ModelSpec,
+	modelRef string,
 	compactedThrough int64,
 	retained []core.TranscriptRecord,
 	beforeTokens int,
@@ -815,7 +809,7 @@ func buildCompactRecord(
 		BeforeTokens:        beforeTokens,
 		AfterTokens:         afterTokens,
 		FlushedMemory:       flushedMemory,
-		Model:               model.Ref(),
+		Model:               modelRef,
 		LatencyMS:           gen.latencyMS,
 		Tokens:              tokens,
 		Summary:             gen.text,

@@ -42,7 +42,6 @@ type ReloadReport struct {
 	AgentsCount int
 	MCPCount    int
 	SkillsCount int
-	ReloadedAt  time.Time
 	Note        string
 }
 
@@ -72,7 +71,6 @@ type roomBindTicket struct {
 
 type groupDedupKey struct {
 	roomID string
-	sender string
 	text   string
 }
 
@@ -233,7 +231,7 @@ func (s *Service) DispatchScheduledJob(ctx context.Context, job core.Schedule) e
 		"targetRoom", targetRoom,
 	)
 
-	_, err := s.deps.Engine.RunJob(ctx, job, func(deliverCtx context.Context, delivery engine.JobDelivery) error {
+	err := s.deps.Engine.RunJob(ctx, job, func(deliverCtx context.Context, delivery engine.JobDelivery) error {
 		text := strings.TrimSpace(delivery.Text)
 		if text == "" && delivery.Err != nil {
 			text = fmt.Sprintf("定时任务「%s」执行失败：%s", job.Name, core.UserMessageOf(delivery.Err))
@@ -250,7 +248,6 @@ func (s *Service) DispatchScheduledJob(ctx context.Context, job core.Schedule) e
 			delivery.AgentID,
 			delivery.Speaker,
 			text,
-			s.allowGroupProactiveFallback(),
 		)
 	})
 	return err
@@ -302,28 +299,29 @@ func (s *Service) hydrateRoomBindings(ctx context.Context) error {
 	return nil
 }
 
+// dispatchUserTurn 在后台协程提交用户轮次，按回复目标是否为群聊分流到群聊或私聊投影。
 func (s *Service) dispatchUserTurn(
 	roomID string,
-	isGroup bool,
 	text string,
 	mentioned []string,
 	replyTarget channel.OutboundTarget,
 ) {
 	s.launchBG(func(ctx context.Context) {
-		if isGroup {
+		if replyTarget.IsGroup {
 			s.runGroupTurn(ctx, roomID, text, mentioned, replyTarget)
 			return
 		}
-		s.runC2CTurn(ctx, roomID, text, replyTarget)
+		s.runC2CTurn(ctx, text, replyTarget)
 	})
 }
 
+// runC2CTurn 在主伴侣私聊房间执行一轮用户对话并流式或分片回复。
 func (s *Service) runC2CTurn(
 	ctx context.Context,
-	roomID string,
 	text string,
 	target channel.OutboundTarget,
 ) {
+	roomID := core.DefaultC2CRoomID
 	var stream *channel.ThrottledStream
 	if s.c2cStreamEnabled(target.BotID) {
 		interval, maxRunes := s.streamParams(target.BotID)
@@ -332,7 +330,6 @@ func (s *Service) runC2CTurn(
 
 	display := &c2cDisplay{
 		svc:    s,
-		roomID: roomID,
 		target: target,
 		stream: stream,
 	}
@@ -380,7 +377,7 @@ func (s *Service) runC2CTurn(
 		}
 		return
 	}
-	if sendErr := s.sendC2CChunks(sendCtx, target, reply); sendErr != nil {
+	if sendErr := s.sendReply(sendCtx, target, reply); sendErr != nil {
 		slog.Warn("send c2c reply failed", "roomId", roomID, "error", sendErr)
 	}
 }
@@ -393,10 +390,9 @@ func (s *Service) runGroupTurn(
 	fallbackTarget channel.OutboundTarget,
 ) {
 	display := &groupDisplay{
-		svc:            s,
-		roomID:         roomID,
-		fallbackTarget: fallbackTarget,
-		runs:           make(map[string]*turnAccumulator),
+		svc:    s,
+		roomID: roomID,
+		runs:   make(map[string]*turnAccumulator),
 	}
 
 	_, err := s.deps.Engine.SubmitUserTurn(ctx, roomID, engine.UserTurn{
@@ -446,7 +442,6 @@ func (a *turnAccumulator) text() string {
 // c2cDisplay 投影私聊多轮流式事件，跨工具轮次保留历史正文并通过 ThrottledStream 节流推送。
 type c2cDisplay struct {
 	svc    *Service
-	roomID string
 	target channel.OutboundTarget
 	stream *channel.ThrottledStream
 
@@ -495,15 +490,14 @@ func (d *c2cDisplay) handleEvent(ev core.StreamEvent) {
 		}
 
 	case core.EventApprovalRequired:
-		d.svc.deliverApprovalPrompt(ev, false, d.target)
+		d.svc.deliverC2CApprovalPrompt(ev, d.target)
 	}
 }
 
 // groupDisplay 投影群聊多智能体事件，按 RunID 聚合多轮文本并在每个智能体结束时有序发群。
 type groupDisplay struct {
-	svc            *Service
-	roomID         string
-	fallbackTarget channel.OutboundTarget
+	svc    *Service
+	roomID string
 
 	mu      sync.Mutex
 	runs    map[string]*turnAccumulator
@@ -542,7 +536,7 @@ func (d *groupDisplay) handleEvent(ev core.StreamEvent) {
 		)
 
 	case core.EventApprovalRequired:
-		d.svc.deliverApprovalPrompt(ev, true, d.fallbackTarget)
+		d.svc.deliverGroupApprovalPrompt(ev)
 
 	case core.EventRunFinished:
 		d.mu.Lock()
@@ -587,7 +581,6 @@ func (d *groupDisplay) handleEvent(ev core.StreamEvent) {
 			ev.AgentID,
 			ev.Speaker,
 			text,
-			d.svc.allowGroupProactiveFallback(),
 		); err != nil {
 			slog.Warn(
 				"send group agent reply failed",
@@ -608,11 +601,24 @@ func (d *groupDisplay) ensureRunLocked(runID string) *turnAccumulator {
 	return acc
 }
 
-// deliverApprovalPrompt 异步发送完整无截断的高危审批提示，仅在发送成功后解锁审批屏障。
+// deliverC2CApprovalPrompt 异步向私聊目标发送完整无截断的高危审批提示，仅在发送成功后解锁审批屏障。
+func (s *Service) deliverC2CApprovalPrompt(ev core.StreamEvent, target channel.OutboundTarget) {
+	s.deliverApprovalPrompt(ev, false, func(ctx context.Context, promptText string) error {
+		return s.sendReply(ctx, target, promptText)
+	})
+}
+
+// deliverGroupApprovalPrompt 异步以发起审批的智能体身份向群聊发送高危审批提示，仅在发送成功后解锁审批屏障。
+func (s *Service) deliverGroupApprovalPrompt(ev core.StreamEvent) {
+	s.deliverApprovalPrompt(ev, true, func(ctx context.Context, promptText string) error {
+		return s.sendGroupAsAgent(ctx, ev.RoomID, ev.AgentID, ev.Speaker, promptText)
+	})
+}
+
 func (s *Service) deliverApprovalPrompt(
 	ev core.StreamEvent,
 	isGroup bool,
-	target channel.OutboundTarget,
+	send func(ctx context.Context, promptText string) error,
 ) {
 	if ev.Approval == nil {
 		return
@@ -635,20 +641,7 @@ func (s *Service) deliverApprovalPrompt(
 		sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
 		defer cancel()
 
-		var sendErr error
-		if isGroup {
-			sendErr = s.sendGroupAsAgent(
-				sendCtx,
-				ev.RoomID,
-				ev.AgentID,
-				ev.Speaker,
-				promptText,
-				s.allowGroupProactiveFallback(),
-			)
-		} else {
-			sendErr = s.sendC2CChunks(sendCtx, target, promptText)
-		}
-		if sendErr != nil {
+		if sendErr := send(sendCtx, promptText); sendErr != nil {
 			slog.Error(
 				"send approval prompt failed; keeping approval barrier closed",
 				"roomId", ev.RoomID,
@@ -734,10 +727,6 @@ func (s *Service) sendReply(ctx context.Context, target channel.OutboundTarget, 
 	return s.deps.Channel.Send(ctx, target, trimmed)
 }
 
-func (s *Service) sendC2CChunks(ctx context.Context, target channel.OutboundTarget, text string) error {
-	return s.sendReply(ctx, target, text)
-}
-
 func (s *Service) sendProactiveC2C(ctx context.Context, text string) error {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -754,23 +743,24 @@ func (s *Service) sendProactiveC2C(ctx context.Context, text string) error {
 		target.BotID = console.BotID
 		target.TargetID = console.OwnerID
 	}
-	return s.sendC2CChunks(ctx, target, trimmed)
+	return s.sendReply(ctx, target, trimmed)
 }
 
+// sendGroupAsAgent 以指定智能体身份向群聊房间发送文本，被动回复链路耗尽时按当前配置决定是否回落主动消息。
 func (s *Service) sendGroupAsAgent(
 	ctx context.Context,
 	roomID string,
 	agentID string,
 	agentName string,
 	text string,
-	allowProactiveFallback bool,
 ) error {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
 	}
 	if s.deps.QQPool != nil {
-		return s.deps.QQPool.SendAsAgent(ctx, roomID, agentID, agentName, trimmed, allowProactiveFallback)
+		allowFallback := s.allowGroupProactiveFallback()
+		return s.deps.QQPool.SendAsAgent(ctx, roomID, agentID, agentName, trimmed, allowFallback)
 	}
 	return s.deps.Channel.Send(ctx, channel.OutboundTarget{
 		Channel:     s.deps.Channel.Name(),
@@ -792,7 +782,7 @@ func (s *Service) c2cStreamEnabled(botID string) bool {
 	if snap == nil {
 		return true
 	}
-	if bot, ok := s.lookupQQBot(snap, botID); ok {
+	if bot, ok := s.lookupQQBot(snap.QQ, botID); ok {
 		return bot.Stream
 	}
 	return true
@@ -804,28 +794,25 @@ func (s *Service) streamParams(botID string) (time.Duration, int) {
 	}
 	interval := defaultStreamMS
 	if snap := s.snapshot(); snap != nil {
-		if bot, ok := s.lookupQQBot(snap, botID); ok && bot.StreamIntervalMS > 0 {
+		if bot, ok := s.lookupQQBot(snap.QQ, botID); ok && bot.StreamIntervalMS > 0 {
 			interval = time.Duration(bot.StreamIntervalMS) * time.Millisecond
 		}
 	}
 	return interval, qq.MaxMessageRunes
 }
 
-func (s *Service) lookupQQBot(snap *config.Snapshot, botID string) (config.QQBotConfig, bool) {
-	if snap == nil {
-		return config.QQBotConfig{}, false
-	}
+func (s *Service) lookupQQBot(qqCfg config.QQConfig, botID string) (config.QQBotConfig, bool) {
 	if botID != "" {
-		if bot, ok := snap.QQ.BotByID(botID); ok {
+		if bot, ok := qqCfg.BotByID(botID); ok {
 			return bot, true
 		}
 	}
 	if s.deps.QQPool != nil {
-		if bot, ok := snap.QQ.BotByID(s.deps.QQPool.PrimaryBotID()); ok {
+		if bot, ok := qqCfg.BotByID(s.deps.QQPool.PrimaryBotID()); ok {
 			return bot, true
 		}
 	}
-	enabled := snap.QQ.EnabledBots()
+	enabled := qqCfg.EnabledBots()
 	if len(enabled) > 0 {
 		return enabled[0], true
 	}

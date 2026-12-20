@@ -51,12 +51,12 @@ func (b *Budget) Check(
 	tools []core.ToolDefinition,
 	records []core.TranscriptRecord,
 ) (BudgetCheck, error) {
-	available, err := resolveInputBudget(model)
+	available, err := resolveInputBudget(model.ContextWindow, model.MaxOutputTokens)
 	if err != nil {
 		return BudgetCheck{}, err
 	}
 
-	shape := ShapeKey(model, sysPrompt, tools)
+	shape := shapeKey(model, sysPrompt, tools)
 	estimated := b.estimate(shape, sysPrompt, tools, records)
 	nearLimit := nearLimitTokens(available)
 	exceeds := estimated > available
@@ -92,7 +92,7 @@ func (b *Budget) Check(
 // Observe 用上游模型实测上报的 input_tokens 刷新 O(1) 前缀锚点。
 // actualInputTokens 非正数时清空旧锚点，防止无效上报污染估算。
 func (b *Budget) Observe(
-	shapeKey [sha256.Size]byte,
+	shape [sha256.Size]byte,
 	records []core.TranscriptRecord,
 	actualInputTokens int,
 ) {
@@ -104,7 +104,7 @@ func (b *Budget) Observe(
 	if len(records) > 0 {
 		seq = records[len(records)-1].Seq
 	}
-	b.shapeKey = shapeKey
+	b.shapeKey = shape
 	b.anchoredSeq = seq
 	b.anchoredLen = len(records)
 	b.inputTokens = actualInputTokens
@@ -120,9 +120,9 @@ func (b *Budget) Reset() {
 	b.valid = false
 }
 
-// ShapeKey 对模型规格、系统提示词与按名称排序后的工具定义计算稳定散列键。
-// 当 /reload 或 MCP 重连变更系统提示词或工具列表时，ShapeKey 自动失效并触发重估。
-func ShapeKey(
+// shapeKey 对模型规格、系统提示词与按名称排序后的工具定义计算稳定散列键。
+// 当 /reload 或 MCP 重连变更系统提示词或工具列表时，散列键自动失效并触发重估。
+func shapeKey(
 	model core.ModelSpec,
 	sysPrompt string,
 	tools []core.ToolDefinition,
@@ -152,9 +152,9 @@ func ShapeKey(
 	return sum
 }
 
-// EstimateTextTokens 使用面向中英混排校准的轻量估算器：
+// estimateTextTokens 使用面向中英混排校准的轻量估算器：
 // ASCII 约 0.25 token/字节，非 ASCII（含 CJK 汉字与标点）约 1.2 token/字符。
-func EstimateTextTokens(text string) int {
+func estimateTextTokens(text string) int {
 	if text == "" {
 		return 0
 	}
@@ -170,67 +170,67 @@ func EstimateTextTokens(text string) int {
 	return (asciiBytes+3)/4 + (nonASCII*6+4)/5
 }
 
-// EstimateRecordTokens 估算单条转录记录在模型输入中的 Token 占用。
-func EstimateRecordTokens(rec core.TranscriptRecord) int {
+// estimateRecordTokens 估算单条转录记录在模型输入中的 Token 占用。
+func estimateRecordTokens(rec core.TranscriptRecord) int {
 	total := 6
 	if rec.Kind == core.RecordCompact {
-		return total + EstimateTextTokens(rec.Summary)
+		return total + estimateTextTokens(rec.Summary)
 	}
 	for _, blk := range rec.Blocks {
 		switch blk.Kind {
 		case core.BlockText:
-			total += EstimateTextTokens(blk.Text)
+			total += estimateTextTokens(blk.Text)
 		case core.BlockToolCall:
 			total += 10 +
-				EstimateTextTokens(blk.ToolName) +
-				EstimateTextTokens(blk.ToolCallID) +
-				EstimateTextTokens(string(blk.ToolInput))
+				estimateTextTokens(blk.ToolName) +
+				estimateTextTokens(blk.ToolCallID) +
+				estimateTextTokens(string(blk.ToolInput))
 		case core.BlockToolResult:
 			total += 10 +
-				EstimateTextTokens(blk.ToolName) +
-				EstimateTextTokens(blk.ToolCallID) +
-				EstimateTextTokens(blk.Text) +
-				EstimateTextTokens(blk.ToolError)
+				estimateTextTokens(blk.ToolName) +
+				estimateTextTokens(blk.ToolCallID) +
+				estimateTextTokens(blk.Text) +
+				estimateTextTokens(blk.ToolError)
 		case core.BlockImage:
 			total += imageSlotTokens
 		case core.BlockAttachment:
-			total += 32 + EstimateTextTokens(blk.FileName) + EstimateTextTokens(blk.URL)
+			total += 32 + estimateTextTokens(blk.FileName) + estimateTextTokens(blk.URL)
 		}
 	}
 	return total
 }
 
-// EstimateRecordsTokens 汇总多条转录记录的估算 Token 数。
-func EstimateRecordsTokens(records []core.TranscriptRecord) int {
+// estimateRecordsTokens 汇总多条转录记录的估算 Token 数。
+func estimateRecordsTokens(records []core.TranscriptRecord) int {
 	total := 0
 	for _, rec := range records {
-		total += EstimateRecordTokens(rec)
+		total += estimateRecordTokens(rec)
 	}
 	return total
 }
 
-// EstimateToolsTokens 估算工具定义目录的估算 Token 数。
-func EstimateToolsTokens(tools []core.ToolDefinition) int {
+// estimateToolsTokens 估算工具定义目录的估算 Token 数。
+func estimateToolsTokens(tools []core.ToolDefinition) int {
 	total := 0
 	for _, def := range tools {
 		total += 12 +
-			EstimateTextTokens(def.Name) +
-			EstimateTextTokens(def.Description) +
-			EstimateTextTokens(string(def.InputSchema))
+			estimateTextTokens(def.Name) +
+			estimateTextTokens(def.Description) +
+			estimateTextTokens(string(def.InputSchema))
 	}
 	return total
 }
 
-// EstimateRequestTokens 估算完整模型请求（系统提示词 + 工具定义 + 消息序列）的输入 Token 数。
-func EstimateRequestTokens(
+// estimateRequestTokens 估算完整模型请求（系统提示词 + 工具定义 + 消息序列）的输入 Token 数。
+func estimateRequestTokens(
 	sysPrompt string,
 	tools []core.ToolDefinition,
 	records []core.TranscriptRecord,
 ) int {
 	return 8 +
-		EstimateTextTokens(sysPrompt) +
-		EstimateToolsTokens(tools) +
-		EstimateRecordsTokens(records)
+		estimateTextTokens(sysPrompt) +
+		estimateToolsTokens(tools) +
+		estimateRecordsTokens(records)
 }
 
 func (b *Budget) estimate(
@@ -243,10 +243,10 @@ func (b *Budget) estimate(
 		if len(records) == b.anchoredLen {
 			return b.inputTokens
 		}
-		return b.inputTokens + EstimateRecordsTokens(records[b.anchoredLen:])
+		return b.inputTokens + estimateRecordsTokens(records[b.anchoredLen:])
 	}
 	b.Reset()
-	return EstimateRequestTokens(sysPrompt, tools, records)
+	return estimateRequestTokens(sysPrompt, tools, records)
 }
 
 func (b *Budget) matchesAnchor(
@@ -262,8 +262,8 @@ func (b *Budget) matchesAnchor(
 	return records[b.anchoredLen-1].Seq == b.anchoredSeq
 }
 
-func resolveInputBudget(model core.ModelSpec) (int, error) {
-	available := availableInputBudget(model.ContextWindow, model.MaxOutputTokens)
+func resolveInputBudget(contextWindow, maxOutputTokens int) (int, error) {
+	available := availableInputBudget(contextWindow, maxOutputTokens)
 	if available <= 0 {
 		return 0, core.NewError(
 			core.ErrInvalidInput,

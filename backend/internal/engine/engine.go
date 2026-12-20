@@ -32,17 +32,14 @@ const (
 type StreamChunkKind string
 
 const (
-	ChunkText          StreamChunkKind = "text"
-	ChunkThinking      StreamChunkKind = "thinking"
-	ChunkToolCallStart StreamChunkKind = "tool_call_start"
+	ChunkText     StreamChunkKind = "text"
+	ChunkThinking StreamChunkKind = "thinking"
 )
 
-// StreamChunk 描述单次模型流式输出中的增量片段。
+// StreamChunk 描述单次模型流式输出中的增量文本或思考片段。
 type StreamChunk struct {
-	Kind       StreamChunkKind
-	Text       string
-	ToolCallID string
-	ToolName   string
+	Kind StreamChunkKind
+	Text string
 }
 
 // ModelRequest 是引擎向模型调用层提交的协议中立推理请求，避免引擎耦合具体上游 SDK。
@@ -74,9 +71,11 @@ type ModelCaller interface {
 
 // PromptBuildRequest 描述为指定房间与智能体组装系统提示词及技能能力所需的上下文。
 type PromptBuildRequest struct {
-	Room       core.RoomMeta
-	Agent      core.AgentDefinition
+	RoomID     string
+	RoomAlias  string
+	RoomKind   core.RoomKind
 	WorkDir    string
+	Agent      core.AgentDefinition
 	ExtraNote  string
 	RoomRoster []core.AgentDefinition
 }
@@ -93,32 +92,22 @@ type AgentPromptBuilder interface {
 	BuildPrompt(ctx context.Context, req PromptBuildRequest) (BuiltPrompt, error)
 }
 
-// MemoryFlusher 在上下文压缩前将关键持久化事实刷入作用域记忆文件（非致命）。
-type MemoryFlusher interface {
-	FlushBeforeCompact(ctx context.Context, snap modelctx.CompactSnapshot) error
-}
-
 // Dependencies 定义引擎构造期注入的共享依赖集合；构造后只读复用。
 type Dependencies struct {
-	Config              *config.Holder
-	DB                  *sqlite.Database
-	Transcripts         *transcript.Store
-	Tools               *toolcore.Registry
-	Model               ModelCaller
-	Approval            *approval.Gate
-	Executor            *toolexec.Executor
-	Compressor          *modelctx.Compressor
-	PromptBuilder       AgentPromptBuilder
-	MemoryFlusher       MemoryFlusher
-	Spill               *toolcore.OutputSpill
-	AsyncPromptDelivery bool
-	IdleRoomTTL         time.Duration
+	Config        *config.Holder
+	DB            *sqlite.Database
+	Transcripts   *transcript.Store
+	Tools         *toolcore.Registry
+	Model         ModelCaller
+	Approval      *approval.Gate
+	Executor      *toolexec.Executor
+	Compressor    *modelctx.Compressor
+	PromptBuilder AgentPromptBuilder
 }
 
 // Engine 维护活跃房间 Actor 注册表与共享基础设施，负责 c2c-main 常驻、群聊懒加载/空闲回收及优雅停机。
 type Engine struct {
 	deps        Dependencies
-	idleTTL     time.Duration
 	reaperStop  chan struct{}
 	reaperDone  chan struct{}
 	shutdownCtx context.Context
@@ -138,30 +127,22 @@ func NewEngine(deps Dependencies) *Engine {
 	if deps.Approval == nil {
 		deps.Approval = approval.NewGate()
 	}
-	if deps.Spill == nil && deps.Config != nil {
-		if snap := deps.Config.Get(); snap != nil && snap.Root.ToolOutputDir != "" {
-			deps.Spill = toolcore.NewOutputSpill(snap.Root.ToolOutputDir)
-		}
-	}
 	if deps.Executor == nil {
-		deps.Executor = toolexec.NewExecutor(deps.Spill)
+		var spill *toolcore.OutputSpill
+		if deps.Config != nil {
+			if snap := deps.Config.Get(); snap != nil && snap.Root.ToolOutputDir != "" {
+				spill = toolcore.NewOutputSpill(snap.Root.ToolOutputDir)
+			}
+		}
+		deps.Executor = toolexec.NewExecutor(spill)
 	}
 	if deps.Compressor == nil {
-		var beforeCompact modelctx.BeforeCompactFunc
-		if deps.MemoryFlusher != nil {
-			beforeCompact = deps.MemoryFlusher.FlushBeforeCompact
-		}
-		deps.Compressor = modelctx.NewCompressor(beforeCompact)
-	}
-	idleTTL := deps.IdleRoomTTL
-	if idleTTL <= 0 {
-		idleTTL = defaultIdleRoomTTL
+		deps.Compressor = modelctx.NewCompressor(nil)
 	}
 
 	rootCtx, cancel := context.WithCancel(context.Background())
 	eng := &Engine{
 		deps:        deps,
-		idleTTL:     idleTTL,
 		reaperStop:  make(chan struct{}),
 		reaperDone:  make(chan struct{}),
 		shutdownCtx: rootCtx,
@@ -205,25 +186,21 @@ func (e *Engine) EnsureC2CRoom(ctx context.Context) (core.RoomMeta, error) {
 			meta = existing
 		}
 	}
-	room, err := e.OpenRoom(ctx, meta.ID)
+	room, err := e.openRoom(ctx, meta.ID)
 	if err != nil {
 		return core.RoomMeta{}, err
 	}
 	return room.Meta(), nil
 }
 
-// CreateGroupRoom 在 SQLite 中创建新的多智能体群聊房间并返回其元数据。
-func (e *Engine) CreateGroupRoom(
-	ctx context.Context,
-	alias string,
-	members []string,
-	workDir string,
-) (core.RoomMeta, error) {
+// CreateGroupRoom 在 SQLite 中创建以全部已配置智能体为成员、以全局工作目录为初始目录的新群聊房间。
+func (e *Engine) CreateGroupRoom(ctx context.Context, alias string) (core.RoomMeta, error) {
 	snap := e.snapshot()
-	if strings.TrimSpace(workDir) == "" && snap != nil {
+	workDir := ""
+	if snap != nil {
 		workDir = snap.WorkDir
 	}
-	resolvedMembers := resolveMemberIDs(snap, members)
+	resolvedMembers := defaultGroupMemberIDs(snapshotAgents(snap))
 	now := time.Now().UTC()
 	meta := core.RoomMeta{
 		ID:            platform.NewRoomID(),
@@ -241,8 +218,8 @@ func (e *Engine) CreateGroupRoom(
 	return meta, nil
 }
 
-// OpenRoom 获取已活跃房间 Actor，或按需从 SQLite 与 JSONL 懒加载并启动单协程 Actor。
-func (e *Engine) OpenRoom(ctx context.Context, roomID string) (*Room, error) {
+// openRoom 获取已活跃房间 Actor，或按需从 SQLite 与 JSONL 懒加载并启动单协程 Actor。
+func (e *Engine) openRoom(ctx context.Context, roomID string) (*Room, error) {
 	id := strings.TrimSpace(roomID)
 	if id == "" {
 		return nil, core.NewError(
@@ -398,11 +375,11 @@ func (e *Engine) SubmitUserTurn(
 	roomID string,
 	turn UserTurn,
 ) (TurnOutcome, error) {
-	room, err := e.OpenRoom(ctx, roomID)
+	room, err := e.openRoom(ctx, roomID)
 	if err != nil {
 		return TurnOutcome{}, err
 	}
-	return room.SubmitUserTurn(ctx, turn)
+	return room.submitUserTurn(ctx, turn)
 }
 
 // SubmitHeartbeat 向 c2c-main 投递一次主动关怀心跳检查（同邮箱串行消除 TOCTOU）。
@@ -410,11 +387,11 @@ func (e *Engine) SubmitHeartbeat(
 	ctx context.Context,
 	tick HeartbeatTick,
 ) (HeartbeatOutcome, error) {
-	room, err := e.OpenRoom(ctx, core.DefaultC2CRoomID)
+	room, err := e.openRoom(ctx, core.DefaultC2CRoomID)
 	if err != nil {
 		return HeartbeatOutcome{}, err
 	}
-	return room.SubmitHeartbeat(ctx, tick)
+	return room.submitHeartbeat(ctx, tick)
 }
 
 // CompactRoom 在目标房间邮箱中串行执行手动 /compact 上下文压缩。
@@ -423,29 +400,29 @@ func (e *Engine) CompactRoom(
 	roomID string,
 	focus string,
 ) (CompactOutcome, error) {
-	room, err := e.OpenRoom(ctx, roomID)
+	room, err := e.openRoom(ctx, roomID)
 	if err != nil {
 		return CompactOutcome{}, err
 	}
-	return room.CompactSegment(ctx, focus)
+	return room.compactSegment(ctx, focus)
 }
 
 // ResetRoomSegment 在目标房间邮箱中串行执行 /new 切换至新分段文件并关闭旧句柄。
 func (e *Engine) ResetRoomSegment(ctx context.Context, roomID string) (int, error) {
-	room, err := e.OpenRoom(ctx, roomID)
+	room, err := e.openRoom(ctx, roomID)
 	if err != nil {
 		return 0, err
 	}
-	return room.ResetSegment(ctx)
+	return room.resetSegment(ctx)
 }
 
 // ChangeRoomWorkDir 在目标房间邮箱中串行校验并切换工作目录，杜绝运行中目录分裂。
 func (e *Engine) ChangeRoomWorkDir(ctx context.Context, roomID, workDir string) error {
-	room, err := e.OpenRoom(ctx, roomID)
+	room, err := e.openRoom(ctx, roomID)
 	if err != nil {
 		return err
 	}
-	return room.ChangeWorkDir(ctx, workDir)
+	return room.changeWorkDir(ctx, workDir)
 }
 
 // ChangeRoomApprovalMode 在目标房间邮箱中串行切换审批模式覆盖（nil 恢复全局配置）。
@@ -454,24 +431,24 @@ func (e *Engine) ChangeRoomApprovalMode(
 	roomID string,
 	mode *core.ApprovalMode,
 ) error {
-	room, err := e.OpenRoom(ctx, roomID)
+	room, err := e.openRoom(ctx, roomID)
 	if err != nil {
 		return err
 	}
-	return room.ChangeApprovalMode(ctx, mode)
+	return room.changeApprovalMode(ctx, mode)
 }
 
 // ChangeRoomModel 在目标房间邮箱中串行切换生效模型（空串恢复默认模型）。
 func (e *Engine) ChangeRoomModel(ctx context.Context, roomID, modelRef string) error {
-	room, err := e.OpenRoom(ctx, roomID)
+	room, err := e.openRoom(ctx, roomID)
 	if err != nil {
 		return err
 	}
-	return room.ChangeActiveModel(ctx, modelRef)
+	return room.changeActiveModel(ctx, modelRef)
 }
 
-// DeliverJobSummary 向目标房间投递一条精简的定时任务完成摘要记录。
-func (e *Engine) DeliverJobSummary(
+// deliverJobSummary 向目标房间投递一条精简的定时任务完成摘要记录。
+func (e *Engine) deliverJobSummary(
 	ctx context.Context,
 	roomID string,
 	summary JobSummaryDelivery,
@@ -479,11 +456,11 @@ func (e *Engine) DeliverJobSummary(
 	if strings.TrimSpace(roomID) == "" {
 		roomID = core.DefaultC2CRoomID
 	}
-	room, err := e.OpenRoom(ctx, roomID)
+	room, err := e.openRoom(ctx, roomID)
 	if err != nil {
 		return err
 	}
-	return room.DeliverJobSummary(ctx, summary)
+	return room.deliverJobSummary(ctx, summary)
 }
 
 // CancelRoom 无阻塞取消指定房间正在运行的任务并清空群聊排队的后续智能体接力。
@@ -492,7 +469,7 @@ func (e *Engine) CancelRoom(roomID string) bool {
 	if !ok {
 		return false
 	}
-	return room.CancelActive()
+	return room.cancelActive()
 }
 
 // ResolveApproval 向审批门控提交主人的人工放行/拒绝裁决（仅受理已送达审批项）。
@@ -514,11 +491,11 @@ func (e *Engine) RoomStatus(roomID string) core.RoomStatus {
 			Kind:   core.RoomIdle,
 		}
 	}
-	return room.Status()
+	return room.statusSnapshot()
 }
 
-// EvictIdleRooms 回收超过空闲阈值的非 c2c-main 活跃群聊房间，释放文件句柄与协程。
-func (e *Engine) EvictIdleRooms(ctx context.Context) {
+// evictIdleRooms 回收超过空闲阈值的非 c2c-main 活跃群聊房间，释放文件句柄与协程。
+func (e *Engine) evictIdleRooms(ctx context.Context) {
 	now := time.Now().UTC()
 	var victims []*Room
 
@@ -531,7 +508,7 @@ func (e *Engine) EvictIdleRooms(ctx context.Context) {
 		if id == core.DefaultC2CRoomID {
 			continue
 		}
-		if room.tryMarkIdleClosing(now, e.idleTTL) {
+		if room.tryMarkIdleClosing(now, defaultIdleRoomTTL) {
 			victims = append(victims, room)
 		}
 	}
@@ -572,7 +549,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	e.shutdownFn()
 
 	for _, room := range active {
-		room.CancelActive()
+		room.cancelActive()
 		room.requestClose()
 	}
 
@@ -609,7 +586,7 @@ func (e *Engine) runIdleReaper() {
 		case <-e.reaperStop:
 			return
 		case <-ticker.C:
-			e.EvictIdleRooms(e.shutdownCtx)
+			e.evictIdleRooms(e.shutdownCtx)
 		}
 	}
 }
@@ -643,68 +620,65 @@ func (e *Engine) buildPrompt(ctx context.Context, req PromptBuildRequest) (Built
 	return BuiltPrompt{SystemPrompt: sys}, nil
 }
 
-func (e *Engine) resolveModel(
-	snap *config.Snapshot,
-	override string,
+// snapshotAgents 返回快照中的智能体集合；快照未就绪时返回空集合。
+func snapshotAgents(snap *config.Snapshot) core.AgentDefinitions {
+	if snap == nil {
+		return core.AgentDefinitions{}
+	}
+	return snap.Agents
+}
+
+// snapshotCatalog 返回快照中的模型目录；快照未就绪时返回 nil。
+func snapshotCatalog(snap *config.Snapshot) *core.ModelCatalog {
+	if snap == nil {
+		return nil
+	}
+	return snap.Catalog
+}
+
+// speakerName 返回智能体展示名，缺省时回退为智能体标识。
+func speakerName(name, agentID string) string {
+	if name == "" {
+		return agentID
+	}
+	return name
+}
+
+// resolveModel 按房间模型覆盖优先、其次智能体默认模型与推理档位的顺序解析生效模型。
+func resolveModel(
+	catalog *core.ModelCatalog,
 	roomModel string,
-	agent core.AgentDefinition,
+	agentModel string,
+	reasoningLevel string,
 ) (core.ModelSpec, error) {
-	if snap == nil || snap.Catalog == nil {
+	if catalog == nil {
 		return core.ModelSpec{}, core.NewError(
 			core.ErrNotFound,
 			"尚未配置可用模型目录。",
 			errors.New("model catalog is not configured"),
 		)
 	}
-	if ref := strings.TrimSpace(override); ref != "" {
-		return snap.Catalog.ResolveRef(ref, "")
-	}
 	if ref := strings.TrimSpace(roomModel); ref != "" {
-		return snap.Catalog.ResolveRef(ref, "")
+		return catalog.ResolveRef(ref, "")
 	}
-	if agent.Model != "" {
-		return snap.Catalog.ResolveRef(agent.Model, agent.ReasoningLevel)
-	}
-	return snap.Catalog.ResolveRef("", agent.ReasoningLevel)
+	return catalog.ResolveRef(agentModel, reasoningLevel)
 }
 
-func resolveMemberIDs(snap *config.Snapshot, requested []string) []string {
-	var out []string
-	seen := make(map[string]struct{}, len(requested))
-	for _, raw := range requested {
-		id := strings.TrimSpace(raw)
-		if id == "" {
-			continue
-		}
-		if snap != nil {
-			if def, ok := snap.Agents.Get(id); ok {
-				id = def.ID
-			} else if def, ok := snap.Agents.MatchNameOrAlias(id); ok {
-				id = def.ID
-			} else {
-				continue
-			}
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
+// defaultGroupMemberIDs 返回新建群聊的默认成员：全部已配置智能体，未配置时回退为主伴侣。
+func defaultGroupMemberIDs(agents core.AgentDefinitions) []string {
+	all := agents.All()
+	if len(all) == 0 {
+		return []string{core.AgentPrimaryID}
 	}
-	if len(out) == 0 {
-		if snap != nil && snap.Agents.Len() > 0 {
-			for _, def := range snap.Agents.All() {
-				out = append(out, def.ID)
-			}
-		} else {
-			out = []string{core.AgentPrimaryID}
-		}
+	out := make([]string, 0, len(all))
+	for _, def := range all {
+		out = append(out, def.ID)
 	}
 	return out
 }
 
-func resolveRoomMembers(snap *config.Snapshot, memberIDs []string) []core.AgentDefinition {
-	if snap == nil {
+func resolveRoomMembers(agents core.AgentDefinitions, memberIDs []string) []core.AgentDefinition {
+	if agents.Len() == 0 {
 		return []core.AgentDefinition{{
 			ID:   core.AgentPrimaryID,
 			Name: core.AgentPrimaryID,
@@ -713,7 +687,7 @@ func resolveRoomMembers(snap *config.Snapshot, memberIDs []string) []core.AgentD
 	members := make([]core.AgentDefinition, 0, len(memberIDs))
 	seen := make(map[string]struct{}, len(memberIDs))
 	for _, id := range memberIDs {
-		def, ok := snap.Agents.Get(id)
+		def, ok := agents.Get(id)
 		if !ok {
 			continue
 		}
@@ -724,11 +698,11 @@ func resolveRoomMembers(snap *config.Snapshot, memberIDs []string) []core.AgentD
 		members = append(members, def)
 	}
 	if len(members) == 0 {
-		primary := snap.Agents.Primary()
+		primary := agents.Primary()
 		if primary.ID != "" {
 			return []core.AgentDefinition{primary}
 		}
-		all := snap.Agents.All()
+		all := agents.All()
 		if len(all) > 0 {
 			return slices.Clone(all[:1])
 		}

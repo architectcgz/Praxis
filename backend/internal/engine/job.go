@@ -9,7 +9,6 @@ import (
 
 	"praxis/core"
 	"praxis/internal/approval"
-	"praxis/internal/config"
 	"praxis/internal/platform"
 )
 
@@ -35,16 +34,6 @@ type JobDelivery struct {
 // JobDeliverFunc 在定时任务完成后执行外部推送（例如通过 QQ 主动发消息给主人）。
 type JobDeliverFunc func(ctx context.Context, delivery JobDelivery) error
 
-// JobOutcome 汇总单次隔离定时任务运行的轨迹文件路径、终态与最终输出。
-type JobOutcome struct {
-	RunID     string
-	Outcome   string
-	Text      string
-	TracePath string
-	LatencyMS int64
-	Usage     core.Usage
-}
-
 // RunJob 在 c2c-main 邮箱之外独立执行定时任务：
 // 1. 强制执行非交互式审批策略（readonly | allowlist | bypass），绝不阻塞在人工 ask；
 // 2. 将完整轨迹一次性写出至 transcripts/jobs/<scheduleID>/<ts>_<runID>.jsonl（defer 关闭句柄）；
@@ -53,12 +42,12 @@ func (e *Engine) RunJob(
 	ctx context.Context,
 	schedule core.Schedule,
 	deliver JobDeliverFunc,
-) (JobOutcome, error) {
+) error {
 	snap := e.snapshot()
-	agent := resolveJobAgent(snap, schedule.AgentID)
-	model, err := e.resolveModel(snap, "", "", agent)
+	agent := resolveJobAgent(snapshotAgents(snap), schedule.AgentID)
+	model, err := resolveModel(snapshotCatalog(snap), "", agent.Model, agent.ReasoningLevel)
 	if err != nil {
-		return JobOutcome{}, err
+		return err
 	}
 
 	workDir := ""
@@ -72,25 +61,19 @@ func (e *Engine) RunJob(
 		turnTimeout = snap.Rooms.TurnTimeout
 	}
 
-	jobMeta := core.RoomMeta{
-		ID:      schedule.ID,
-		Alias:   schedule.Name,
-		Kind:    core.RoomJob,
-		WorkDir: workDir,
-		Members: []string{agent.ID},
-	}
-
 	extraNote := "You are executing an unattended scheduled task triggered automatically on time. " +
 		"Do not assume interactive human approval is available. " +
 		"Produce a concise, clear message ready to deliver directly."
 	built, err := e.buildPrompt(ctx, PromptBuildRequest{
-		Room:      jobMeta,
-		Agent:     agent,
+		RoomID:    schedule.ID,
+		RoomAlias: schedule.Name,
+		RoomKind:  core.RoomJob,
 		WorkDir:   workDir,
+		Agent:     agent,
 		ExtraNote: extraNote,
 	})
 	if err != nil {
-		return JobOutcome{}, err
+		return err
 	}
 
 	policy := schedule.ApprovalPolicy
@@ -130,23 +113,23 @@ func (e *Engine) RunJob(
 		Blocks:       []core.ContentBlock{core.TextBlock(promptText)},
 	}, false)
 
-	toolSet := e.deps.Tools.SnapshotForAgent(agent, built.ExtraTools...)
-	loop := RunLoop{
-		Model:      e.deps.Model,
-		Executor:   e.deps.Executor,
-		Compressor: nil,
-		Spill:      e.deps.Spill,
+	toolSet := e.deps.Tools.Snapshot(agent.Tools, agent.MCPServers, built.ExtraTools...)
+	loop := runLoop{
+		model:    e.deps.Model,
+		executor: e.deps.Executor,
 	}
 
-	runRes := loop.Execute(ctx, []core.TranscriptRecord{initialUser}, RunOptions{
-		Room:             jobMeta,
-		Agent:            agent,
+	runRes := loop.execute(ctx, []core.TranscriptRecord{initialUser}, runOptions{
+		RoomID:           schedule.ID,
+		RoomKind:         core.RoomJob,
+		WorkDir:          workDir,
+		AgentID:          agent.ID,
+		Speaker:          speakerName(agent.Name, agent.ID),
 		Model:            model,
 		SystemPrompt:     built.SystemPrompt,
 		Tools:            toolSet,
 		AllowedSkillDirs: built.AllowedSkillDirs,
 		DataRoot:         dataRoot,
-		UserInput:        promptText,
 		Origin:           core.OriginProactive,
 		RunID:            runID,
 		MaxTurns:         jobMaxTurns,
@@ -206,7 +189,7 @@ func (e *Engine) RunJob(
 		targetRoom = core.DefaultC2CRoomID
 	}
 	summaryLine := formatJobSummaryLine(schedule.Name, runRes.Outcome, runRes.FinalText, runRes.Err)
-	if sumErr := e.DeliverJobSummary(context.Background(), targetRoom, JobSummaryDelivery{
+	if sumErr := e.deliverJobSummary(context.Background(), targetRoom, JobSummaryDelivery{
 		ScheduleID:   schedule.ID,
 		ScheduleName: schedule.Name,
 		RunID:        runID,
@@ -223,32 +206,19 @@ func (e *Engine) RunJob(
 		)
 	}
 
-	return JobOutcome{
-		RunID:     runID,
-		Outcome:   runRes.Outcome,
-		Text:      runRes.FinalText,
-		TracePath: tracePath,
-		LatencyMS: runRes.LatencyMS,
-		Usage:     runRes.Usage,
-	}, runRes.Err
+	return runRes.Err
 }
 
-func resolveJobAgent(snap *config.Snapshot, agentID string) core.AgentDefinition {
-	if snap == nil {
-		return core.AgentDefinition{
-			ID:   core.AgentPrimaryID,
-			Name: core.AgentPrimaryID,
-		}
-	}
+func resolveJobAgent(agents core.AgentDefinitions, agentID string) core.AgentDefinition {
 	if id := strings.TrimSpace(agentID); id != "" {
-		if def, ok := snap.Agents.Get(id); ok {
+		if def, ok := agents.Get(id); ok {
 			return def
 		}
 	}
-	if primary := snap.Agents.Primary(); primary.ID != "" {
+	if primary := agents.Primary(); primary.ID != "" {
 		return primary
 	}
-	if all := snap.Agents.All(); len(all) > 0 {
+	if all := agents.All(); len(all) > 0 {
 		return all[0]
 	}
 	return core.AgentDefinition{
@@ -269,6 +239,6 @@ func formatJobSummaryLine(name, outcome, text string, err error) string {
 		"[Scheduled job %q (%s)]: %s",
 		name,
 		outcome,
-		truncateRunes(body, jobSummaryMaxRunes),
+		platform.TruncateRunes(body, jobSummaryMaxRunes),
 	)
 }

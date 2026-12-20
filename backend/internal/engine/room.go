@@ -25,13 +25,10 @@ const (
 	defaultHumanSpeaker   = "主人"
 )
 
-// UserTurn 描述投递至房间邮箱的一条人类输入及其可选路由、模型覆盖与流式回调。
+// UserTurn 描述投递至房间邮箱的一条人类输入及其可选 @ 路由与流式回调。
 type UserTurn struct {
 	Text            string
-	Speaker         string
 	MentionedAgents []string
-	ModelOverride   string
-	MaxHops         int
 	OnEvent         func(core.StreamEvent)
 }
 
@@ -145,7 +142,7 @@ type Room struct {
 	engine *Engine
 	inbox  chan roomTask
 	done   chan struct{}
-	floor  *FloorController
+	floor  *floorController
 
 	// 以下字段仅由房间单协程读写，无需加锁。
 	meta             core.RoomMeta
@@ -166,7 +163,7 @@ type Room struct {
 func (e *Engine) openRoomTranscript(
 	meta core.RoomMeta,
 ) (*transcript.RoomLog, []core.TranscriptRecord, error) {
-	roomLog, opened, err := e.deps.Transcripts.OpenRoomLog(meta)
+	roomLog, opened, err := e.deps.Transcripts.OpenRoomLog(meta.Kind, meta.ID, meta.WorkDir, meta.ActiveSegment)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -194,9 +191,9 @@ func (e *Engine) newRoom(
 	activeRecords []core.TranscriptRecord,
 ) *Room {
 	now := time.Now().UTC()
-	var floor *FloorController
+	var floor *floorController
 	if meta.Kind == core.RoomGroup {
-		floor = NewFloorController()
+		floor = newFloorController()
 	}
 
 	return &Room{
@@ -218,8 +215,8 @@ func (e *Engine) newRoom(
 	}
 }
 
-// SubmitUserTurn 将人类消息投递至房间邮箱；群聊房间投递前立即抢占排队的智能体接力。
-func (r *Room) SubmitUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, error) {
+// submitUserTurn 将人类消息投递至房间邮箱；群聊房间投递前立即抢占排队的智能体接力。
+func (r *Room) submitUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, error) {
 	if strings.TrimSpace(turn.Text) == "" {
 		return TurnOutcome{}, core.NewError(
 			core.ErrInvalidInput,
@@ -228,7 +225,7 @@ func (r *Room) SubmitUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 		)
 	}
 	if r.floor != nil {
-		r.floor.Preempt()
+		r.floor.preempt()
 	}
 	reply := make(chan turnReplyMsg, 1)
 	task := roomTask{
@@ -250,8 +247,8 @@ func (r *Room) SubmitUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 	}
 }
 
-// SubmitHeartbeat 将主动关怀心跳检查投递至房间邮箱串行处理。
-func (r *Room) SubmitHeartbeat(
+// submitHeartbeat 将主动关怀心跳检查投递至房间邮箱串行处理。
+func (r *Room) submitHeartbeat(
 	ctx context.Context,
 	tick HeartbeatTick,
 ) (HeartbeatOutcome, error) {
@@ -275,8 +272,8 @@ func (r *Room) SubmitHeartbeat(
 	}
 }
 
-// CompactSegment 在房间邮箱内串行执行手动上下文压缩。
-func (r *Room) CompactSegment(ctx context.Context, focus string) (CompactOutcome, error) {
+// compactSegment 在房间邮箱内串行执行手动上下文压缩。
+func (r *Room) compactSegment(ctx context.Context, focus string) (CompactOutcome, error) {
 	reply := make(chan compactReplyMsg, 1)
 	task := roomTask{
 		kind:         taskCompactSegment,
@@ -297,8 +294,8 @@ func (r *Room) CompactSegment(ctx context.Context, focus string) (CompactOutcome
 	}
 }
 
-// ResetSegment 在房间邮箱内串行执行 /new，关闭旧分段文件并切换至新分段。
-func (r *Room) ResetSegment(ctx context.Context) (int, error) {
+// resetSegment 在房间邮箱内串行执行 /new，关闭旧分段文件并切换至新分段。
+func (r *Room) resetSegment(ctx context.Context) (int, error) {
 	reply := make(chan resetReplyMsg, 1)
 	task := roomTask{
 		kind:       taskResetSegment,
@@ -318,8 +315,8 @@ func (r *Room) ResetSegment(ctx context.Context) (int, error) {
 	}
 }
 
-// ChangeWorkDir 在房间邮箱内串行校验并切换工作目录。
-func (r *Room) ChangeWorkDir(ctx context.Context, workDir string) error {
+// changeWorkDir 在房间邮箱内串行校验并切换工作目录。
+func (r *Room) changeWorkDir(ctx context.Context, workDir string) error {
 	reply := make(chan error, 1)
 	task := roomTask{
 		kind:     taskChangeWorkDir,
@@ -340,8 +337,8 @@ func (r *Room) ChangeWorkDir(ctx context.Context, workDir string) error {
 	}
 }
 
-// ChangeApprovalMode 在房间邮箱内串行更新审批模式覆盖。
-func (r *Room) ChangeApprovalMode(ctx context.Context, mode *core.ApprovalMode) error {
+// changeApprovalMode 在房间邮箱内串行更新审批模式覆盖。
+func (r *Room) changeApprovalMode(ctx context.Context, mode *core.ApprovalMode) error {
 	var copied *core.ApprovalMode
 	if mode != nil {
 		v := *mode
@@ -367,8 +364,8 @@ func (r *Room) ChangeApprovalMode(ctx context.Context, mode *core.ApprovalMode) 
 	}
 }
 
-// ChangeActiveModel 在房间邮箱内串行切换模型覆盖。
-func (r *Room) ChangeActiveModel(ctx context.Context, modelRef string) error {
+// changeActiveModel 在房间邮箱内串行切换模型覆盖。
+func (r *Room) changeActiveModel(ctx context.Context, modelRef string) error {
 	reply := make(chan error, 1)
 	task := roomTask{
 		kind:     taskChangeActiveModel,
@@ -389,8 +386,8 @@ func (r *Room) ChangeActiveModel(ctx context.Context, modelRef string) error {
 	}
 }
 
-// DeliverJobSummary 在房间邮箱内串行追加单条精简的定时任务完成摘要。
-func (r *Room) DeliverJobSummary(ctx context.Context, summary JobSummaryDelivery) error {
+// deliverJobSummary 在房间邮箱内串行追加单条精简的定时任务完成摘要。
+func (r *Room) deliverJobSummary(ctx context.Context, summary JobSummaryDelivery) error {
 	reply := make(chan error, 1)
 	task := roomTask{
 		kind:       taskDeliverJobSummary,
@@ -411,10 +408,10 @@ func (r *Room) DeliverJobSummary(ctx context.Context, summary JobSummaryDelivery
 	}
 }
 
-// CancelActive 无阻塞取消当前正在运行的轮次并清空群聊排队的后续接力。
-func (r *Room) CancelActive() bool {
+// cancelActive 无阻塞取消当前正在运行的轮次并清空群聊排队的后续接力。
+func (r *Room) cancelActive() bool {
 	if r.floor != nil {
-		r.floor.Preempt()
+		r.floor.preempt()
 	}
 	r.ctrlMu.Lock()
 	cancel := r.activeCancel
@@ -426,8 +423,8 @@ func (r *Room) CancelActive() bool {
 	return false
 }
 
-// Status 返回当前房间的无阻塞只读状态快照（等待审批时附带最新挂起审批项）。
-func (r *Room) Status() core.RoomStatus {
+// statusSnapshot 返回当前房间的无阻塞只读状态快照（等待审批时附带最新挂起审批项）。
+func (r *Room) statusSnapshot() core.RoomStatus {
 	r.ctrlMu.Lock()
 	st := r.status
 	r.ctrlMu.Unlock()
@@ -541,7 +538,7 @@ func (r *Room) handleTask(task roomTask) {
 	case taskChangeActiveModel:
 		task.errReply <- r.handleChangeActiveModel(task.ctx, task.modelRef)
 	case taskDeliverJobSummary:
-		task.errReply <- r.handleDeliverJobSummary(task.ctx, task.jobSummary)
+		task.errReply <- r.handleDeliverJobSummary(task.jobSummary)
 	}
 }
 
@@ -559,7 +556,7 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 	}()
 
 	snap := r.engine.snapshot()
-	members := resolveRoomMembers(snap, r.meta.Members)
+	members := resolveRoomMembers(snapshotAgents(snap), r.meta.Members)
 	if len(members) == 0 {
 		return TurnOutcome{}, core.NewError(
 			core.ErrNotFound,
@@ -568,19 +565,14 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 		)
 	}
 
-	speaker := strings.TrimSpace(turn.Speaker)
-	if speaker == "" {
-		speaker = defaultHumanSpeaker
-	}
-
 	var (
 		queue     []string
 		reason    string
 		preempted <-chan struct{}
 	)
 	if r.meta.Kind == core.RoomGroup && r.floor != nil {
-		preempted = r.floor.BeginTurn()
-		queue, reason = r.floor.SelectInitialSpeakers(turn.MentionedAgents, turn.Text, members)
+		preempted = r.floor.beginTurn()
+		queue, reason = selectInitialSpeakers(turn.MentionedAgents, turn.Text, members)
 	} else {
 		queue = []string{members[0].ID}
 		reason = "c2c_primary"
@@ -590,7 +582,7 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 		Kind:     core.RecordMessage,
 		At:       time.Now().UTC(),
 		Role:     core.RoleUser,
-		Speaker:  speaker,
+		Speaker:  defaultHumanSpeaker,
 		Origin:   core.OriginUser,
 		Mentions: slices.Clone(queue),
 		Blocks:   []core.ContentBlock{core.TextBlock(turn.Text)},
@@ -604,7 +596,6 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 
 	maxHops := 1
 	var replyPace time.Duration
-	var turnTimeout time.Duration
 	if r.meta.Kind == core.RoomGroup {
 		maxHops = 4
 		if snap != nil {
@@ -612,13 +603,7 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 				maxHops = snap.Rooms.DefaultMaxHops
 			}
 			replyPace = snap.Rooms.ReplyPace
-			turnTimeout = snap.Rooms.TurnTimeout
 		}
-		if turn.MaxHops > 0 {
-			maxHops = turn.MaxHops
-		}
-	} else if snap != nil {
-		turnTimeout = snap.Rooms.TurnTimeout
 	}
 
 	memberByID := make(map[string]core.AgentDefinition, len(members))
@@ -643,7 +628,7 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 		}
 
 		if hop > 0 && r.floor != nil {
-			if !r.floor.WaitPace(turnCtx, replyPace, preempted) {
+			if !waitPace(turnCtx, replyPace, preempted) {
 				break
 			}
 		}
@@ -678,7 +663,6 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 			turn,
 			runID,
 			origin,
-			turnTimeout,
 			r.meta.Kind == core.RoomGroup && hop > 1,
 		)
 		if prepErr != nil {
@@ -719,7 +703,7 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 		}
 
 		if r.meta.Kind == core.RoomGroup && r.floor != nil && hop < maxHops && !isClosed(preempted) {
-			handoffs := r.floor.ExtractHandoffs(runRes.FinalText, agent.ID, members)
+			handoffs := extractMentions(runRes.FinalText, agent.ID, members)
 			for _, targetID := range handoffs {
 				if !slices.Contains(queue, targetID) {
 					queue = append(queue, targetID)
@@ -742,65 +726,67 @@ func (r *Room) executeAgentRun(
 	turn UserTurn,
 	runID string,
 	origin string,
-	turnTimeout time.Duration,
 	suppressPass bool,
-) (RunResult, error) {
-	model, err := r.engine.resolveModel(snap, turn.ModelOverride, r.meta.ActiveModel, agent)
+) (runResult, error) {
+	catalog := snapshotCatalog(snap)
+	model, err := resolveModel(catalog, r.meta.ActiveModel, agent.Model, agent.ReasoningLevel)
 	if err != nil {
-		return RunResult{}, err
+		return runResult{}, err
 	}
 	built, err := r.engine.buildPrompt(ctx, PromptBuildRequest{
-		Room:       cloneRoomMeta(r.meta),
-		Agent:      agent,
+		RoomID:     r.meta.ID,
+		RoomAlias:  r.meta.Alias,
+		RoomKind:   r.meta.Kind,
 		WorkDir:    r.meta.WorkDir,
+		Agent:      agent,
 		RoomRoster: members,
 	})
 	if err != nil {
-		return RunResult{}, err
+		return runResult{}, err
 	}
 
-	toolSet := r.engine.deps.Tools.SnapshotForAgent(agent, built.ExtraTools...)
+	toolSet := r.engine.deps.Tools.Snapshot(agent.Tools, agent.MCPServers, built.ExtraTools...)
 	dataRoot := ""
-	approvalCfg := r.approvalConfig(snap)
-	var catalog *core.ModelCatalog
+	var turnTimeout time.Duration
+	approvalCfg := approvalConfig(snap)
 	if snap != nil {
 		dataRoot = snap.Root.Root
-		catalog = snap.Catalog
+		turnTimeout = snap.Rooms.TurnTimeout
 	}
 
+	speaker := speakerName(agent.Name, agent.ID)
 	runGate := r.engine.deps.Approval.ForRun(approval.RunContext{
-		WorkDir:   r.meta.WorkDir,
-		UserInput: turn.Text,
-		Model:     model,
-		Catalog:   catalog,
-		Config:    approvalCfg,
+		WorkDir:     r.meta.WorkDir,
+		UserInput:   turn.Text,
+		ReviewModel: resolveReviewModel(catalog, approvalCfg.ReviewModel, model),
+		Config:      approvalCfg,
 		RoomModeOverride: func() *core.ApprovalMode {
 			return r.Meta().ApprovalMode
 		},
 		Emit: turn.OnEvent,
 		OnPending: func(p *core.PendingApproval) {
-			r.updatePendingStatus(agent, p)
+			r.updatePendingStatus(agent.ID, speaker, p)
 		},
-		Review:              makeReviewFunc(r.engine.deps.Model),
-		AsyncPromptDelivery: r.engine.deps.AsyncPromptDelivery,
+		Review: makeReviewFunc(r.engine.deps.Model),
 	})
 
-	loop := RunLoop{
-		Model:      r.engine.deps.Model,
-		Executor:   r.engine.deps.Executor,
-		Compressor: r.engine.deps.Compressor,
-		Spill:      r.engine.deps.Spill,
+	loop := runLoop{
+		model:      r.engine.deps.Model,
+		executor:   r.engine.deps.Executor,
+		compressor: r.engine.deps.Compressor,
 	}
 
-	res := loop.Execute(ctx, r.activeRecords, RunOptions{
-		Room:              cloneRoomMeta(r.meta),
-		Agent:             agent,
+	res := loop.execute(ctx, r.activeRecords, runOptions{
+		RoomID:            r.meta.ID,
+		RoomKind:          r.meta.Kind,
+		WorkDir:           r.meta.WorkDir,
+		AgentID:           agent.ID,
+		Speaker:           speaker,
 		Model:             model,
 		SystemPrompt:      built.SystemPrompt,
 		Tools:             toolSet,
 		AllowedSkillDirs:  built.AllowedSkillDirs,
 		DataRoot:          dataRoot,
-		UserInput:         turn.Text,
 		Origin:            origin,
 		RunID:             runID,
 		TurnTimeout:       turnTimeout,
@@ -827,12 +813,12 @@ func (r *Room) handleHeartbeatTick(
 	}
 
 	snap := r.engine.snapshot()
-	members := resolveRoomMembers(snap, r.meta.Members)
+	members := resolveRoomMembers(snapshotAgents(snap), r.meta.Members)
 	if len(members) == 0 || r.engine.deps.Model == nil {
 		return HeartbeatOutcome{Sent: false}, nil
 	}
 	agent := members[0]
-	model, err := r.engine.resolveModel(snap, "", r.meta.ActiveModel, agent)
+	model, err := resolveModel(snapshotCatalog(snap), r.meta.ActiveModel, agent.Model, agent.ReasoningLevel)
 	if err != nil {
 		return HeartbeatOutcome{Sent: false}, nil
 	}
@@ -847,9 +833,11 @@ func (r *Room) handleHeartbeatTick(
 		"- If reaching out now would feel forced or repetitive, respond with EXACTLY: [NO_REPLY]"
 
 	built, err := r.engine.buildPrompt(ctx, PromptBuildRequest{
-		Room:      cloneRoomMeta(r.meta),
-		Agent:     agent,
+		RoomID:    r.meta.ID,
+		RoomAlias: r.meta.Alias,
+		RoomKind:  r.meta.Kind,
 		WorkDir:   r.meta.WorkDir,
+		Agent:     agent,
 		ExtraNote: extraRules,
 	})
 	if err != nil {
@@ -897,10 +885,7 @@ func (r *Room) handleHeartbeatTick(
 	}
 
 	runID := platform.NewRunID()
-	speaker := agent.Name
-	if speaker == "" {
-		speaker = agent.ID
-	}
+	speaker := speakerName(agent.Name, agent.ID)
 	var tokens *core.Usage
 	if resp.Usage.HasUsage() {
 		u := resp.Usage
@@ -974,19 +959,21 @@ func (r *Room) handleCompactSegment(ctx context.Context, focus string) (CompactO
 		)
 	}
 	snap := r.engine.snapshot()
-	members := resolveRoomMembers(snap, r.meta.Members)
+	members := resolveRoomMembers(snapshotAgents(snap), r.meta.Members)
 	if len(members) == 0 {
 		return CompactOutcome{}, nil
 	}
 	agent := members[0]
-	model, err := r.engine.resolveModel(snap, "", r.meta.ActiveModel, agent)
+	model, err := resolveModel(snapshotCatalog(snap), r.meta.ActiveModel, agent.Model, agent.ReasoningLevel)
 	if err != nil {
 		return CompactOutcome{}, err
 	}
 	built, err := r.engine.buildPrompt(ctx, PromptBuildRequest{
-		Room:       cloneRoomMeta(r.meta),
-		Agent:      agent,
+		RoomID:     r.meta.ID,
+		RoomAlias:  r.meta.Alias,
+		RoomKind:   r.meta.Kind,
 		WorkDir:    r.meta.WorkDir,
+		Agent:      agent,
 		RoomRoster: members,
 	})
 	if err != nil {
@@ -1008,8 +995,7 @@ func (r *Room) handleCompactSegment(ctx context.Context, focus string) (CompactO
 		r.setIdle()
 	}()
 
-	toolSet := r.engine.deps.Tools.SnapshotForAgent(agent, built.ExtraTools...)
-	loop := RunLoop{Model: r.engine.deps.Model}
+	toolSet := r.engine.deps.Tools.Snapshot(agent.Tools, agent.MCPServers, built.ExtraTools...)
 	res, err := r.engine.deps.Compressor.Compact(
 		compactCtx,
 		r.activeRecords,
@@ -1023,7 +1009,7 @@ func (r *Room) handleCompactSegment(ctx context.Context, focus string) (CompactO
 			Tools:        toolSet.Definitions(),
 			Focus:        focus,
 		},
-		loop.summaryCaller(nil),
+		makeSummaryFunc(r.engine.deps.Model, nil),
 	)
 	if err != nil {
 		return CompactOutcome{}, err
@@ -1057,7 +1043,12 @@ func (r *Room) handleResetSegment(ctx context.Context) (int, error) {
 	nextMeta := cloneRoomMeta(r.meta)
 	nextMeta.ActiveSegment = nextSeg
 	nextMeta.UpdatedAt = now
-	newLog, opened, openErr := r.engine.deps.Transcripts.OpenRoomLog(nextMeta)
+	newLog, opened, openErr := r.engine.deps.Transcripts.OpenRoomLog(
+		nextMeta.Kind,
+		nextMeta.ID,
+		nextMeta.WorkDir,
+		nextMeta.ActiveSegment,
+	)
 	if openErr != nil {
 		return 0, openErr
 	}
@@ -1146,7 +1137,7 @@ func (r *Room) handleChangeActiveModel(ctx context.Context, modelRef string) err
 	return nil
 }
 
-func (r *Room) handleDeliverJobSummary(_ context.Context, summary JobSummaryDelivery) error {
+func (r *Room) handleDeliverJobSummary(summary JobSummaryDelivery) error {
 	line := strings.TrimSpace(summary.SummaryLine)
 	if line == "" {
 		return nil
@@ -1267,7 +1258,7 @@ func (r *Room) setIdle() {
 	r.ctrlMu.Unlock()
 }
 
-func (r *Room) updatePendingStatus(agent core.AgentDefinition, pending *core.PendingApproval) {
+func (r *Room) updatePendingStatus(agentID, speaker string, pending *core.PendingApproval) {
 	now := time.Now().UTC()
 	r.ctrlMu.Lock()
 	if pending != nil {
@@ -1275,8 +1266,8 @@ func (r *Room) updatePendingStatus(agent core.AgentDefinition, pending *core.Pen
 		r.status = core.RoomStatus{
 			RoomID:    r.id,
 			Kind:      core.RoomWaitingApproval,
-			AgentID:   agent.ID,
-			Speaker:   agent.Name,
+			AgentID:   agentID,
+			Speaker:   speaker,
 			Pending:   &copied,
 			UpdatedAt: now,
 		}
@@ -1305,7 +1296,8 @@ func (r *Room) touchActivity() {
 	}
 }
 
-func (r *Room) approvalConfig(snap *config.Snapshot) config.ApprovalConfig {
+// approvalConfig 返回快照中的审批配置；快照未就绪时回退为人工审批默认值。
+func approvalConfig(snap *config.Snapshot) config.ApprovalConfig {
 	if snap != nil {
 		return snap.Approval
 	}
@@ -1313,6 +1305,16 @@ func (r *Room) approvalConfig(snap *config.Snapshot) config.ApprovalConfig {
 		Mode:    core.ApprovalAsk,
 		Timeout: 5 * time.Minute,
 	}
+}
+
+// resolveReviewModel 解析自动审查模型：优先使用配置的审查模型引用，未配置或无法解析时回退为本次运行模型。
+func resolveReviewModel(catalog *core.ModelCatalog, reviewRef string, runModel core.ModelSpec) core.ModelSpec {
+	if reviewRef != "" && catalog != nil {
+		if spec, err := catalog.ResolveRef(reviewRef, ""); err == nil {
+			return spec
+		}
+	}
+	return runModel
 }
 
 func sealUnfinishedRun(
@@ -1410,20 +1412,12 @@ func recentDialogueSnippet(records []core.TranscriptRecord, maxLines int) string
 		if speaker == "" {
 			speaker = string(rec.Role)
 		}
-		lines = append(lines, fmt.Sprintf("%s: %s", speaker, truncateRunes(text, 180)))
+		lines = append(lines, fmt.Sprintf("%s: %s", speaker, platform.TruncateRunes(text, 180)))
 	}
 	if len(lines) > maxLines {
 		lines = lines[len(lines)-maxLines:]
 	}
 	return strings.Join(lines, "\n")
-}
-
-func truncateRunes(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes]) + "..."
 }
 
 func cloneRoomMeta(meta core.RoomMeta) core.RoomMeta {

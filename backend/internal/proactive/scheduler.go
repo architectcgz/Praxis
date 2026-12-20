@@ -16,10 +16,10 @@ import (
 )
 
 const (
-	// StateKeyLastUserChatAt 记录主人最近一次发消息的 RFC3339 时间戳。
-	StateKeyLastUserChatAt = "last_user_chat_at"
-	// StateKeyLastHeartbeatAt 记录最近一次实际推送主动关怀消息的 RFC3339 时间戳。
-	StateKeyLastHeartbeatAt = "last_heartbeat_at"
+	// stateKeyLastUserChatAt 记录主人最近一次发消息的 RFC3339 时间戳。
+	stateKeyLastUserChatAt = "last_user_chat_at"
+	// stateKeyLastHeartbeatAt 记录最近一次实际推送主动关怀消息的 RFC3339 时间戳。
+	stateKeyLastHeartbeatAt = "last_heartbeat_at"
 
 	stateKeyHeartbeatDay   = "heartbeat_count_day"
 	stateKeyHeartbeatCount = "heartbeat_count_value"
@@ -126,7 +126,7 @@ func (s *Scheduler) Create(ctx context.Context, input CreateInput) (core.Schedul
 	}
 
 	cfg := s.proactiveConfig()
-	tzName, loc, err := resolveScheduleTimezone(input.Timezone, cfg)
+	tzName, loc, err := resolveScheduleTimezone(input.Timezone, cfg.Timezone, cfg.Location)
 	if err != nil {
 		return core.Schedule{}, err
 	}
@@ -154,7 +154,7 @@ func (s *Scheduler) Create(ctx context.Context, input CreateInput) (core.Schedul
 
 	case core.ScheduleCron:
 		cronExpr = strings.TrimSpace(input.CronExpr)
-		spec, err := ParseCron(cronExpr)
+		spec, err := parseCron(cronExpr)
 		if err != nil {
 			return core.Schedule{}, core.NewError(
 				core.ErrInvalidInput,
@@ -162,7 +162,7 @@ func (s *Scheduler) Create(ctx context.Context, input CreateInput) (core.Schedul
 				err,
 			)
 		}
-		next, ok := spec.NextAfter(now.In(loc))
+		next, ok := spec.nextAfter(now.In(loc))
 		if !ok {
 			return core.Schedule{}, core.NewError(
 				core.ErrInvalidInput,
@@ -280,7 +280,7 @@ func (s *Scheduler) Toggle(
 			}
 			nextRun = item.RunAt.UTC()
 		case core.ScheduleCron:
-			spec, parseErr := ParseCron(item.CronExpr)
+			spec, parseErr := parseCron(item.CronExpr)
 			if parseErr != nil {
 				return core.Schedule{}, core.NewError(
 					core.ErrInvalidInput,
@@ -289,7 +289,7 @@ func (s *Scheduler) Toggle(
 				)
 			}
 			loc := s.loadLocation(item.Timezone)
-			next, ok := spec.NextAfter(now.In(loc))
+			next, ok := spec.nextAfter(now.In(loc))
 			if !ok {
 				return core.Schedule{}, core.NewError(
 					core.ErrInvalidInput,
@@ -316,7 +316,7 @@ func (s *Scheduler) RecordUserChat(ctx context.Context, at time.Time) error {
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	return s.deps.Store.SetState(ctx, StateKeyLastUserChatAt, at.UTC().Format(time.RFC3339))
+	return s.deps.Store.SetState(ctx, stateKeyLastUserChatAt, at.UTC().Format(time.RFC3339))
 }
 
 func (s *Scheduler) wake() {
@@ -396,8 +396,8 @@ func (s *Scheduler) fireSchedule(
 	var nextRun time.Time
 	if item.Kind == core.ScheduleCron {
 		loc := s.loadLocation(item.Timezone)
-		if spec, err := ParseCron(item.CronExpr); err == nil {
-			if next, ok := spec.NextAfter(now.In(loc)); ok {
+		if spec, err := parseCron(item.CronExpr); err == nil {
+			if next, ok := spec.nextAfter(now.In(loc)); ok {
 				nextEnabled = true
 				nextRun = next.UTC()
 			}
@@ -487,12 +487,12 @@ func (s *Scheduler) tryHeartbeat(ctx context.Context) {
 		loc = time.Local
 	}
 	now := time.Now().In(loc)
-	if InQuietHours(now, hb.QuietHours) {
+	if inQuietHours(now, hb.QuietHours) {
 		return
 	}
 
 	// 门槛 1：距离主人上次主动聊天必须达到 minIdleMinutes。
-	lastChat, ok := s.readTimestampState(ctx, StateKeyLastUserChatAt)
+	lastChat, ok := s.readTimestampState(ctx, stateKeyLastUserChatAt)
 	if !ok {
 		return
 	}
@@ -503,7 +503,7 @@ func (s *Scheduler) tryHeartbeat(ctx context.Context) {
 
 	// 门槛 2：距离上次成功主动关怀必须达到 cooldownMinutes，防止连续骚扰。
 	cooldown := time.Duration(hb.CooldownMinutes) * time.Minute
-	if lastHB, hasHB := s.readTimestampState(ctx, StateKeyLastHeartbeatAt); hasHB {
+	if lastHB, hasHB := s.readTimestampState(ctx, stateKeyLastHeartbeatAt); hasHB {
 		if now.Sub(lastHB) < cooldown {
 			return
 		}
@@ -535,7 +535,7 @@ func (s *Scheduler) tryHeartbeat(ctx context.Context) {
 
 	// 仅在真正发出关怀消息后，于单事务内原子更新 last_heartbeat_at 与当日计数。
 	if err := s.deps.Store.SetStates(context.Background(), map[string]string{
-		StateKeyLastHeartbeatAt: now.UTC().Format(time.RFC3339),
+		stateKeyLastHeartbeatAt: now.UTC().Format(time.RFC3339),
 		stateKeyHeartbeatDay:    today,
 		stateKeyHeartbeatCount:  strconv.Itoa(count + 1),
 	}); err != nil {
@@ -618,17 +618,19 @@ func (s *Scheduler) loadLocation(tz string) *time.Location {
 	return time.Local
 }
 
+// resolveScheduleTimezone 解析定时任务时区；未显式指定时回落为配置默认时区，再回落为本地时区。
 func resolveScheduleTimezone(
 	rawTZ string,
-	cfg config.ProactiveConfig,
+	defaultTZ string,
+	defaultLoc *time.Location,
 ) (string, *time.Location, error) {
 	tzName := strings.TrimSpace(rawTZ)
 	if tzName == "" {
-		tzName = cfg.Timezone
+		tzName = defaultTZ
 		if tzName == "" {
 			tzName = "Local"
 		}
-		loc := cfg.Location
+		loc := defaultLoc
 		if loc == nil {
 			loc = time.Local
 		}

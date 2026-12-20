@@ -61,11 +61,9 @@ type Request struct {
 	RawArgs    json.RawMessage
 }
 
-// Decision 描述人工提交的单次审批裁决，严格按房间与调用归属匹配。
+// Decision 描述人工提交的单次审批裁决，按房间与可选审批码匹配。
 type Decision struct {
 	RoomID   string
-	AgentID  string
-	CallID   string
 	ShortID  string
 	Approved bool
 	Reason   string
@@ -77,24 +75,21 @@ type Result struct {
 	Reason         string
 	WaitMS         int64
 	ReviewVerdict  ReviewVerdict
-	ReviewReason   string
 	ReviewUsage    core.Usage
 	ReviewAttempts int
-	TimedOut       bool
 }
 
 // RunContext 绑定单次运行所需的房间上下文、审批策略、事件回调与可选自动审核函数。
+// ReviewModel 由调用方预先解析：配置的审核模型可解析时取其规格，否则回落为本次运行模型。
 type RunContext struct {
-	WorkDir             string
-	UserInput           string
-	Model               core.ModelSpec
-	Catalog             *core.ModelCatalog
-	Config              config.ApprovalConfig
-	RoomModeOverride    func() *core.ApprovalMode
-	Emit                func(core.StreamEvent)
-	OnPending           func(*core.PendingApproval)
-	Review              ReviewFunc
-	AsyncPromptDelivery bool
+	WorkDir          string
+	UserInput        string
+	ReviewModel      core.ModelSpec
+	Config           config.ApprovalConfig
+	RoomModeOverride func() *core.ApprovalMode
+	Emit             func(core.StreamEvent)
+	OnPending        func(*core.PendingApproval)
+	Review           ReviewFunc
 }
 
 type pendingKey struct {
@@ -131,8 +126,8 @@ func (g *Gate) ForRun(run RunContext) *RunGate {
 	}
 }
 
-// RegisterPending 登记一条初始状态为未送达的待决审批项；在调用 MarkPromptDelivered 前拒绝任何 Resolve。
-func (g *Gate) RegisterPending(
+// registerPending 登记一条初始状态为未送达的待决审批项；在调用 MarkPromptDelivered 前拒绝任何 Resolve。
+func (g *Gate) registerPending(
 	item core.PendingApproval,
 ) (core.PendingApproval, <-chan Decision, func()) {
 	key := pendingKey{
@@ -188,19 +183,6 @@ func (g *Gate) MarkPromptDelivered(roomID, agentID, callID string) bool {
 	return true
 }
 
-// PendingForRoom 返回指定房间内当前全部挂起待决审批项的只读副本。
-func (g *Gate) PendingForRoom(roomID string) []core.PendingApproval {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	var list []core.PendingApproval
-	for key, entry := range g.pending {
-		if key.roomID == roomID {
-			list = append(list, entry.info)
-		}
-	}
-	return list
-}
-
 // FirstPendingForRoom 返回指定房间内最早创建的一条挂起审批项副本；无挂起项时返回 nil。
 func (g *Gate) FirstPendingForRoom(roomID string) *core.PendingApproval {
 	g.mu.Lock()
@@ -219,11 +201,9 @@ func (g *Gate) FirstPendingForRoom(roomID string) *core.PendingApproval {
 }
 
 // Resolve 仅受理已通过 MarkPromptDelivered 屏障且归属匹配的待决审批项。
-// 支持按精确 (RoomID, AgentID, CallID)、(RoomID, ShortID) 或房间内唯一已送达项匹配。
+// 支持按 (RoomID, ShortID) 或房间内唯一已送达项匹配。
 func (g *Gate) Resolve(decision Decision) error {
 	roomID := strings.TrimSpace(decision.RoomID)
-	agentID := strings.TrimSpace(decision.AgentID)
-	callID := strings.TrimSpace(decision.CallID)
 	shortID := strings.ToLower(strings.TrimSpace(decision.ShortID))
 
 	if roomID == "" {
@@ -237,25 +217,6 @@ func (g *Gate) Resolve(decision Decision) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if callID != "" && agentID != "" {
-		key := pendingKey{
-			roomID:  roomID,
-			agentID: agentID,
-			callID:  callID,
-		}
-		entry, ok := g.pending[key]
-		if !ok {
-			return notFoundApprovalError(roomID, agentID, callID, shortID)
-		}
-		if !entry.delivered {
-			return undeliveredApprovalError(roomID, entry.info.ShortID)
-		}
-		delete(g.pending, key)
-		entry.decision <- decision
-		close(entry.decision)
-		return nil
-	}
-
 	var matchedKey pendingKey
 	var matched *pendingEntry
 	undeliveredFound := false
@@ -263,12 +224,6 @@ func (g *Gate) Resolve(decision Decision) error {
 
 	for key, entry := range g.pending {
 		if key.roomID != roomID {
-			continue
-		}
-		if agentID != "" && key.agentID != agentID {
-			continue
-		}
-		if callID != "" && key.callID != callID {
 			continue
 		}
 		if shortID != "" && !strings.EqualFold(entry.info.ShortID, shortID) {
@@ -287,7 +242,7 @@ func (g *Gate) Resolve(decision Decision) error {
 		if undeliveredFound {
 			return undeliveredApprovalError(roomID, shortID)
 		}
-		return notFoundApprovalError(roomID, agentID, callID, shortID)
+		return notFoundApprovalError(roomID, shortID)
 	}
 	if matchedCount > 1 {
 		return core.NewError(
@@ -338,7 +293,7 @@ func (r *RunGate) Authorize(ctx context.Context, req Request) (Result, error) {
 			Reason:  "approval bypass mode",
 		}, nil
 	}
-	if MatchesAllowlist(r.run.Config.Allowlist, req) {
+	if matchesAllowlist(r.run.Config.Allowlist, req.ToolName, req.RawArgs, req.RawPreview) {
 		return Result{
 			Outcome: OutcomeAllowlist,
 			Reason:  "matched local allowlist",
@@ -347,7 +302,7 @@ func (r *RunGate) Authorize(ctx context.Context, req Request) (Result, error) {
 	if mode == core.ApprovalAuto && r.run.Review != nil {
 		return r.authorizeAuto(ctx, req)
 	}
-	return r.waitForHumanApproval(ctx, req, Result{})
+	return r.waitForHumanApproval(ctx, req, Result{}, "")
 }
 
 func (r *RunGate) effectiveMode() core.ApprovalMode {
@@ -375,13 +330,12 @@ func (r *RunGate) authorizeAuto(ctx context.Context, req Request) (Result, error
 		ReviewUsage:    review.usage,
 		ReviewAttempts: review.attempts,
 		ReviewVerdict:  review.verdict,
-		ReviewReason:   review.reason,
 	}
 	if err != nil {
 		return result, err
 	}
 	if !review.assessed {
-		return r.waitForHumanApproval(ctx, req, result)
+		return r.waitForHumanApproval(ctx, req, result, review.reason)
 	}
 
 	slog.Info(
@@ -405,18 +359,21 @@ func (r *RunGate) authorizeAuto(ctx context.Context, req Request) (Result, error
 		result.Reason = review.reason
 		return result, nil
 	default:
-		return r.waitForHumanApproval(ctx, req, result)
+		return r.waitForHumanApproval(ctx, req, result, review.reason)
 	}
 }
 
+// waitForHumanApproval 登记待决项并发出审批提示事件，reviewReason 为 auto 审核转人工时附带的审核理由。
+// 提示送达屏障由外部在消息实际发送后调用 MarkPromptDelivered 开放。
 func (r *RunGate) waitForHumanApproval(
 	ctx context.Context,
 	req Request,
 	base Result,
+	reviewReason string,
 ) (Result, error) {
 	timeout := r.timeout()
 	now := time.Now().UTC()
-	pending, ch, cleanup := r.gate.RegisterPending(core.PendingApproval{
+	pending, ch, cleanup := r.gate.registerPending(core.PendingApproval{
 		RoomID:     req.RoomID,
 		RunID:      req.RunID,
 		AgentID:    req.AgentID,
@@ -450,13 +407,10 @@ func (r *RunGate) waitForHumanApproval(
 			Turn:     req.Turn,
 			CallID:   req.CallID,
 			ToolName: req.ToolName,
-			Text:     base.ReviewReason,
+			Text:     reviewReason,
 			Approval: &copied,
 			At:       now,
 		})
-	}
-	if !r.run.AsyncPromptDelivery {
-		r.gate.MarkPromptDelivered(req.RoomID, req.AgentID, req.CallID)
 	}
 
 	waitStart := time.Now()
@@ -485,7 +439,6 @@ func (r *RunGate) waitForHumanApproval(
 		base.WaitMS = time.Since(waitStart).Milliseconds()
 		base.Outcome = OutcomeTimedOut
 		base.Reason = timeoutDeniedReason
-		base.TimedOut = true
 		return base, nil
 
 	case <-ctx.Done():
@@ -526,7 +479,7 @@ func (a *ScheduleAuthorizer) Authorize(ctx context.Context, req Request) (Result
 			Reason:  "schedule bypass policy",
 		}, nil
 	case core.ScheduleAllowlist:
-		if MatchesAllowlist(a.allowlist, req) {
+		if matchesAllowlist(a.allowlist, req.ToolName, req.RawArgs, req.RawPreview) {
 			return Result{
 				Outcome: OutcomeAllowlist,
 				Reason:  "matched schedule allowlist",
@@ -544,10 +497,10 @@ func (a *ScheduleAuthorizer) Authorize(ctx context.Context, req Request) (Result
 	}
 }
 
-// MatchesAllowlist 在 ask/auto 之前按本地可信工具名、通配符或安全前缀规则匹配放行。
+// matchesAllowlist 在 ask/auto 之前按本地可信工具名、通配符或安全前缀规则匹配放行。
 // 支持精确工具名、path.Match 通配符，以及 "shell:<prefix>" 形式的单条无串接命令前缀。
-func MatchesAllowlist(rules []string, req Request) bool {
-	if len(rules) == 0 || req.ToolName == "" {
+func matchesAllowlist(rules []string, toolName string, rawArgs json.RawMessage, rawPreview string) bool {
+	if len(rules) == 0 || toolName == "" {
 		return false
 	}
 	shellLine := ""
@@ -558,13 +511,13 @@ func MatchesAllowlist(rules []string, req Request) bool {
 		if rule == "" {
 			continue
 		}
-		if rule == req.ToolName {
+		if rule == toolName {
 			return true
 		}
-		if matched, err := path.Match(rule, req.ToolName); err == nil && matched {
+		if matched, err := path.Match(rule, toolName); err == nil && matched {
 			return true
 		}
-		toolPrefix := req.ToolName + ":"
+		toolPrefix := toolName + ":"
 		if !strings.HasPrefix(rule, toolPrefix) {
 			continue
 		}
@@ -573,7 +526,7 @@ func MatchesAllowlist(rules []string, req Request) bool {
 			continue
 		}
 		if !shellLoaded {
-			shellLine = extractActionLine(req.RawArgs, req.RawPreview)
+			shellLine = extractActionLine(rawArgs, rawPreview)
 			shellLoaded = true
 		}
 		if matchesSafePrefix(shellLine, expected) {
@@ -615,17 +568,11 @@ func matchesSafePrefix(line, prefix string) bool {
 	return strings.HasPrefix(line, prefix+" ") || strings.HasPrefix(line, prefix+"\t")
 }
 
-func notFoundApprovalError(roomID, agentID, callID, shortID string) error {
+func notFoundApprovalError(roomID, shortID string) error {
 	return core.NewError(
 		core.ErrNotFound,
 		"当前没有匹配的待确认审批项（可能已处理或已超时）。",
-		fmt.Errorf(
-			"pending approval not found (room=%q agent=%q call=%q short=%q)",
-			roomID,
-			agentID,
-			callID,
-			shortID,
-		),
+		fmt.Errorf("pending approval not found (room=%q short=%q)", roomID, shortID),
 	)
 }
 

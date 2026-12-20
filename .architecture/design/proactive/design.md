@@ -30,8 +30,6 @@ read_when: 修改 5 段 Cron 解析、过期一次性任务收敛、隔离定时
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `proactive` | `ParseCron(expr string) (CronSchedule, error)` | 解析并校验 5 段 Cron（分/时/日/月/周），供 `schedule_create` 的 `Prepare` 复用 |
-| `proactive` | `InQuietHours(now time.Time, spec string, loc *time.Location) bool` | 判断当前本地时刻是否落入免打扰时段（正确处理 `23:00-08:30` 跨午夜区间） |
 | `Scheduler` | `Start(ctx context.Context)` | 启动定时任务唤醒协程与主动关怀心跳协程，响应 `ctx` 取消优雅退出 |
 | `Scheduler` | `NotifySchedulesChanged()` | 非阻塞信号通知调度协程重算最近 `next_run_at` 定时器（创建/删除定时任务后调用） |
 | `Scheduler` | `TouchUserChat(ctx context.Context, at time.Time)` | 主人在私聊发消息时刷新 `kv_state["last_user_chat_at"]`，重置静默计时 |

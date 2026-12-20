@@ -183,7 +183,7 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	pathGuard := toolcore.NewPathGuard(root.HomeDir)
 	spill := toolcore.NewOutputSpill(root.ToolOutputDir)
 	schedAdapter := &scheduleServiceAdapter{}
-	askTool := newDeferredAskAgentTool()
+	askTool, bindAskAgent := engine.NewAskAgentTool()
 
 	builtins := tools.NewBuiltins(tools.BuiltinOptions{
 		PathGuard:   pathGuard,
@@ -225,23 +225,20 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	compressor := modelctx.NewCompressor(memFlusher.FlushBeforeCompact)
 
 	eng := engine.NewEngine(engine.Dependencies{
-		Config:              cfgHolder,
-		DB:                  db,
-		Transcripts:         transcriptStore,
-		Tools:               registry,
-		Model:               modelCaller,
-		Approval:            approvalGate,
-		Executor:            toolExec,
-		Compressor:          compressor,
-		PromptBuilder:       promptBuilder,
-		MemoryFlusher:       memFlusher,
-		Spill:               spill,
-		AsyncPromptDelivery: true,
+		Config:        cfgHolder,
+		DB:            db,
+		Transcripts:   transcriptStore,
+		Tools:         registry,
+		Model:         modelCaller,
+		Approval:      approvalGate,
+		Executor:      toolExec,
+		Compressor:    compressor,
+		PromptBuilder: promptBuilder,
 	})
 	cleanups = append(cleanups, func(closeCtx context.Context) error {
 		return eng.Shutdown(closeCtx)
 	})
-	askTool.bind(engine.NewAskAgentTool(eng))
+	bindAskAgent(eng)
 
 	// 7. 装配定时与主动关怀调度器、消息渠道与薄守护路由服务。
 	var svc *daemon.Service
@@ -257,7 +254,15 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	})
 	schedAdapter.bind(proactiveSched)
 
-	ch, qqPool, consoleCh, err := selectChannel(startupCtx, opts, initialSnap, qqHTTP, db, eng)
+	ch, qqPool, consoleCh, err := selectChannel(
+		startupCtx,
+		opts.ForceConsole,
+		opts.ConsoleGroupAlias,
+		initialSnap.QQ,
+		qqHTTP,
+		db,
+		eng,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +277,7 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 		Proactive:  proactiveSched,
 		Channel:    ch,
 		QQPool:     qqPool,
-		Reload:     app.Reload,
+		Reload:     app.reload,
 	})
 	if err := svc.Init(startupCtx); err != nil {
 		return nil, err
@@ -322,13 +327,13 @@ func (a *App) Run(ctx context.Context) error {
 	return chErr
 }
 
-// Reload 串行执行配置、人设、技能与 MCP 原子热重载；任何校验失败均保持旧快照 100% 不变。
-func (a *App) Reload(ctx context.Context) (daemon.ReloadReport, error) {
+// reload 串行执行配置、人设、技能与 MCP 原子热重载；任何校验失败均保持旧快照 100% 不变。
+func (a *App) reload(ctx context.Context) (daemon.ReloadReport, error) {
 	a.reloadMu.Lock()
 	defer a.reloadMu.Unlock()
 
 	prevSnap := a.cfg.Get()
-	nextSnap, err := a.cfg.Reload(ctx, a.root)
+	nextSnap, err := a.cfg.Reload(ctx)
 	if err != nil {
 		return daemon.ReloadReport{}, err
 	}
@@ -355,7 +360,6 @@ func (a *App) Reload(ctx context.Context) (daemon.ReloadReport, error) {
 		AgentsCount: nextSnap.Agents.Len(),
 		MCPCount:    len(nextSnap.MCP.Servers),
 		SkillsCount: len(discovered),
-		ReloadedAt:  time.Now().UTC(),
 		Note:        strings.Join(notes, "\n"),
 	}, nil
 }
@@ -383,18 +387,19 @@ func (a *App) currentSkillStore() *skill.Store {
 
 func selectChannel(
 	ctx context.Context,
-	opts Options,
-	snap *config.Snapshot,
+	forceConsole bool,
+	groupAlias string,
+	qqCfg config.QQConfig,
 	qqHTTP *http.Client,
 	db *sqlite.Database,
 	eng *engine.Engine,
 ) (channel.Channel, *qq.BotPool, *console.Channel, error) {
-	if !opts.ForceConsole && len(snap.QQ.EnabledBots()) > 0 {
-		pool := qq.NewBotPool(snap.QQ, qqHTTP)
+	if !forceConsole && len(qqCfg.EnabledBots()) > 0 {
+		pool := qq.NewBotPool(qqCfg, qqHTTP)
 		return pool, pool, nil, nil
 	}
 
-	if alias := strings.TrimSpace(opts.ConsoleGroupAlias); alias != "" {
+	if alias := strings.TrimSpace(groupAlias); alias != "" {
 		if !platform.ValidResourceName(alias) {
 			return nil, nil, nil, core.NewError(
 				core.ErrInvalidInput,
@@ -407,7 +412,7 @@ func selectChannel(
 			if !errors.Is(err, core.ErrNotFound) {
 				return nil, nil, nil, err
 			}
-			room, err = eng.CreateGroupRoom(ctx, alias, nil, snap.WorkDir)
+			room, err = eng.CreateGroupRoom(ctx, alias)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -428,8 +433,8 @@ func toProviderProxy(cfg config.ProxyConfig) provider.Proxy {
 }
 
 func memoryScopeResolver(store *memory.Store) tools.MemoryScopeResolver {
-	return func(env toolcore.Environment) *memory.ScopedView {
-		return resolveMemoryView(store, env.RoomKind, env.RoomID, env.AgentID)
+	return func(kind core.RoomKind, roomID, agentID string) *memory.ScopedView {
+		return resolveMemoryView(store, kind, roomID, agentID)
 	}
 }
 
@@ -462,7 +467,7 @@ func (a *modelCallerAdapter) Complete(
 	resp, err := modelcall.Retry(
 		ctx,
 		defaultModelRetryPolicy,
-		func(callCtx context.Context, _ int) (modelcall.Response, error) {
+		func(callCtx context.Context) (modelcall.Response, error) {
 			return a.client.Complete(callCtx, pReq)
 		},
 	)
@@ -478,7 +483,7 @@ func (a *modelCallerAdapter) Stream(
 	resp, err := modelcall.Retry(
 		ctx,
 		defaultModelRetryPolicy,
-		func(callCtx context.Context, _ int) (modelcall.Response, error) {
+		func(callCtx context.Context) (modelcall.Response, error) {
 			return a.client.Stream(callCtx, pReq, func(d modelcall.Delta) {
 				if onChunk == nil {
 					return
@@ -493,12 +498,6 @@ func (a *modelCallerAdapter) Stream(
 					onChunk(engine.StreamChunk{
 						Kind: engine.ChunkThinking,
 						Text: d.Text,
-					})
-				case modelcall.DeltaToolCall:
-					onChunk(engine.StreamChunk{
-						Kind:       engine.ChunkToolCallStart,
-						ToolCallID: d.ToolCall.ID,
-						ToolName:   d.ToolCall.Name,
 					})
 				}
 			})
@@ -569,7 +568,13 @@ func (b *promptBuilderAdapter) BuildPrompt(
 	var boundSkills []skill.Skill
 	if store := b.skillStore.Load(); store != nil {
 		connectedMCPs := b.mcp.ConnectedServers()
-		boundSkills = store.CatalogForAgent(req.Agent, req.WorkDir, connectedMCPs)
+		boundSkills = store.CatalogForAgent(
+			req.Agent.ID,
+			req.Agent.Skills,
+			req.Agent.MCPServers,
+			req.WorkDir,
+			connectedMCPs,
+		)
 	}
 
 	var sb strings.Builder
@@ -589,8 +594,8 @@ func (b *promptBuilderAdapter) BuildPrompt(
 	}
 
 	// 2. 动态作用域隔离记忆块（私聊 profile vs 群聊 room/agent 严格隔离）。
-	view := resolveMemoryView(b.mem, req.Room.Kind, req.Room.ID, req.Agent.ID)
-	budget := memoryBudgetForRoom(snap, req.Room.Kind)
+	view := resolveMemoryView(b.mem, req.RoomKind, req.RoomID, req.Agent.ID)
+	budget := memoryBudgetForRoom(snap.Rooms, req.RoomKind)
 	if memBlock := view.PromptBlock(budget); memBlock != "" {
 		if sb.Len() > 0 {
 			sb.WriteString("\n\n")
@@ -613,13 +618,13 @@ func (b *promptBuilderAdapter) BuildPrompt(
 	if req.WorkDir != "" {
 		fmt.Fprintf(&sb, "- Working directory: %s\n", req.WorkDir)
 	}
-	if req.Room.Alias != "" {
-		fmt.Fprintf(&sb, "- Active room: %s (%s, %s)\n", req.Room.Alias, req.Room.ID, req.Room.Kind)
-	} else if req.Room.ID != "" {
-		fmt.Fprintf(&sb, "- Active room: %s (%s)\n", req.Room.ID, req.Room.Kind)
+	if req.RoomAlias != "" {
+		fmt.Fprintf(&sb, "- Active room: %s (%s, %s)\n", req.RoomAlias, req.RoomID, req.RoomKind)
+	} else if req.RoomID != "" {
+		fmt.Fprintf(&sb, "- Active room: %s (%s)\n", req.RoomID, req.RoomKind)
 	}
 
-	if req.Room.Kind == core.RoomGroup && len(req.RoomRoster) > 0 {
+	if req.RoomKind == core.RoomGroup && len(req.RoomRoster) > 0 {
 		sb.WriteString("\n## Group Room Roster\n")
 		for _, member := range req.RoomRoster {
 			tag := ""
@@ -656,18 +661,15 @@ func (b *promptBuilderAdapter) BuildPrompt(
 	}, nil
 }
 
-func memoryBudgetForRoom(snap *config.Snapshot, kind core.RoomKind) int {
-	if snap == nil {
-		return 8192
-	}
+func memoryBudgetForRoom(rooms config.RoomsConfig, kind core.RoomKind) int {
 	if kind == core.RoomGroup {
-		if total := snap.Rooms.RoomMemoryMaxBytes + snap.Rooms.AgentMemoryMaxBytes; total > 0 {
+		if total := rooms.RoomMemoryMaxBytes + rooms.AgentMemoryMaxBytes; total > 0 {
 			return total
 		}
 		return 8192
 	}
-	if snap.Rooms.ProfileBudgetBytes > 0 {
-		return snap.Rooms.ProfileBudgetBytes
+	if rooms.ProfileBudgetBytes > 0 {
+		return rooms.ProfileBudgetBytes
 	}
 	return 8192
 }
@@ -709,13 +711,13 @@ func (f *memoryFlusherAdapter) FlushBeforeCompact(
 	defer cancel()
 
 	view := resolveMemoryView(f.mem, snap.RoomKind, snap.RoomID, agent.ID)
-	budget := memoryBudgetForRoom(cfgSnap, snap.RoomKind)
+	budget := memoryBudgetForRoom(cfgSnap.Rooms, snap.RoomKind)
 	currentMem := view.PromptBlock(budget)
 
-	memTools := filterFlushMemoryTools(tools.NewMemoryTools(func(toolcore.Environment) *memory.ScopedView {
+	memTools := filterFlushMemoryTools(tools.NewMemoryTools(func(core.RoomKind, string, string) *memory.ScopedView {
 		return view
 	}))
-	toolSet := toolcore.NewRegistry(memTools).SnapshotForAgent(core.AgentDefinition{})
+	toolSet := toolcore.NewToolSet(memTools...)
 
 	sysPrompt := buildFlushSystemPrompt(snap.RoomKind)
 	var userBuf strings.Builder
@@ -891,34 +893,6 @@ func (a *scheduleServiceAdapter) Delete(ctx context.Context, idOrName string) (c
 		)
 	}
 	return a.scheduler.Delete(ctx, idOrName)
-}
-
-// deferredAskAgentTool 在无环装配期间先将 ask_agent 注册进内置槽位，随后在 NewEngine 返回后一次性冻结绑定。
-type deferredAskAgentTool struct {
-	inner toolcore.Tool
-}
-
-func newDeferredAskAgentTool() *deferredAskAgentTool {
-	return &deferredAskAgentTool{
-		inner: engine.NewAskAgentTool(nil),
-	}
-}
-
-func (t *deferredAskAgentTool) bind(real toolcore.Tool) {
-	t.inner = real
-}
-
-func (t *deferredAskAgentTool) Definition() core.ToolDefinition { return t.inner.Definition() }
-func (t *deferredAskAgentTool) NewArguments() any               { return t.inner.NewArguments() }
-func (t *deferredAskAgentTool) IsReadOnly() bool                { return toolcore.IsReadOnly(t.inner) }
-func (t *deferredAskAgentTool) RequiresApproval() bool          { return toolcore.RequiresApproval(t.inner) }
-
-func (t *deferredAskAgentTool) Prepare(
-	ctx context.Context,
-	env toolcore.Environment,
-	args any,
-) (toolcore.PreparedCall, error) {
-	return t.inner.Prepare(ctx, env, args)
 }
 
 func qqConfigChanged(a, b config.QQConfig) bool {

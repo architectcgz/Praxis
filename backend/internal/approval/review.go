@@ -9,9 +9,9 @@ import (
 	"log/slog"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"praxis/core"
+	"praxis/internal/platform"
 )
 
 const (
@@ -76,7 +76,6 @@ type reviewOutcome struct {
 var errReviewAttemptTimeout = errors.New("risk review attempt timed out")
 
 func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewOutcome, error) {
-	model := r.resolveReviewModel()
 	userPrompt := buildReviewUserPrompt(r.run.UserInput, r.run.WorkDir, req)
 
 	maxRetries := r.run.Config.MaxAutoRetries
@@ -98,7 +97,7 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewOutcome,
 			errReviewAttemptTimeout,
 		)
 		resp, err := r.run.Review(attemptCtx, ReviewRequest{
-			Model:        model,
+			Model:        r.run.ReviewModel,
 			SystemPrompt: reviewSystemPrompt,
 			UserPrompt:   userPrompt,
 			JSONSchema:   reviewJSONSchema,
@@ -168,15 +167,6 @@ func (r *RunGate) evaluateRisk(ctx context.Context, req Request) (reviewOutcome,
 		"attempts", out.attempts,
 	)
 	return out, nil
-}
-
-func (r *RunGate) resolveReviewModel() core.ModelSpec {
-	if r.run.Config.ReviewModel != "" && r.run.Catalog != nil {
-		if spec, err := r.run.Catalog.ResolveRef(r.run.Config.ReviewModel, ""); err == nil {
-			return spec
-		}
-	}
-	return r.run.Model
 }
 
 func buildReviewUserPrompt(userInput, workDir string, req Request) string {
@@ -273,7 +263,7 @@ func parseReviewVerdict(text string) (ReviewVerdict, string, error) {
 	if !ok {
 		return "", "", fmt.Errorf("risk review verdict %q is invalid", rawVerdict)
 	}
-	reason := truncateUTF8(strings.TrimSpace(rawReason), reviewMaxReasonBytes)
+	reason := platform.TruncateUTF8(strings.TrimSpace(rawReason), reviewMaxReasonBytes)
 	if reason == "" {
 		return "", "", errors.New("risk review reason must be non-empty")
 	}
@@ -291,15 +281,4 @@ func normalizeReviewVerdict(raw string) (ReviewVerdict, bool) {
 	default:
 		return "", false
 	}
-}
-
-func truncateUTF8(text string, maxBytes int) string {
-	if len(text) <= maxBytes {
-		return text
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(text[cut]) {
-		cut--
-	}
-	return strings.TrimSpace(text[:cut])
 }

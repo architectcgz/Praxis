@@ -13,23 +13,22 @@ import (
 
 const passReplyToken = "[PASS]"
 
-// FloorController 管理多智能体群聊房间的话权调度、内部 @ 接力、[PASS] 静默退出与人类插话抢占。
+// floorController 管理多智能体群聊房间的话权抢占信号，使人类插话能即时中止排队的智能体接力。
 // mu 仅保护 preemptCh 的重建与幂等关闭，不持锁执行任何等待或回调。
-type FloorController struct {
+type floorController struct {
 	mu        sync.Mutex
 	preemptCh chan struct{}
 	preempted bool
 }
 
-// NewFloorController 构造群聊话权控制器。
-func NewFloorController() *FloorController {
-	return &FloorController{
+func newFloorController() *floorController {
+	return &floorController{
 		preemptCh: make(chan struct{}),
 	}
 }
 
-// BeginTurn 为新一轮人类消息重置抢占信号并返回本轮专用的只读抢占通道。
-func (f *FloorController) BeginTurn() <-chan struct{} {
+// beginTurn 为新一轮人类消息重置抢占信号并返回本轮专用的只读抢占通道。
+func (f *floorController) beginTurn() <-chan struct{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.preemptCh = make(chan struct{})
@@ -37,8 +36,8 @@ func (f *FloorController) BeginTurn() <-chan struct{} {
 	return f.preemptCh
 }
 
-// Preempt 立即抢占当前群聊轮次中尚未开始的排队智能体接力及回复节奏等待（幂等安全）。
-func (f *FloorController) Preempt() {
+// preempt 立即抢占当前群聊轮次中尚未开始的排队智能体接力及回复节奏等待（幂等安全）。
+func (f *floorController) preempt() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.preempted && f.preemptCh != nil {
@@ -47,11 +46,11 @@ func (f *FloorController) Preempt() {
 	}
 }
 
-// SelectInitialSpeakers 为群聊中的人类消息确定首轮发言智能体队列及调度原因：
+// selectInitialSpeakers 为群聊中的人类消息确定首轮发言智能体队列及调度原因：
 // 1. 优先遵循渠道已解析的 MentionedAgents 顺序；
 // 2. 其次扫描文本中的 @id/@名称/@别名；
 // 3. 未指定时回退至房间的默认主责智能体（优先 primary，否则首位成员）。
-func (f *FloorController) SelectInitialSpeakers(
+func selectInitialSpeakers(
 	mentioned []string,
 	text string,
 	members []core.AgentDefinition,
@@ -79,19 +78,9 @@ func (f *FloorController) SelectInitialSpeakers(
 	return []string{members[0].ID}, "default_lead"
 }
 
-// ExtractHandoffs 从某智能体的回复文本中解析内部 @id/@名称/@别名接力目标。
-// 自动去重保序并过滤当前发言智能体自身，防止连续自接力死循环。
-func (f *FloorController) ExtractHandoffs(
-	replyText string,
-	currentAgentID string,
-	members []core.AgentDefinition,
-) []string {
-	return extractMentions(replyText, currentAgentID, members)
-}
-
-// WaitPace 在群聊相邻智能体发言之间执行可取消、可被人类新消息即时抢占的节奏间隔。
+// waitPace 在群聊相邻智能体发言之间执行可取消、可被人类新消息即时抢占的节奏间隔。
 // 返回 true 表示自然等待完成可继续接力；返回 false 表示被取消或被人类插话抢占。
-func (f *FloorController) WaitPace(
+func waitPace(
 	ctx context.Context,
 	pace time.Duration,
 	preempted <-chan struct{},
@@ -119,8 +108,8 @@ func (f *FloorController) WaitPace(
 	}
 }
 
-// IsPassReply 判断智能体在群聊接力中是否选择 [PASS] 静默退场不发言。
-func IsPassReply(text string) bool {
+// isPassReply 判断智能体在群聊接力中是否选择 [PASS] 静默退场不发言。
+func isPassReply(text string) bool {
 	trimmed := strings.TrimSpace(text)
 	return trimmed == "" || strings.EqualFold(trimmed, passReplyToken)
 }
@@ -160,6 +149,7 @@ func resolveMentionedIDs(mentioned []string, members []core.AgentDefinition) []s
 	return out
 }
 
+// extractMentions 解析文本中的 @id/@名称/@别名目标，去重保序并过滤 excludeAgentID（用于智能体接力防自循环）。
 func extractMentions(
 	text string,
 	excludeAgentID string,

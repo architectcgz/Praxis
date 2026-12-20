@@ -20,8 +20,8 @@ const (
 	askAgentTimeout  = 90 * time.Second
 )
 
-// SubrunSummary 携带同步只读 ask_agent 子调用的精简遥测摘要，由外层 RunLoop 写入父房间的 subrun trace。
-type SubrunSummary struct {
+// subrunSummary 携带同步只读 ask_agent 子调用的精简遥测摘要，由外层 runLoop 写入父房间的 subrun trace。
+type subrunSummary struct {
 	TargetAgentID string
 	Turns         int
 	ToolCalls     int
@@ -50,10 +50,12 @@ var askAgentSchema = json.RawMessage(`{
 	"additionalProperties": false
 }`)
 
-// NewAskAgentTool 构造轻量级同步内存只读协作工具 ask_agent(agentId, task)。
+// NewAskAgentTool 构造轻量级同步内存只读协作工具 ask_agent(agentId, task) 及其引擎绑定函数。
+// 工具先在装配期注册进工具注册表，NewEngine 返回后且任何房间运行前调用 bind 一次性绑定所属引擎。
 // 子调用仅暴露目标智能体的只读免审批工具、严禁递归调用自身、绝不创建独立 JSONL 文件或占用额外 FD。
-func NewAskAgentTool(eng *Engine) toolcore.Tool {
-	return toolcore.Function[askAgentArgs]{
+func NewAskAgentTool() (toolcore.Tool, func(*Engine)) {
+	var eng *Engine
+	tool := toolcore.Function[askAgentArgs]{
 		Name: toolNameAskAgent,
 		Description: "Consult another configured specialist agent synchronously for read-only analysis or advice " +
 			"without mutating files or running commands.",
@@ -102,12 +104,15 @@ func NewAskAgentTool(eng *Engine) toolcore.Tool {
 			args.AgentID = target.ID
 			return args, nil
 		},
-		DescribeCall: func(args askAgentArgs, _ toolcore.Environment) (string, string) {
-			return fmt.Sprintf("ask_agent(%s)", args.AgentID), truncateRunes(args.Task, 120)
+		DescribeCall: func(args askAgentArgs) (string, string) {
+			return fmt.Sprintf("ask_agent(%s)", args.AgentID), platform.TruncateRunes(args.Task, 120)
 		},
 		Execute: func(ctx context.Context, env toolcore.Environment, args askAgentArgs) (toolcore.ToolResult, error) {
 			return eng.executeAskAgent(ctx, env, args)
 		},
+	}
+	return tool, func(bound *Engine) {
+		eng = bound
 	}
 }
 
@@ -132,21 +137,16 @@ func (e *Engine) executeAskAgent(
 			fmt.Errorf("agent %q not found", args.AgentID),
 		)
 	}
-	model, err := e.resolveModel(snap, "", "", target)
+	model, err := resolveModel(snap.Catalog, "", target.Model, target.ReasoningLevel)
 	if err != nil {
 		return toolcore.ToolResult{}, err
 	}
 
-	subRoom := core.RoomMeta{
-		ID:      env.RoomID,
-		Kind:    env.RoomKind,
-		WorkDir: env.WorkDir,
-		Members: []string{target.ID},
-	}
 	built, err := e.buildPrompt(ctx, PromptBuildRequest{
-		Room:    subRoom,
-		Agent:   target,
-		WorkDir: env.WorkDir,
+		RoomID:   env.RoomID,
+		RoomKind: env.RoomKind,
+		WorkDir:  env.WorkDir,
+		Agent:    target,
 		ExtraNote: "You are answering a synchronous read-only consultation from a peer agent. " +
 			"Stay concise and factual.",
 	})
@@ -154,7 +154,9 @@ func (e *Engine) executeAskAgent(
 		return toolcore.ToolResult{}, err
 	}
 
-	readOnlyTools := filterReadOnlySubrunTools(e.deps.Tools.SnapshotForAgent(target, built.ExtraTools...))
+	readOnlyTools := filterReadOnlySubrunTools(
+		e.deps.Tools.Snapshot(target.Tools, target.MCPServers, built.ExtraTools...),
+	)
 	subCtx, cancel := context.WithTimeout(ctx, askAgentTimeout)
 	defer cancel()
 
@@ -175,21 +177,21 @@ func (e *Engine) executeAskAgent(
 		Blocks: []core.ContentBlock{core.TextBlock(args.Task)},
 	}, false)
 
-	loop := RunLoop{
-		Model:      e.deps.Model,
-		Executor:   e.deps.Executor,
-		Compressor: nil,
-		Spill:      e.deps.Spill,
+	loop := runLoop{
+		model:    e.deps.Model,
+		executor: e.deps.Executor,
 	}
-	runRes := loop.Execute(subCtx, []core.TranscriptRecord{initialUser}, RunOptions{
-		Room:             subRoom,
-		Agent:            target,
+	runRes := loop.execute(subCtx, []core.TranscriptRecord{initialUser}, runOptions{
+		RoomID:           env.RoomID,
+		RoomKind:         env.RoomKind,
+		WorkDir:          env.WorkDir,
+		AgentID:          target.ID,
+		Speaker:          speakerName(target.Name, target.ID),
 		Model:            model,
 		SystemPrompt:     built.SystemPrompt,
 		Tools:            readOnlyTools,
 		AllowedSkillDirs: built.AllowedSkillDirs,
 		DataRoot:         env.DataRoot,
-		UserInput:        args.Task,
 		Origin:           core.OriginHandoff,
 		RunID:            runID,
 		MaxTurns:         askAgentMaxTurns,
@@ -198,7 +200,7 @@ func (e *Engine) executeAskAgent(
 		Persist:          persistMem,
 	})
 
-	summary := SubrunSummary{
+	summary := subrunSummary{
 		TargetAgentID: target.ID,
 		Turns:         runRes.Turns,
 		ToolCalls:     runRes.ToolCalls,
@@ -218,9 +220,6 @@ func (e *Engine) executeAskAgent(
 }
 
 func filterReadOnlySubrunTools(base *toolcore.ToolSet) *toolcore.ToolSet {
-	if base == nil {
-		return toolcore.NewRegistry(nil).SnapshotForAgent(core.AgentDefinition{})
-	}
 	var allowed []toolcore.Tool
 	for _, t := range base.Tools() {
 		if t.Definition().Name == toolNameAskAgent {
@@ -230,5 +229,5 @@ func filterReadOnlySubrunTools(base *toolcore.ToolSet) *toolcore.ToolSet {
 			allowed = append(allowed, t)
 		}
 	}
-	return toolcore.NewRegistry(allowed).SnapshotForAgent(core.AgentDefinition{})
+	return toolcore.NewToolSet(allowed...)
 }

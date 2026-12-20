@@ -17,9 +17,8 @@ const (
 // ModelContext 是面向单个智能体投影后的协议中立模型输入窗口。
 // 仅在单次执行协程内顺序演进，无需互斥锁；所有记录均为规范化后的独立副本。
 type ModelContext struct {
-	AgentID      string
-	SystemPrompt string
-	Records      []core.TranscriptRecord
+	AgentID string
+	Records []core.TranscriptRecord
 }
 
 // BuildForAgent 按 agentID 视角将房间转录记录投影为可直接送入模型协议编码器的消息窗口：
@@ -27,11 +26,10 @@ type ModelContext struct {
 //  2. 人类消息与其他智能体的文本发言投影为 role: user，格式化为 "[Speaker]: <text>"，
 //     并按 "\n\n" 合并相邻的 role: user 条目，避免触发严格 API 的连续 user 400 拒绝；
 //  3. 跳过 meta/trace/run_end 以及其他智能体内部工具调用与思考噪音。
-func BuildForAgent(agentID, sysPrompt string, records []core.TranscriptRecord) ModelContext {
+func BuildForAgent(agentID string, records []core.TranscriptRecord) ModelContext {
 	modelCtx := ModelContext{
-		AgentID:      agentID,
-		SystemPrompt: sysPrompt,
-		Records:      make([]core.TranscriptRecord, 0, len(records)),
+		AgentID: agentID,
+		Records: make([]core.TranscriptRecord, 0, len(records)),
 	}
 	for _, rec := range records {
 		modelCtx.Append(rec)

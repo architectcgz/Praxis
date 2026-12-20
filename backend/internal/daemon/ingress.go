@@ -36,7 +36,7 @@ func (s *Service) handleC2CInbound(msg channel.InboundMessage) {
 	}
 	msg.Text = text
 
-	if !s.authorizeC2C(msg, text) {
+	if !s.authorizeC2C(msg) {
 		return
 	}
 
@@ -45,14 +45,14 @@ func (s *Service) handleC2CInbound(msg channel.InboundMessage) {
 	roomID := core.DefaultC2CRoomID
 	if strings.HasPrefix(text, "/") {
 		s.launchBG(func(ctx context.Context) {
-			s.handleControl(ctx, roomID, false, msg, text)
+			s.handleControl(ctx, roomID, msg.ReplyTo(), text)
 		})
 		return
 	}
 
 	debounce := s.c2cDebounceDuration(msg)
 	if debounce <= 0 {
-		s.dispatchUserTurn(roomID, false, text, nil, msg.ReplyTo())
+		s.dispatchUserTurn(roomID, text, nil, msg.ReplyTo())
 		return
 	}
 
@@ -90,7 +90,7 @@ func (s *Service) handleGroupInbound(msg channel.InboundMessage) {
 		}
 		if strings.HasPrefix(cleanText, "/") {
 			s.launchBG(func(ctx context.Context) {
-				s.handleControl(ctx, roomID, true, msg, cleanText)
+				s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
 			})
 			return
 		}
@@ -98,7 +98,7 @@ func (s *Service) handleGroupInbound(msg channel.InboundMessage) {
 		if msg.AgentID != "" {
 			mentioned = []string{msg.AgentID}
 		}
-		s.dispatchUserTurn(roomID, true, cleanText, mentioned, msg.ReplyTo())
+		s.dispatchUserTurn(roomID, cleanText, mentioned, msg.ReplyTo())
 		return
 	}
 
@@ -121,7 +121,7 @@ func (s *Service) handleGroupInbound(msg channel.InboundMessage) {
 		return
 	}
 
-	if !s.isAuthorizedGroupMember(msg.BotID, binding, msg.SenderID) {
+	if !s.isAuthorizedGroupMember(msg.BotID, binding.OwnerMemberID, msg.SenderID) {
 		slog.Warn(
 			"ignored qq group message from unauthorized member",
 			"botId", msg.BotID,
@@ -146,25 +146,24 @@ func (s *Service) handleGroupInbound(msg channel.InboundMessage) {
 			return
 		}
 		s.launchBG(func(ctx context.Context) {
-			s.handleControl(ctx, roomID, true, msg, cleanText)
+			s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
 		})
 		return
 	}
 
-	// 跨机器人多 @ 400ms 合并去重：严格按 (roomID, "owner", cleanText) 归并 MentionedAgents，绝不叠加 C2C 防抖。
+	// 跨机器人多 @ 400ms 合并去重：严格按 (roomID, cleanText) 归并 MentionedAgents，绝不叠加 C2C 防抖。
 	dedupWindow := s.groupDedupWindow()
 	if dedupWindow <= 0 {
 		var mentioned []string
 		if msg.AgentID != "" {
 			mentioned = []string{msg.AgentID}
 		}
-		s.dispatchUserTurn(roomID, true, cleanText, mentioned, msg.ReplyTo())
+		s.dispatchUserTurn(roomID, cleanText, mentioned, msg.ReplyTo())
 		return
 	}
 
 	key := groupDedupKey{
 		roomID: roomID,
-		sender: "owner",
 		text:   cleanText,
 	}
 
@@ -214,7 +213,7 @@ func (s *Service) flushC2CDebounce(expectedGen uint64) {
 		lines[i] = item.Text
 	}
 	last := batch[len(batch)-1]
-	s.dispatchUserTurn(core.DefaultC2CRoomID, false, strings.Join(lines, "\n"), nil, last.ReplyTo())
+	s.dispatchUserTurn(core.DefaultC2CRoomID, strings.Join(lines, "\n"), nil, last.ReplyTo())
 }
 
 func (s *Service) flushGroupDedup(key groupDedupKey, target *groupDedupBatch) {
@@ -231,7 +230,7 @@ func (s *Service) flushGroupDedup(key groupDedupKey, target *groupDedupBatch) {
 	replyTarget := cur.replyTarget
 	s.mu.Unlock()
 
-	s.dispatchUserTurn(roomID, true, text, agents, replyTarget)
+	s.dispatchUserTurn(roomID, text, agents, replyTarget)
 }
 
 // discardRoomBuffers 原子清空目标房间的 C2C 防抖缓冲与群聊多 @ 去重缓冲，防止 /stop、/new、/cd 后旧消息复活。
@@ -318,7 +317,7 @@ func (s *Service) configuredC2COwner() string {
 	return ""
 }
 
-func (s *Service) authorizeC2C(msg channel.InboundMessage, text string) bool {
+func (s *Service) authorizeC2C(msg channel.InboundMessage) bool {
 	if msg.Channel == "console" {
 		return true
 	}
@@ -347,7 +346,7 @@ func (s *Service) authorizeC2C(msg channel.InboundMessage, text string) bool {
 		return true
 	}
 
-	fields := strings.Fields(text)
+	fields := strings.Fields(msg.Text)
 	if len(fields) == 2 && strings.EqualFold(fields[0], "/bind") && code != "" && fields[1] == code {
 		if err := s.deps.DB.SetState(context.Background(), stateKeyOwnerOpenID, msg.SenderID); err != nil {
 			slog.Error("persist c2c owner binding failed", "error", err)
@@ -375,8 +374,8 @@ func (s *Service) authorizeC2C(msg channel.InboundMessage, text string) bool {
 	return false
 }
 
-func (s *Service) isAuthorizedGroupMember(botID string, binding core.RoomBinding, memberID string) bool {
-	if binding.OwnerMemberID != "" && memberID == binding.OwnerMemberID {
+func (s *Service) isAuthorizedGroupMember(botID, ownerMemberID, memberID string) bool {
+	if ownerMemberID != "" && memberID == ownerMemberID {
 		return true
 	}
 	if snap := s.snapshot(); snap != nil {
@@ -471,15 +470,15 @@ func (s *Service) tryHandleGroupBindRoom(msg channel.InboundMessage, cleanText s
 	return true
 }
 
-func (s *Service) issueRoomBindTicket(room core.RoomMeta) (roomBindTicket, error) {
+func (s *Service) issueRoomBindTicket(roomID, alias string) (roomBindTicket, error) {
 	code, err := generateSixDigitCode()
 	if err != nil {
 		return roomBindTicket{}, err
 	}
 	now := time.Now()
 	ticket := roomBindTicket{
-		roomID:    room.ID,
-		alias:     room.Alias,
+		roomID:    roomID,
+		alias:     alias,
 		code:      code,
 		expiresAt: now.Add(roomBindCodeTTL),
 	}
@@ -490,7 +489,7 @@ func (s *Service) issueRoomBindTicket(room core.RoomMeta) (roomBindTicket, error
 			delete(s.roomBindCodes, alias)
 		}
 	}
-	s.roomBindCodes[room.Alias] = ticket
+	s.roomBindCodes[alias] = ticket
 	s.mu.Unlock()
 	return ticket, nil
 }
@@ -525,7 +524,7 @@ func (s *Service) c2cDebounceDuration(msg channel.InboundMessage) time.Duration 
 		return 0
 	}
 	if snap := s.snapshot(); snap != nil {
-		if bot, ok := s.lookupQQBot(snap, msg.BotID); ok {
+		if bot, ok := s.lookupQQBot(snap.QQ, msg.BotID); ok {
 			if bot.DebounceMS <= 0 {
 				return 0
 			}

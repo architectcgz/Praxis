@@ -63,11 +63,10 @@ type CallResult struct {
 	ApprovalResult *approval.Result
 }
 
-// BatchResult 按请求原序返回整批工具调用回执，并汇总自动风险审核的 Token 与请求统计。
+// BatchResult 按请求原序返回整批工具调用回执，并汇总自动风险审核的 Token 用量。
 type BatchResult struct {
-	Results        []CallResult
-	ReviewUsage    core.Usage
-	ReviewAttempts int
+	Results     []CallResult
+	ReviewUsage core.Usage
 }
 
 // Executor 编排工具两阶段校验、审批门控、只读并发/写串行调度与大输出溢盘，无可变状态、并发安全复用。
@@ -94,7 +93,6 @@ func (e *Executor) ExecuteBatch(ctx context.Context, req BatchRequest) (BatchRes
 
 	results := make([]CallResult, len(req.Calls))
 	runner := batchRunner{
-		executor:   e,
 		env:        req.Env,
 		runID:      req.RunID,
 		speaker:    req.Speaker,
@@ -108,11 +106,10 @@ func (e *Executor) ExecuteBatch(ctx context.Context, req BatchRequest) (BatchRes
 
 	sem := make(chan struct{}, min(len(req.Calls), maxReadOnlyConcurrency))
 	var (
-		wg             sync.WaitGroup
-		dispatched     int
-		reviewUsage    core.Usage
-		reviewAttempts int
-		abortErr       error
+		wg          sync.WaitGroup
+		dispatched  int
+		reviewUsage core.Usage
+		abortErr    error
 	)
 
 dispatch:
@@ -158,9 +155,8 @@ dispatch:
 		}
 
 		dispatched = idx + 1
-		res, stats, err := runner.executeOne(ctx, tool, call)
-		reviewUsage = reviewUsage.Add(stats.usage)
-		reviewAttempts += stats.attempts
+		res, usage, err := runner.executeOne(ctx, tool, call)
+		reviewUsage = reviewUsage.Add(usage)
 		results[idx] = res
 		if err != nil {
 			abortErr = err
@@ -177,25 +173,18 @@ dispatch:
 	}
 
 	return BatchResult{
-		Results:        results,
-		ReviewUsage:    reviewUsage,
-		ReviewAttempts: reviewAttempts,
+		Results:     results,
+		ReviewUsage: reviewUsage,
 	}, abortErr
 }
 
 type batchRunner struct {
-	executor   *Executor
 	env        toolcore.Environment
 	runID      string
 	speaker    string
 	turn       int
 	authorizer Authorizer
 	onEvent    func(core.StreamEvent)
-}
-
-type reviewStats struct {
-	usage    core.Usage
-	attempts int
 }
 
 func (r *batchRunner) unknownToolResult(call ToolCall) CallResult {
@@ -214,43 +203,40 @@ func (r *batchRunner) executeOne(
 	ctx context.Context,
 	tool toolcore.Tool,
 	call ToolCall,
-) (CallResult, reviewStats, error) {
+) (CallResult, core.Usage, error) {
 	// 第 1 阶段：在不可信模型边界解码 JSON 对象参数并交由工具 Prepare 冻结安全边界。
 	args := tool.NewArguments()
 	if err := toolcore.DecodeArguments(call.Arguments, args); err != nil {
 		res := r.prepareFailure(call, err)
-		return res, reviewStats{}, nil
+		return res, core.Usage{}, nil
 	}
 	prepared, err := tool.Prepare(ctx, r.env, args)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-			return interruptedResult(call, "Tool preparation was canceled."), reviewStats{}, err
+			return interruptedResult(call, "Tool preparation was canceled."), core.Usage{}, err
 		}
 		res := r.prepareFailure(call, err)
-		return res, reviewStats{}, nil
+		return res, core.Usage{}, nil
 	}
 
 	// 第 2 阶段：高风险或需审批工具执行前通过审批门控。
 	var (
-		stats    reviewStats
-		authCopy *approval.Result
+		reviewUsage core.Usage
+		authCopy    *approval.Result
 	)
 	if toolcore.RequiresApproval(tool) {
 		blocked, authRes, authErr := r.authorize(ctx, call, prepared)
-		stats = reviewStats{
-			usage:    authRes.ReviewUsage,
-			attempts: authRes.ReviewAttempts,
-		}
+		reviewUsage = authRes.ReviewUsage
 		copied := authRes
 		authCopy = &copied
 		if authErr != nil {
 			blocked.ApprovalResult = authCopy
-			return blocked, stats, authErr
+			return blocked, reviewUsage, authErr
 		}
 		if blocked.CallID != "" {
 			blocked.ApprovalResult = authCopy
 			r.emitToolState(call.ID, call.Name, toolStepDenied, false)
-			return blocked, stats, nil
+			return blocked, reviewUsage, nil
 		}
 	}
 
@@ -260,9 +246,8 @@ func (r *batchRunner) executeOne(
 	rawRes, execErr := prepared.Execute(ctx)
 	timings := span.End()
 
-	spill := r.spillStore()
-	if spill != nil {
-		bounded, spillErr := spill.BoundResult(r.env.RoomID, rawRes)
+	if r.env.Spill != nil {
+		bounded, spillErr := r.env.Spill.BoundResult(r.env.RoomID, rawRes)
 		if spillErr != nil {
 			slog.Warn(
 				"spill oversized tool output failed",
@@ -282,7 +267,7 @@ func (r *batchRunner) executeOne(
 			res.DurationMS = timings.TotalMS
 			res.SpilledPath = rawRes.SpilledPath
 			res.ApprovalResult = authCopy
-			return res, stats, nil
+			return res, reviewUsage, nil
 		}
 		slog.Warn(
 			"tool execution failed",
@@ -304,7 +289,7 @@ func (r *batchRunner) executeOne(
 			ApprovalResult: authCopy,
 		}
 		r.emitToolState(call.ID, call.Name, toolStepFailed, false)
-		return res, stats, nil
+		return res, reviewUsage, nil
 	}
 
 	res := CallResult{
@@ -318,7 +303,7 @@ func (r *batchRunner) executeOne(
 		ApprovalResult: authCopy,
 	}
 	r.emitToolState(call.ID, call.Name, toolStepCompleted, true)
-	return res, stats, nil
+	return res, reviewUsage, nil
 }
 
 func (r *batchRunner) prepareFailure(call ToolCall, err error) CallResult {
@@ -395,13 +380,6 @@ func (r *batchRunner) authorize(
 		ErrText:  reason,
 		Text:     text,
 	}, authRes, nil
-}
-
-func (r *batchRunner) spillStore() *toolcore.OutputSpill {
-	if r.executor != nil && r.executor.spill != nil {
-		return r.executor.spill
-	}
-	return r.env.Spill
 }
 
 func (r *batchRunner) emitToolState(callID, toolName, step string, ok bool) {

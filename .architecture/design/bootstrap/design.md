@@ -35,7 +35,7 @@ read_when: 修改单向无环 DAG 启动装配、RuntimeSnapshot 原子热重载
 | `bootstrap` | `ReadStatus(dataDir string) (StatusSummary, error)` | 对应 `praxis status`：只读检查单实例锁活跃状态、房间数与定时任务概况 |
 | `bootstrap` | `Assemble(ctx context.Context, opts Options) (*App, error)` | 按无环 DAG 顺序构建日志、锁、SQLite、记忆、技能、工具、MCP、模型、引擎、主动调度、守护与渠道 |
 | `App` | `Run(ctx context.Context) error` | 启动后台 MCP 监督器（2 秒快速宽限）、主动调度器与消息渠道，阻塞直至 `ctx` 取消 |
-| `App` | `Reload(ctx context.Context) (ReloadReport, error)` | 加载校验新配置与技能，原子替换 `RuntimeSnapshot`，同步更新 `approval`/`proactive`/`mcp` |
+| `App` | `reload(ctx context.Context) (daemon.ReloadReport, error)`（内部，作为 `daemon.Dependencies.Reload` 注入） | 加载校验新配置与技能，原子替换 `RuntimeSnapshot`，同步更新 `approval`/`proactive`/`mcp` |
 | `App` | `Close(ctx context.Context) error` | 严格逆序关闭渠道 -> 主动调度 -> 引擎（全房间刷盘闭句柄）-> MCP -> SQLite -> 日志 -> 单实例锁 |
 
 ## 3. 依赖契约
@@ -54,14 +54,14 @@ read_when: 修改单向无环 DAG 启动装配、RuntimeSnapshot 原子热重载
   3. `sqlite.Open`（执行 `schema_migrations`）-> `transcript.NewStore`；
   4. `memory.NewStore` -> `skill.NewCatalog` -> `provider.NewHTTPTransport` -> `provider.NewRouter` -> `modelcall.WithTiming(modelcall.NewClient)`；
   5. `toolcore.NewOutputSpill` -> `toolcore.NewRegistry`（注册 `tools.BuildBuiltinTools` + `skill.NewLoadSkillTool`）-> `mcp.NewManager`；
-  6. `approval.NewGate` -> `toolexec.NewExecutor` -> `context.NewCompressor` -> `engine.NewEngine`（并向 `tools/collab` 绑定 `AskAgent`）；
+  6. `approval.NewGate` -> `toolexec.NewExecutor` -> `context.NewCompressor` -> `engine.NewEngine`（随后调用 `engine.NewAskAgentTool` 返回的绑定函数将已注册的 `ask_agent` 绑定至引擎）；
   7. `proactive.NewScheduler` -> `daemon.NewService` -> `channel.NewHub`（`qq.BotPool` 与/或 `console.Channel`）。
 - **无环与防泄漏不变量**：步骤 N 失败时自动执行步骤 `N-1 .. 1` 的清理函数，绝不残留未关闭文件句柄、孤儿 MCP 子进程或未释放的单实例锁。
 
 ## 5. 关键流程与并发/异常边界
 
 - **正常启动与退出流程**：`main` 解析子命令 -> `Assemble` 构建 `*App` -> `App.Run(sigCtx)` 启动 MCP/调度/渠道 -> 收到信号退出 `Run` -> `App.Close(shutdownCtx)` 在受控预算（如 15 秒）内按严格逆序收尾。
-- **并发与锁边界**：`RuntimeSnapshot` 读路径完全无锁；`Reload` 由单互斥锁串行化防止同时发起两次 `/reload` 交错替换。
+- **并发与锁边界**：`RuntimeSnapshot` 读路径完全无锁；`reload` 由单互斥锁串行化防止同时发起两次 `/reload` 交错替换。
 - **失败与取消边界**：`praxis serve` 若无法获取单实例锁立即返回清晰错误退出；`praxis chat` 支持独立本地调试模式；若某个外部 MCP 启动慢或不可达，2 秒宽限后继续启动主流程不阻塞。
 
 ## 6. 代码落点
