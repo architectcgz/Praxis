@@ -16,7 +16,7 @@ read_when: 修改单轮工具批两阶段准备冻结、审批门控衔接、只
     1. **授权查找与两阶段准备（`Prepare`）**：逐项在冻结 `ToolSet` 中查验存在性并调用 `Tool.Prepare` 解析参数与冻结 `Preview`；
     2. **串行审批门控**：对标记 `RequiresApproval` 的已准备调用依次提交 `approval.Gate.Authorize`，避免同一轮并发弹出多张混乱审批单，并收集审批审计追踪；
     3. **只读并行、变更串行执行**：已放行的连续 `ReadOnly` 工具使用有界并发执行（默认并发上限 4），任何非只读变更工具按声明顺序严格串行执行，避免文件竞争或命令互相踩踏；
-    4. **输出溢盘与进度收敛**：每个工具执行完毕后经 `toolcore.OutputSpill` 收口超长文本，发射 `EventToolProgress(finished)`，汇总整批 `tool_result` 块交付上层原子落盘。
+    4. **输出溢盘与进度收敛**：每个工具执行完毕后经 `toolcore.OutputSpill` 收口超长文本，发射 `EventToolState(finished)`，汇总整批 `tool_result` 块交付上层原子落盘。
 - **不负责**：
   - 不持有全局工具注册表、不实现具体工具逻辑，也不直接写 JSONL 轨迹。
   - 不包含空壳扩展钩子分发层（审计追踪直接作为结构化结果返回 `RunLoop` 写入 `trace`）。
@@ -37,7 +37,7 @@ read_when: 修改单轮工具批两阶段准备冻结、审批门控衔接、只
 ## 3. 依赖契约
 
 - 消费的下层端口：`backend/core`、`backend/internal/toolcore`、`backend/internal/approval`、`backend/internal/platform`（`StartSpan` 计时）。
-- 遵守的共享契约：`contract-error-protocol`、`contract-events`（经回调发射 `EventToolProgress` 与 `EventApprovalNeeded`）、`contract-validation`（B5 工具授权与准备门控）。
+- 遵守的共享契约：`contract-error-protocol`、`contract-events`（经回调发射 `EventToolState` 与 `EventApprovalRequired`）、`contract-validation`（B5 工具授权与准备门控）。
 
 ## 4. 核心数据结构与状态不变量
 

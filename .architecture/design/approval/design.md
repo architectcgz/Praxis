@@ -40,7 +40,7 @@ read_when: 修改本地安全白名单、5 分钟超时审批门控、提示发�
 ## 3. 依赖契约
 
 - 消费的下层端口：`backend/core`、`backend/internal/modelcall`。
-- 遵守的共享契约：`contract-error-protocol`（拒绝归 `ErrPermission(approval_denied | risk_denied)`，超时归 `ErrExecution(approval_timeout)`）、`contract-events`（经回调发射 `EventApprovalNeeded`）、`contract-validation`（B5 风险审核 JSON 校验）。
+- 遵守的共享契约：`contract-error-protocol`（拒绝归 `ErrPermission(approval_denied | risk_denied)`，超时归 `ErrExecution(approval_timeout)`）、`contract-events`（经回调发射 `EventApprovalRequired`）、`contract-validation`（B5 风险审核 JSON 校验）。
 
 ## 4. 核心数据结构与状态不变量
 
@@ -54,10 +54,10 @@ read_when: 修改本地安全白名单、5 分钟超时审批门控、提示发�
 ## 5. 关键流程与并发/异常边界
 
 - **交互人工确认流程**：
-  1. `Authorize` 生成短码 `approvalID` 登记入待决表并回调上层发射 `EventApprovalNeeded`；
-  2. `daemon` 向通道发送冻结预览（群聊明确提示 `请 @我回复 /y 放行，或 /n 拒绝`），发送成功后立即调用 `MarkPromptDelivered`；
+  1. `Authorize` 生成短码 `approvalID` 登记入待决表并回调上层发射 `EventApprovalRequired`；
+  2. `daemon` 向通道发送冻结预览（提示主人显式发送 `/y` 放行或 `/n` 拒绝，群聊中仅认可人类主人裁决，忽略任何同伴机器人消息），发送成功后立即调用 `MarkPromptDelivered`；
   3. 阻塞等待 `decisionCh`、`timeoutTimer` 或 `ctx.Done()` 三选一；
-  4. 收到主人 `/y`（群聊同步刷新锚点后再调用 `Resolve`）即唤醒放行，超 5 分钟则自动拒绝并由 `toolexec` 将超时原因回传模型与通知用户。
+  4. 收到人类主人 `/y` 调用 `Resolve` 即唤醒放行，超 5 分钟则自动拒绝并由 `toolexec` 将超时原因回传模型与通知用户。
 - **并发与锁边界**：`Gate` 单互斥锁仅保护内存待决映射与配置快照，绝不持锁发起 `reviewModel` 网络调用或等待人工响应通道。
 - **失败与取消边界**：`auto` 审核最多重试 2 次，格式非法或请求失败绝不静默放行，而是降级升级为人工确认并在 `RiskNote` 说明原因；`CancelRoom` 或 Run `ctx` 取消时立即清理条目并唤醒等待协程。
 
