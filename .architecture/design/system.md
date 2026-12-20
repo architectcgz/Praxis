@@ -26,6 +26,7 @@ backend/main.go (子命令 CLI: serve / chat / init / doctor / status + 信号�
                 |
                 +-> internal/daemon (分渠道主人配对 / /bindgroup / 群被动旁听与防循环跳数 / 斜杠控制 / 审批快路径 / 热重载)
                 |        +-> internal/proactive (5 段 Cron 隔离调度 / 双冷却默认开启主动关怀)
+                |        +-> internal/humanlike (独立可开关拟人陪伴子系统: 双模多气泡连发节奏 / 半衰期情绪与昼夜精力状态机)
                 |        +-> internal/engine    (Engine / 单协程 Room / RunLoop / ObserveGroupMessage / JobRunner / ask_agent)
                 |                 +-> internal/context  (视角投影与连续 user 合并 / O(1) 预算 / 边界压缩与预压缩记忆提炼)
                 |                 +-> internal/toolexec (两阶段 Prepare 冻结 -> 审批 -> 只读并行/写串行 -> 溢盘)
@@ -58,6 +59,7 @@ backend/main.go (子命令 CLI: serve / chat / init / doctor / status + 信号�
   - `praxis.db`（SQLite WAL + `schema_migrations`）仅存可变运行元数据：`rooms`、`room_bindings`（主键 `(channel_type, external_chat_id)`）、`schedules`、`daemon_state`（含 `tg_owner_id`、`qq_owner_openid`、心跳冷却与日计数），绝不存对话正文。
   - `transcripts/{c2c/,rooms/<roomId>/,jobs/<scheduleId>/}` 为 `v:2` 可分析追加式 JSONL，保存完整对话、群聊被动旁听消息（`group_observe`）、工具回执、压缩点、审计 `trace` 与 `run_end`。
   - `memory/{profile.md,notes/*.md,rooms/<roomId>.md,agents/<agentId>.md}` 独占记忆文件，经 `memory.ScopedView` 结构性阻断群聊触达主人私有 `profile.md` 与 `notes/*.md`。
+  - `humanlike/{state.json,expressions.json,diary/*.md}` 独占私聊拟人陪伴状态与主观日记，仅对 `c2c-main` 注入 Section 2 动态区，结构性隔离于群聊房间。
   - `toolcore.PathGuard` 默认拒绝文件工具访问整个数据根目录与系统密钥目录，仅对当前 Agent 绑定的技能目录与 `tmp/tool-output/` 开放只读放行。
 
 ## 3. 核心端到端主链路
@@ -87,3 +89,4 @@ backend/main.go (子命令 CLI: serve / chat / init / doctor / status + 信号�
 | `mcp.Manager` | 每个启用 MCP 服务器的单监督协程与连接状态机 | 单服务器内部重连、`list_changed` 刷新与断线清槽在同一协程严格串行 |
 | `approval.Gate` | 待审批表（按 `(roomID, agentID, callID)` 索引）、提示发出屏障时间戳与 5 分钟超时计时器 | 短锁保护状态转移，每个待审批项至多成功裁决一次 |
 | `proactive.Scheduler` | 定时唤醒循环与主动关怀检查循环 | 定时执行派发至 `Engine.RunJob` 隔离协程，关怀检查投递 `HeartbeatTick` 至 `c2c-main` 邮箱 |
+| `humanlike.Service` | 拟人运行期开关、`state.json` 内存镜像与节流更新标记 | 短锁保护内存状态，磁盘写入与后台情绪模型推理无锁异步执行且 `atomic.Bool` 串行防重入 |

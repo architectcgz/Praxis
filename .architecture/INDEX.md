@@ -54,6 +54,7 @@ read_when: 任何任务开始前必读，用于确认文档权限规则并定位
 | `design-toolexec` | `design/toolexec/design.md` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `design-toolcore`, `design-approval` | 修改工具批两阶段准备冻结、审批衔接与只读并行/写串行调度时 |
 | `design-engine` | `design/engine/design.md` | `REQ-EXEC-01..04`, `REQ-COLLAB-01..03`, `REQ-PROACT-01..02` | `contract-history-jsonl`, `contract-events`, `contract-error-protocol` | 修改 `Engine`、单协程 `Room`、`ObserveGroupMessage`、`RunLoop`、`JobRunner` 或 `ask_agent` 时 |
 | `design-proactive` | `design/proactive/design.md` | `REQ-PROACT-01..02` | `contract-error-protocol`, `contract-validation`, `design-storage` | 修改 5 段 Cron、过期收敛、隔离定时调度或双冷却主动关怀心跳时 |
+| `design-humanlike` | `design/humanlike/design.md` | `REQ-CHAN-01..02`, `REQ-MEM-01`, `REQ-PROACT-02` | `contract-error-protocol`, `contract-validation`, `design-config`, `design-platform` | 修改独立拟人陪伴子系统（闲聊多气泡节奏、半衰期情绪状态机、表达学习、主观日记或 `/humanlike`）时 |
 | `design-channel` | `design/channel/design.md` | `REQ-CHAN-01..02`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation` | 修改多通道抽象、Telegram 长轮询与流式、单机器人 QQ 通道、流式节流或终端通道时 |
 | `design-daemon` | `design/daemon/design.md` | `REQ-CHAN-01..03`, `REQ-EXEC-01..04`, `REQ-PROACT-01..02` | `contract-events`, `contract-error-protocol`, `contract-validation` | 修改分渠道主人配对、`/bindgroup`、群被动旁听与防循环跳数、斜杠控制、审批快路径或 `/reload` 时 |
 | `design-bootstrap` | `design/bootstrap/design.md` | `REQ-MODEL-01`, `REQ-TOOL-01`, `REQ-HIST-02` | `contract-error-protocol` | 修改单向无环 DAG 装配、多渠道并发运行、首启初始化、健康诊断与逆序优雅关闭时 |
