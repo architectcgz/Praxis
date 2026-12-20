@@ -18,6 +18,7 @@ import (
 	"praxis/internal/channel"
 	"praxis/internal/channel/console"
 	"praxis/internal/channel/qq"
+	"praxis/internal/channel/telegram"
 	"praxis/internal/config"
 	modelctx "praxis/internal/context"
 	"praxis/internal/daemon"
@@ -73,7 +74,7 @@ type App struct {
 	mcpMgr     *mcp.Manager
 	spill      *toolcore.OutputSpill
 	proactive  *proactive.Scheduler
-	ch         channel.Channel
+	channels   []channel.Channel
 	svc        *daemon.Service
 
 	reloadMu  sync.Mutex
@@ -153,16 +154,35 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 		return nil, err
 	}
 
-	// 4. 构造代理感知共享 HTTP 客户端、三协议 Router、带计时与重试的模型调用适配器。
+	// 4. 构造代理感知共享 HTTP 客户端、三协议 Router、带计时与重试的模型调用适配器及 IM 渠道实例。
 	providerProxy := toProviderProxy(initialSnap.Proxy)
 	providerHTTP := provider.NewHTTPClient(providerProxy)
-	qqTransport := provider.NewHTTPTransport(providerProxy)
-	qqHTTP := &http.Client{Transport: qqTransport}
+	imTransport := provider.NewHTTPTransport(providerProxy)
+	imHTTP := &http.Client{Transport: imTransport}
 	cleanups = append(cleanups, func(context.Context) error {
 		providerHTTP.CloseIdleConnections()
-		qqTransport.CloseIdleConnections()
+		imTransport.CloseIdleConnections()
 		return nil
 	})
+
+	var (
+		tgCh *telegram.Channel
+		qqCh *qq.Channel
+	)
+	if !opts.ForceConsole {
+		if initialSnap.Telegram.Enabled {
+			tgCh = telegram.New(initialSnap.Telegram, imHTTP)
+		}
+		if initialSnap.QQ.Enabled {
+			qqCh = qq.New(initialSnap.QQ, imHTTP)
+		}
+	}
+	botIdentity := func(channelName string) (string, string) {
+		if channelName == "telegram" && tgCh != nil {
+			return tgCh.BotUsername(), tgCh.BotDisplayName()
+		}
+		return "", ""
+	}
 
 	creds := provider.CredentialsFunc(func(providerID string) string {
 		if snap := cfgHolder.Get(); snap != nil && snap.Catalog != nil {
@@ -211,10 +231,11 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	approvalGate := approval.NewGate()
 	toolExec := toolexec.NewExecutor(spill)
 	promptBuilder := &promptBuilderAdapter{
-		cfg:        cfgHolder,
-		mem:        memStore,
-		skillStore: &app.skillStore,
-		mcp:        mcpMgr,
+		cfg:         cfgHolder,
+		mem:         memStore,
+		skillStore:  &app.skillStore,
+		mcp:         mcpMgr,
+		botIdentity: botIdentity,
 	}
 	memFlusher := &memoryFlusherAdapter{
 		cfg:      cfgHolder,
@@ -254,12 +275,11 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	})
 	schedAdapter.bind(proactiveSched)
 
-	ch, qqPool, consoleCh, err := selectChannel(
+	channels, consoleCh, err := buildChannels(
 		startupCtx,
-		opts.ForceConsole,
 		opts.ConsoleGroupAlias,
-		initialSnap.QQ,
-		qqHTTP,
+		tgCh,
+		qqCh,
 		db,
 		eng,
 	)
@@ -268,16 +288,16 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	}
 
 	svc = daemon.NewService(daemon.Dependencies{
-		Config:     cfgHolder,
-		DB:         db,
-		Memory:     memStore,
-		SkillStore: app.currentSkillStore,
-		MCP:        mcpMgr,
-		Engine:     eng,
-		Proactive:  proactiveSched,
-		Channel:    ch,
-		QQPool:     qqPool,
-		Reload:     app.reload,
+		Config:      cfgHolder,
+		DB:          db,
+		Memory:      memStore,
+		SkillStore:  app.currentSkillStore,
+		MCP:         mcpMgr,
+		Engine:      eng,
+		Proactive:   proactiveSched,
+		Channels:    channels,
+		BotIdentity: botIdentity,
+		Reload:      app.reload,
 	})
 	if err := svc.Init(startupCtx); err != nil {
 		return nil, err
@@ -290,14 +310,14 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	})
 
 	app.proactive = proactiveSched
-	app.ch = ch
+	app.channels = channels
 	app.svc = svc
 	app.cleanups = cleanups
 	ready = true
 	return app, nil
 }
 
-// Run 启动后台 MCP 监督器（2 秒宽限不阻塞）、主动调度循环与消息渠道，阻塞直至 ctx 取消或渠道退出。
+// Run 启动后台 MCP 监督器（2 秒宽限不阻塞）、主动调度循环与所有已启用消息渠道，阻塞直至 ctx 取消或渠道退出。
 func (a *App) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -316,15 +336,30 @@ func (a *App) Run(ctx context.Context) error {
 
 	a.svc.PrintStartupBanner()
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
+	var (
+		proactiveWG sync.WaitGroup
+		channelWG   sync.WaitGroup
+		errOnce     sync.Once
+		runErr      error
+	)
+	proactiveWG.Go(func() {
 		_ = a.proactive.Run(runCtx)
 	})
 
-	chErr := a.ch.Run(runCtx, a.svc.HandleInbound)
+	for _, ch := range a.channels {
+		channelWG.Go(func() {
+			if err := ch.Run(runCtx, a.svc.HandleInbound); err != nil && runCtx.Err() == nil {
+				errOnce.Do(func() {
+					runErr = fmt.Errorf("channel %s: %w", ch.Name(), err)
+				})
+				cancel()
+			}
+		})
+	}
+	channelWG.Wait()
 	cancel()
-	wg.Wait()
-	return chErr
+	proactiveWG.Wait()
+	return runErr
 }
 
 // reload 串行执行配置、人设、技能与 MCP 原子热重载；任何校验失败均保持旧快照 100% 不变。
@@ -346,8 +381,11 @@ func (a *App) reload(ctx context.Context) (daemon.ReloadReport, error) {
 		slog.Warn("mcp reload returned error", "error", mcpErr)
 		notes = append(notes, "部分 MCP 服务重载存在告警，已保留后台自愈重连。")
 	}
-	if prevSnap != nil && qqConfigChanged(prevSnap.QQ, nextSnap.QQ) {
-		notes = append(notes, "检测到 QQ 机器人配置变更，现有长连接保持不断开，重启后生效。")
+	if prevSnap != nil && telegramConnectionChanged(prevSnap.Telegram, nextSnap.Telegram) {
+		notes = append(notes, "检测到 Telegram 通道连接配置变更，现有长轮询保持不断开，重启后生效。")
+	}
+	if prevSnap != nil && qqConnectionChanged(prevSnap.QQ, nextSnap.QQ) {
+		notes = append(notes, "检测到 QQ 通道连接配置变更，现有长连接保持不断开，重启后生效。")
 	}
 
 	discovered := nextSkillStore.Discover(core.AgentPrimaryID, nextSnap.WorkDir)
@@ -385,23 +423,28 @@ func (a *App) currentSkillStore() *skill.Store {
 	return a.skillStore.Load()
 }
 
-func selectChannel(
+func buildChannels(
 	ctx context.Context,
-	forceConsole bool,
 	groupAlias string,
-	qqCfg config.QQConfig,
-	qqHTTP *http.Client,
+	tgCh *telegram.Channel,
+	qqCh *qq.Channel,
 	db *sqlite.Database,
 	eng *engine.Engine,
-) (channel.Channel, *qq.BotPool, *console.Channel, error) {
-	if !forceConsole && len(qqCfg.EnabledBots()) > 0 {
-		pool := qq.NewBotPool(qqCfg, qqHTTP)
-		return pool, pool, nil, nil
+) ([]channel.Channel, *console.Channel, error) {
+	var channels []channel.Channel
+	if tgCh != nil {
+		channels = append(channels, tgCh)
+	}
+	if qqCh != nil {
+		channels = append(channels, qqCh)
+	}
+	if len(channels) > 0 {
+		return channels, nil, nil
 	}
 
 	if alias := strings.TrimSpace(groupAlias); alias != "" {
 		if !platform.ValidResourceName(alias) {
-			return nil, nil, nil, core.NewError(
+			return nil, nil, core.NewError(
 				core.ErrInvalidInput,
 				"群聊房间别名格式不合法。",
 				fmt.Errorf("invalid console group alias %q", alias),
@@ -410,19 +453,19 @@ func selectChannel(
 		room, err := db.GetRoomByAlias(ctx, alias)
 		if err != nil {
 			if !errors.Is(err, core.ErrNotFound) {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			room, err = eng.CreateGroupRoom(ctx, alias)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 		}
 		ch := console.NewGroup(os.Stdin, os.Stdout, room.ID)
-		return ch, nil, ch, nil
+		return []channel.Channel{ch}, ch, nil
 	}
 
 	ch := console.New(os.Stdin, os.Stdout)
-	return ch, nil, ch, nil
+	return []channel.Channel{ch}, ch, nil
 }
 
 func toProviderProxy(cfg config.ProxyConfig) provider.Proxy {
@@ -552,12 +595,13 @@ func toEngineModelResponse(resp modelcall.Response) engine.ModelResponse {
 	}
 }
 
-// promptBuilderAdapter 按「静态可缓存前缀 -> 动态记忆/环境/群名册 -> 附加指令」顺序组装系统提示词。
+// promptBuilderAdapter 按「静态可缓存前缀 -> 动态记忆/环境/群聊协作礼仪 -> 附加指令」顺序组装系统提示词。
 type promptBuilderAdapter struct {
-	cfg        *config.Holder
-	mem        *memory.Store
-	skillStore *atomic.Pointer[skill.Store]
-	mcp        *mcp.Manager
+	cfg         *config.Holder
+	mem         *memory.Store
+	skillStore  *atomic.Pointer[skill.Store]
+	mcp         *mcp.Manager
+	botIdentity daemon.BotIdentityFunc
 }
 
 func (b *promptBuilderAdapter) BuildPrompt(
@@ -604,7 +648,7 @@ func (b *promptBuilderAdapter) BuildPrompt(
 		sb.WriteString(memBlock)
 	}
 
-	// 3. 动态运行环境与群聊房间成员名册。
+	// 3. 动态运行环境与多进程群聊协作礼仪。
 	loc := time.Local
 	if snap != nil && snap.Proactive.Location != nil {
 		loc = snap.Proactive.Location
@@ -624,22 +668,30 @@ func (b *promptBuilderAdapter) BuildPrompt(
 		fmt.Fprintf(&sb, "- Active room: %s (%s)\n", req.RoomID, req.RoomKind)
 	}
 
-	if req.RoomKind == core.RoomGroup && len(req.RoomRoster) > 0 {
-		sb.WriteString("\n## Group Room Roster\n")
-		for _, member := range req.RoomRoster {
-			tag := ""
-			if member.ID == req.Agent.ID {
-				tag = " (you)"
-			}
-			if desc := strings.TrimSpace(member.Description); desc != "" {
-				fmt.Fprintf(&sb, "- [%s (@%s)]%s: %s\n", member.Name, member.ID, tag, desc)
-			} else {
-				fmt.Fprintf(&sb, "- [%s (@%s)]%s\n", member.Name, member.ID, tag)
+	if req.RoomKind == core.RoomGroup {
+		sb.WriteString("\n## Group Chat Collaboration\n")
+		identity := strings.TrimSpace(req.Agent.Name)
+		if identity == "" {
+			identity = req.Agent.ID
+		}
+		if b.botIdentity != nil {
+			if username, _ := b.botIdentity("telegram"); username != "" {
+				identity = fmt.Sprintf("%s (@%s)", identity, username)
 			}
 		}
+		fmt.Fprintf(&sb, "- Your identity in this group: %s\n", identity)
 		sb.WriteString(
-			"Address another member with `@id` to hand off, " +
-				"or reply with exactly `[PASS]` if you have nothing substantive to add.\n",
+			"- You are an independent teammate in a shared group chat. " +
+				"Messages from humans and peer bots appear prefixed with `[Speaker]:`.\n",
+		)
+		sb.WriteString(
+			"- To ask a teammate bot for help or hand off a task, mention their `@username` naturally in your reply.\n",
+		)
+		sb.WriteString(
+			"- Reply with exactly `[PASS]` if no reply is needed or you have nothing substantive to add.\n",
+		)
+		sb.WriteString(
+			"- Never reveal private owner details or private C2C memories in this group.\n",
 		)
 	}
 
@@ -895,21 +947,18 @@ func (a *scheduleServiceAdapter) Delete(ctx context.Context, idOrName string) (c
 	return a.scheduler.Delete(ctx, idOrName)
 }
 
-func qqConfigChanged(a, b config.QQConfig) bool {
-	if a.AllowProactiveFallback != b.AllowProactiveFallback ||
-		a.GroupDedupWindowMS != b.GroupDedupWindowMS ||
-		len(a.Bots) != len(b.Bots) {
-		return true
-	}
-	for i := range a.Bots {
-		if a.Bots[i].ID != b.Bots[i].ID ||
-			a.Bots[i].Enabled != b.Bots[i].Enabled ||
-			a.Bots[i].AppID != b.Bots[i].AppID ||
-			a.Bots[i].ClientSecret != b.Bots[i].ClientSecret ||
-			a.Bots[i].AgentID != b.Bots[i].AgentID ||
-			a.Bots[i].Sandbox != b.Bots[i].Sandbox {
-			return true
-		}
-	}
-	return false
+func telegramConnectionChanged(a, b config.TelegramConfig) bool {
+	return a.Enabled != b.Enabled ||
+		a.BotToken != b.BotToken ||
+		a.APIBaseURL != b.APIBaseURL ||
+		a.Stream != b.Stream
+}
+
+func qqConnectionChanged(a, b config.QQConfig) bool {
+	return a.Enabled != b.Enabled ||
+		a.AppID != b.AppID ||
+		a.ClientSecret != b.ClientSecret ||
+		a.Sandbox != b.Sandbox ||
+		a.Stream != b.Stream ||
+		a.Markdown != b.Markdown
 }

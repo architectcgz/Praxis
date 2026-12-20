@@ -1,4 +1,4 @@
-// Package engine 提供基于单协程房间 Actor 的核心运行时、多智能体群聊话权调度、ReAct 循环与隔离定时任务执行器。
+// Package engine 提供基于单协程房间 Actor 的核心运行时、ReAct 循环、群聊上下文观察与隔离定时任务执行器。
 package engine
 
 import (
@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -71,13 +70,12 @@ type ModelCaller interface {
 
 // PromptBuildRequest 描述为指定房间与智能体组装系统提示词及技能能力所需的上下文。
 type PromptBuildRequest struct {
-	RoomID     string
-	RoomAlias  string
-	RoomKind   core.RoomKind
-	WorkDir    string
-	Agent      core.AgentDefinition
-	ExtraNote  string
-	RoomRoster []core.AgentDefinition
+	RoomID    string
+	RoomAlias string
+	RoomKind  core.RoomKind
+	WorkDir   string
+	Agent     core.AgentDefinition
+	ExtraNote string
 }
 
 // BuiltPrompt 承载组装完成的静态系统提示词、附加工具（如 load_skill）与允许读取的技能目录。
@@ -173,7 +171,6 @@ func (e *Engine) EnsureC2CRoom(ctx context.Context) (core.RoomMeta, error) {
 			Kind:          core.RoomC2C,
 			WorkDir:       workDir,
 			ActiveSegment: 1,
-			Members:       []string{core.AgentPrimaryID},
 			CreatedAt:     now,
 			UpdatedAt:     now,
 		}
@@ -193,14 +190,13 @@ func (e *Engine) EnsureC2CRoom(ctx context.Context) (core.RoomMeta, error) {
 	return room.Meta(), nil
 }
 
-// CreateGroupRoom 在 SQLite 中创建以全部已配置智能体为成员、以全局工作目录为初始目录的新群聊房间。
+// CreateGroupRoom 在 SQLite 中创建以全局工作目录为初始目录的新群聊房间。
 func (e *Engine) CreateGroupRoom(ctx context.Context, alias string) (core.RoomMeta, error) {
 	snap := e.snapshot()
 	workDir := ""
 	if snap != nil {
 		workDir = snap.WorkDir
 	}
-	resolvedMembers := defaultGroupMemberIDs(snapshotAgents(snap))
 	now := time.Now().UTC()
 	meta := core.RoomMeta{
 		ID:            platform.NewRoomID(),
@@ -208,7 +204,6 @@ func (e *Engine) CreateGroupRoom(ctx context.Context, alias string) (core.RoomMe
 		Kind:          core.RoomGroup,
 		WorkDir:       workDir,
 		ActiveSegment: 1,
-		Members:       resolvedMembers,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
@@ -369,7 +364,7 @@ func (e *Engine) Room(roomID string) (*Room, bool) {
 	return room, true
 }
 
-// SubmitUserTurn 向目标房间投递一条人类消息并等待该轮（含群聊内部接力）完成。
+// SubmitUserTurn 向目标房间投递一条触发消息并等待单智能体执行完成。
 func (e *Engine) SubmitUserTurn(
 	ctx context.Context,
 	roomID string,
@@ -380,6 +375,19 @@ func (e *Engine) SubmitUserTurn(
 		return TurnOutcome{}, err
 	}
 	return room.submitUserTurn(ctx, turn)
+}
+
+// ObserveGroupMessage 向目标群聊房间投递一条旁观消息，仅落盘并同步活跃上下文而不触发模型调用。
+func (e *Engine) ObserveGroupMessage(
+	ctx context.Context,
+	roomID string,
+	msg ObservedMessage,
+) error {
+	room, err := e.openRoom(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	return room.observeMessage(ctx, msg)
 }
 
 // SubmitHeartbeat 向 c2c-main 投递一次主动关怀心跳检查（同邮箱串行消除 TOCTOU）。
@@ -451,7 +459,7 @@ func (e *Engine) ChangeRoomModel(ctx context.Context, roomID, modelRef string) e
 func (e *Engine) deliverJobSummary(
 	ctx context.Context,
 	roomID string,
-	summary JobSummaryDelivery,
+	summary jobSummaryDelivery,
 ) error {
 	if strings.TrimSpace(roomID) == "" {
 		roomID = core.DefaultC2CRoomID
@@ -463,7 +471,7 @@ func (e *Engine) deliverJobSummary(
 	return room.deliverJobSummary(ctx, summary)
 }
 
-// CancelRoom 无阻塞取消指定房间正在运行的任务并清空群聊排队的后续智能体接力。
+// CancelRoom 无阻塞取消指定房间正在运行的任务。
 func (e *Engine) CancelRoom(roomID string) bool {
 	room, ok := e.Room(roomID)
 	if !ok {
@@ -664,48 +672,16 @@ func resolveModel(
 	return catalog.ResolveRef(agentModel, reasoningLevel)
 }
 
-// defaultGroupMemberIDs 返回新建群聊的默认成员：全部已配置智能体，未配置时回退为主伴侣。
-func defaultGroupMemberIDs(agents core.AgentDefinitions) []string {
-	all := agents.All()
-	if len(all) == 0 {
-		return []string{core.AgentPrimaryID}
+// resolvePrimaryAgent 解析当前进程唯一主智能体；未配置时回退至列表首项或默认占位定义。
+func resolvePrimaryAgent(agents core.AgentDefinitions) core.AgentDefinition {
+	if primary := agents.Primary(); primary.ID != "" {
+		return primary
 	}
-	out := make([]string, 0, len(all))
-	for _, def := range all {
-		out = append(out, def.ID)
+	if all := agents.All(); len(all) > 0 {
+		return all[0]
 	}
-	return out
-}
-
-func resolveRoomMembers(agents core.AgentDefinitions, memberIDs []string) []core.AgentDefinition {
-	if agents.Len() == 0 {
-		return []core.AgentDefinition{{
-			ID:   core.AgentPrimaryID,
-			Name: core.AgentPrimaryID,
-		}}
+	return core.AgentDefinition{
+		ID:   core.AgentPrimaryID,
+		Name: core.AgentPrimaryID,
 	}
-	members := make([]core.AgentDefinition, 0, len(memberIDs))
-	seen := make(map[string]struct{}, len(memberIDs))
-	for _, id := range memberIDs {
-		def, ok := agents.Get(id)
-		if !ok {
-			continue
-		}
-		if _, dup := seen[def.ID]; dup {
-			continue
-		}
-		seen[def.ID] = struct{}{}
-		members = append(members, def)
-	}
-	if len(members) == 0 {
-		primary := agents.Primary()
-		if primary.ID != "" {
-			return []core.AgentDefinition{primary}
-		}
-		all := agents.All()
-		if len(all) > 0 {
-			return slices.Clone(all[:1])
-		}
-	}
-	return members
 }

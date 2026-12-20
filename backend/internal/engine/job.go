@@ -19,19 +19,11 @@ const (
 
 // JobDelivery 描述隔离定时任务执行完成后的投递载荷，供渠道层推送给主人或目标群。
 type JobDelivery struct {
-	Schedule  core.Schedule
-	RunID     string
-	AgentID   string
-	Speaker   string
-	Text      string
-	Outcome   string
-	TracePath string
-	LatencyMS int64
-	Usage     core.Usage
-	Err       error
+	Text string
+	Err  error
 }
 
-// JobDeliverFunc 在定时任务完成后执行外部推送（例如通过 QQ 主动发消息给主人）。
+// JobDeliverFunc 在定时任务完成后执行外部推送（例如通过 Telegram 或 QQ 主动发消息给主人）。
 type JobDeliverFunc func(ctx context.Context, delivery JobDelivery) error
 
 // RunJob 在 c2c-main 邮箱之外独立执行定时任务：
@@ -139,40 +131,28 @@ func (e *Engine) RunJob(
 		Persist:          persistInMemory,
 	})
 
-	tracePath := ""
 	if e.deps.Transcripts != nil {
-		path, writeErr := e.deps.Transcripts.WriteJobRecords(
+		if _, writeErr := e.deps.Transcripts.WriteJobRecords(
 			schedule.ID,
 			schedule.Name,
 			runID,
 			workDir,
 			startedAt,
 			recorded,
-		)
-		if writeErr != nil {
+		); writeErr != nil {
 			slog.Warn(
 				"write isolated job trace failed",
 				"scheduleId", schedule.ID,
 				"runId", runID,
 				"error", writeErr,
 			)
-		} else {
-			tracePath = path
 		}
 	}
 
 	if deliver != nil {
 		delivery := JobDelivery{
-			Schedule:  schedule,
-			RunID:     runID,
-			AgentID:   agent.ID,
-			Speaker:   runRes.Speaker,
-			Text:      runRes.FinalText,
-			Outcome:   runRes.Outcome,
-			TracePath: tracePath,
-			LatencyMS: runRes.LatencyMS,
-			Usage:     runRes.Usage,
-			Err:       runRes.Err,
+			Text: runRes.FinalText,
+			Err:  runRes.Err,
 		}
 		if deliverErr := deliver(ctx, delivery); deliverErr != nil {
 			slog.Warn(
@@ -189,7 +169,7 @@ func (e *Engine) RunJob(
 		targetRoom = core.DefaultC2CRoomID
 	}
 	summaryLine := formatJobSummaryLine(schedule.Name, runRes.Outcome, runRes.FinalText, runRes.Err)
-	if sumErr := e.deliverJobSummary(context.Background(), targetRoom, JobSummaryDelivery{
+	if sumErr := e.deliverJobSummary(context.Background(), targetRoom, jobSummaryDelivery{
 		ScheduleID:   schedule.ID,
 		ScheduleName: schedule.Name,
 		RunID:        runID,
@@ -215,16 +195,7 @@ func resolveJobAgent(agents core.AgentDefinitions, agentID string) core.AgentDef
 			return def
 		}
 	}
-	if primary := agents.Primary(); primary.ID != "" {
-		return primary
-	}
-	if all := agents.All(); len(all) > 0 {
-		return all[0]
-	}
-	return core.AgentDefinition{
-		ID:   core.AgentPrimaryID,
-		Name: core.AgentPrimaryID,
-	}
+	return resolvePrimaryAgent(agents)
 }
 
 func formatJobSummaryLine(name, outcome, text string, err error) string {

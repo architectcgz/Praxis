@@ -10,14 +10,17 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"praxis/core"
 	"praxis/internal/channel"
 	"praxis/internal/channel/console"
-	"praxis/internal/channel/qq"
+	"praxis/internal/engine"
+	"praxis/internal/platform"
 )
 
-// HandleInbound 是全渠道统一入站入口：执行主人认证与房间绑定 -> 锚点采集 -> 斜杠/审批快路径 -> 防抖或群去重 -> 引擎投递。
+// HandleInbound 是全渠道统一入站入口：执行主人认证/群绑定 -> 安全闸门 -> 斜杠快路径 -> 旁观同步或引擎投递。
 func (s *Service) HandleInbound(msg channel.InboundMessage) {
 	if msg.IsGroup {
 		s.handleGroupInbound(msg)
@@ -52,7 +55,7 @@ func (s *Service) handleC2CInbound(msg channel.InboundMessage) {
 
 	debounce := s.c2cDebounceDuration(msg)
 	if debounce <= 0 {
-		s.dispatchUserTurn(roomID, text, nil, msg.ReplyTo())
+		s.dispatchTurn(roomID, "主人", text, "", msg.ReplyTo())
 		return
 	}
 
@@ -61,20 +64,26 @@ func (s *Service) handleC2CInbound(msg channel.InboundMessage) {
 		s.mu.Unlock()
 		return
 	}
-	s.c2cDebounceBuf = append(s.c2cDebounceBuf, msg)
-	s.c2cDebounceGen++
-	gen := s.c2cDebounceGen
-	if s.c2cDebounceTimer != nil {
-		s.c2cDebounceTimer.Stop()
+	st, ok := s.c2cDebounce[msg.Channel]
+	if !ok {
+		st = &c2cDebounceState{}
+		s.c2cDebounce[msg.Channel] = st
 	}
-	s.c2cDebounceTimer = time.AfterFunc(debounce, func() {
-		s.flushC2CDebounce(gen)
+	st.buf = append(st.buf, msg)
+	st.gen++
+	gen := st.gen
+	chName := msg.Channel
+	if st.timer != nil {
+		st.timer.Stop()
+	}
+	st.timer = time.AfterFunc(debounce, func() {
+		s.flushC2CDebounce(chName, gen)
 	})
 	s.mu.Unlock()
 }
 
 func (s *Service) handleGroupInbound(msg channel.InboundMessage) {
-	cleanText := cleanGroupText(msg)
+	cleanText := strings.TrimSpace(msg.Text)
 	if cleanText == "" {
 		cleanText = attachmentFallbackText(msg.Attachments)
 	}
@@ -94,118 +103,414 @@ func (s *Service) handleGroupInbound(msg channel.InboundMessage) {
 			})
 			return
 		}
-		var mentioned []string
-		if msg.AgentID != "" {
-			mentioned = []string{msg.AgentID}
-		}
-		s.dispatchUserTurn(roomID, cleanText, mentioned, msg.ReplyTo())
+		s.dispatchTurn(roomID, "主人", cleanText, "", msg.ReplyTo())
 		return
 	}
 
-	// QQ 群内未绑定前允许通过多机器人同步发送的 /bindroom <alias> <code> 完成绑定。
-	if s.tryHandleGroupBindRoom(msg, cleanText) {
+	// 硬安全不变量：同伴机器人永远不能触发 /bindgroup、/stop、/y /n 或任何斜杠控制。
+	if !msg.SenderIsBot && s.tryHandleGroupBind(msg, cleanText) {
 		return
 	}
 
-	binding, err := s.deps.DB.GetRoomBinding(context.Background(), "qq", msg.BotID, msg.GroupID)
-	if err != nil {
-		if !errors.Is(err, core.ErrNotFound) {
-			slog.Warn("lookup qq group room binding failed", "botId", msg.BotID, "groupId", msg.GroupID, "error", err)
-		} else {
-			slog.Warn(
-				"ignored message from unbound qq group (use /bindroom <alias> in private chat first)",
-				"botId", msg.BotID,
-				"groupId", msg.GroupID,
-			)
-		}
+	binding, ok := s.resolveGroupBinding(msg)
+	if !ok {
 		return
 	}
-
-	if !s.isAuthorizedGroupMember(msg.BotID, binding.OwnerMemberID, msg.SenderID) {
-		slog.Warn(
-			"ignored qq group message from unauthorized member",
-			"botId", msg.BotID,
-			"roomId", binding.RoomID,
-			"groupId", msg.GroupID,
-		)
-		return
-	}
-
 	roomID := binding.RoomID
+	addressed := s.isAddressedInGroup(msg, cleanText)
 
-	// 任何合法群入站消息（包括 @Bot /y 审批回复与普通对话）均第一时间采集新鲜被动 msg_id 锚点。
-	if s.deps.QQPool != nil {
-		s.deps.QQPool.HarvestAnchor(roomID, msg.BotID, msg.GroupID, msg.MessageID, msg.ReceivedAt)
+	if msg.SenderIsBot {
+		s.handlePeerBotGroupMessage(msg, roomID, cleanText, addressed)
+		return
 	}
+	s.handleHumanGroupMessage(msg, binding, cleanText, addressed)
+}
 
-	s.recordOwnerActivity()
-
-	// 斜杠控制与显式 /y /n 审批走零延迟快路径（锚点已提前刷新）；多 @ 同条控制指令做短窗防重。
-	if strings.HasPrefix(cleanText, "/") {
-		if !s.claimGroupControl(roomID, cleanText) {
+func (s *Service) handleHumanGroupMessage(
+	msg channel.InboundMessage,
+	binding core.RoomBinding,
+	cleanText string,
+	addressed bool,
+) {
+	roomID := binding.RoomID
+	isOwner := s.isGroupOwner(msg, binding)
+	if isOwner {
+		s.recordOwnerActivity()
+		if s.tryHandleGroupControl(msg, roomID, cleanText, addressed) {
+			if !isStatusControl(cleanText) {
+				s.resetGroupBotHops(roomID)
+			}
 			return
 		}
-		s.launchBG(func(ctx context.Context) {
-			s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
+	}
+
+	s.resetGroupBotHops(roomID)
+	speaker := humanGroupSpeaker(msg, isOwner)
+	// 非主人的斜杠指令或明确指向其他机器人的 /cmd@otherbot 仅做旁观同步，不触发本机控制或回复。
+	if strings.HasPrefix(cleanText, "/") && (!isOwner || isTargetedToOtherBot(cleanText) || !addressed) {
+		s.dispatchObserve(roomID, engine.ObservedMessage{
+			Speaker: speaker,
+			Text:    cleanText,
+			At:      msg.ReceivedAt,
 		})
 		return
 	}
 
-	// 跨机器人多 @ 400ms 合并去重：严格按 (roomID, cleanText) 归并 MentionedAgents，绝不叠加 C2C 防抖。
-	dedupWindow := s.groupDedupWindow()
-	if dedupWindow <= 0 {
-		var mentioned []string
-		if msg.AgentID != "" {
-			mentioned = []string{msg.AgentID}
-		}
-		s.dispatchUserTurn(roomID, cleanText, mentioned, msg.ReplyTo())
+	if !addressed {
+		s.dispatchObserve(roomID, engine.ObservedMessage{
+			Speaker: speaker,
+			Text:    cleanText,
+			At:      msg.ReceivedAt,
+		})
 		return
 	}
-
-	key := groupDedupKey{
-		roomID: roomID,
-		text:   cleanText,
-	}
-
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		return
-	}
-	if existing, ok := s.groupDedup[key]; ok {
-		if msg.AgentID != "" && !slices.Contains(existing.agents, msg.AgentID) {
-			existing.agents = append(existing.agents, msg.AgentID)
-		}
-		s.mu.Unlock()
-		return
-	}
-
-	var agents []string
-	if msg.AgentID != "" {
-		agents = []string{msg.AgentID}
-	}
-	batch := &groupDedupBatch{
-		roomID:      roomID,
-		text:        cleanText,
-		agents:      agents,
-		replyTarget: msg.ReplyTo(),
-	}
-	batch.timer = time.AfterFunc(dedupWindow, func() {
-		s.flushGroupDedup(key, batch)
-	})
-	s.groupDedup[key] = batch
-	s.mu.Unlock()
+	s.dispatchTurn(roomID, speaker, cleanText, "", msg.ReplyTo())
 }
 
-func (s *Service) flushC2CDebounce(expectedGen uint64) {
+func (s *Service) handlePeerBotGroupMessage(
+	msg channel.InboundMessage,
+	roomID string,
+	cleanText string,
+	addressed bool,
+) {
 	s.mu.Lock()
-	if s.closing || s.c2cDebounceGen != expectedGen || len(s.c2cDebounceBuf) == 0 {
+	s.groupBotHops[roomID]++
+	hops := s.groupBotHops[roomID]
+	s.mu.Unlock()
+
+	maxHops := s.groupMaxBotHops()
+	speaker := peerBotSpeaker(msg)
+
+	if !addressed || hops > maxHops {
+		if addressed && hops > maxHops {
+			slog.Info(
+				"bot hop limit exceeded; recording peer bot message as passive observation",
+				"roomId", roomID,
+				"hops", hops,
+				"maxHops", maxHops,
+				"speaker", speaker,
+			)
+		}
+		s.dispatchObserve(roomID, engine.ObservedMessage{
+			Speaker: speaker,
+			Text:    cleanText,
+			At:      msg.ReceivedAt,
+		})
+		return
+	}
+
+	extraHint := ""
+	if hops == maxHops {
+		extraHint = groupMaxHopsHint
+	}
+	s.dispatchTurn(roomID, speaker, cleanText, extraHint, msg.ReplyTo())
+}
+
+func (s *Service) tryHandleGroupControl(
+	msg channel.InboundMessage,
+	roomID string,
+	cleanText string,
+	addressed bool,
+) bool {
+	if !strings.HasPrefix(cleanText, "/") || isTargetedToOtherBot(cleanText) {
+		return false
+	}
+	fields := strings.Fields(cleanText)
+	if len(fields) == 0 {
+		return false
+	}
+	verb := strings.ToLower(fields[0])
+
+	switch verb {
+	case "/y", "/approve", "/n", "/deny":
+		if !addressed && s.deps.Engine.RoomStatus(roomID).Pending == nil {
+			return true
+		}
+		s.launchBG(func(ctx context.Context) {
+			s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
+		})
+		return true
+
+	case "/stop":
+		if !addressed && s.deps.Engine.RoomStatus(roomID).Kind == core.RoomIdle {
+			return true
+		}
+		s.launchBG(func(ctx context.Context) {
+			s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
+		})
+		return true
+
+	case "/help", "/new", "/cd", "/model", "/mode", "/compact",
+		"/schedules", "/mcp", "/skills", "/memory", "/reload", "/status":
+		s.launchBG(func(ctx context.Context) {
+			s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
+		})
+		return true
+
+	default:
+		if !addressed {
+			return false
+		}
+		s.launchBG(func(ctx context.Context) {
+			s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
+		})
+		return true
+	}
+}
+
+func (s *Service) resolveGroupBinding(msg channel.InboundMessage) (core.RoomBinding, bool) {
+	ctx := context.Background()
+	binding, err := s.deps.DB.GetRoomBinding(ctx, msg.Channel, msg.GroupID)
+	if err == nil {
+		return binding, true
+	}
+	if !errors.Is(err, core.ErrNotFound) {
+		slog.Warn(
+			"lookup group room binding failed",
+			"channel", msg.Channel,
+			"groupId", msg.GroupID,
+			"error", err,
+		)
+		return core.RoomBinding{}, false
+	}
+
+	if msg.Channel == "telegram" && s.isAllowedTelegramGroup(msg.GroupID) {
+		created, autoErr := s.autoBindTelegramGroup(ctx, msg.GroupID)
+		if autoErr != nil {
+			slog.Warn(
+				"auto-bind allowed telegram group failed",
+				"groupId", msg.GroupID,
+				"error", autoErr,
+			)
+			return core.RoomBinding{}, false
+		}
+		return created, true
+	}
+
+	slog.Debug(
+		"ignored message from unbound group",
+		"channel", msg.Channel,
+		"groupId", msg.GroupID,
+	)
+	return core.RoomBinding{}, false
+}
+
+func (s *Service) tryHandleGroupBind(msg channel.InboundMessage, cleanText string) bool {
+	if !strings.HasPrefix(cleanText, "/") || isTargetedToOtherBot(cleanText) {
+		return false
+	}
+	fields := strings.Fields(cleanText)
+	if len(fields) == 0 || !strings.EqualFold(fields[0], "/bindgroup") {
+		return false
+	}
+
+	switch msg.Channel {
+	case "telegram":
+		return s.handleTelegramGroupBind(msg, fields[1:])
+	case "qq":
+		return s.handleQQGroupBind(msg, fields[1:])
+	default:
+		return false
+	}
+}
+
+func (s *Service) handleTelegramGroupBind(msg channel.InboundMessage, args []string) bool {
+	if !s.isChannelOwner("telegram", msg.SenderID) {
+		slog.Warn(
+			"rejected /bindgroup from non-owner in telegram group",
+			"groupId", msg.GroupID,
+		)
+		return true
+	}
+
+	ctx := context.Background()
+	alias := ""
+	if len(args) > 0 {
+		alias = strings.TrimSpace(args[0])
+		if !platform.ValidResourceName(alias) {
+			s.replyAsync(msg.ReplyTo(), "群聊房间别名仅支持字母、数字、连字符和下划线（不超过 128 字符）。")
+			return true
+		}
+	}
+
+	existing, err := s.deps.DB.GetRoomBinding(ctx, "telegram", msg.GroupID)
+	if err == nil && alias == "" {
+		meta, metaErr := s.roomMeta(ctx, existing.RoomID)
+		label := existing.RoomID
+		if metaErr == nil && meta.Alias != "" {
+			label = fmt.Sprintf("「%s」（%s）", meta.Alias, meta.ID)
+		}
+		s.replyAsync(msg.ReplyTo(), fmt.Sprintf("当前 Telegram 群已绑定至房间 %s。", label))
+		return true
+	}
+
+	room, roomErr := s.findOrCreateGroupRoom(ctx, alias, defaultGroupAlias("tg", msg.GroupID))
+	if roomErr != nil {
+		s.replyAsync(msg.ReplyTo(), core.UserMessageOf(roomErr))
+		return true
+	}
+
+	binding := core.RoomBinding{
+		ChannelType:    "telegram",
+		ExternalChatID: msg.GroupID,
+		RoomID:         room.ID,
+		OwnerMemberID:  msg.SenderID,
+		BoundAt:        time.Now().UTC(),
+	}
+	if err := s.deps.DB.UpsertRoomBinding(ctx, binding); err != nil {
+		slog.Error("upsert telegram group binding failed", "groupId", msg.GroupID, "error", err)
+		s.replyAsync(msg.ReplyTo(), "保存 Telegram 群绑定失败，请稍后重试。")
+		return true
+	}
+
+	slog.Info(
+		"bound telegram group room",
+		"roomId", room.ID,
+		"alias", room.Alias,
+		"groupId", msg.GroupID,
+	)
+	label := room.ID
+	if room.Alias != "" {
+		label = fmt.Sprintf("「%s」（%s）", room.Alias, room.ID)
+	}
+	s.replyAsync(msg.ReplyTo(), fmt.Sprintf("当前 Telegram 群已绑定至房间 %s。", label))
+	return true
+}
+
+func (s *Service) handleQQGroupBind(msg channel.InboundMessage, args []string) bool {
+	ctx := context.Background()
+	now := time.Now()
+
+	// 方式 1：使用私聊生成的 10 分钟绑定码 /bindgroup <别名> <绑定码>。
+	if len(args) >= 2 {
+		alias := strings.TrimSpace(args[0])
+		code := strings.TrimSpace(args[1])
+		if alias == "" || code == "" {
+			return true
+		}
+		ticket, valid := s.verifyRoomBindTicket(alias, code, now)
+		if !valid {
+			slog.Warn("rejected invalid or expired qq group bind code", "groupId", msg.GroupID, "alias", alias)
+			return true
+		}
+		binding := core.RoomBinding{
+			ChannelType:    "qq",
+			ExternalChatID: msg.GroupID,
+			RoomID:         ticket.roomID,
+			OwnerMemberID:  msg.SenderID,
+			BoundAt:        now.UTC(),
+		}
+		if err := s.deps.DB.UpsertRoomBinding(ctx, binding); err != nil {
+			slog.Error("upsert qq group binding failed", "groupId", msg.GroupID, "error", err)
+			return true
+		}
+		slog.Info("bound qq group room via ticket", "roomId", ticket.roomID, "alias", alias, "groupId", msg.GroupID)
+		s.replyAsync(
+			msg.ReplyTo(),
+			fmt.Sprintf("当前 QQ 群已绑定至房间「%s」（%s），后续将响应群内 @ 消息。", alias, ticket.roomID),
+		)
+		return true
+	}
+
+	// 方式 2：若发送者已是 QQ 授权主人，支持一步直接 /bindgroup [别名]。
+	if !s.isChannelOwner("qq", msg.SenderID) {
+		slog.Warn("rejected unauthorized qq /bindgroup without ticket", "groupId", msg.GroupID)
+		return true
+	}
+
+	alias := ""
+	if len(args) == 1 {
+		alias = strings.TrimSpace(args[0])
+		if !platform.ValidResourceName(alias) {
+			s.replyAsync(msg.ReplyTo(), "群聊房间别名仅支持字母、数字、连字符和下划线（不超过 128 字符）。")
+			return true
+		}
+	}
+	room, err := s.findOrCreateGroupRoom(ctx, alias, defaultGroupAlias("qq", msg.GroupID))
+	if err != nil {
+		s.replyAsync(msg.ReplyTo(), core.UserMessageOf(err))
+		return true
+	}
+	binding := core.RoomBinding{
+		ChannelType:    "qq",
+		ExternalChatID: msg.GroupID,
+		RoomID:         room.ID,
+		OwnerMemberID:  msg.SenderID,
+		BoundAt:        now.UTC(),
+	}
+	if err := s.deps.DB.UpsertRoomBinding(ctx, binding); err != nil {
+		slog.Error("upsert qq group direct binding failed", "groupId", msg.GroupID, "error", err)
+		return true
+	}
+	slog.Info("bound qq group room directly", "roomId", room.ID, "alias", room.Alias, "groupId", msg.GroupID)
+	label := room.ID
+	if room.Alias != "" {
+		label = fmt.Sprintf("「%s」（%s）", room.Alias, room.ID)
+	}
+	s.replyAsync(msg.ReplyTo(), fmt.Sprintf("当前 QQ 群已绑定至房间 %s。", label))
+	return true
+}
+
+func (s *Service) autoBindTelegramGroup(ctx context.Context, groupID string) (core.RoomBinding, error) {
+	room, err := s.findOrCreateGroupRoom(ctx, "", defaultGroupAlias("tg", groupID))
+	if err != nil {
+		return core.RoomBinding{}, err
+	}
+	binding := core.RoomBinding{
+		ChannelType:    "telegram",
+		ExternalChatID: groupID,
+		RoomID:         room.ID,
+		OwnerMemberID:  s.channelOwner("telegram"),
+		BoundAt:        time.Now().UTC(),
+	}
+	if err := s.deps.DB.UpsertRoomBinding(ctx, binding); err != nil {
+		return core.RoomBinding{}, err
+	}
+	slog.Info("auto-bound allowed telegram group", "groupId", groupID, "roomId", room.ID, "alias", room.Alias)
+	return binding, nil
+}
+
+func (s *Service) findOrCreateGroupRoom(
+	ctx context.Context,
+	explicitAlias string,
+	fallbackAlias string,
+) (core.RoomMeta, error) {
+	if explicitAlias != "" {
+		room, err := s.deps.DB.GetRoomByAlias(ctx, explicitAlias)
+		if err == nil {
+			if room.Kind != core.RoomGroup {
+				return core.RoomMeta{}, core.NewError(
+					core.ErrInvalidInput,
+					fmt.Sprintf("别名 %q 已被非群聊房间占用，请换一个别名。", explicitAlias),
+					fmt.Errorf("alias %q belongs to non-group room", explicitAlias),
+				)
+			}
+			return room, nil
+		}
+		if !errors.Is(err, core.ErrNotFound) {
+			return core.RoomMeta{}, err
+		}
+		return s.deps.Engine.CreateGroupRoom(ctx, explicitAlias)
+	}
+
+	if fallbackAlias != "" && platform.ValidResourceName(fallbackAlias) {
+		if room, err := s.deps.Engine.CreateGroupRoom(ctx, fallbackAlias); err == nil {
+			return room, nil
+		}
+	}
+	return s.deps.Engine.CreateGroupRoom(ctx, "")
+}
+
+func (s *Service) flushC2CDebounce(channelName string, expectedGen uint64) {
+	s.mu.Lock()
+	st, ok := s.c2cDebounce[channelName]
+	if s.closing || !ok || st.gen != expectedGen || len(st.buf) == 0 {
 		s.mu.Unlock()
 		return
 	}
-	batch := s.c2cDebounceBuf
-	s.c2cDebounceBuf = nil
-	s.c2cDebounceTimer = nil
+	batch := st.buf
+	st.buf = nil
+	st.timer = nil
 	s.mu.Unlock()
 
 	lines := make([]string, len(batch))
@@ -213,78 +518,78 @@ func (s *Service) flushC2CDebounce(expectedGen uint64) {
 		lines[i] = item.Text
 	}
 	last := batch[len(batch)-1]
-	s.dispatchUserTurn(core.DefaultC2CRoomID, strings.Join(lines, "\n"), nil, last.ReplyTo())
+	s.dispatchTurn(core.DefaultC2CRoomID, "主人", strings.Join(lines, "\n"), "", last.ReplyTo())
 }
 
-func (s *Service) flushGroupDedup(key groupDedupKey, target *groupDedupBatch) {
-	s.mu.Lock()
-	cur, ok := s.groupDedup[key]
-	if s.closing || !ok || cur != target {
-		s.mu.Unlock()
-		return
-	}
-	delete(s.groupDedup, key)
-	agents := slices.Clone(cur.agents)
-	text := cur.text
-	roomID := cur.roomID
-	replyTarget := cur.replyTarget
-	s.mu.Unlock()
-
-	s.dispatchUserTurn(roomID, text, agents, replyTarget)
-}
-
-// discardRoomBuffers 原子清空目标房间的 C2C 防抖缓冲与群聊多 @ 去重缓冲，防止 /stop、/new、/cd 后旧消息复活。
+// discardRoomBuffers 原子清空目标房间的待发防抖缓冲，防止 /stop、/new、/cd 后旧消息复活。
 func (s *Service) discardRoomBuffers(roomID string) bool {
+	if roomID != core.DefaultC2CRoomID {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	discarded := false
-	if roomID == core.DefaultC2CRoomID {
-		if s.c2cDebounceTimer != nil {
-			s.c2cDebounceTimer.Stop()
-			s.c2cDebounceTimer = nil
+	for _, st := range s.c2cDebounce {
+		if st.timer != nil {
+			st.timer.Stop()
+			st.timer = nil
 		}
-		if len(s.c2cDebounceBuf) > 0 {
+		if len(st.buf) > 0 {
 			discarded = true
-			s.c2cDebounceBuf = nil
+			st.buf = nil
 		}
-		s.c2cDebounceGen++
-	}
-	for key, batch := range s.groupDedup {
-		if key.roomID != roomID {
-			continue
-		}
-		if batch.timer != nil {
-			batch.timer.Stop()
-		}
-		delete(s.groupDedup, key)
-		discarded = true
+		st.gen++
 	}
 	return discarded
 }
 
-func (s *Service) initOwner(ctx context.Context) error {
-	if s.deps.Channel.Name() == "console" {
+func (s *Service) initOwners(ctx context.Context) error {
+	if s.hasChannel("console") {
 		s.mu.Lock()
-		s.ownerID = console.OwnerID
+		s.owners["console"] = console.OwnerID
+		s.mu.Unlock()
+	}
+
+	if s.hasChannel("telegram") {
+		if err := s.initChannelOwner(ctx, "telegram", stateKeyTGOwnerID, ""); err != nil {
+			return err
+		}
+	}
+	if s.hasChannel("qq") {
+		if err := s.initChannelOwner(ctx, "qq", stateKeyQQOwnerOpenID, stateKeyLegacyQQOwnerID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) initChannelOwner(
+	ctx context.Context,
+	channelName string,
+	stateKey string,
+	fallbackKey string,
+) error {
+	if cfgOwner := s.configuredChannelOwner(channelName); cfgOwner != "" {
+		s.mu.Lock()
+		s.owners[channelName] = cfgOwner
 		s.mu.Unlock()
 		return nil
 	}
 
-	if cfgOwner := s.configuredC2COwner(); cfgOwner != "" {
-		s.mu.Lock()
-		s.ownerID = cfgOwner
-		s.mu.Unlock()
-		return nil
-	}
-
-	saved, ok, err := s.deps.DB.GetState(ctx, stateKeyOwnerOpenID)
+	saved, ok, err := s.deps.DB.GetState(ctx, stateKey)
 	if err != nil {
 		return err
 	}
+	if (!ok || strings.TrimSpace(saved) == "") && fallbackKey != "" {
+		saved, ok, err = s.deps.DB.GetState(ctx, fallbackKey)
+		if err != nil {
+			return err
+		}
+	}
 	if ok && strings.TrimSpace(saved) != "" {
 		s.mu.Lock()
-		s.ownerID = strings.TrimSpace(saved)
+		s.owners[channelName] = strings.TrimSpace(saved)
 		s.mu.Unlock()
 		return nil
 	}
@@ -294,180 +599,152 @@ func (s *Service) initOwner(ctx context.Context) error {
 		return err
 	}
 	s.mu.Lock()
-	s.pairingCode = code
+	s.pairingCodes[channelName] = code
 	s.mu.Unlock()
 	return nil
 }
 
-func (s *Service) configuredC2COwner() string {
+func (s *Service) configuredChannelOwner(channelName string) string {
 	snap := s.snapshot()
 	if snap == nil {
 		return ""
 	}
-	if s.deps.QQPool != nil {
-		if bot, ok := snap.QQ.BotByID(s.deps.QQPool.PrimaryBotID()); ok && strings.TrimSpace(bot.OwnerOpenID) != "" {
-			return strings.TrimSpace(bot.OwnerOpenID)
-		}
+	switch channelName {
+	case "telegram":
+		return strings.TrimSpace(snap.Telegram.OwnerUserID)
+	case "qq":
+		return strings.TrimSpace(snap.QQ.OwnerOpenID)
+	default:
+		return ""
 	}
-	for _, bot := range snap.QQ.EnabledBots() {
-		if owner := strings.TrimSpace(bot.OwnerOpenID); owner != "" {
-			return owner
-		}
+}
+
+func (s *Service) channelOwner(channelName string) string {
+	if channelName == "console" {
+		return console.OwnerID
 	}
-	return ""
+	if cfgOwner := s.configuredChannelOwner(channelName); cfgOwner != "" {
+		return cfgOwner
+	}
+	s.mu.Lock()
+	owner := s.owners[channelName]
+	s.mu.Unlock()
+	return owner
+}
+
+func (s *Service) pairingCodeFor(channelName string) string {
+	s.mu.Lock()
+	code := s.pairingCodes[channelName]
+	s.mu.Unlock()
+	return code
+}
+
+func (s *Service) isChannelOwner(channelName, senderID string) bool {
+	if channelName == "console" {
+		return true
+	}
+	owner := s.channelOwner(channelName)
+	return owner != "" && senderID == owner
+}
+
+func (s *Service) isGroupOwner(msg channel.InboundMessage, binding core.RoomBinding) bool {
+	if msg.SenderIsBot {
+		return false
+	}
+	if msg.Channel == "console" {
+		return true
+	}
+	if s.isChannelOwner(msg.Channel, msg.SenderID) {
+		return true
+	}
+	return binding.OwnerMemberID != "" && msg.SenderID == binding.OwnerMemberID
 }
 
 func (s *Service) authorizeC2C(msg channel.InboundMessage) bool {
 	if msg.Channel == "console" {
 		return true
 	}
-
-	// 优先校验接收机器人在配置中声明的专属 OwnerOpenID。
-	if snap := s.snapshot(); snap != nil {
-		if bot, ok := snap.QQ.BotByID(msg.BotID); ok && strings.TrimSpace(bot.OwnerOpenID) != "" {
-			if msg.SenderID == strings.TrimSpace(bot.OwnerOpenID) {
-				return true
-			}
-			slog.Warn("ignored c2c message from unauthorized sender", "botId", msg.BotID)
-			return false
-		}
+	if msg.SenderIsBot {
+		return false
 	}
 
-	s.mu.Lock()
-	owner := s.ownerID
-	code := s.pairingCode
-	s.mu.Unlock()
-
-	if owner != "" {
+	if owner := s.channelOwner(msg.Channel); owner != "" {
 		if msg.SenderID != owner {
-			slog.Warn("ignored c2c message from unauthorized sender", "botId", msg.BotID)
+			slog.Warn("ignored c2c message from unauthorized sender", "channel", msg.Channel)
 			return false
 		}
 		return true
 	}
 
+	code := s.pairingCodeFor(msg.Channel)
 	fields := strings.Fields(msg.Text)
 	if len(fields) == 2 && strings.EqualFold(fields[0], "/bind") && code != "" && fields[1] == code {
-		if err := s.deps.DB.SetState(context.Background(), stateKeyOwnerOpenID, msg.SenderID); err != nil {
-			slog.Error("persist c2c owner binding failed", "error", err)
+		stateKey := stateKeyForChannel(msg.Channel)
+		if stateKey == "" {
+			return false
+		}
+		if err := s.deps.DB.SetState(context.Background(), stateKey, msg.SenderID); err != nil {
+			slog.Error("persist c2c owner binding failed", "channel", msg.Channel, "error", err)
 			return false
 		}
 		s.mu.Lock()
-		s.ownerID = msg.SenderID
-		s.pairingCode = ""
+		s.owners[msg.Channel] = msg.SenderID
+		delete(s.pairingCodes, msg.Channel)
 		s.mu.Unlock()
 
-		slog.Info("bound sole qq owner via pairing code", "botId", msg.BotID)
-		s.launchBG(func(ctx context.Context) {
-			sendCtx, cancel := context.WithTimeout(ctx, outboundTimeout)
-			defer cancel()
-			_ = s.sendReply(
-				sendCtx,
-				msg.ReplyTo(),
-				"主人绑定成功，以后私聊只响应你本人。直接发消息即可对话，发送 /help 查看全部快捷控制。",
-			)
-		})
+		slog.Info("bound sole owner via pairing code", "channel", msg.Channel)
+		s.replyAsync(
+			msg.ReplyTo(),
+			"主人绑定成功，以后私聊只响应你本人。直接发消息即可对话，发送 /help 查看全部快捷控制。",
+		)
 		return false
 	}
 
-	slog.Warn("ignored c2c message before owner binding", "botId", msg.BotID)
+	slog.Warn("ignored c2c message before owner binding", "channel", msg.Channel)
 	return false
 }
 
-func (s *Service) isAuthorizedGroupMember(botID, ownerMemberID, memberID string) bool {
-	if ownerMemberID != "" && memberID == ownerMemberID {
+func (s *Service) isAllowedTelegramGroup(groupID string) bool {
+	snap := s.snapshot()
+	if snap == nil || groupID == "" {
+		return false
+	}
+	return slices.Contains(snap.Telegram.AllowedGroupIDs, groupID)
+}
+
+func (s *Service) isAddressedInGroup(msg channel.InboundMessage, text string) bool {
+	if msg.AddressedToMe {
 		return true
 	}
-	if snap := s.snapshot(); snap != nil {
-		if bot, ok := snap.QQ.BotByID(botID); ok {
-			if slices.Contains(bot.OwnerMemberOpenIDs, memberID) {
+	if isTargetedToOtherBot(text) {
+		return false
+	}
+
+	lowerText := strings.ToLower(text)
+	if username := s.botUsername(msg.Channel); username != "" {
+		if containsMentionToken(lowerText, "@"+strings.ToLower(username)) {
+			return true
+		}
+	}
+
+	snap := s.snapshot()
+	if snap == nil {
+		return false
+	}
+	primary := snap.Agents.Primary()
+	if name := strings.TrimSpace(primary.Name); name != "" {
+		if containsMentionToken(lowerText, strings.ToLower(name)) {
+			return true
+		}
+	}
+	for _, alias := range primary.Aliases {
+		if trimmed := strings.TrimSpace(alias); trimmed != "" {
+			if containsMentionToken(lowerText, strings.ToLower(trimmed)) {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func (s *Service) tryHandleGroupBindRoom(msg channel.InboundMessage, cleanText string) bool {
-	fields := strings.Fields(cleanText)
-	if len(fields) != 3 || !strings.EqualFold(fields[0], "/bindroom") {
-		return false
-	}
-	alias := strings.TrimSpace(fields[1])
-	code := strings.TrimSpace(fields[2])
-	if alias == "" || code == "" {
-		return false
-	}
-
-	now := time.Now()
-	s.mu.Lock()
-	ticket, ok := s.roomBindCodes[alias]
-	valid := ok && ticket.code == code && now.Before(ticket.expiresAt)
-	if ok && !now.Before(ticket.expiresAt) {
-		delete(s.roomBindCodes, alias)
-	}
-	s.mu.Unlock()
-
-	if !valid {
-		slog.Warn(
-			"rejected invalid or expired group bindroom code",
-			"botId", msg.BotID,
-			"groupId", msg.GroupID,
-			"alias", alias,
-		)
-		return true
-	}
-
-	binding := core.RoomBinding{
-		ChannelType:    "qq",
-		BotID:          msg.BotID,
-		ExternalChatID: msg.GroupID,
-		RoomID:         ticket.roomID,
-		OwnerMemberID:  msg.SenderID,
-		BoundAt:        now.UTC(),
-	}
-	if err := s.deps.DB.UpsertRoomBinding(context.Background(), binding); err != nil {
-		slog.Error(
-			"upsert qq group room binding failed",
-			"botId", msg.BotID,
-			"roomId", ticket.roomID,
-			"error", err,
-		)
-		return true
-	}
-
-	if s.deps.QQPool != nil {
-		s.deps.QQPool.BindRoom(ticket.roomID, msg.BotID, msg.GroupID)
-		s.deps.QQPool.HarvestAnchor(ticket.roomID, msg.BotID, msg.GroupID, msg.MessageID, msg.ReceivedAt)
-	}
-
-	agentLabel := msg.AgentID
-	if snap := s.snapshot(); snap != nil {
-		if def, found := snap.Agents.Get(msg.AgentID); found && def.Name != "" {
-			agentLabel = fmt.Sprintf("%s (@%s)", def.Name, def.ID)
-		}
-	}
-
-	slog.Info(
-		"bound qq bot to group room",
-		"botId", msg.BotID,
-		"agentId", msg.AgentID,
-		"roomId", ticket.roomID,
-		"alias", alias,
-		"groupId", msg.GroupID,
-	)
-	s.launchBG(func(ctx context.Context) {
-		sendCtx, cancel := context.WithTimeout(ctx, outboundTimeout)
-		defer cancel()
-		reply := fmt.Sprintf(
-			"机器人 %s（%s）已绑定至群聊房间「%s」，后续仅响应你本人的 @ 消息。",
-			msg.BotID,
-			agentLabel,
-			alias,
-		)
-		_ = s.sendReply(sendCtx, msg.ReplyTo(), reply)
-	})
-	return true
 }
 
 func (s *Service) issueRoomBindTicket(roomID, alias string) (roomBindTicket, error) {
@@ -478,15 +755,14 @@ func (s *Service) issueRoomBindTicket(roomID, alias string) (roomBindTicket, err
 	now := time.Now()
 	ticket := roomBindTicket{
 		roomID:    roomID,
-		alias:     alias,
 		code:      code,
 		expiresAt: now.Add(roomBindCodeTTL),
 	}
 
 	s.mu.Lock()
-	for alias, existing := range s.roomBindCodes {
+	for k, existing := range s.roomBindCodes {
 		if !now.Before(existing.expiresAt) {
-			delete(s.roomBindCodes, alias)
+			delete(s.roomBindCodes, k)
 		}
 	}
 	s.roomBindCodes[alias] = ticket
@@ -494,22 +770,21 @@ func (s *Service) issueRoomBindTicket(roomID, alias string) (roomBindTicket, err
 	return ticket, nil
 }
 
-func (s *Service) claimGroupControl(roomID, cleanText string) bool {
-	key := roomID + "\x00" + cleanText
-	now := time.Now()
+func (s *Service) verifyRoomBindTicket(alias, code string, now time.Time) (roomBindTicket, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	for k, ts := range s.recentControls {
-		if now.Sub(ts) > controlDedupTTL {
-			delete(s.recentControls, k)
-		}
+	ticket, ok := s.roomBindCodes[alias]
+	if !ok {
+		return roomBindTicket{}, false
 	}
-	if prev, ok := s.recentControls[key]; ok && now.Sub(prev) <= controlDedupTTL {
-		return false
+	if !now.Before(ticket.expiresAt) {
+		delete(s.roomBindCodes, alias)
+		return roomBindTicket{}, false
 	}
-	s.recentControls[key] = now
-	return true
+	if ticket.code != code {
+		return roomBindTicket{}, false
+	}
+	return ticket, true
 }
 
 func (s *Service) recordOwnerActivity() {
@@ -523,34 +798,163 @@ func (s *Service) c2cDebounceDuration(msg channel.InboundMessage) time.Duration 
 	if msg.Interactive || msg.Channel == "console" {
 		return 0
 	}
-	if snap := s.snapshot(); snap != nil {
-		if bot, ok := s.lookupQQBot(snap.QQ, msg.BotID); ok {
-			if bot.DebounceMS <= 0 {
+	snap := s.snapshot()
+	switch msg.Channel {
+	case "telegram":
+		if snap != nil {
+			if snap.Telegram.DebounceMS <= 0 {
 				return 0
 			}
-			return time.Duration(bot.DebounceMS) * time.Millisecond
+			return time.Duration(snap.Telegram.DebounceMS) * time.Millisecond
 		}
+		return defaultTGDebounce
+	case "qq":
+		if snap != nil {
+			if snap.QQ.DebounceMS <= 0 {
+				return 0
+			}
+			return time.Duration(snap.QQ.DebounceMS) * time.Millisecond
+		}
+		return defaultQQDebounce
+	default:
+		return 0
 	}
-	return defaultDebounce
 }
 
-func (s *Service) groupDedupWindow() time.Duration {
-	if s.deps.QQPool != nil {
-		return s.deps.QQPool.GroupDedupWindow()
-	}
-	if snap := s.snapshot(); snap != nil && snap.QQ.GroupDedupWindowMS > 0 {
-		return time.Duration(snap.QQ.GroupDedupWindowMS) * time.Millisecond
-	}
-	return defaultDedupMS
+func (s *Service) replyAsync(target channel.OutboundTarget, text string) {
+	s.launchBG(func(_ context.Context) {
+		sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
+		defer cancel()
+		_ = s.sendReply(sendCtx, target, text)
+	})
 }
 
-func cleanGroupText(msg channel.InboundMessage) string {
-	if msg.Channel == "qq" && msg.RawText != "" {
-		if stripped := qq.StripAllMentions(msg.RawText); stripped != "" {
-			return stripped
+func stateKeyForChannel(channelName string) string {
+	switch channelName {
+	case "telegram":
+		return stateKeyTGOwnerID
+	case "qq":
+		return stateKeyQQOwnerOpenID
+	default:
+		return ""
+	}
+}
+
+func humanGroupSpeaker(msg channel.InboundMessage, isOwner bool) string {
+	if name := strings.TrimSpace(msg.SenderName); name != "" {
+		return name
+	}
+	if isOwner {
+		return "主人"
+	}
+	if id := strings.TrimSpace(msg.SenderID); id != "" {
+		return id
+	}
+	return "群成员"
+}
+
+func peerBotSpeaker(msg channel.InboundMessage) string {
+	if name := strings.TrimSpace(msg.SenderName); name != "" {
+		return name
+	}
+	if id := strings.TrimSpace(msg.SenderID); id != "" {
+		return id
+	}
+	return "协作机器人"
+}
+
+func defaultGroupAlias(prefix, groupID string) string {
+	var b strings.Builder
+	b.WriteString(prefix)
+	b.WriteByte('-')
+	for _, r := range groupID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
 		}
 	}
-	return strings.TrimSpace(msg.Text)
+	alias := b.String()
+	if len(alias) <= len(prefix)+1 {
+		return ""
+	}
+	if len(alias) > 64 {
+		alias = alias[:64]
+	}
+	return alias
+}
+
+func (s *Service) resetGroupBotHops(roomID string) {
+	s.mu.Lock()
+	s.groupBotHops[roomID] = 0
+	s.mu.Unlock()
+}
+
+func isStatusControl(text string) bool {
+	fields := strings.Fields(text)
+	return len(fields) > 0 && strings.EqualFold(fields[0], "/status")
+}
+
+// isTargetedToOtherBot 判断斜杠指令是否带有指向其他机器人的 @bot 后缀（由通道层在未命中本机时原样保留）。
+func isTargetedToOtherBot(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+	return strings.HasPrefix(fields[0], "/") && strings.Contains(fields[0], "@")
+}
+
+// containsMentionToken 按词边界检查小写文本中是否提及指定名称、别名或 @username，规避邮箱与子串误命中。
+func containsMentionToken(lowerText, lowerToken string) bool {
+	if lowerText == "" || lowerToken == "" {
+		return false
+	}
+	firstRune, _ := utf8.DecodeRuneInString(lowerToken)
+	lastRune, _ := utf8.DecodeLastRuneInString(lowerToken)
+	checkLeftBoundary := firstRune <= utf8.RuneSelf
+	checkRightBoundary := lastRune <= utf8.RuneSelf
+
+	offset := 0
+	for offset < len(lowerText) {
+		idx := strings.Index(lowerText[offset:], lowerToken)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(lowerToken)
+
+		leftOK := true
+		if start > 0 && checkLeftBoundary {
+			prev, prevSize := utf8.DecodeLastRuneInString(lowerText[:start])
+			if isMentionWordRune(prev) {
+				leftOK = false
+			} else if prev == '@' && start-prevSize > 0 {
+				beforeAt, _ := utf8.DecodeLastRuneInString(lowerText[:start-prevSize])
+				if isMentionWordRune(beforeAt) {
+					leftOK = false
+				}
+			}
+		}
+
+		rightOK := true
+		if end < len(lowerText) && checkRightBoundary {
+			next, _ := utf8.DecodeRuneInString(lowerText[end:])
+			if isMentionWordRune(next) {
+				rightOK = false
+			}
+		}
+
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func isMentionWordRune(r rune) bool {
+	if r == '_' || r == '-' {
+		return true
+	}
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 func attachmentFallbackText(items []channel.Attachment) string {

@@ -20,6 +20,7 @@ import (
 const (
 	defaultMaxTurns    = 30
 	summaryCallTimeout = 90 * time.Second
+	passReplyToken     = "[PASS]"
 )
 
 // runOptions 定义单次无状态 ReAct 循环的执行身份、模型、工具集与持久化回调。
@@ -100,7 +101,10 @@ func (l runLoop) execute(
 		LastCompactedSeq: opts.LastCompactedSeq,
 	}
 
-	var runErr error
+	var (
+		runErr         error
+		wroteRunRecord bool
+	)
 	for turn := 1; turn <= maxTurns; turn++ {
 		if err := ctx.Err(); err != nil {
 			runErr = err
@@ -159,7 +163,9 @@ func (l runLoop) execute(
 		}
 
 		if passed {
-			result.Passed = true
+			if result.FinalText == "" {
+				result.Passed = true
+			}
 			break
 		}
 
@@ -169,6 +175,7 @@ func (l runLoop) execute(
 			runErr = writeErr
 			break
 		}
+		wroteRunRecord = true
 		activeRecords = append(activeRecords, writtenAssistant)
 		modelCtx.Append(writtenAssistant)
 
@@ -215,8 +222,8 @@ func (l runLoop) execute(
 		}
 	}
 
-	// [PASS] 静默退场不落盘 assistant/run_end 对话记录（调用方写入 floor trace 即可）。
-	if !result.Passed {
+	// [PASS] 静默退场且未落盘任何运行记录时不写 run_end（避免群聊噪声或孤立 run）。
+	if !(result.Passed && !wroteRunRecord) {
 		runEnd := buildRunEndRecord(result)
 		if _, err := persistRecord(opts.Persist, runEnd, true); err != nil && result.Err == nil {
 			result.Err = err
@@ -368,7 +375,7 @@ func (l runLoop) streamModelTurn(
 		return resp, nil, false, err
 	}
 	calls := extractToolCalls(resp.Blocks)
-	passed := opts.SuppressPassToken && len(calls) == 0 && isPassReply(resp.Text)
+	passed := opts.SuppressPassToken && len(calls) == 0 && isPassReply(resp.Text, turn == 1)
 	if !passed {
 		passFilter.Flush()
 	}
@@ -488,7 +495,16 @@ func makeSummaryFunc(model ModelCaller, usage *core.Usage) modelctx.SummaryFunc 
 	}
 }
 
-// passStreamFilter 在群聊接力首段缓冲前若干字节，避免 [PASS] 静默信号被提前流式外发。
+// isPassReply 判断智能体在群聊轮次中是否选择 [PASS] 静默退场（首轮空文本同样视为不发言）。
+func isPassReply(text string, allowEmpty bool) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return allowEmpty
+	}
+	return strings.EqualFold(trimmed, passReplyToken)
+}
+
+// passStreamFilter 在群聊首段缓冲前若干字节，避免 [PASS] 静默信号被提前流式外发。
 type passStreamFilter struct {
 	enabled bool
 	flushed bool
