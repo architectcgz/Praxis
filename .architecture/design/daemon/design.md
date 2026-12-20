@@ -16,7 +16,7 @@ read_when: 修改薄入站路由器 daemon、分渠道主人配对与 /bindgroup
   - **分渠道主人身份认证与配对**：分别为每个启用渠道维护主人身份（`tg_owner_id` 对应 `telegram`，`qq_owner_openid` 对应 `qq`；优先读取 `config.yaml` 静态配置，否则落盘于 `daemon_state`），未绑定时在日志生成 6 位一次性 `/bind <code>` 配对码完成绑定。
   - **群房间绑定（`/bindgroup` + `telegram.allowedGroupIds`）**：
     - Telegram 群：已绑定主人直接在目标群发送 `/bindgroup [alias]` **一步完成绑定**；若群 ID 已列入 `telegram.allowedGroupIds`，收到首条群消息时自动创建并绑定逻辑房间；
-    - QQ 群：主人在私聊或终端发送 `/bindgroup [alias]` 生成 10 分钟有效 6 位绑定码，随后在 QQ 群 `@机器人 /bindgroup <code>` 绑定 `(qq, group_openid)` 并锁定 `owner_member_id`。
+    - QQ 群：主人在私聊或终端发送 `/bindgroup [alias]` 生成 10 分钟有效 6 位绑定码，随后在 QQ 群 `@机器人 /bindgroup <alias> <code>` 绑定 `(qq, group_openid)` 并锁定 `owner_member_id`（若发送者已是 QQ 授权主人，也支持在群内直接一步 `@机器人 /bindgroup [alias]`）。
   - **群聊 Bot-to-Bot 协作路由与人类优先防循环护栏**：
     - **严格权限隔离**：来自同伴机器人（`SenderIsBot == true`）的消息一律无权触发 `/` 斜杠控制或 `/y` / `/n` 审批裁决；
     - **每群跳数计数器（`botHopsSinceHuman`）**：群内任何人类消息到达立即将其重置为 `0`；每条同伴机器人消息使其递增；
@@ -55,7 +55,7 @@ read_when: 修改薄入站路由器 daemon、分渠道主人配对与 /bindgroup
 
 - **完整 16 项主人斜杠控制矩阵（`controls.go`）**：
   - 审批裁决：`/y [短码]`（同 `/approve`）、`/n [短码]`（同 `/deny`）——仅接受人类主人显式指令，拒绝模糊日常口语与一切 `SenderIsBot` 消息；
-  - 群绑定与运维：`/bindgroup [别名|绑定码]`、`/reload`、`/mcp [reconnect <name>]`、`/skills`、`/memory`、`/schedules [delete <name>]`；
+  - 群绑定与运维：`/bindgroup [别名 [绑定码]]`、`/reload`、`/mcp [reconnect <name>]`、`/skills`、`/memory`、`/schedules [delete|pause|resume <name>]`；
   - 房间与执行：`/compact [关注点]`、`/model [provider/model [推理档位]]`、`/mode [ask|auto|bypass]`、`/cd [路径]`、`/new`、`/stop`、`/status`、`/help`。
 - **分渠道主人与群授权不变量**：
   - 私聊渠道严格按 `(msg.Channel, msg.SenderID)` 核对对应渠道的主人 ID（`tg_owner_id` / `qq_owner_openid`），绝不跨渠道混用身份；

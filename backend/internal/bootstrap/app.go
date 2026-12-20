@@ -177,11 +177,11 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 			qqCh = qq.New(initialSnap.QQ, imHTTP)
 		}
 	}
-	botIdentity := func(channelName string) (string, string) {
+	botIdentity := func(channelName string) string {
 		if channelName == "telegram" && tgCh != nil {
-			return tgCh.BotUsername(), tgCh.BotDisplayName()
+			return tgCh.BotUsername()
 		}
-		return "", ""
+		return ""
 	}
 
 	creds := provider.CredentialsFunc(func(providerID string) string {
@@ -243,7 +243,7 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 		model:    modelCaller,
 		executor: toolExec,
 	}
-	compressor := modelctx.NewCompressor(memFlusher.FlushBeforeCompact)
+	compressor := modelctx.NewCompressor(memFlusher.flushBeforeCompact)
 
 	eng := engine.NewEngine(engine.Dependencies{
 		Config:        cfgHolder,
@@ -675,7 +675,7 @@ func (b *promptBuilderAdapter) BuildPrompt(
 			identity = req.Agent.ID
 		}
 		if b.botIdentity != nil {
-			if username, _ := b.botIdentity("telegram"); username != "" {
+			if username := b.botIdentity("telegram"); username != "" {
 				identity = fmt.Sprintf("%s (@%s)", identity, username)
 			}
 		}
@@ -734,7 +734,7 @@ type memoryFlusherAdapter struct {
 	executor *toolexec.Executor
 }
 
-func (f *memoryFlusherAdapter) FlushBeforeCompact(
+func (f *memoryFlusherAdapter) flushBeforeCompact(
 	ctx context.Context,
 	snap modelctx.CompactSnapshot,
 ) error {

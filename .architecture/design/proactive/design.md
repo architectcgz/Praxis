@@ -23,21 +23,23 @@ read_when: 修改 5 段 Cron 解析、过期一次性任务收敛、隔离定时
 
 ### 构造与装配依赖
 
-- `NewScheduler(db *sqlite.DB, cfg ProactiveConfig, hooks DispatchHooks) *Scheduler`
-  - 注入依赖：`*sqlite.Database`（读取/推进 `schedules` 与读写 `daemon_state`）、`ProactiveConfig`（时区、`missedOnceTTLMinutes`、默认开启的 `HeartbeatConfig`）、`DispatchHooks`（`RunJob` 与 `RunHeartbeat` 最小回调）。
+- `NewScheduler(deps Dependencies) *Scheduler`
+  - 注入依赖（`Dependencies`）：`Store`（由 `*sqlite.Database` 实现的最小持久化接口）、`Config *config.Holder`（无锁读取实时主动配置快照，自动响应 `/reload`）、`RunScheduled func(ctx context.Context, job core.Schedule) error` 与 `RunHeartbeat func(ctx context.Context, info HeartbeatInfo) (sent bool, err error)` 最小回调。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
-| `Scheduler` | `Start(ctx context.Context)` | 启动定时任务唤醒协程与主动关怀心跳协程，响应 `ctx` 取消优雅退出 |
-| `Scheduler` | `NotifySchedulesChanged()` | 非阻塞信号通知调度协程重算最近 `next_run_at` 定时器（创建/删除定时任务后调用） |
-| `Scheduler` | `TouchUserChat(ctx context.Context, at time.Time)` | 主人在私聊发消息时刷新 `daemon_state["last_user_chat_at"]`，重置静默计时 |
-| `Scheduler` | `UpdateConfig(cfg ProactiveConfig)` | `/reload` 热重载时区、免打扰时段、双冷却阈值与日上限并即时生效 |
+| `Scheduler` | `Run(ctx context.Context) error` | 启动定时任务唤醒循环与主动关怀心跳循环，响应 `ctx` 取消并等待在途隔离任务优雅退出 |
+| `Scheduler` | `Create(ctx context.Context, input CreateInput) (core.Schedule, error)` | 校验并创建一次性或 5 段 Cron 定时任务，并即时唤醒调度循环重算最近 `next_run_at` |
+| `Scheduler` | `List(ctx context.Context) ([]core.Schedule, error)` | 查询当前全部已持久化定时任务列表 |
+| `Scheduler` | `Delete(ctx context.Context, idOrName string) (core.Schedule, error)` | 按 ID 或名称删除定时任务并唤醒调度循环重算定时器 |
+| `Scheduler` | `Toggle(ctx context.Context, idOrName string, enabled bool) (core.Schedule, error)` | 暂停或恢复指定定时任务，恢复时重算未来触发时间并唤醒调度循环 |
+| `Scheduler` | `RecordUserChat(ctx context.Context, at time.Time) error` | 主人在私聊发消息时刷新 `daemon_state["last_user_chat_at"]`，重置静默计时 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`、`backend/internal/storage/sqlite`。
+- 消费的下层端口：`backend/core`、`backend/internal/config`、`backend/internal/platform`（通过 `Store` 接口解耦 `storage/sqlite`）。
 - 遵守的共享契约：`contract-error-protocol`、`contract-validation`（B2 主动配置与 B5 Cron 校验）。
 
 ## 4. 核心数据结构与状态不变量
@@ -50,7 +52,7 @@ read_when: 修改 5 段 Cron 解析、过期一次性任务收敛、隔离定时
     3. 当日 `heartbeat_count < maxPerDay`；
     4. 距主人上次私聊 `now - last_user_chat_at >= minIdleMinutes`；
     5. 距上次发出主动关怀 `now - last_heartbeat_at >= cooldownMinutes`；
-  - 仅在 `RunHeartbeat` 实际发送消息（非静默 `[NO_REPLY]`、非忙态跳过）后，经 `sqlite.DB.RecordHeartbeatAtomic` 原子更新当日计数与 `last_heartbeat_at`，杜绝连续每小时突发轰炸。
+  - 仅在 `RunHeartbeat` 实际发送消息（非静默 `[NO_REPLY]`、非忙态跳过）后，经 `Store.SetStates` 原子更新当日计数与 `last_heartbeat_at`，杜绝连续每小时突发轰炸。
 - **一次性定时任务过期收敛不变量**：
   - 停机重启或唤醒发现某 `kind == "once"` 任务已过期且 `now - run_at > missedOnceTtlMinutes`：不执行该任务，原子更新 `enabled = 0, last_status = "expired_skipped"`；
   - 过期周期任务（`kind == "cron"`）直接基于 `now` 推进到下一个未来触发时刻，不补发历史欠账。

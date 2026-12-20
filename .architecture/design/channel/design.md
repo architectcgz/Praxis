@@ -3,7 +3,7 @@ id: design-channel
 layer: module
 access: read-only
 covers: [REQ-CHAN-01, REQ-CHAN-02, REQ-COLLAB-01, REQ-COLLAB-02]
-depends: [contract-error-protocol, contract-validation, design-core, design-provider]
+depends: [contract-error-protocol, contract-validation, design-config, design-platform]
 read_when: 修改多通道抽象、流式节流降级器、Telegram 长轮询通道、单机器人 QQ 通道或终端调试通道时读取。
 ---
 
@@ -14,7 +14,7 @@ read_when: 修改多通道抽象、流式节流降级器、Telegram 长轮询通
 - **负责**：
   - 定义平台无关的统一渠道抽象（`Channel`、`StreamWriter`、`InboundMessage`、`OutboundTarget`、`Attachment` 多模态预留槽）与通用文本分段（`SplitChunks`）及流式节流降级器（`ThrottledStream`）。
   - **`channel/telegram`（`client.go` + `poller.go`）**：基于纯 Go 标准库 `net/http`（零新增外部依赖，复用全局共享代理传输）实现 Telegram Bot API 单机器人通道：
-    - 启动通过 `getMe` 发现自身身份（`botID`、`botUsername`、`botFirstName`），随后运行 `getUpdates` 长轮询（`timeout=30`、无需公网 IP、`offset` 推进、512-ID 去重、HTTP 429 `retry_after` 退避）；
+    - 启动通过 `getMe` 发现自身身份（`botID`、`botUsername`），随后运行 `getUpdates` 长轮询（`timeout=30`、无需公网 IP、`offset` 推进、512-ID 去重、HTTP 429 `retry_after` 退避）；
     - 原生支持 `@BotFather` **Bot-to-Bot Communication Mode** 与 **Group Privacy OFF**：准确识别 `SenderIsBot`、可读 `SenderName`、`AddressedToMe`（私聊恒为 `true`；群聊识别 `@bot_username` 实体、`/cmd@bot_username` 与 `reply_to_message` 回复本机器人），剥离指向本机器人的 `@` 标签时完整保留对同伴机器人的 `@other_bot` 点名；
     - 提供单聊与群聊通用的 `sendMessage` 分段回复（上限 `MaxMessageRunes = 4000`，首段携带 `reply_parameters` 与关闭链接预览）及 `editMessageText` 流式原地刷新（`BeginStream`）。
   - **`channel/qq`（`client.go` + `gateway.go`）**：实现单机器人 QQ 官方通道（`qq.Channel`），内置令牌提前刷新、WebSocket 长连接、**心跳 ACK 存活看门狗**、幂等去重、`markdown: auto` 探测缓存降级、1800 字符 C2C 流式回复，以及 4 分 30 秒被动 `msg_id` 过期后自动改走主动接口送达。
@@ -41,18 +41,18 @@ read_when: 修改多通道抽象、流式节流降级器、Telegram 长轮询通
 | `Channel`（接口） | `BeginStream(ctx context.Context, target OutboundTarget) (StreamWriter, error)` | 开启流式回复句柄（不支持流式的目标返回 `nil`，由调用方回退 `Send`） |
 | `channel` | `NewThrottledStream(ctx, ch, target, interval, maxRunes) *ThrottledStream` | 通用流式节流降级器：按节流间隔推送、超限保护，且**一旦首帧已送达绝不重复回退整段发送** |
 | `channel` | `SplitChunks(text string, maxRunes int) []string` | 按自然边界拆分超长回复文本 |
-| `telegram.Channel` | `BotUsername() string` / `BotDisplayName() string` | 暴露 `getMe` 发现的机器人用户名（小写）与展示名，供群提示与点名识别使用 |
+| `telegram.Channel` | `BotUsername() string` | 暴露 `getMe` 发现的机器人用户名（小写，不含前导 `@`），供群提示与点名识别使用 |
 | `telegram` | `MaxMessageRunes = 4000` | Telegram 单条消息与单流式气泡字符上限常量 |
 | `qq` | `MaxMessageRunes = 1800` | QQ 单条消息与单 C2C 流式气泡字符上限常量 |
 
 ## 3. 依赖契约
 
-- 消费的下层端口：`backend/core`、`backend/internal/config`、`backend/internal/provider`（仅复用 `NewHTTPTransport`）、Go 标准库（`telegram` 与 `console` 零第三方依赖，`qq` 使用纯 Go WebSocket 库）。
+- 消费的下层端口：`backend/internal/config`、`backend/internal/platform`（仅 `console`）、Go 标准库（`telegram` 与 `console` 零第三方依赖，`qq` 使用纯 Go WebSocket 库；`*http.Client` 由 `bootstrap` 注入，不导入 `core` 或 `provider`）。
 - 遵守的共享契约：`contract-error-protocol`（平台异常收口为 `ErrUpstream(channel_error)`）、`contract-validation`（B1 渠道入站基础校验与幂等去重）。
 
 ## 4. 核心数据结构与状态不变量
 
-- **`InboundMessage`**：`{ Channel, MessageID, SenderID, SenderName, SenderIsBot, ReplyTarget, GroupID, GroupTitle, Text, Attachments []Attachment, ReceivedAt, ReplyAnchor, IsGroup, AddressedToMe, Interactive }`，提供 `ReplyTo() OutboundTarget` 构造对应被动回复目标。
+- **`InboundMessage`**：`{ Channel, MessageID, SenderID, SenderName, SenderIsBot, ReplyTarget, GroupID, Text, Attachments []Attachment, ReceivedAt, ReplyAnchor, IsGroup, AddressedToMe, Interactive }`，提供 `ReplyTo() OutboundTarget` 构造对应被动回复目标。
 - **`OutboundTarget`**：`{ Channel, TargetID, GroupID, IsGroup, ReplyAnchor }`。
 - **Telegram 长轮询与入站不变量（`telegram/poller.go`）**：
   - 严格忽略来自本机器人自身的消息（`msg.From.ID == botID`）；

@@ -43,7 +43,7 @@ read_when: 修改数据根目录解析、首启模板初始化、config.yaml、s
 
 ## 4. 核心数据结构与状态不变量
 
-- **`DataRoot`**：统一给出 `Root`、`ConfigFile`（`config.yaml`）、`SecretsFile`（`secrets.env`）、`DBFile`（`praxis.db`）、`LogFile`（`praxis.log`）、`LockFile`（`praxis.lock`）、`AgentsDir`、`SkillsDir`、`MemoryDir`、`TranscriptsDir`、`SpillDir`（`tmp/tool-output`）、`CorruptDir`（`logs/corrupt`）。
+- **`DataRoot`**：统一给出 `HomeDir`、`Root`、`ConfigFile`（`config.yaml`）、`SecretsFile`（`secrets.env`）、`DatabaseFile`（`praxis.db`）、`LogFile`（`praxis.log`）、`LockFile`（`praxis.lock`）、`AgentsDir`、`SkillsDir`、`MemoryDir`、`TranscriptsDir`、`ToolOutputDir`（`tmp/tool-output`）、`CorruptLogsDir`（`logs/corrupt`）。
 - **`Snapshot` 顶层结构（对应 `config.yaml`）**：
   - `workDir` / `defaultModel` / `providers`（每个服务商含 `protocol`、`baseUrl`、`apiKey`、`headers`、`capabilities` 与 `models` 列表）；
   - `telegram`（`TelegramConfig`）：
@@ -59,8 +59,8 @@ read_when: 修改数据根目录解析、首启模板初始化、config.yaml、s
   - `rooms`（`RoomsConfig`：`turnTimeoutSeconds`、`profileBudgetBytes`、`roomMemoryMaxBytes`、`agentMemoryMaxBytes`）；
   - `mcpServers`（每项含传输类型、`allowTools`/`denyTools` glob、`trustReadOnly` 默认 `false`）；
   - `agents`（自 `agents/<id>/AGENT.md` 加载的 `core.AgentDefinitions`，必含 `primary`）。
-- **密钥隔离不变量**：所有 `${VAR}` 优先读取进程环境变量，未命中则读取 `secrets.env`；缺失引用的凭据按 B2 规则报错仅指出变量名，严禁打印变量值。
-- **单机器人渠道校验不变量**：启用 `telegram` 时 `botToken` 必非空、`groupMaxBotHops > 0`、`apiBaseUrl` 为合法 HTTP(S) 地址；启用 `qq` 时 `appId` 与 `clientSecret` 必非空且 `markdown` 属于 `auto|on|off`。两个渠道彼此独立，可单独启用或同时启用。
+- **密钥隔离不变量**：所有 `${VAR}` 优先读取 `secrets.env`（保证 `/reload` 实时生效），未命中则回退读取进程环境变量，均未定义时展开为空串 `""`（`$${VAR}` 转义为字面量 `${VAR}`）；缺失必填凭据时按 B2 规则报错并严禁打印凭据值。
+- **单机器人渠道校验不变量**：启用 `telegram` 时 `botToken` 必非空、`groupMaxBotHops` 须在 `0..20` 范围内（`0` 表示不响应同伴机器人接力）、`apiBaseUrl` 为合法 HTTP(S) 地址；启用 `qq` 时 `appId` 与 `clientSecret` 必非空且 `markdown` 属于 `auto|on|off`。两个渠道彼此独立，可单独启用或同时启用。
 
 ## 5. 关键流程与并发/异常边界
 

@@ -41,9 +41,8 @@ type tgUser struct {
 }
 
 type tgChat struct {
-	ID    int64  `json:"id"`
-	Type  string `json:"type"`
-	Title string `json:"title"`
+	ID   int64  `json:"id"`
+	Type string `json:"type"`
 }
 
 type tgEntity struct {
@@ -150,9 +149,8 @@ func (c *Channel) loadIdentity(ctx context.Context) (botIdentity, error) {
 				return botIdentity{}, fmt.Errorf("decode telegram getMe result: %w", decodeErr)
 			}
 			return botIdentity{
-				id:          me.ID,
-				username:    strings.ToLower(strings.TrimSpace(me.Username)),
-				displayName: formatDisplayName(me.FirstName, me.LastName, me.Username),
+				id:       me.ID,
+				username: strings.ToLower(strings.TrimSpace(me.Username)),
 			}, nil
 		}
 		if ctx.Err() != nil {
@@ -234,10 +232,8 @@ func (c *Channel) handleMessage(
 	chatID := strconv.FormatInt(msg.Chat.ID, 10)
 	senderID := strconv.FormatInt(msg.From.ID, 10)
 	groupID := ""
-	groupTitle := ""
 	if isGroup {
 		groupID = chatID
-		groupTitle = strings.TrimSpace(msg.Chat.Title)
 	}
 	receivedAt := time.Now().UTC()
 	if msg.Date > 0 {
@@ -261,7 +257,6 @@ func (c *Channel) handleMessage(
 		SenderIsBot:   msg.From.IsBot,
 		ReplyTarget:   chatID,
 		GroupID:       groupID,
-		GroupTitle:    groupTitle,
 		Text:          text,
 		Attachments:   attachments,
 		ReceivedAt:    receivedAt,
@@ -434,17 +429,6 @@ func attachmentKind(mimeType string) string {
 	default:
 		return "file"
 	}
-}
-
-func formatDisplayName(firstName, lastName, username string) string {
-	full := strings.TrimSpace(strings.TrimSpace(firstName) + " " + strings.TrimSpace(lastName))
-	if full != "" {
-		return full
-	}
-	if u := strings.TrimSpace(username); u != "" {
-		return "@" + u
-	}
-	return ""
 }
 
 func formatSenderName(u *tgUser) string {

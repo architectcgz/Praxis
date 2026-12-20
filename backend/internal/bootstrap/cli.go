@@ -65,7 +65,8 @@ type StatusSummary struct {
 	ConfigError     string
 	DefaultModel    string
 	AgentsCount     int
-	EnabledQQBots   int
+	TelegramEnabled bool
+	QQEnabled       bool
 	MCPServersCount int
 	RoomsCount      int
 	GroupRoomsCount int
@@ -278,9 +279,8 @@ func ReadStatus(ctx context.Context, dataDir string) (StatusSummary, error) {
 			summary.DefaultModel = snap.Catalog.DefaultChoice().Ref()
 		}
 		summary.AgentsCount = snap.Agents.Len()
-		if snap.QQ.Enabled {
-			summary.EnabledQQBots = 1
-		}
+		summary.TelegramEnabled = snap.Telegram.Enabled
+		summary.QQEnabled = snap.QQ.Enabled
 		summary.MCPServersCount = len(snap.MCP.Servers)
 		if (snap.Telegram.Enabled && strings.TrimSpace(snap.Telegram.OwnerUserID) != "") ||
 			(snap.QQ.Enabled && strings.TrimSpace(snap.QQ.OwnerOpenID) != "") {

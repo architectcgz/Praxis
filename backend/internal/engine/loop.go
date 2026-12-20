@@ -357,7 +357,7 @@ func (l runLoop) streamModelTurn(
 	resp, err := l.model.Stream(turnCtx, req, func(chunk StreamChunk) {
 		switch chunk.Kind {
 		case ChunkText:
-			passFilter.Write(chunk.Text)
+			passFilter.write(chunk.Text)
 		case ChunkThinking:
 			emitEvent(opts.OnEvent, core.StreamEvent{
 				Kind:    core.EventThinkingDelta,
@@ -377,7 +377,7 @@ func (l runLoop) streamModelTurn(
 	calls := extractToolCalls(resp.Blocks)
 	passed := opts.SuppressPassToken && len(calls) == 0 && isPassReply(resp.Text, turn == 1)
 	if !passed {
-		passFilter.Flush()
+		passFilter.flush()
 	}
 	return resp, calls, passed, nil
 }
@@ -519,7 +519,7 @@ func newPassStreamFilter(enabled bool, emit func(string)) *passStreamFilter {
 	}
 }
 
-func (f *passStreamFilter) Write(delta string) {
+func (f *passStreamFilter) write(delta string) {
 	if delta == "" {
 		return
 	}
@@ -539,10 +539,10 @@ func (f *passStreamFilter) Write(delta string) {
 	if strings.HasPrefix(upper, passReplyToken) && len(strings.TrimSpace(upper)) == len(passReplyToken) {
 		return
 	}
-	f.Flush()
+	f.flush()
 }
 
-func (f *passStreamFilter) Flush() {
+func (f *passStreamFilter) flush() {
 	if f.flushed || f.buf.Len() == 0 {
 		return
 	}

@@ -54,8 +54,8 @@ type ReloadReport struct {
 // ReloadFunc 由顶层装配根注入，负责执行配置、技能与 MCP 的原子热重载。
 type ReloadFunc func(ctx context.Context) (ReloadReport, error)
 
-// BotIdentityFunc 返回指定渠道运行期发现的机器人用户名（不含前导 @）与展示名称。
-type BotIdentityFunc func(channelName string) (username, displayName string)
+// BotIdentityFunc 返回指定渠道运行期发现的机器人用户名（不含前导 @）。
+type BotIdentityFunc func(channelName string) string
 
 // Dependencies 定义守护路由层构造期注入的全部只读协作依赖。
 type Dependencies struct {
@@ -757,8 +757,7 @@ func (s *Service) botUsername(channelName string) string {
 	if s.deps.BotIdentity == nil {
 		return ""
 	}
-	username, _ := s.deps.BotIdentity(channelName)
-	return username
+	return s.deps.BotIdentity(channelName)
 }
 
 func (s *Service) snapshot() *config.Snapshot {

@@ -74,9 +74,8 @@ type apiResponse struct {
 }
 
 type botIdentity struct {
-	id          int64
-	username    string
-	displayName string
+	id       int64
+	username string
 }
 
 // Channel 封装单个 Telegram Bot 的身份发现、长轮询入站、分段发送与私聊/群聊流式气泡编辑能力。
@@ -114,14 +113,6 @@ func (c *Channel) BotUsername() string {
 	username := c.self.username
 	c.idMu.RUnlock()
 	return username
-}
-
-// BotDisplayName 返回经 getMe 发现的机器人展示名称；未就绪时返回空串。
-func (c *Channel) BotDisplayName() string {
-	c.idMu.RLock()
-	name := c.self.displayName
-	c.idMu.RUnlock()
-	return name
 }
 
 func (c *Channel) setIdentity(id botIdentity) {

@@ -148,7 +148,6 @@ type TranscriptRecord struct {
 	AgentID        string          `json:"agentId,omitempty"`
 	Speaker        string          `json:"speaker,omitempty"`
 	Origin         string          `json:"origin,omitempty"`
-	Mentions       []string        `json:"mentions,omitempty"`
 	Model          string          `json:"model,omitempty"`
 	ReasoningLevel string          `json:"reasoningLevel,omitempty"`
 	StopReason     string          `json:"stopReason,omitempty"`

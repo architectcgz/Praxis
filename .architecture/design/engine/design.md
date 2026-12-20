@@ -13,7 +13,7 @@ read_when: 修改 Engine 房间注册、单协程 Room 邮箱任务调度、群�
 
 - **负责**：
   - `Engine`：持有全进程只读/原子快照共享依赖并按需懒加载管理活跃房间表 `map[string]*Room`（`c2c-main` 常驻预热，群房间空闲 15 分钟自动驱逐释放句柄）。每个进程内的全部房间均由本进程主 Agent（`primary`）独立发言。
-  - `Room`：每个活跃房间独占 **1 个单协程 Actor**，通过串行邮箱 `inbox chan roomTask` 顺序处理一切状态变更（`UserTurn`、`ObserveGroupMessage`、`HeartbeatTick`、`CompactSegment`、`ResetSegment`、`ChangeWorkDir`、`ChangeApprovalMode`、`ChangeActiveModel`、`DeliverJobSummary`、`CloseRoom`），独占该房间的 `workDir`、`approvalMode`、活跃 `segment`、单打开 `*transcript.Log` 与 `Budget`；同时提供非阻塞控制面（`CancelRoom`、`RoomStatus`）。
+  - `Room`：每个活跃房间独占 **1 个单协程 Actor**，通过串行邮箱 `inbox chan roomTask` 顺序处理一切状态变更（`UserTurn`、`ObserveGroupMessage`、`HeartbeatTick`、`CompactSegment`、`ResetSegment`、`ChangeWorkDir`、`ChangeApprovalMode`、`ChangeActiveModel`、`DeliverJobSummary`、`CloseRoom`），独占该房间的 `workDir`、`approvalMode`、活跃 `segment`、单打开 `*transcript.RoomLog` 与 `Budget`；同时提供非阻塞控制面（`CancelRoom`、`RoomStatus`、`Room`、`(*Room).Meta`）。
   - **群聊被动旁听（`ObserveGroupMessage`）**：将群内未点名本机器人或超过跳数上限的人类/同伴机器人消息以 `OriginGroupObserve` 同步落盘至对应群房间 JSONL 轨迹（保留 `Speaker` 与原文），**零模型调用**，让本 Agent 下次被点名时天然掌握完整群聊上下文。
   - `RunLoop`：无状态 ReAct 多轮循环，按当前 `config.Snapshot` 冻结本轮工具集、技能视图与记忆视图，发射 6 变体 `core.StreamEvent`，即时追加 `msg`/`trace`/`run_end`；群聊回合内置 `[PASS]` 流式抑制过滤器，模型决定静默退出时不向外吐出残片。
   - `JobRunner`：在 `c2c-main` 邮箱之外独立协程运行隔离定时任务，写入 `transcripts/jobs/<scheduleId>/<ts>_<runId>.jsonl` 并在 `defer` 立刻关闭句柄，遵循 `readonly | allowlist | bypass` 无人值守策略，完成后向目标房间投递轻量 `DeliverJobSummary`。
@@ -41,12 +41,14 @@ read_when: 修改 Engine 房间注册、单协程 Room 邮箱任务调度、群�
 | `Engine` | `SubmitUserTurn(ctx context.Context, roomID string, turn UserTurn) (TurnOutcome, error)` | 确保房间已打开并向其串行邮箱投递触发发言任务（携带 `Speaker`、`Text`、可选 `ExtraSystemHint` 与 `OnEvent`） |
 | `Engine` | `SubmitHeartbeat(ctx context.Context, tick HeartbeatTick) (HeartbeatOutcome, error)` | 向 `c2c-main` 投递主动关怀检查；房间忙碌则立刻静默跳过，返回 `[NO_REPLY]` 不写轨迹，发送时原子批次落盘 |
 | `Engine` | `CompactRoom(ctx context.Context, roomID, focus string) (CompactOutcome, error)` | 向房间投递 `CompactSegment` 手动压缩任务并返回压缩前后估算 Token |
-| `Engine` | `ResetRoomSegment(ctx context.Context, roomID string) (int, error)` | 向房间投递 `ResetSegment`（`/new`），先执行预压缩记忆提炼，关闭旧段 FD 并开启下一段 |
+| `Engine` | `ResetRoomSegment(ctx context.Context, roomID string) (int, error)` | 向房间投递 `ResetSegment`（`/new`），推进段号、关闭旧段 FD 并开启下一段（不执行预压缩记忆提炼；需提炼时由 `CompactRoom` 或自动压缩触发） |
 | `Engine` | `ChangeRoomWorkDir(ctx context.Context, roomID, workDir string) error` | 向房间投递 `ChangeWorkDir`（`/cd`），与运行态严格串行并持久化至 `rooms` 表 |
 | `Engine` | `ChangeRoomApprovalMode(ctx context.Context, roomID string, mode *core.ApprovalMode) error` | 向房间投递 `ChangeApprovalMode`（`/mode`），立即对下一次操作生效并持久化 |
 | `Engine` | `ChangeRoomModel(ctx context.Context, roomID, modelRef string) error` | 持久化更新房间运行期活跃模型覆写，不干扰当前在途回合 |
 | `Engine` | `CancelRoom(roomID string) bool` | 非阻塞控制面：立即取消活跃 Run `ctx` 并撤销房间全部待审批 |
 | `Engine` | `ResolveApproval(decision approval.Decision) error` / `MarkApprovalDelivered(roomID, agentID, callID string) bool` | 衔接人工审批裁决与提示已送达顺序屏障 |
+| `Engine` | `Room(roomID string) (*Room, bool)` | 非阻塞查询当前已加载活跃房间句柄（不触发冷开加载） |
+| `Room` | `Meta() core.RoomMeta` | 线程安全读取房间元数据只读快照（`WorkDir`、`ApprovalMode`、`ActiveSegment`、`ActiveModel`） |
 | `Engine` | `RoomStatus(roomID string) core.RoomStatus` | 非阻塞读取房间实时状态（`Idle` / `Running` / `WaitingApproval` / `Compacting`）与挂起审批 |
 | `Engine` | `RunJob(ctx context.Context, schedule core.Schedule, deliver JobDeliverFunc) error` | 独立协程隔离执行定时任务，落盘独立轨迹、调用 `deliver` 外部推送并向目标房间投递 `DeliverJobSummary` |
 | `ask_agent` 工具 | `Execute(ctx context.Context, env toolcore.Environment, args askAgentArgs) (toolcore.ToolResult, error)` | 同步内存只读专项咨询（面向本地辅助 `agents/<id>/AGENT.md`，限定只读工具、禁递归、禁审批、随父 `ctx` 同生共死） |
@@ -71,17 +73,17 @@ read_when: 修改 Engine 房间注册、单协程 Room 邮箱任务调度、群�
   - `DeliverJobSummary`（定时任务单行交接写入）
   - `CloseRoom`（空闲驱逐或关机收尾）
 - **三模式统一运行不变量**：
-  - **私聊 C2C（`kind = c2c`）**：固定 `c2c-main`，`ScopedView = memory.ViewForC2C`，主 Agent `primary` 承接对话，`HeartbeatTick` 与 `UserTurn` 共享串行邮箱彻底消除竞态；
-  - **群聊房间（`kind = group`）**：本进程主 Agent `primary` 独立运行，`ScopedView = memory.ViewForGroup`（彻底阻断私聊隐私），被动旁听与触发发言经同一串行邮箱按真实时间顺序落盘，开启 `[PASS]` 静默过滤（无须补充时不发噪音）；
+  - **私聊 C2C（`kind = c2c`）**：固定 `c2c-main`，`ScopedView = memory.ForC2C`，主 Agent `primary` 承接对话，`HeartbeatTick` 与 `UserTurn` 共享串行邮箱彻底消除竞态；
+  - **群聊房间（`kind = group`）**：本进程主 Agent `primary` 独立运行，`ScopedView = memory.ForGroupRoom`（彻底阻断私聊隐私），被动旁听与触发发言经同一串行邮箱按真实时间顺序落盘，开启 `[PASS]` 静默过滤（无须补充时不发噪音）；
   - **隔离定时任务（`kind = job`）**：在房间邮箱外独立运行，文件句柄 `defer Close()`，不阻塞聊天也不向主对话塞入中间工具细节。
 - **预压缩记忆提炼不变量（`BeforeCompact`）**：通过 `Engine` 注入 `Compressor`，严格绑定当前房间的 `ScopedView`（群聊绝不能写 `profile.md`），限定 1 回合 + 仅记忆工具 + 30 秒超时 + 失败非致命。
 
 ## 5. 关键流程与并发/异常边界
 
-- **冷开恢复流程**：首次访问某房间时，`Engine` 从 `sqlite.Database` 读取 `RoomMeta` -> `transcript.OpenSegment` 修复半行并扫描 -> 若尾段有未闭合 `assistant(tool_call)` 或缺 `run_end`（忽略无 `runId` 的纯 `group_observe` 消息），由 `Room` 启动前经 `AppendBatchAndSync` 原子闭合中断态 -> 启动该房间单协程循环。
+- **冷开恢复流程**：首次访问某房间时，`Engine` 从 `sqlite.Database` 读取 `RoomMeta` -> `transcript.OpenRoomLog` 修复半行并扫描 -> 若尾段有未闭合 `assistant(tool_call)` 或缺 `run_end`（忽略无 `runId` 的纯 `group_observe` 消息），由 `Room` 启动前经 `AppendBatchAndSync` 原子闭合中断态 -> 启动该房间单协程循环。
 - **并发与锁边界**：
   - `Engine` 短互斥锁仅保护 `rooms` 映射增删；
-  - `Room` 内部全部可变状态与 `*transcript.Log` 写路径由单协程独占无锁；控制面 `activeCancel` 与 `status` 快照由极短互斥区保护，绝不在持锁期做任何 I/O 或阻塞等待；
+  - `Room` 内部全部可变状态与 `*transcript.RoomLog` 写路径由单协程独占无锁；控制面 `activeCancel`、`meta` 快照与 `status` 快照由极短互斥区保护，绝不在持锁期做任何 I/O 或阻塞等待；
   - 每次 `RunLoop` 启动一次性抓取 `config.Snapshot` 并冻结 `ToolSet` 与 `AgentSkills`，运行中热重载或 MCP 断线重连不扰动在途回合。
 - **失败与取消边界**：`RunLoop` 在任何错误或 `/stop` 退出路径均同步落盘 `run_end`（若 `AppendAndSync` 失败则带 `ErrStorage` 发射 `EventRunFinished` 明确提示未确认落盘）并保证闭合流式状态；`AskAgent` 严格继承父 `ctx` 取消，杜绝孤儿运行。
 

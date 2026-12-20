@@ -31,7 +31,6 @@ type InboundMessage struct {
 	SenderIsBot   bool
 	ReplyTarget   string
 	GroupID       string
-	GroupTitle    string
 	Text          string
 	Attachments   []Attachment
 	ReceivedAt    time.Time

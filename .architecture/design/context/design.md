@@ -23,18 +23,21 @@ read_when: 修改上下文投影 BuildForAgent、连续 user/旁听消息合并�
 
 ### 构造与装配依赖
 
-- `NewBudget() *Budget`：每个 `Room` 持有独立无锁预算追踪器（由 `Room` 单协程使用）。
-- `NewCompressor(summarize SummaryFunc, beforeCompact BeforeCompactFunc) *Compressor`
-  - 注入依赖：`SummaryFunc`（由上层适配的摘要模型非流式调用回调）、`BeforeCompactFunc`（可选预压缩静默记忆提炼回调，30s 超时且失败非致命）。
+- `NewBudget() *Budget`：每个单次运行持有独立无锁预算追踪器（由单协程顺序访问）。
+- `NewCompressor(beforeCompact BeforeCompactFunc) *Compressor`
+  - 注入依赖：`BeforeCompactFunc`（可选预压缩静默记忆提炼回调，30s 超时且失败非致命）；摘要调用 `SummaryFunc` 在调用 `Compress` / `Compact` 时按次传入。
 
 ### 方法清单
 
 | 所属类型 | 方法签名 | 职责与边界 |
 | --- | --- | --- |
 | `context` | `BuildForAgent(agentID string, records []core.TranscriptRecord) ModelContext` | 将 `compact` + 活跃 `msg`（含 `group_observe`）投影为指定 `agentID` 的模型消息序列，合并连续 `user` 文本 |
-| `Budget` | `Evaluate(input BudgetInput) BudgetReport` | O(1) 结合 `(shapeKey, anchoredSeq)` 与新增记录估算总 Token，判断是否需要触发自动压缩或已超必留上限 |
-| `Budget` | `Anchor(shapeKey string, lastSeq int64, actualInputTokens int)` | 在模型返回实测输入用量后推进 O(1) 锚点 |
-| `Compressor` | `Compress(ctx context.Context, req CompressRequest) (CompressResult, error)` | 执行 `BeforeCompact` 提炼、按运行边界选定 `retainedSeqs`、调用摘要模型并校验 `afterTokens < beforeTokens` |
+| `ModelContext` | `Append(rec core.TranscriptRecord)` | 增量追加单条新记录到已投影的模型消息窗口，维持连续 `user` 合并与角色规范 |
+| `Budget` | `Check(model core.ModelSpec, sysPrompt string, tools []core.ToolDefinition, records []core.TranscriptRecord) (BudgetCheck, error)` | O(1) 结合 `(shapeKey, anchoredSeq, anchoredLen)` 与新增记录估算总 Token，判断是否需触发自动压缩或已超必留上限 |
+| `Budget` | `Observe(shape [sha256.Size]byte, records []core.TranscriptRecord, actualInputTokens int)` | 在模型返回实测输入用量后推进 O(1) 锚点；非正数时清空旧锚点 |
+| `Budget` | `Reset()` | 清空前缀锚点缓存（压缩落盘或重置上下文后调用） |
+| `Compressor` | `Compress(ctx context.Context, rawRecords []core.TranscriptRecord, opts CompressOptions, requestSummary SummaryFunc) (CompressResult, error)` | 预算触发自动压缩：执行 `BeforeCompact` 提炼、按完整运行边界挑选保留尾部、调用摘要模型并校验体积缩减 |
+| `Compressor` | `Compact(ctx context.Context, rawRecords []core.TranscriptRecord, opts CompactOptions, requestSummary SummaryFunc) (CompactResult, error)` | 手动 `/compact` 压缩：支持可选 `Focus`，将全部活跃记录压缩为单条无保留尾部的摘要检查点 |
 
 ## 3. 依赖契约
 
@@ -55,7 +58,7 @@ read_when: 修改上下文投影 BuildForAgent、连续 user/旁听消息合并�
 ## 5. 关键流程与并发/异常边界
 
 - **压缩主流程**：
-  1. `Budget.Evaluate` 基于当前模型窗口判定触发自动压缩（或主人手动 `/compact`）；
+  1. `Budget.Check` 基于当前模型窗口判定触发自动压缩（或主人手动 `/compact` 调用 `Compressor.Compact`）；
   2. 调用 `BeforeCompact(flushCtx, snapshot)`（限 30s 超时、单回合仅记忆工具、严格绑定房间 `ScopedView`，失败只记日志不阻断压缩）；
   3. 仅按消息/记录整条边界切分待压缩段（禁止在 JSON 字符串中间按字节或符文截断），群聊场景指示摘要模型产出**中立第三人称归属摘要**（清晰标明每位人类与同伴机器人发言者）；
   4. 校验 `afterTokens < beforeTokens` 后返回完整 `compact` 记录供 `Room` 同步落盘并重置 `Budget` 锚点。

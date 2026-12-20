@@ -141,8 +141,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: praxis [serve|chat|init|doctor|status] [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Subcommands:")
-	fmt.Fprintln(w, "  serve    Run the always-on daemon (default; uses QQ when bots are enabled, else console)")
-	fmt.Fprintln(w, "  chat     Run interactive local console mode (--group <alias> for local multi-agent room)")
+	fmt.Fprintln(w, "  serve    Run the always-on daemon (default; uses enabled Telegram/QQ channels, else console)")
+	fmt.Fprintln(w, "  chat     Run interactive local console mode (--group <alias> to attach a local group room)")
 	fmt.Fprintln(w, "  init     Initialize default config.yaml, secrets.env, AGENT.md, and memory/profile.md")
 	fmt.Fprintln(w, "  doctor   Validate config, agents, skills, SQLite, and data directory without starting daemon")
 	fmt.Fprintln(w, "  status   Inspect running lock state, rooms, schedules, and configuration summary")
@@ -206,8 +206,14 @@ func runStatus(dataDir string) {
 	fmt.Printf("  data_root:     %s\n", summary.DataRoot)
 	fmt.Printf("  daemon:        %s\n", state)
 	if summary.ConfigValid {
-		fmt.Printf("  config:        valid (model=%s, agents=%d, qq_bots=%d, mcp=%d)\n",
-			model, summary.AgentsCount, summary.EnabledQQBots, summary.MCPServersCount)
+		fmt.Printf(
+			"  config:        valid (model=%s, agents=%d, telegram=%v, qq=%v, mcp=%d)\n",
+			model,
+			summary.AgentsCount,
+			summary.TelegramEnabled,
+			summary.QQEnabled,
+			summary.MCPServersCount,
+		)
 	} else {
 		fmt.Printf("  config:        invalid (%s)\n", summary.ConfigError)
 	}
