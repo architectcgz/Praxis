@@ -41,20 +41,20 @@ type ModelCapabilities struct {
 	StructuredOutput   string `json:"structuredOutput,omitempty" yaml:"structuredOutput,omitempty"`
 }
 
-// PromptCacheEnabled 返回 Prompt Cache 开关值；未显式配置时采用 fallback 默认值。
-func (c ModelCapabilities) PromptCacheEnabled(fallback bool) bool {
+// PromptCacheEnabled 返回 Prompt Cache 开关值；未显式配置时默认开启。
+func (c ModelCapabilities) PromptCacheEnabled() bool {
 	if c.PromptCache != nil {
 		return *c.PromptCache
 	}
-	return fallback
+	return true
 }
 
-// StreamIncludeUsageEnabled 返回流式用量回传开关值；未显式配置时采用 fallback 默认值。
-func (c ModelCapabilities) StreamIncludeUsageEnabled(fallback bool) bool {
+// StreamIncludeUsageEnabled 返回流式用量回传开关值；未显式配置时默认开启。
+func (c ModelCapabilities) StreamIncludeUsageEnabled() bool {
 	if c.StreamIncludeUsage != nil {
 		return *c.StreamIncludeUsage
 	}
-	return fallback
+	return true
 }
 
 // StrictSchemaEnabled 返回严格 JSON Schema 开关值；未显式配置时采用 fallback 默认值。
@@ -249,15 +249,6 @@ func (c *ModelCatalog) Default() (ModelSpec, bool) {
 	}
 	spec, ok := c.byChoice[c.defaultChoice]
 	return spec, ok
-}
-
-// Provider 按服务商 ID 查询只读服务商配置。
-func (c *ModelCatalog) Provider(id string) (ProviderConfig, bool) {
-	if c == nil {
-		return ProviderConfig{}, false
-	}
-	p, ok := c.providers[id]
-	return p, ok
 }
 
 // ProviderAPIKey 返回指定服务商的 API Key；未配置时返回空字符串。

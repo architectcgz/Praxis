@@ -116,34 +116,36 @@ func (s *Store) Discover(agentID, workDir string) []Skill {
 
 // CatalogForAgent 发现并按智能体技能绑定策略与当前已连接 MCP 服务筛选可用技能，按名称升序返回。
 func (s *Store) CatalogForAgent(
-	agentDef core.AgentDefinition,
+	agentID string,
+	filter core.SkillFilter,
+	boundMCPs []string,
 	workDir string,
 	connectedMCPs []string,
 ) []Skill {
-	discovered := s.Discover(agentDef.ID, workDir)
-	return FilterForAgent(discovered, agentDef, connectedMCPs)
+	discovered := s.Discover(agentID, workDir)
+	return filterSkills(discovered, filter, boundMCPs, connectedMCPs)
 }
 
-// FilterForAgent 按智能体 SkillFilter 与 requires_mcp 依赖过滤技能切片，结果按名称升序冻结。
-func FilterForAgent(
+func filterSkills(
 	skills []Skill,
-	agentDef core.AgentDefinition,
+	filter core.SkillFilter,
+	boundMCPs []string,
 	connectedMCPs []string,
 ) []Skill {
-	if len(skills) == 0 || agentDef.Skills.Mode == core.SkillModeNone {
+	if len(skills) == 0 || filter.Mode == core.SkillModeNone {
 		return nil
 	}
-	includeSet := toNameSet(agentDef.Skills.Include)
-	excludeSet := toNameSet(agentDef.Skills.Exclude)
+	includeSet := toNameSet(filter.Include)
+	excludeSet := toNameSet(filter.Exclude)
 	connectedSet := toNameSet(connectedMCPs)
-	boundMCPSet, allowAllMCP := buildBoundMCPSet(agentDef.MCPServers)
+	boundMCPSet, allowAllMCP := buildBoundMCPSet(boundMCPs)
 
 	selected := make([]Skill, 0, len(skills))
 	for _, item := range skills {
 		if _, excluded := excludeSet[item.Name]; excluded {
 			continue
 		}
-		if agentDef.Skills.Mode == core.SkillModeAllowlist {
+		if filter.Mode == core.SkillModeAllowlist {
 			if _, ok := includeSet[item.Name]; !ok {
 				continue
 			}
@@ -242,7 +244,7 @@ func scanSkillRoot(root string, scope Scope) []Skill {
 		if !entry.IsDir() {
 			continue
 		}
-		item, _, err := loadSkillFromDir(dirPath, name, scope)
+		item, _, err := loadSkillFromDir(dirPath, scope)
 		if err != nil {
 			slog.Warn("skipping invalid skill", "dir", dirPath, "scope", string(scope), "error", err)
 			continue
@@ -259,14 +261,16 @@ type skillFrontmatter struct {
 	AllowedTools []string `yaml:"allowed_tools"`
 }
 
-func loadSkillFromDir(dirPath, expectedName string, scope Scope) (Skill, string, error) {
-	if !ValidSkillName(expectedName) {
+func loadSkillFromDir(dirPath string, scope Scope) (Skill, string, error) {
+	cleanedDir := filepath.Clean(dirPath)
+	expectedName := filepath.Base(cleanedDir)
+	if !validSkillName(expectedName) {
 		return Skill{}, "", fmt.Errorf("invalid skill directory name %q", expectedName)
 	}
-	if _, err := platform.LstatDir(dirPath); err != nil {
-		return Skill{}, "", fmt.Errorf("inspect skill directory %q: %w", dirPath, err)
+	if _, err := platform.LstatDir(cleanedDir); err != nil {
+		return Skill{}, "", fmt.Errorf("inspect skill directory %q: %w", cleanedDir, err)
 	}
-	filePath := filepath.Join(dirPath, skillFileName)
+	filePath := filepath.Join(cleanedDir, skillFileName)
 	raw, err := readBoundedRegularFile(filePath, maxSkillFileBytes)
 	if err != nil {
 		return Skill{}, "", err
@@ -281,13 +285,12 @@ func loadSkillFromDir(dirPath, expectedName string, scope Scope) (Skill, string,
 		RequiresMCP:  fm.RequiresMCP,
 		AllowedTools: fm.AllowedTools,
 		Scope:        scope,
-		Dir:          filepath.Clean(dirPath),
+		Dir:          cleanedDir,
 		FilePath:     filePath,
 	}, body, nil
 }
 
-// ValidSkillName 按 ^[a-z0-9][a-z0-9-]{0,63}$ 校验技能名并拦截 Windows 保留设备名。
-func ValidSkillName(name string) bool {
+func validSkillName(name string) bool {
 	return validSkillNamePattern.MatchString(name) && !platform.IsWindowsReservedName(name)
 }
 
@@ -311,7 +314,7 @@ func parseSkillMarkdown(raw []byte, expectedName string) (skillFrontmatter, stri
 	}
 
 	fm.Name = strings.TrimSpace(fm.Name)
-	if !ValidSkillName(fm.Name) || fm.Name != expectedName {
+	if !validSkillName(fm.Name) || fm.Name != expectedName {
 		return skillFrontmatter{}, "", fmt.Errorf(
 			"skill frontmatter name %q must match directory %q",
 			fm.Name,
@@ -496,7 +499,7 @@ func NewLoadSkillTool(boundSkills []Skill) toolcore.Tool {
 		},
 		Execute: func(_ context.Context, _ toolcore.Environment, args loadSkillArgs) (toolcore.ToolResult, error) {
 			meta := byName[args.Name]
-			fresh, body, err := loadSkillFromDir(meta.Dir, meta.Name, meta.Scope)
+			fresh, body, err := loadSkillFromDir(meta.Dir, meta.Scope)
 			if err != nil {
 				return toolcore.ToolResult{}, core.NewError(
 					core.ErrInternal,

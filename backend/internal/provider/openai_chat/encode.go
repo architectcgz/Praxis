@@ -21,7 +21,7 @@ const (
 )
 
 // buildParams 按 ModelCapabilities 构造 OpenAI Chat Completions 请求参数，兼容官方端点与第三方中转站。
-func buildParams(req provider.Request, stream bool) (openai.ChatCompletionNewParams, bool) {
+func buildParams(req provider.Request, stream bool) openai.ChatCompletionNewParams {
 	caps := req.Model.Capabilities
 	params := openai.ChatCompletionNewParams{
 		Model:    shared.ChatModel(req.Model.ModelID),
@@ -32,10 +32,10 @@ func buildParams(req provider.Request, stream bool) (openai.ChatCompletionNewPar
 	} else {
 		params.MaxCompletionTokens = openai.Int(int64(req.Model.MaxOutputTokens))
 	}
-	if req.PromptCacheKey != "" && caps.PromptCacheEnabled(true) {
+	if req.PromptCacheKey != "" && caps.PromptCacheEnabled() {
 		params.PromptCacheKey = openai.String(req.PromptCacheKey)
 	}
-	if stream && caps.StreamIncludeUsageEnabled(true) {
+	if stream && caps.StreamIncludeUsageEnabled() {
 		params.StreamOptions = openai.ChatCompletionStreamOptionsParam{
 			IncludeUsage: openai.Bool(true),
 		}
@@ -79,7 +79,7 @@ func buildParams(req provider.Request, stream bool) (openai.ChatCompletionNewPar
 			params.Tools = append(params.Tools, openai.ChatCompletionFunctionTool(fn))
 		}
 	}
-	return params, len(req.Tools) > 0
+	return params
 }
 
 func encodeMessages(

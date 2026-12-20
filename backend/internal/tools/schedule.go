@@ -113,8 +113,7 @@ var (
 }`)
 )
 
-// NewScheduleTools 构造定时提醒与周期任务管理工具集（直接基于 core.Schedule，不依赖 internal/proactive）。
-func NewScheduleTools(svc ScheduleService) []toolcore.Tool {
+func newScheduleTools(svc ScheduleService) []toolcore.Tool {
 	return []toolcore.Tool{
 		newScheduleCreateTool(svc),
 		newScheduleListTool(svc),

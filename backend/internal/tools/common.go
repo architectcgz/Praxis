@@ -4,7 +4,6 @@ package tools
 import (
 	"encoding/json"
 	"fmt"
-	"unicode/utf8"
 
 	"praxis/core"
 	"praxis/internal/memory"
@@ -43,30 +42,30 @@ type BuiltinOptions struct {
 func NewBuiltins(opts BuiltinOptions) []toolcore.Tool {
 	shellSpec := opts.Shell
 	if shellSpec.Path == "" {
-		shellSpec = DetectShell()
+		shellSpec = detectShell()
 	}
 	list := []toolcore.Tool{
-		NewReadFile(opts.PathGuard),
-		NewWriteFile(opts.PathGuard),
-		NewEditFile(opts.PathGuard),
-		NewListDir(opts.PathGuard),
-		NewSearchFiles(opts.PathGuard),
-		NewWebFetch(opts.Proxy),
+		newReadFile(opts.PathGuard),
+		newWriteFile(opts.PathGuard),
+		newEditFile(opts.PathGuard),
+		newListDir(opts.PathGuard),
+		newSearchFiles(opts.PathGuard),
+		newWebFetch(opts.Proxy),
 	}
 	if shellSpec.Path != "" {
-		list = append(list, NewShell(shellSpec))
+		list = append(list, newShell(shellSpec))
 	}
 	if opts.MemoryScope != nil {
 		list = append(list, NewMemoryTools(opts.MemoryScope)...)
 	}
 	if opts.Schedules != nil {
-		list = append(list, NewScheduleTools(opts.Schedules)...)
+		list = append(list, newScheduleTools(opts.Schedules)...)
 	}
 	return list
 }
 
-// MemoryScopeResolver 按工具执行上下文解析当前房间与智能体对应的作用域隔离记忆视图。
-type MemoryScopeResolver func(env toolcore.Environment) *memory.ScopedView
+// MemoryScopeResolver 按房间类型、房间 ID 与智能体 ID 解析作用域隔离记忆视图。
+type MemoryScopeResolver func(kind core.RoomKind, roomID, agentID string) *memory.ScopedView
 
 func jsonResult(payload any) (toolcore.ToolResult, error) {
 	encoded, err := json.Marshal(payload)
@@ -81,15 +80,4 @@ func jsonResult(payload any) (toolcore.ToolResult, error) {
 		Text: string(encoded),
 		Data: payload,
 	}, nil
-}
-
-func truncateUTF8(text string, maxBytes int) string {
-	if len(text) <= maxBytes {
-		return text
-	}
-	cut := max(maxBytes-3, 0)
-	for cut > 0 && !utf8.RuneStart(text[cut]) {
-		cut--
-	}
-	return text[:cut] + "..."
 }

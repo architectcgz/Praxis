@@ -45,8 +45,7 @@ type ShellSpec struct {
 	Kind ShellKind
 }
 
-// DetectShell 按宿主机操作系统自动探测原生 Shell（Windows 优先 pwsh -> powershell；Unix 优先 bash -> sh）。
-func DetectShell() ShellSpec {
+func detectShell() ShellSpec {
 	if runtime.GOOS == "windows" {
 		if p, err := exec.LookPath("pwsh.exe"); err == nil {
 			return ShellSpec{Path: p, Kind: ShellPowerShellCore}
@@ -107,8 +106,7 @@ type shellOutput struct {
 	TimedOut    bool   `json:"timedOut,omitzero"`
 }
 
-// NewShell 构造宿主机原生 Shell 执行工具：强制审批门控、支持 Windows 代码页 UTF-8 兜底与 OutputSpill 溢盘转存。
-func NewShell(spec ShellSpec) toolcore.Tool {
+func newShell(spec ShellSpec) toolcore.Tool {
 	maxBytes := maxScriptBytes(spec.Kind)
 	schema := json.RawMessage(fmt.Sprintf(
 		shellSchemaTemplate,
@@ -175,20 +173,21 @@ func NewShell(spec ShellSpec) toolcore.Tool {
 			args.Path = normDir
 			return args, nil
 		},
-		DescribeCall: func(args shellArgs, _ toolcore.Environment) (string, string) {
+		DescribeCall: func(args shellArgs) (string, string) {
 			summary := fmt.Sprintf("shell (%s) in %s", shellLabel(spec.Kind), args.Path)
-			preview := truncateUTF8(strings.TrimSpace(args.Script), 320)
+			preview := platform.TruncateUTF8(strings.TrimSpace(args.Script), 320)
 			return summary, preview
 		},
 		Execute: func(ctx context.Context, env toolcore.Environment, args shellArgs) (toolcore.ToolResult, error) {
-			return executeShellScript(ctx, env, args, spec)
+			return executeShellScript(ctx, env.RoomID, env.Spill, args, spec)
 		},
 	}
 }
 
 func executeShellScript(
 	ctx context.Context,
-	env toolcore.Environment,
+	roomID string,
+	spill *toolcore.OutputSpill,
 	args shellArgs,
 	spec ShellSpec,
 ) (toolcore.ToolResult, error) {
@@ -227,8 +226,8 @@ func executeShellScript(
 		fallbackBuf *limitedMemoryWriter
 		baseWriter  io.Writer
 	)
-	if env.Spill != nil {
-		spillWriter = env.Spill.NewWriter(env.RoomID)
+	if spill != nil {
+		spillWriter = spill.NewWriter(roomID)
 		baseWriter = spillWriter
 	} else {
 		fallbackBuf = &limitedMemoryWriter{limit: toolcore.InlineLimitBytes}

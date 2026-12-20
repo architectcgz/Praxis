@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"errors"
 	"time"
 )
 
@@ -18,16 +17,6 @@ const (
 	RoleTool      MessageRole = "tool"
 )
 
-// Valid 判断消息角色是否合法。
-func (r MessageRole) Valid() bool {
-	switch r {
-	case RoleUser, RoleAssistant, RoleTool:
-		return true
-	default:
-		return false
-	}
-}
-
 // BlockKind 表示消息内容块的结构化类型。
 type BlockKind string
 
@@ -39,16 +28,6 @@ const (
 	BlockImage      BlockKind = "image"
 	BlockAttachment BlockKind = "attachment"
 )
-
-// Valid 判断内容块类型是否合法。
-func (k BlockKind) Valid() bool {
-	switch k {
-	case BlockText, BlockThinking, BlockToolCall, BlockToolResult, BlockImage, BlockAttachment:
-		return true
-	default:
-		return false
-	}
-}
 
 // 模型停止原因、运行终态与消息来源的统一领域常量。
 const (
@@ -139,39 +118,6 @@ type ReasoningState struct {
 	Payload    json.RawMessage `json:"payload"`
 }
 
-// Validate 校验推理续传状态的来源标识、受支持协议与限长合法 JSON 载荷。
-func (s ReasoningState) Validate() error {
-	if s.ProviderID == "" {
-		return NewError(
-			ErrInvalidInput,
-			"推理状态缺少服务商标识。",
-			errors.New("reasoning state providerId is required"),
-		)
-	}
-	if !s.Protocol.Valid() {
-		return NewError(
-			ErrInvalidInput,
-			"推理状态协议不受支持。",
-			errors.New("reasoning state protocol is invalid"),
-		)
-	}
-	if s.ModelID == "" {
-		return NewError(
-			ErrInvalidInput,
-			"推理状态缺少模型标识。",
-			errors.New("reasoning state modelId is required"),
-		)
-	}
-	if len(s.Payload) == 0 || len(s.Payload) > MaxReasoningStateBytes || !json.Valid(s.Payload) {
-		return NewError(
-			ErrInvalidInput,
-			"推理状态载荷格式非法或超出大小限制。",
-			errors.New("reasoning state payload must be valid non-empty json within size limit"),
-		)
-	}
-	return nil
-}
-
 // RecordKind 表示 JSONL 转录文件的 5 类顶层记录类型。
 type RecordKind string
 
@@ -182,16 +128,6 @@ const (
 	RecordTrace   RecordKind = "trace"
 	RecordRunEnd  RecordKind = "run_end"
 )
-
-// Valid 判断转录记录类型是否合法。
-func (k RecordKind) Valid() bool {
-	switch k {
-	case RecordMeta, RecordMessage, RecordCompact, RecordTrace, RecordRunEnd:
-		return true
-	default:
-		return false
-	}
-}
 
 // TranscriptRecord 是面向 jq 分析与 LLM 上下文重放的统一单行 JSONL 记录模型。
 type TranscriptRecord struct {

@@ -14,16 +14,6 @@ const (
 	RoomJob   RoomKind = "job"
 )
 
-// Valid 判断房间类型是否为受支持枚举值。
-func (k RoomKind) Valid() bool {
-	switch k {
-	case RoomC2C, RoomGroup, RoomJob:
-		return true
-	default:
-		return false
-	}
-}
-
 // ApprovalMode 标识交互式对话中的工具审批策略。
 type ApprovalMode string
 

@@ -302,7 +302,7 @@ func parseModelCatalog(rawProviders []providerYAML, defaultModelRef string) (*co
 		if len(rp.Headers) > 0 {
 			headers = maps.Clone(rp.Headers)
 		}
-		providers = append(providers, core.ProviderConfig{
+		provider := core.ProviderConfig{
 			ID:           id,
 			Name:         name,
 			Protocol:     rp.Protocol,
@@ -310,60 +310,53 @@ func parseModelCatalog(rawProviders []providerYAML, defaultModelRef string) (*co
 			APIKey:       rp.APIKey,
 			Headers:      headers,
 			Capabilities: rp.Capabilities,
-		})
+		}
+		providers = append(providers, provider)
 
 		seenModels := make(map[string]struct{}, len(rp.Models))
 		for _, rm := range rp.Models {
-			spec, err := parseModelSpec(id, rp, baseURL, headers, rm, seenModels)
+			spec, err := parseModelSpec(provider, rm, seenModels)
 			if err != nil {
 				return nil, err
 			}
 			if firstChoice.ProviderID == "" {
-				firstChoice = core.ModelChoice{
-					ProviderID:     spec.ProviderID,
-					ModelID:        spec.ModelID,
-					ReasoningLevel: spec.DefaultReasoningLevel,
-				}
+				firstChoice = spec.Choice()
 			}
 			specs = append(specs, spec)
 		}
 	}
 
-	var defaultChoice core.ModelChoice
+	defaultChoice := firstChoice
 	if trimmed := strings.TrimSpace(defaultModelRef); trimmed != "" {
 		parsed, err := core.ParseModelRef(trimmed)
 		if err != nil {
 			return nil, err
 		}
-		defaultChoice = parsed
-	} else {
-		defaultChoice = firstChoice
-	}
-
-	catalog := core.NewModelCatalog(providers, specs, defaultChoice)
-	if trimmed := strings.TrimSpace(defaultModelRef); trimmed != "" {
-		resolved, err := catalog.Resolve(defaultChoice)
-		if err != nil {
+		found := false
+		for _, spec := range specs {
+			if spec.ProviderID == parsed.ProviderID && spec.ModelID == parsed.ModelID {
+				defaultChoice = spec.Choice()
+				found = true
+				break
+			}
+		}
+		if !found {
 			return nil, core.NewError(
 				core.ErrInvalidInput,
 				fmt.Sprintf("defaultModel 引用的模型 %q 未在 providers 中定义。", trimmed),
 				fmt.Errorf("defaultModel %q not found in catalog", trimmed),
 			)
 		}
-		defaultChoice = resolved.Choice()
-		catalog = core.NewModelCatalog(providers, specs, defaultChoice)
 	}
-	return catalog, nil
+	return core.NewModelCatalog(providers, specs, defaultChoice), nil
 }
 
 func parseModelSpec(
-	providerID string,
-	rp providerYAML,
-	baseURL string,
-	headers map[string]string,
+	provider core.ProviderConfig,
 	rm modelYAML,
 	seen map[string]struct{},
 ) (core.ModelSpec, error) {
+	providerID := provider.ID
 	modelID := strings.TrimSpace(rm.ID)
 	if modelID == "" || strings.ContainsFunc(modelID, unicode.IsControl) {
 		return core.ModelSpec{}, core.NewError(
@@ -424,15 +417,15 @@ func parseModelSpec(
 		ProviderID:            providerID,
 		ModelID:               modelID,
 		Name:                  name,
-		Protocol:              rp.Protocol,
-		BaseURL:               baseURL,
-		Headers:               headers,
+		Protocol:              provider.Protocol,
+		BaseURL:               provider.BaseURL,
+		Headers:               provider.Headers,
 		ContextWindow:         rm.ContextWindow,
 		MaxOutputTokens:       rm.MaxOutputTokens,
 		ReasoningLevels:       levels,
 		DefaultReasoningLevel: defaultLevel,
 		ReasoningLevel:        defaultLevel,
-		Capabilities:          core.MergeCapabilities(rp.Capabilities, rm.Capabilities),
+		Capabilities:          core.MergeCapabilities(provider.Capabilities, rm.Capabilities),
 	}, nil
 }
 

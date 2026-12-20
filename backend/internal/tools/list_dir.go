@@ -52,8 +52,7 @@ type dirEntryItem struct {
 	SizeBytes int64  `json:"sizeBytes,omitempty"`
 }
 
-// NewListDir 构造基于 PathGuard.ResolveRead 的只读目录列表工具。
-func NewListDir(guard toolcore.PathGuard) toolcore.Tool {
+func newListDir(guard toolcore.PathGuard) toolcore.Tool {
 	return toolcore.Function[listDirArgs]{
 		Name:         ToolNameListDir,
 		Description:  "List files and subdirectories in a local directory (read-only, approval-free).",

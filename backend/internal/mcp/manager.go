@@ -67,7 +67,6 @@ type ServerStatus struct {
 
 // Manager 管理全部 MCP Server 的独立自愈监督协程、按槽位工具替换与运行时热重载。
 type Manager struct {
-	proxy        provider.Proxy
 	transport    *http.Transport
 	replaceTools func(source string, items []toolcore.Tool)
 
@@ -79,6 +78,7 @@ type Manager struct {
 
 type serverSupervisor struct {
 	cfg          config.MCPServerConfig
+	policy       remoteToolPolicy
 	sourceKey    string
 	transport    *http.Transport
 	replaceTools func(source string, items []toolcore.Tool)
@@ -104,7 +104,6 @@ func NewManager(
 		replaceTools = func(string, []toolcore.Tool) {}
 	}
 	return &Manager{
-		proxy:        proxy,
 		transport:    provider.NewHTTPTransport(proxy),
 		replaceTools: replaceTools,
 		supervisors:  make(map[string]*serverSupervisor),
@@ -278,6 +277,7 @@ func (m *Manager) launchSupervisor(cfg config.MCPServerConfig) *serverSupervisor
 	supCtx, cancel := context.WithCancel(context.Background())
 	sup := &serverSupervisor{
 		cfg:          cfg,
+		policy:       newRemoteToolPolicy(cfg),
 		sourceKey:    externalToolSourcePrefix + cfg.Name,
 		transport:    m.transport,
 		replaceTools: m.replaceTools,
@@ -494,8 +494,7 @@ func (s *serverSupervisor) connectOnce() (
 		return nil, nil, nil, fmt.Errorf("connect mcp server %q: %w", s.cfg.Name, err)
 	}
 
-	policy := newRemoteToolPolicy(s.cfg)
-	toolList, err := fetchServerTools(connCtx, session, policy)
+	toolList, err := fetchServerTools(connCtx, session, s.policy)
 	if err != nil {
 		_ = session.Close()
 		return nil, nil, nil, fmt.Errorf("list tools from mcp server %q: %w", s.cfg.Name, err)
@@ -513,7 +512,6 @@ func (s *serverSupervisor) watchConnected(
 		close(waitDone)
 	}()
 
-	policy := newRemoteToolPolicy(s.cfg)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -539,7 +537,7 @@ func (s *serverSupervisor) watchConnected(
 				continue
 			}
 			refreshCtx, cancel := context.WithTimeout(s.ctx, refreshTimeout)
-			updated, err := fetchServerTools(refreshCtx, session, policy)
+			updated, err := fetchServerTools(refreshCtx, session, s.policy)
 			cancel()
 			if err != nil {
 				if s.ctx.Err() == nil {

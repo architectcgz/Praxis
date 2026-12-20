@@ -106,8 +106,7 @@ type searchFilesOutput struct {
 	Truncated bool               `json:"truncated,omitzero"`
 }
 
-// ResolveRipgrepBinary 探测可选的 ripgrep 快速路径（先查可执行文件同级目录，再查 PATH），缺失时返回空串。
-func ResolveRipgrepBinary() string {
+func resolveRipgrepBinary() string {
 	binaryName := "rg"
 	if runtime.GOOS == "windows" {
 		binaryName = "rg.exe"
@@ -126,8 +125,7 @@ func ResolveRipgrepBinary() string {
 	return ""
 }
 
-// NewSearchFiles 构造纯 Go 文本搜索工具（PATH 存在 rg 时优先走 ripgrep 快速路径，无 rg 时自动纯 Go 遍历永不报错）。
-func NewSearchFiles(guard toolcore.PathGuard) toolcore.Tool {
+func newSearchFiles(guard toolcore.PathGuard) toolcore.Tool {
 	return toolcore.Function[searchFilesArgs]{
 		Name: ToolNameSearchFiles,
 		Description: "Search text or regex matches across files in a directory or single file " +
@@ -204,13 +202,14 @@ func executeSearchFiles(
 		)
 	}
 
-	if rgPath := ResolveRipgrepBinary(); rgPath != "" {
-		res, ok, rgErr := tryRipgrepSearch(ctx, env, guard, rgPath, args, info)
+	isDir := info.IsDir()
+	if rgPath := resolveRipgrepBinary(); rgPath != "" {
+		res, ok, rgErr := tryRipgrepSearch(ctx, env, guard, rgPath, args, isDir)
 		if ok {
 			return res, rgErr
 		}
 	}
-	return runPureGoSearch(ctx, env, guard, args, info)
+	return runPureGoSearch(ctx, env, guard, args, isDir)
 }
 
 func tryRipgrepSearch(
@@ -219,11 +218,11 @@ func tryRipgrepSearch(
 	guard toolcore.PathGuard,
 	rgPath string,
 	args searchFilesArgs,
-	info os.FileInfo,
+	isDir bool,
 ) (toolcore.ToolResult, bool, error) {
 	searchDir := args.Path
 	rgTarget := "."
-	if !info.IsDir() {
+	if !isDir {
 		searchDir = filepath.Dir(args.Path)
 		rgTarget = filepath.Base(args.Path)
 	}
@@ -309,7 +308,7 @@ func runPureGoSearch(
 	env toolcore.Environment,
 	guard toolcore.PathGuard,
 	args searchFilesArgs,
-	info os.FileInfo,
+	isDir bool,
 ) (toolcore.ToolResult, error) {
 	matcher, err := buildLineMatcher(args.Pattern, args.FixedStrings, args.IgnoreCase)
 	if err != nil {
@@ -326,7 +325,7 @@ func runPureGoSearch(
 	matches := make([]searchFilesMatch, 0, min(*args.MaxResults, 64))
 	truncated := false
 	searchRoot := args.Path
-	if !info.IsDir() {
+	if !isDir {
 		searchRoot = filepath.Dir(args.Path)
 	}
 
@@ -359,7 +358,7 @@ func runPureGoSearch(
 	}
 
 	var walkErr error
-	if !info.IsDir() {
+	if !isDir {
 		walkErr = scanFile(args.Path)
 	} else {
 		walkErr = filepath.WalkDir(args.Path, func(p string, d fs.DirEntry, err error) error {
@@ -493,7 +492,7 @@ func searchSingleFile(
 					found = append(found, searchFilesMatch{
 						Path: display,
 						Line: lineNum,
-						Text: truncateUTF8(text, searchFilesMaxLineBytes),
+						Text: platform.TruncateUTF8(text, searchFilesMaxLineBytes),
 					})
 				}
 			}
@@ -607,7 +606,7 @@ func decodeRipgrepMatchLine(
 	if _, err := guard.ResolveRead(env, absPath); err != nil {
 		return searchFilesMatch{}, false
 	}
-	text := truncateUTF8(strings.TrimRight(data.Lines.Text, "\r\n"), searchFilesMaxLineBytes)
+	text := platform.TruncateUTF8(strings.TrimRight(data.Lines.Text, "\r\n"), searchFilesMaxLineBytes)
 	return searchFilesMatch{
 		Path: formatDisplayPath(absPath, env.WorkDir),
 		Line: data.LineNumber,

@@ -17,7 +17,7 @@ import (
 const reasoningLevelOff = "off"
 
 // buildParams 共享非流式与流式请求编码，使用扁平工具定义与按能力开关控制的扩展参数。
-func buildParams(req provider.Request) (responses.ResponseNewParams, bool) {
+func buildParams(req provider.Request) responses.ResponseNewParams {
 	caps := req.Model.Capabilities
 	params := responses.ResponseNewParams{
 		Model:           shared.ResponsesModel(req.Model.ModelID),
@@ -27,7 +27,7 @@ func buildParams(req provider.Request) (responses.ResponseNewParams, bool) {
 			OfInputItemList: encodeMessages(req.SystemPrompt, req.Messages, req.Model),
 		},
 	}
-	if req.PromptCacheKey != "" && caps.PromptCacheEnabled(true) {
+	if req.PromptCacheKey != "" && caps.PromptCacheEnabled() {
 		params.PromptCacheKey = openai.String(req.PromptCacheKey)
 	}
 	if reasoning := strings.TrimSpace(req.Model.ReasoningLevel); reasoning != "" && reasoning != reasoningLevelOff {
@@ -70,7 +70,7 @@ func buildParams(req provider.Request) (responses.ResponseNewParams, bool) {
 		}
 	}
 
-	return params, len(params.Tools) > 0
+	return params
 }
 
 func encodeMessages(

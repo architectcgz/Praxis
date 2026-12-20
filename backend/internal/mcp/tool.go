@@ -12,12 +12,12 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"praxis/core"
 	"praxis/internal/config"
+	"praxis/internal/platform"
 	"praxis/internal/toolcore"
 )
 
@@ -194,19 +194,8 @@ func normalizeCallObject(rawArgs any) (map[string]any, string, error) {
 			fmt.Errorf("marshal mcp tool arguments: %w", err),
 		)
 	}
-	preview := truncateUTF8(string(encoded), maxPreviewBytes)
+	preview := platform.TruncateUTF8(string(encoded), maxPreviewBytes)
 	return obj, preview, nil
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := max(maxBytes-3, 0)
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "..."
 }
 
 func (t *remoteTool) execute(ctx context.Context, args map[string]any) (toolcore.ToolResult, error) {

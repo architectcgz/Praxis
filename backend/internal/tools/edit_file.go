@@ -43,8 +43,7 @@ type editFileArgs struct {
 	NewText string `json:"newText"`
 }
 
-// NewEditFile 构造精确唯一替换的文件编辑工具，受 PathGuard.ResolveWrite 与审批门控保护。
-func NewEditFile(guard toolcore.PathGuard) toolcore.Tool {
+func newEditFile(guard toolcore.PathGuard) toolcore.Tool {
 	return toolcore.Function[editFileArgs]{
 		Name: ToolNameEditFile,
 		Description: "Edit an existing UTF-8 text file by replacing one unique exact occurrence of oldText " +
@@ -74,19 +73,19 @@ func NewEditFile(guard toolcore.PathGuard) toolcore.Tool {
 					errors.New("edit_file text must be valid UTF-8"),
 				)
 			}
-			resolved, err := guard.ResolveWrite(env, args.Path)
+			resolved, err := guard.ResolveWrite(env.WorkDir, env.DataRoot, args.Path)
 			if err != nil {
 				return args, err
 			}
 			args.Path = resolved
 			return args, nil
 		},
-		DescribeCall: func(args editFileArgs, _ toolcore.Environment) (string, string) {
+		DescribeCall: func(args editFileArgs) (string, string) {
 			summary := fmt.Sprintf("edit_file %s", args.Path)
 			preview := fmt.Sprintf(
 				"--- old\n%s\n+++ new\n%s",
-				truncateUTF8(args.OldText, 180),
-				truncateUTF8(args.NewText, 180),
+				platform.TruncateUTF8(args.OldText, 180),
+				platform.TruncateUTF8(args.NewText, 180),
 			)
 			return summary, preview
 		},

@@ -23,13 +23,14 @@ type usageCounts struct {
 
 func decodeResponse(
 	msg *sdk.Message,
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
 	allowTools bool,
 ) (provider.Response, error) {
 	if msg == nil {
 		return provider.Response{}, provider.ContractError(errors.New("anthropic returned empty message"))
 	}
-	decoded, err := decodeMessage(msg, target, allowTools)
+	decoded, err := decodeMessage(msg, providerID, modelID, allowTools)
 	if err != nil {
 		return provider.Response{}, provider.ContractError(err)
 	}
@@ -38,7 +39,8 @@ func decodeResponse(
 
 func decodeMessage(
 	msg *sdk.Message,
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
 	allowTools bool,
 ) (provider.Response, error) {
 	reason, err := validateMessage(msg, allowTools)
@@ -95,9 +97,9 @@ func decodeMessage(
 	if packed := packReasoningPayloads(reasoningRawList); len(packed) > 0 &&
 		len(packed) <= core.MaxReasoningStateBytes {
 		reasoningState = &core.ReasoningState{
-			ProviderID: target.ProviderID,
+			ProviderID: providerID,
 			Protocol:   core.ProtocolAnthropic,
-			ModelID:    target.ModelID,
+			ModelID:    modelID,
 			Payload:    packed,
 		}
 	}
@@ -116,7 +118,8 @@ func decodeMessage(
 func decodeStream(
 	ctx context.Context,
 	stream *ssestream.Stream[sdk.MessageStreamEventUnion],
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
 	allowTools bool,
 	emit provider.EmitFunc,
 ) (provider.StopReason, error) {
@@ -225,7 +228,7 @@ func decodeStream(
 			}
 
 		case "message_stop":
-			return finishStream(&acc, target, allowTools, toolInputs, hasContent, emit)
+			return finishStream(&acc, providerID, modelID, allowTools, toolInputs, hasContent, emit)
 		}
 	}
 
@@ -237,7 +240,8 @@ func decodeStream(
 
 func finishStream(
 	acc *sdk.Message,
-	target core.ModelSpec,
+	providerID string,
+	modelID string,
 	allowTools bool,
 	toolInputs map[int]*strings.Builder,
 	hasContent bool,
@@ -289,9 +293,9 @@ func finishStream(
 		if err := emit(provider.StreamEvent{
 			Kind: provider.StreamReasoningState,
 			ReasoningState: &core.ReasoningState{
-				ProviderID: target.ProviderID,
+				ProviderID: providerID,
 				Protocol:   core.ProtocolAnthropic,
-				ModelID:    target.ModelID,
+				ModelID:    modelID,
 				Payload:    packed,
 			},
 		}); err != nil {

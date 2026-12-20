@@ -404,14 +404,11 @@ func UpstreamError(retryable bool, retryAfter time.Duration, cause error) error 
 	return core.NewError(core.ErrUpstream, msg, inner)
 }
 
-// TimeoutError 构造上游响应或流式空闲超时错误（core.ErrTimeout）。
-func TimeoutError(retryable bool, cause error) error {
-	inner := cause
-	if retryable {
-		inner = retryMetaError{
-			retryable: true,
-			cause:     cause,
-		}
+// TimeoutError 构造可重试的上游响应或流式空闲超时错误（core.ErrTimeout）。
+func TimeoutError(cause error) error {
+	inner := retryMetaError{
+		retryable: true,
+		cause:     cause,
 	}
 	return core.NewError(core.ErrTimeout, "上游模型服务响应超时，请稍后重试。", inner)
 }
@@ -423,7 +420,7 @@ func ClassifyNonAPIError(err error) error {
 		return nil
 	}
 	if errors.Is(err, errStreamIdleTimeout) {
-		return TimeoutError(true, isolateTransportContextErr(err))
+		return TimeoutError(isolateTransportContextErr(err))
 	}
 	if errors.Is(err, errResponseBodyTooLarge) {
 		return ContractError(err)
@@ -448,7 +445,7 @@ func ClassifyNonAPIError(err error) error {
 	}
 	if netErr, ok := errors.AsType[net.Error](err); ok {
 		if netErr.Timeout() {
-			return TimeoutError(true, isolateTransportContextErr(err))
+			return TimeoutError(isolateTransportContextErr(err))
 		}
 		return UpstreamError(true, 0, isolateTransportContextErr(err))
 	}
@@ -476,7 +473,7 @@ func classifyURLError(urlErr *url.Error) error {
 		return UpstreamError(false, 0, urlErr)
 	}
 	if urlErr.Timeout() {
-		return TimeoutError(true, isolateTransportContextErr(urlErr))
+		return TimeoutError(isolateTransportContextErr(urlErr))
 	}
 	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) {
 		return UpstreamError(true, 0, isolateTransportContextErr(urlErr))
@@ -526,16 +523,16 @@ func isolateTransportContextErr(err error) error {
 func SanitizeErrorText(text string) string {
 	detail := strings.Join(strings.Fields(text), " ")
 	if len(detail) > maxErrorBodyBytes {
-		return truncateUTF8(detail, maxErrorBodyBytes)
+		return truncateErrorText(detail)
 	}
 	return detail
 }
 
-func truncateUTF8(text string, maxBytes int) string {
+func truncateErrorText(text string) string {
 	end := 0
-	for index := 0; index < len(text) && index < maxBytes; {
+	for index := 0; index < len(text) && index < maxErrorBodyBytes; {
 		_, size := utf8.DecodeRuneInString(text[index:])
-		if index+size > maxBytes {
+		if index+size > maxErrorBodyBytes {
 			break
 		}
 		index += size
