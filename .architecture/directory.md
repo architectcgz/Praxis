@@ -30,6 +30,7 @@ read_when: 从代码路径反查所属设计与需求，或从需求/设计精�
 | `backend/internal/toolexec/` | `design-toolexec` | `REQ-TOOL-01..03` | `contract-error-protocol`, `contract-events`, `contract-validation` | 工具批两阶段准备冻结、串行审批门控、只读有界并行/写串行调度与溢盘收口 |
 | `backend/internal/engine/` | `design-engine` | `REQ-EXEC-01..04`, `REQ-COLLAB-01..03`, `REQ-PROACT-01..02` | `contract-history-jsonl`, `contract-events`, `contract-error-protocol` | `Engine`、单协程 `Room` 邮箱 Actor、`ObserveGroupMessage`、`RunLoop`、`JobRunner` 与同步只读 `ask_agent` |
 | `backend/internal/proactive/` | `design-proactive` | `REQ-PROACT-01..02` | `contract-error-protocol`, `contract-validation` | 5 段 Cron 解析与免打扰判定、过期 `once` 收敛、隔离定时调度与默认开启双冷却主动关怀 |
+| `backend/internal/humanlike/` | `design-daemon` | `REQ-CHAN-01..02`, `REQ-MEM-01`, `REQ-PROACT-02` | `contract-error-protocol`, `contract-validation` | 独立可开关的拟人陪伴子系统（闲聊多气泡拆句节奏、短句去句号与半衰期情绪/精力状态机） |
 | `backend/internal/channel/` | `design-channel` | `REQ-CHAN-01..02`, `REQ-COLLAB-01..02` | `contract-error-protocol`, `contract-validation` | 统一 `Channel` 接口与 `ThrottledStream`、纯 stdlib Telegram 长轮询与流式、单机器人 QQ 网关与终端调试通道 |
 | `backend/internal/daemon/` | `design-daemon` | `REQ-CHAN-01..03`, `REQ-EXEC-01..04`, `REQ-PROACT-01..02` | `contract-events`, `contract-error-protocol`, `contract-validation` | 分渠道主人配对、`/bindgroup`、群被动旁听与人类优先 `groupMaxBotHops` 护栏、16 项斜杠控制、显式审批与 `/reload` |
 | `backend/internal/bootstrap/` | `design-bootstrap` | `REQ-MODEL-01`, `REQ-TOOL-01`, `REQ-HIST-02`, `NFR-01` | `contract-error-protocol` | 严格无环 DAG 装配、多渠道并发运行、配置原子热重载、初始化/诊断与逆序优雅关闭 |
@@ -133,6 +134,10 @@ backend/
     ├── proactive/                          # [design-proactive | REQ-PROACT-01..02]
     │   ├── cron.go                         # 5 段 Cron 解析推进与跨午夜免打扰时段判定
     │   └── scheduler.go                    # 持久化定时唤醒、过期 once 收敛与双冷却主动关怀循环
+    ├── humanlike/                          # [独立可开关拟人陪伴子系统]
+    │   ├── burst.go                        # 闲聊/技术双模判定、短气泡切分、去句号与拟人打字停顿
+    │   ├── engine.go                       # Service 生命周期、运行期开关与后台异步情绪微调
+    │   └── state.go                        # state.json 持久化、指数半衰期衰减与昼夜精力心境渲染
     ├── channel/                            # [design-channel | REQ-CHAN-01..02, REQ-COLLAB-01..02]
     │   ├── channel.go                      # 统一 Channel 接口、InboundMessage/OutboundTarget、SplitChunks 与 ThrottledStream
     │   ├── console/

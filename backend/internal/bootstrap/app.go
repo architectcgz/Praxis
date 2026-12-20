@@ -3,6 +3,7 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	modelctx "praxis/internal/context"
 	"praxis/internal/daemon"
 	"praxis/internal/engine"
+	"praxis/internal/humanlike"
 	"praxis/internal/mcp"
 	"praxis/internal/memory"
 	"praxis/internal/modelcall"
@@ -72,6 +74,7 @@ type App struct {
 	cfg        *config.Holder
 	skillStore atomic.Pointer[skill.Store]
 	stickers   *tools.StickerStore
+	humanlike  *humanlike.Service
 	mcpMgr     *mcp.Manager
 	spill      *toolcore.OutputSpill
 	proactive  *proactive.Scheduler
@@ -211,6 +214,11 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	}
 	stickerStore := tools.NewStickerStore(root.StickersDir, providerProxy, tgFileFetch)
 	_ = stickerStore.Reload()
+	hlService := humanlike.NewService(
+		root.HumanLikeDir,
+		cfgHolder,
+		makeHumanLikeCompleter(cfgHolder, modelCaller),
+	)
 	askTool, bindAskAgent := engine.NewAskAgentTool()
 
 	builtins := tools.NewBuiltins(tools.BuiltinOptions{
@@ -231,11 +239,12 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 
 	// 6. 装配审批门控、工具执行器、系统提示词组装器、预压缩记忆刷盘器与单协程房间引擎。
 	app := &App{
-		root:     root,
-		cfg:      cfgHolder,
-		stickers: stickerStore,
-		mcpMgr:   mcpMgr,
-		spill:    spill,
+		root:      root,
+		cfg:       cfgHolder,
+		stickers:  stickerStore,
+		humanlike: hlService,
+		mcpMgr:    mcpMgr,
+		spill:     spill,
 	}
 	app.skillStore.Store(skill.NewStore(root.Root, initialSnap.Skills.TrustedWorkspaces))
 
@@ -246,6 +255,7 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 		mem:         memStore,
 		skillStore:  &app.skillStore,
 		stickers:    stickerStore,
+		humanlike:   hlService,
 		mcp:         mcpMgr,
 		botIdentity: botIdentity,
 	}
@@ -307,6 +317,7 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 		MCP:         mcpMgr,
 		Engine:      eng,
 		Proactive:   proactiveSched,
+		HumanLike:   hlService,
 		Channels:    channels,
 		BotIdentity: botIdentity,
 		Reload:      app.reload,
@@ -390,6 +401,9 @@ func (a *App) reload(ctx context.Context) (daemon.ReloadReport, error) {
 	a.skillStore.Store(nextSkillStore)
 	if a.stickers != nil {
 		_ = a.stickers.Reload()
+	}
+	if a.humanlike != nil {
+		a.humanlike.Reload()
 	}
 
 	var notes []string
@@ -617,6 +631,7 @@ type promptBuilderAdapter struct {
 	mem         *memory.Store
 	skillStore  *atomic.Pointer[skill.Store]
 	stickers    *tools.StickerStore
+	humanlike   *humanlike.Service
 	mcp         *mcp.Manager
 	botIdentity daemon.BotIdentityFunc
 }
@@ -680,12 +695,21 @@ func (b *promptBuilderAdapter) BuildPrompt(
 		sb.WriteString(memBlock)
 	}
 
-	// 3. 动态运行环境与多进程群聊协作礼仪。
+	// 3. 动态运行环境、私聊实时心境与多进程群聊协作礼仪。
 	loc := time.Local
 	if snap != nil && snap.Proactive.Location != nil {
 		loc = snap.Proactive.Location
 	}
 	now := time.Now().In(loc)
+	if req.RoomKind == core.RoomC2C && b.humanlike != nil {
+		if mindBlock := b.humanlike.PromptBlock(now); mindBlock != "" {
+			if sb.Len() > 0 {
+				sb.WriteString("\n\n")
+			}
+			sb.WriteString("## Live Mind\n")
+			sb.WriteString(mindBlock)
+		}
+	}
 	if sb.Len() > 0 {
 		sb.WriteString("\n\n")
 	}
@@ -1009,6 +1033,56 @@ func toolFilterAllows(filter core.ToolFilter, name string) bool {
 		}
 	}
 	return false
+}
+
+func makeHumanLikeCompleter(
+	cfgHolder *config.Holder,
+	caller engine.ModelCaller,
+) humanlike.CompleteJSONFunc {
+	return func(
+		ctx context.Context,
+		systemPrompt string,
+		userPrompt string,
+		schema json.RawMessage,
+	) (string, error) {
+		snap := cfgHolder.Get()
+		if snap == nil || snap.Catalog == nil {
+			return "", errors.New("model catalog not ready")
+		}
+		var (
+			spec core.ModelSpec
+			ok   bool
+		)
+		if ref := strings.TrimSpace(snap.HumanLike.UtilityModel); ref != "" {
+			if resolved, err := snap.Catalog.ResolveRef(ref, ""); err == nil {
+				spec = resolved
+				ok = true
+			}
+		}
+		if !ok {
+			spec, ok = snap.Catalog.Default()
+		}
+		if !ok {
+			return "", errors.New("no model available for humanlike utility task")
+		}
+		if len(spec.ReasoningLevels) > 0 {
+			spec.ReasoningLevel = spec.ReasoningLevels[0]
+		}
+		resp, err := caller.Complete(ctx, engine.ModelRequest{
+			Model:        spec,
+			SystemPrompt: systemPrompt,
+			Messages: []core.TranscriptRecord{{
+				Kind:   core.RecordMessage,
+				Role:   core.RoleUser,
+				Blocks: []core.ContentBlock{core.TextBlock(userPrompt)},
+			}},
+			JSONSchema: schema,
+		})
+		if err != nil {
+			return "", err
+		}
+		return resp.Text, nil
+	}
 }
 
 func telegramConnectionChanged(a, b config.TelegramConfig) bool {

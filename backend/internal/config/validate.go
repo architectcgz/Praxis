@@ -58,6 +58,18 @@ const (
 	maxMCPTimeoutSec      = 600
 	maxConfigIDLen        = 128
 	maxMCPServerNameLen   = 64
+
+	defaultHumanMaxBubbles          = 3
+	maxHumanMaxBubbles              = 4
+	defaultHumanBurstMaxRunes       = 160
+	minHumanBurstMaxRunes           = 40
+	maxHumanBurstMaxRunes           = 600
+	defaultHumanMinDelayMS          = 450
+	defaultHumanPerRuneDelayMS      = 35
+	defaultHumanMaxDelayMS          = 2200
+	maxHumanDelayLimitMS            = 8000
+	defaultValenceHalfLifeHours     = 4.0
+	defaultPlayfulnessHalfLifeHours = 6.0
 )
 
 type configDocument struct {
@@ -72,6 +84,7 @@ type configDocument struct {
 	Skills       *skillsYAML               `yaml:"skills"`
 	Rooms        *roomsYAML                `yaml:"rooms"`
 	MCPServers   map[string]*mcpServerYAML `yaml:"mcpServers"`
+	HumanLike    *humanLikeYAML            `yaml:"humanlike"`
 }
 
 type providerYAML struct {
@@ -159,6 +172,29 @@ type roomsYAML struct {
 	AgentMemoryMaxBytes *int `yaml:"agentMemoryMaxBytes"`
 }
 
+type humanLikeYAML struct {
+	Enabled      *bool                  `yaml:"enabled"`
+	UtilityModel string                 `yaml:"utilityModel"`
+	Delivery     *humanLikeDeliveryYAML `yaml:"delivery"`
+	Mood         *humanLikeMoodYAML     `yaml:"mood"`
+}
+
+type humanLikeDeliveryYAML struct {
+	Mode              string `yaml:"mode"`
+	MaxBubbles        *int   `yaml:"maxBubbles"`
+	BurstMaxRunes     *int   `yaml:"burstMaxRunes"`
+	StripCasualPeriod *bool  `yaml:"stripCasualPeriod"`
+	MinDelayMS        *int   `yaml:"minDelayMs"`
+	PerRuneDelayMS    *int   `yaml:"perRuneDelayMs"`
+	MaxDelayMS        *int   `yaml:"maxDelayMs"`
+}
+
+type humanLikeMoodYAML struct {
+	Enabled                  *bool    `yaml:"enabled"`
+	ValenceHalfLifeHours     *float64 `yaml:"valenceHalfLifeHours"`
+	PlayfulnessHalfLifeHours *float64 `yaml:"playfulnessHalfLifeHours"`
+}
+
 type mcpServerYAML struct {
 	Enabled        *bool             `yaml:"enabled"`
 	Transport      string            `yaml:"transport"`
@@ -224,6 +260,10 @@ func buildSnapshot(
 	if err != nil {
 		return nil, err
 	}
+	humanLikeCfg, err := parseHumanLikeConfig(doc.HumanLike, catalog)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Snapshot{
 		Root:      root,
@@ -238,7 +278,151 @@ func buildSnapshot(
 		Skills:    skillsCfg,
 		Rooms:     roomsCfg,
 		MCP:       mcpCfg,
+		HumanLike: humanLikeCfg,
 	}, nil
+}
+
+func parseHumanLikeConfig(raw *humanLikeYAML, catalog *core.ModelCatalog) (HumanLikeConfig, error) {
+	cfg := HumanLikeConfig{
+		Enabled: true,
+		Delivery: HumanLikeDeliveryConfig{
+			Mode:              HumanLikeDeliveryAuto,
+			MaxBubbles:        defaultHumanMaxBubbles,
+			BurstMaxRunes:     defaultHumanBurstMaxRunes,
+			StripCasualPeriod: true,
+			MinDelayMS:        defaultHumanMinDelayMS,
+			PerRuneDelayMS:    defaultHumanPerRuneDelayMS,
+			MaxDelayMS:        defaultHumanMaxDelayMS,
+		},
+		Mood: HumanLikeMoodConfig{
+			Enabled:                  true,
+			ValenceHalfLifeHours:     defaultValenceHalfLifeHours,
+			PlayfulnessHalfLifeHours: defaultPlayfulnessHalfLifeHours,
+		},
+	}
+	if raw == nil {
+		return cfg, nil
+	}
+	if raw.Enabled != nil {
+		cfg.Enabled = *raw.Enabled
+	}
+	if ref := strings.TrimSpace(raw.UtilityModel); ref != "" {
+		if _, err := catalog.ResolveRef(ref, ""); err != nil {
+			return HumanLikeConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("humanlike.utilityModel 指向未配置的模型 %q。", ref),
+				fmt.Errorf("unknown humanlike.utilityModel %q: %w", ref, err),
+			)
+		}
+		cfg.UtilityModel = ref
+	}
+	if raw.Delivery != nil {
+		if m := strings.ToLower(strings.TrimSpace(raw.Delivery.Mode)); m != "" {
+			switch HumanLikeDeliveryMode(m) {
+			case HumanLikeDeliveryAuto, HumanLikeDeliveryBurst, HumanLikeDeliveryStream:
+				cfg.Delivery.Mode = HumanLikeDeliveryMode(m)
+			default:
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					fmt.Sprintf("humanlike.delivery.mode 仅支持 auto、burst 或 stream，当前为 %q。", m),
+					fmt.Errorf("invalid humanlike.delivery.mode %q", m),
+				)
+			}
+		}
+		if raw.Delivery.MaxBubbles != nil {
+			v := *raw.Delivery.MaxBubbles
+			if v < 1 || v > maxHumanMaxBubbles {
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					fmt.Sprintf("humanlike.delivery.maxBubbles 必须在 1 到 %d 之间。", maxHumanMaxBubbles),
+					fmt.Errorf("humanlike.delivery.maxBubbles %d out of range", v),
+				)
+			}
+			cfg.Delivery.MaxBubbles = v
+		}
+		if raw.Delivery.BurstMaxRunes != nil {
+			v := *raw.Delivery.BurstMaxRunes
+			if v < minHumanBurstMaxRunes || v > maxHumanBurstMaxRunes {
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					fmt.Sprintf(
+						"humanlike.delivery.burstMaxRunes 必须在 %d 到 %d 之间。",
+						minHumanBurstMaxRunes,
+						maxHumanBurstMaxRunes,
+					),
+					fmt.Errorf("humanlike.delivery.burstMaxRunes %d out of range", v),
+				)
+			}
+			cfg.Delivery.BurstMaxRunes = v
+		}
+		if raw.Delivery.StripCasualPeriod != nil {
+			cfg.Delivery.StripCasualPeriod = *raw.Delivery.StripCasualPeriod
+		}
+		if raw.Delivery.MinDelayMS != nil {
+			v := *raw.Delivery.MinDelayMS
+			if v < 0 || v > maxHumanDelayLimitMS {
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					"humanlike.delivery.minDelayMs 超出合理范围。",
+					fmt.Errorf("humanlike.delivery.minDelayMs %d out of range", v),
+				)
+			}
+			cfg.Delivery.MinDelayMS = v
+		}
+		if raw.Delivery.PerRuneDelayMS != nil {
+			v := *raw.Delivery.PerRuneDelayMS
+			if v < 0 || v > 500 {
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					"humanlike.delivery.perRuneDelayMs 必须在 0 到 500 之间。",
+					fmt.Errorf("humanlike.delivery.perRuneDelayMs %d out of range", v),
+				)
+			}
+			cfg.Delivery.PerRuneDelayMS = v
+		}
+		if raw.Delivery.MaxDelayMS != nil {
+			v := *raw.Delivery.MaxDelayMS
+			if v < 0 || v > maxHumanDelayLimitMS {
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					"humanlike.delivery.maxDelayMs 超出合理范围。",
+					fmt.Errorf("humanlike.delivery.maxDelayMs %d out of range", v),
+				)
+			}
+			cfg.Delivery.MaxDelayMS = v
+		}
+		if cfg.Delivery.MaxDelayMS < cfg.Delivery.MinDelayMS {
+			cfg.Delivery.MaxDelayMS = cfg.Delivery.MinDelayMS
+		}
+	}
+	if raw.Mood != nil {
+		if raw.Mood.Enabled != nil {
+			cfg.Mood.Enabled = *raw.Mood.Enabled
+		}
+		if raw.Mood.ValenceHalfLifeHours != nil {
+			v := *raw.Mood.ValenceHalfLifeHours
+			if v <= 0 || v > 168 {
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					"humanlike.mood.valenceHalfLifeHours 必须在 (0, 168] 之间。",
+					fmt.Errorf("invalid valenceHalfLifeHours %v", v),
+				)
+			}
+			cfg.Mood.ValenceHalfLifeHours = v
+		}
+		if raw.Mood.PlayfulnessHalfLifeHours != nil {
+			v := *raw.Mood.PlayfulnessHalfLifeHours
+			if v <= 0 || v > 168 {
+				return HumanLikeConfig{}, core.NewError(
+					core.ErrInvalidInput,
+					"humanlike.mood.playfulnessHalfLifeHours 必须在 (0, 168] 之间。",
+					fmt.Errorf("invalid playfulnessHalfLifeHours %v", v),
+				)
+			}
+			cfg.Mood.PlayfulnessHalfLifeHours = v
+		}
+	}
+	return cfg, nil
 }
 
 func parseWorkDir(homeDir, raw string) (string, error) {

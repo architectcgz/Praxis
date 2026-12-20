@@ -19,6 +19,7 @@ type DataRoot struct {
 	AgentsDir      string
 	SkillsDir      string
 	StickersDir    string
+	HumanLikeDir   string
 	MemoryDir      string
 	TranscriptsDir string
 	ToolOutputDir  string
@@ -59,6 +60,7 @@ func ResolveDataRoot(override string) (DataRoot, error) {
 		AgentsDir:      filepath.Join(absRoot, "agents"),
 		SkillsDir:      filepath.Join(absRoot, "skills"),
 		StickersDir:    filepath.Join(absRoot, "stickers"),
+		HumanLikeDir:   filepath.Join(absRoot, "humanlike"),
 		MemoryDir:      filepath.Join(absRoot, "memory"),
 		TranscriptsDir: filepath.Join(absRoot, "transcripts"),
 		ToolOutputDir:  filepath.Join(absRoot, "tmp", "tool-output"),
@@ -75,6 +77,7 @@ func (d DataRoot) ensureDirectories() error {
 		d.AgentsDir,
 		d.SkillsDir,
 		d.StickersDir,
+		d.HumanLikeDir,
 		d.MemoryDir,
 		d.TranscriptsDir,
 		d.ToolOutputDir,

@@ -229,6 +229,26 @@ func inspectLoadedSnapshot(
 		)
 	}
 
+	if snap.HumanLike.Enabled {
+		utilRef := snap.HumanLike.UtilityModel
+		if utilRef == "" {
+			utilRef = "defaultModel"
+		}
+		add(
+			"humanlike",
+			CheckPass,
+			fmt.Sprintf(
+				"enabled (delivery=%s, maxBubbles=%d, mood=%t, utility=%s)",
+				snap.HumanLike.Delivery.Mode,
+				snap.HumanLike.Delivery.MaxBubbles,
+				snap.HumanLike.Mood.Enabled,
+				utilRef,
+			),
+		)
+	} else {
+		add("humanlike", CheckInfo, "disabled")
+	}
+
 	if snap.Telegram.Enabled {
 		ownerState := "owner via /bind"
 		if snap.Telegram.OwnerUserID != "" {

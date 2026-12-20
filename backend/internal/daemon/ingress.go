@@ -235,7 +235,7 @@ func (s *Service) tryHandleGroupControl(
 		return true
 
 	case "/help", "/new", "/cd", "/model", "/mode", "/compact",
-		"/schedules", "/mcp", "/skills", "/memory", "/reload", "/status":
+		"/schedules", "/mcp", "/skills", "/memory", "/humanlike", "/reload", "/status":
 		s.launchBG(func(ctx context.Context) {
 			s.handleControl(ctx, roomID, msg.ReplyTo(), cleanText)
 		})

@@ -63,6 +63,8 @@ func (s *Service) handleControl(
 		reply = s.controlSkills(ctx, roomID)
 	case "/memory":
 		reply = s.controlMemory(ctx, roomID)
+	case "/humanlike":
+		reply = s.controlHumanLike(fields[1:])
 	case "/reload":
 		reply = s.controlReload(ctx)
 	case "/status":
@@ -94,6 +96,7 @@ func controlsHelpText() string {
 /mcp [reconnect <名称>] - 查看 MCP 服务健康状态或手动重连
 /skills - 查看当前房间主智能体绑定的可用技能目录
 /memory - 查看当前作用域可见的长期记忆文件清单
+/humanlike [on|off|default|status] - 查看或切换拟人陪伴子系统与当前心境
 /reload - 原子热重载 config.yaml、人设、技能与 MCP 配置
 /status - 查看渠道、主人绑定、当前房间状态、模型、审批与定时任务
 /help - 显示本帮助`)
@@ -723,4 +726,29 @@ func (s *Service) proactiveLocation() *time.Location {
 		return snap.Proactive.Location
 	}
 	return time.Local
+}
+
+func (s *Service) controlHumanLike(args []string) string {
+	if s.deps.HumanLike == nil {
+		return "HumanLike 拟人子系统未初始化。"
+	}
+	now := time.Now().In(s.proactiveLocation())
+	if len(args) == 0 || strings.EqualFold(args[0], "status") {
+		return s.deps.HumanLike.StatusText(now)
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "on", "enable":
+		v := true
+		s.deps.HumanLike.SetEnabledOverride(&v)
+		return "已临时开启 HumanLike 拟人陪伴子系统。\n" + s.deps.HumanLike.StatusText(now)
+	case "off", "disable":
+		v := false
+		s.deps.HumanLike.SetEnabledOverride(&v)
+		return "已临时关闭 HumanLike 拟人陪伴子系统（切回标准工作助手输出模式）。"
+	case "default", "reset":
+		s.deps.HumanLike.SetEnabledOverride(nil)
+		return "已恢复跟随 config.yaml 中的 humanlike.enabled 配置。\n" + s.deps.HumanLike.StatusText(now)
+	default:
+		return "用法：/humanlike [status|on|off|default]"
+	}
 }

@@ -143,6 +143,41 @@ type MCPConfig struct {
 	Servers []MCPServerConfig
 }
 
+// HumanLikeDeliveryMode 控制私聊出站节奏策略：auto（闲聊连发+技术流式）、burst（始终分条）或 stream（始终流式）。
+type HumanLikeDeliveryMode string
+
+const (
+	HumanLikeDeliveryAuto   HumanLikeDeliveryMode = "auto"
+	HumanLikeDeliveryBurst  HumanLikeDeliveryMode = "burst"
+	HumanLikeDeliveryStream HumanLikeDeliveryMode = "stream"
+)
+
+// HumanLikeDeliveryConfig 保存闲聊多气泡拆句、去句号与拟人打字停顿参数。
+type HumanLikeDeliveryConfig struct {
+	Mode              HumanLikeDeliveryMode
+	MaxBubbles        int
+	BurstMaxRunes     int
+	StripCasualPeriod bool
+	MinDelayMS        int
+	PerRuneDelayMS    int
+	MaxDelayMS        int
+}
+
+// HumanLikeMoodConfig 保存情绪状态机开关与指数半衰期参数。
+type HumanLikeMoodConfig struct {
+	Enabled                  bool
+	ValenceHalfLifeHours     float64
+	PlayfulnessHalfLifeHours float64
+}
+
+// HumanLikeConfig 保存独立拟人陪伴子系统的总开关、后台模型、出站节奏与情绪状态配置。
+type HumanLikeConfig struct {
+	Enabled      bool
+	UtilityModel string
+	Delivery     HumanLikeDeliveryConfig
+	Mood         HumanLikeMoodConfig
+}
+
 // Snapshot 是配置加载并交叉校验完成后的全进程不可变配置快照，运行期可无锁读取。
 type Snapshot struct {
 	Root      DataRoot
@@ -157,6 +192,7 @@ type Snapshot struct {
 	Skills    SkillsConfig
 	Rooms     RoomsConfig
 	MCP       MCPConfig
+	HumanLike HumanLikeConfig
 }
 
 // Holder 以 atomic.Pointer 包装不可变配置快照，支持热路径无锁读取与 /reload 原子切换。

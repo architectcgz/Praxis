@@ -19,6 +19,7 @@ import (
 	"praxis/internal/channel/telegram"
 	"praxis/internal/config"
 	"praxis/internal/engine"
+	"praxis/internal/humanlike"
 	"praxis/internal/mcp"
 	"praxis/internal/memory"
 	"praxis/internal/proactive"
@@ -67,6 +68,7 @@ type Dependencies struct {
 	MCP         *mcp.Manager
 	Engine      *engine.Engine
 	Proactive   *proactive.Scheduler
+	HumanLike   *humanlike.Service
 	Channels    []channel.Channel
 	BotIdentity BotIdentityFunc
 	Reload      ReloadFunc
@@ -408,16 +410,36 @@ func (s *Service) runTurn(
 		return
 	}
 
-	var stream *channel.ThrottledStream
-	if s.streamEnabled(target) {
-		interval, maxRunes := s.streamParams(target.Channel)
+	var (
+		stream         *channel.ThrottledStream
+		deferredStream bool
+		hlCfg          config.HumanLikeConfig
+	)
+	if s.deps.HumanLike != nil {
+		hlCfg = s.deps.HumanLike.Config()
+	}
+	useHumanBurst := !target.IsGroup &&
+		target.Channel != "console" &&
+		hlCfg.Enabled &&
+		hlCfg.Delivery.Mode != config.HumanLikeDeliveryStream
+
+	interval, maxRunes := s.streamParams(target.Channel)
+	if useHumanBurst {
+		deferredStream = s.streamEnabled(target)
+	} else if s.streamEnabled(target) {
 		stream = channel.NewThrottledStream(ctx, ch, target, interval, maxRunes)
 	}
 
 	display := &turnDisplay{
-		svc:    s,
-		target: target,
-		stream: stream,
+		svc:            s,
+		target:         target,
+		stream:         stream,
+		deferredStream: deferredStream,
+		streamCtx:      ctx,
+		ch:             ch,
+		streamInterval: interval,
+		streamMaxRunes: maxRunes,
+		deliveryCfg:    hlCfg.Delivery,
 	}
 
 	s.clearQueuedSticker(roomID)
@@ -429,6 +451,7 @@ func (s *Service) runTurn(
 		ExtraSystemHint: extraHint,
 		OnEvent:         display.handleEvent,
 	})
+	stream = display.activeStream()
 
 	// 群聊中选择 [PASS] 静默退场时仅关闭流控协程，不外发任何消息。
 	if target.IsGroup && outcome.Passed && err == nil {
@@ -495,6 +518,30 @@ func (s *Service) runTurn(
 				"error", finishErr,
 			)
 		}
+	} else if useHumanBurst && !display.sawWorkTool() && notice == "" {
+		maxBubbles := hlCfg.Delivery.MaxBubbles
+		if target.Channel == "qq" {
+			qqCap := 4
+			if hasSticker {
+				qqCap = 3
+			}
+			maxBubbles = min(maxBubbles, qqCap)
+		}
+		bubbles := humanlike.PlanBurst(reply, maxBubbles, hlCfg.Delivery)
+		for _, bubble := range bubbles {
+			if bubble.Delay > 0 && !s.waitTurnPause(ctx, bubble.Delay) {
+				break
+			}
+			if sendErr := s.sendReply(sendCtx, target, bubble.Text); sendErr != nil {
+				slog.Warn(
+					"send burst bubble failed",
+					"channel", target.Channel,
+					"roomId", roomID,
+					"error", sendErr,
+				)
+				break
+			}
+		}
 	} else if sendErr := s.sendReply(sendCtx, target, reply); sendErr != nil {
 		slog.Warn(
 			"send turn reply failed",
@@ -505,6 +552,9 @@ func (s *Service) runTurn(
 	}
 
 	if hasSticker {
+		if useHumanBurst {
+			_ = s.waitTurnPause(ctx, humanlike.StickerPause())
+		}
 		if imgErr := s.sendImage(sendCtx, target, sticker.fileName, sticker.data); imgErr != nil {
 			slog.Warn(
 				"send turn sticker failed",
@@ -513,6 +563,26 @@ func (s *Service) runTurn(
 				"error", imgErr,
 			)
 		}
+	}
+
+	if !target.IsGroup && roomID == core.DefaultC2CRoomID && err == nil && s.deps.HumanLike != nil {
+		s.deps.HumanLike.ObserveC2CTurn(s.runCtx, text, reply)
+	}
+}
+
+func (s *Service) waitTurnPause(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-s.runCtx.Done():
+		return false
 	}
 }
 
@@ -554,20 +624,39 @@ func (a *turnAccumulator) text() string {
 	return strings.TrimSpace(a.buf.String())
 }
 
-// turnDisplay 投影单智能体多轮流式事件，私聊与 Telegram 群聊统一复用节流刷出与审批提示。
+// turnDisplay 投影单智能体多轮流式事件，支持在闲聊分条与技术流式之间按内容自动升级切换。
 type turnDisplay struct {
-	svc    *Service
-	target channel.OutboundTarget
-	stream *channel.ThrottledStream
+	svc            *Service
+	target         channel.OutboundTarget
+	deferredStream bool
+	streamCtx      context.Context
+	ch             channel.Channel
+	streamInterval time.Duration
+	streamMaxRunes int
+	deliveryCfg    config.HumanLikeDeliveryConfig
 
-	mu  sync.Mutex
-	acc turnAccumulator
+	mu          sync.Mutex
+	stream      *channel.ThrottledStream
+	hasWorkTool bool
+	acc         turnAccumulator
 }
 
 func (d *turnDisplay) fullText() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.acc.text()
+}
+
+func (d *turnDisplay) activeStream() *channel.ThrottledStream {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stream
+}
+
+func (d *turnDisplay) sawWorkTool() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hasWorkTool
 }
 
 func (d *turnDisplay) handleEvent(ev core.StreamEvent) {
@@ -580,9 +669,20 @@ func (d *turnDisplay) handleEvent(ev core.StreamEvent) {
 	case core.EventTextDelta:
 		d.mu.Lock()
 		display := d.acc.appendDelta(ev.Text)
+		if d.stream == nil && d.deferredStream && display != "" &&
+			humanlike.ShouldStreamImmediate(display, d.deliveryCfg, d.hasWorkTool) {
+			d.stream = channel.NewThrottledStream(
+				d.streamCtx,
+				d.ch,
+				d.target,
+				d.streamInterval,
+				d.streamMaxRunes,
+			)
+		}
+		stream := d.stream
 		d.mu.Unlock()
-		if d.stream != nil && display != "" {
-			d.stream.Push(display)
+		if stream != nil && display != "" {
+			stream.Push(display)
 		}
 
 	case core.EventToolState:
@@ -594,9 +694,25 @@ func (d *turnDisplay) handleEvent(ev core.StreamEvent) {
 			"step", ev.ToolStep,
 			"ok", ev.ToolOK,
 		)
+		if isWorkToolName(ev.ToolName) {
+			d.mu.Lock()
+			d.hasWorkTool = true
+			d.mu.Unlock()
+		}
 
 	case core.EventApprovalRequired:
 		d.svc.deliverApprovalPrompt(ev, d.target)
+	}
+}
+
+func isWorkToolName(name string) bool {
+	switch name {
+	case "sticker_send", "sticker_save",
+		"memory_read", "memory_write", "memory_search", "memory_delete",
+		"schedule_create", "schedule_list", "schedule_delete":
+		return false
+	default:
+		return name != ""
 	}
 }
 
