@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,28 +24,26 @@ const (
 	defaultHumanSpeaker   = "主人"
 )
 
-// UserTurn 描述投递至房间邮箱的一条人类输入及其可选 @ 路由与流式回调。
+// ObservedMessage 描述群聊中未指向本机器人的旁观消息，仅同步上下文而不触发模型调用。
+type ObservedMessage struct {
+	Speaker string
+	Text    string
+	At      time.Time
+}
+
+// UserTurn 描述投递至房间邮箱的一条触发消息及其发言人、附加系统提示与流式回调。
 type UserTurn struct {
+	Speaker         string
 	Text            string
-	MentionedAgents []string
+	ExtraSystemHint string
 	OnEvent         func(core.StreamEvent)
 }
 
-// AgentReply 记录单轮对话中单个智能体产出的最终文本与消耗统计。
-type AgentReply struct {
-	AgentID   string
-	Speaker   string
-	RunID     string
-	Text      string
-	Outcome   string
-	LatencyMS int64
-	Usage     core.Usage
-}
-
-// TurnOutcome 汇总单次 UserTurn 执行后所有发言智能体的答复列表。
+// TurnOutcome 汇总单次 UserTurn 在房间内单智能体执行后的最终文本、静默退场标记与终态。
 type TurnOutcome struct {
-	RoomID  string
-	Replies []AgentReply
+	Text    string
+	Outcome string
+	Passed  bool
 }
 
 // HeartbeatTick 描述投递至 c2c-main 邮箱的一次主动关怀心跳检查任务。
@@ -58,11 +55,9 @@ type HeartbeatTick struct {
 	Deliver        func(ctx context.Context, text string) error
 }
 
-// HeartbeatOutcome 描述单次主动关怀检查是否真正开口推送及对应 RunID。
+// HeartbeatOutcome 描述单次主动关怀检查是否真正开口推送。
 type HeartbeatOutcome struct {
-	Sent  bool
-	Text  string
-	RunID string
+	Sent bool
 }
 
 // CompactOutcome 描述手动 /compact 压缩的结果与前后估算 Token 数。
@@ -73,8 +68,8 @@ type CompactOutcome struct {
 	FlushedMemory bool
 }
 
-// JobSummaryDelivery 描述定时任务完成后注入目标房间的精简回执载荷。
-type JobSummaryDelivery struct {
+// jobSummaryDelivery 描述定时任务完成后注入目标房间的精简回执载荷。
+type jobSummaryDelivery struct {
 	ScheduleID   string
 	ScheduleName string
 	RunID        string
@@ -88,6 +83,7 @@ type roomTaskKind uint8
 
 const (
 	taskUserTurn roomTaskKind = iota + 1
+	taskObserveMessage
 	taskHeartbeatTick
 	taskCompactSegment
 	taskResetSegment
@@ -102,12 +98,13 @@ type roomTask struct {
 	kind         roomTaskKind
 	ctx          context.Context
 	userTurn     UserTurn
+	observed     ObservedMessage
 	heartbeat    HeartbeatTick
 	focus        string
 	workDir      string
 	approvalMode *core.ApprovalMode
 	modelRef     string
-	jobSummary   JobSummaryDelivery
+	jobSummary   jobSummaryDelivery
 
 	turnReply      chan turnReplyMsg
 	heartbeatReply chan heartbeatReplyMsg
@@ -142,7 +139,6 @@ type Room struct {
 	engine *Engine
 	inbox  chan roomTask
 	done   chan struct{}
-	floor  *floorController
 
 	// 以下字段仅由房间单协程读写，无需加锁。
 	meta             core.RoomMeta
@@ -191,17 +187,11 @@ func (e *Engine) newRoom(
 	activeRecords []core.TranscriptRecord,
 ) *Room {
 	now := time.Now().UTC()
-	var floor *floorController
-	if meta.Kind == core.RoomGroup {
-		floor = newFloorController()
-	}
-
 	return &Room{
 		id:            meta.ID,
 		engine:        e,
 		inbox:         make(chan roomTask, defaultRoomInboxCap),
 		done:          make(chan struct{}),
-		floor:         floor,
 		meta:          cloneRoomMeta(meta),
 		log:           roomLog,
 		activeRecords: activeRecords,
@@ -215,7 +205,7 @@ func (e *Engine) newRoom(
 	}
 }
 
-// submitUserTurn 将人类消息投递至房间邮箱；群聊房间投递前立即抢占排队的智能体接力。
+// submitUserTurn 将触发消息投递至房间邮箱并等待单智能体执行完成。
 func (r *Room) submitUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, error) {
 	if strings.TrimSpace(turn.Text) == "" {
 		return TurnOutcome{}, core.NewError(
@@ -223,9 +213,6 @@ func (r *Room) submitUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 			"发送内容不能为空。",
 			errors.New("user turn text is empty"),
 		)
-	}
-	if r.floor != nil {
-		r.floor.preempt()
 	}
 	reply := make(chan turnReplyMsg, 1)
 	task := roomTask{
@@ -244,6 +231,31 @@ func (r *Room) submitUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 		return TurnOutcome{}, roomClosedError(r.id)
 	case <-ctx.Done():
 		return TurnOutcome{}, ctx.Err()
+	}
+}
+
+// observeMessage 将群聊旁观消息投递至房间邮箱串行落盘，不触发模型推理。
+func (r *Room) observeMessage(ctx context.Context, msg ObservedMessage) error {
+	if strings.TrimSpace(msg.Text) == "" {
+		return nil
+	}
+	reply := make(chan error, 1)
+	task := roomTask{
+		kind:     taskObserveMessage,
+		ctx:      ctx,
+		observed: msg,
+		errReply: reply,
+	}
+	if err := r.enqueue(ctx, task); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-r.done:
+		return roomClosedError(r.id)
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -387,7 +399,7 @@ func (r *Room) changeActiveModel(ctx context.Context, modelRef string) error {
 }
 
 // deliverJobSummary 在房间邮箱内串行追加单条精简的定时任务完成摘要。
-func (r *Room) deliverJobSummary(ctx context.Context, summary JobSummaryDelivery) error {
+func (r *Room) deliverJobSummary(ctx context.Context, summary jobSummaryDelivery) error {
 	reply := make(chan error, 1)
 	task := roomTask{
 		kind:       taskDeliverJobSummary,
@@ -408,11 +420,8 @@ func (r *Room) deliverJobSummary(ctx context.Context, summary JobSummaryDelivery
 	}
 }
 
-// cancelActive 无阻塞取消当前正在运行的轮次并清空群聊排队的后续接力。
+// cancelActive 无阻塞取消当前正在运行的轮次。
 func (r *Room) cancelActive() bool {
-	if r.floor != nil {
-		r.floor.preempt()
-	}
 	r.ctrlMu.Lock()
 	cancel := r.activeCancel
 	r.ctrlMu.Unlock()
@@ -522,6 +531,8 @@ func (r *Room) handleTask(task roomTask) {
 	case taskUserTurn:
 		out, err := r.handleUserTurn(task.ctx, task.userTurn)
 		task.turnReply <- turnReplyMsg{out: out, err: err}
+	case taskObserveMessage:
+		task.errReply <- r.handleObserveMessage(task.observed)
 	case taskHeartbeatTick:
 		out, err := r.handleHeartbeatTick(task.ctx, task.heartbeat)
 		task.heartbeatReply <- heartbeatReplyMsg{out: out, err: err}
@@ -542,6 +553,38 @@ func (r *Room) handleTask(task roomTask) {
 	}
 }
 
+func (r *Room) handleObserveMessage(msg ObservedMessage) error {
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		return nil
+	}
+	at := msg.At
+	if at.IsZero() {
+		at = time.Now().UTC()
+	} else {
+		at = at.UTC()
+	}
+	speaker := strings.TrimSpace(msg.Speaker)
+	if speaker == "" {
+		speaker = defaultHumanSpeaker
+	}
+	rec := core.TranscriptRecord{
+		Kind:    core.RecordMessage,
+		At:      at,
+		Role:    core.RoleUser,
+		Speaker: speaker,
+		Origin:  core.OriginGroupObserve,
+		Blocks:  []core.ContentBlock{core.TextBlock(text)},
+	}
+	written, err := r.log.AppendAndSync(rec)
+	if err != nil {
+		return err
+	}
+	r.activeRecords = append(r.activeRecords, written)
+	r.touchActivity()
+	return nil
+}
+
 func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return TurnOutcome{}, err
@@ -556,36 +599,19 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 	}()
 
 	snap := r.engine.snapshot()
-	members := resolveRoomMembers(snapshotAgents(snap), r.meta.Members)
-	if len(members) == 0 {
-		return TurnOutcome{}, core.NewError(
-			core.ErrNotFound,
-			"当前房间没有可用的智能体成员。",
-			errors.New("no available agent members in room"),
-		)
-	}
+	agent := resolvePrimaryAgent(snapshotAgents(snap))
 
-	var (
-		queue     []string
-		reason    string
-		preempted <-chan struct{}
-	)
-	if r.meta.Kind == core.RoomGroup && r.floor != nil {
-		preempted = r.floor.beginTurn()
-		queue, reason = selectInitialSpeakers(turn.MentionedAgents, turn.Text, members)
-	} else {
-		queue = []string{members[0].ID}
-		reason = "c2c_primary"
+	speaker := strings.TrimSpace(turn.Speaker)
+	if speaker == "" {
+		speaker = defaultHumanSpeaker
 	}
-
 	userRec := core.TranscriptRecord{
-		Kind:     core.RecordMessage,
-		At:       time.Now().UTC(),
-		Role:     core.RoleUser,
-		Speaker:  defaultHumanSpeaker,
-		Origin:   core.OriginUser,
-		Mentions: slices.Clone(queue),
-		Blocks:   []core.ContentBlock{core.TextBlock(turn.Text)},
+		Kind:    core.RecordMessage,
+		At:      time.Now().UTC(),
+		Role:    core.RoleUser,
+		Speaker: speaker,
+		Origin:  core.OriginUser,
+		Blocks:  []core.ContentBlock{core.TextBlock(turn.Text)},
 	}
 	writtenUser, err := r.log.AppendAndSync(userRec)
 	if err != nil {
@@ -594,138 +620,53 @@ func (r *Room) handleUserTurn(ctx context.Context, turn UserTurn) (TurnOutcome, 
 	r.activeRecords = append(r.activeRecords, writtenUser)
 	r.touchActivity()
 
-	maxHops := 1
-	var replyPace time.Duration
-	if r.meta.Kind == core.RoomGroup {
-		maxHops = 4
-		if snap != nil {
-			if snap.Rooms.DefaultMaxHops > 0 {
-				maxHops = snap.Rooms.DefaultMaxHops
-			}
-			replyPace = snap.Rooms.ReplyPace
-		}
+	runID := platform.NewRunID()
+	runRes, prepErr := r.executeAgentRun(
+		turnCtx,
+		snap,
+		agent,
+		turn,
+		runID,
+		r.meta.Kind == core.RoomGroup,
+	)
+	if prepErr != nil {
+		return TurnOutcome{}, prepErr
 	}
+	r.activeRecords = runRes.ActiveRecords
+	r.lastCompactedSeq = runRes.LastCompactedSeq
 
-	memberByID := make(map[string]core.AgentDefinition, len(members))
-	for _, m := range members {
-		memberByID[m.ID] = m
-	}
-
-	outcome := TurnOutcome{RoomID: r.id}
-	hop := 0
-	prevAgent := ""
-
-	for len(queue) > 0 && hop < maxHops {
-		if turnCtx.Err() != nil || isClosed(preempted) {
-			break
-		}
-		agentID := queue[0]
-		queue = queue[1:]
-
-		agent, ok := memberByID[agentID]
-		if !ok {
-			continue
-		}
-
-		if hop > 0 && r.floor != nil {
-			if !waitPace(turnCtx, replyPace, preempted) {
-				break
-			}
-		}
-
-		hop++
-		origin := core.OriginUser
-		if hop > 1 {
-			origin = core.OriginHandoff
-		}
-		runID := platform.NewRunID()
-		if r.meta.Kind == core.RoomGroup {
-			_, _ = r.log.Append(core.TranscriptRecord{
-				Kind:       core.RecordTrace,
-				At:         time.Now().UTC(),
-				RunID:      runID,
-				AgentID:    agent.ID,
-				TraceEvent: "floor",
-				TraceData: map[string]any{
-					"from":   prevAgent,
-					"to":     agent.ID,
-					"reason": reason,
-					"hop":    hop,
-				},
-			})
-		}
-
-		runRes, prepErr := r.executeAgentRun(
-			turnCtx,
-			snap,
-			agent,
-			members,
-			turn,
-			runID,
-			origin,
-			r.meta.Kind == core.RoomGroup && hop > 1,
-		)
-		if prepErr != nil {
-			return outcome, prepErr
-		}
-		r.activeRecords = runRes.ActiveRecords
-		r.lastCompactedSeq = runRes.LastCompactedSeq
-
-		if runRes.Passed {
-			_, _ = r.log.Append(core.TranscriptRecord{
-				Kind:       core.RecordTrace,
-				At:         time.Now().UTC(),
-				RunID:      runID,
-				AgentID:    agent.ID,
-				TraceEvent: "floor",
-				TraceData: map[string]any{
-					"from":   agent.ID,
-					"reason": "pass",
-					"hop":    hop,
-				},
-			})
-			prevAgent = agent.ID
-			continue
-		}
-
-		outcome.Replies = append(outcome.Replies, AgentReply{
-			AgentID:   runRes.AgentID,
-			Speaker:   runRes.Speaker,
-			RunID:     runRes.RunID,
-			Text:      runRes.FinalText,
-			Outcome:   runRes.Outcome,
-			LatencyMS: runRes.LatencyMS,
-			Usage:     runRes.Usage,
+	if runRes.Passed {
+		_, _ = r.log.Append(core.TranscriptRecord{
+			Kind:       core.RecordTrace,
+			At:         time.Now().UTC(),
+			RunID:      runID,
+			AgentID:    agent.ID,
+			TraceEvent: "group_pass",
+			TraceData: map[string]any{
+				"reason": "pass",
+			},
 		})
-
-		if runRes.Err != nil {
-			return outcome, runRes.Err
-		}
-
-		if r.meta.Kind == core.RoomGroup && r.floor != nil && hop < maxHops && !isClosed(preempted) {
-			handoffs := extractMentions(runRes.FinalText, agent.ID, members)
-			for _, targetID := range handoffs {
-				if !slices.Contains(queue, targetID) {
-					queue = append(queue, targetID)
-					reason = "agent_handoff"
-				}
-			}
-		}
-		prevAgent = agent.ID
+		r.touchActivity()
+		return TurnOutcome{
+			Outcome: runRes.Outcome,
+			Passed:  true,
+		}, nil
 	}
 
 	r.touchActivity()
-	return outcome, turnCtx.Err()
+	return TurnOutcome{
+		Text:    runRes.FinalText,
+		Outcome: runRes.Outcome,
+		Passed:  false,
+	}, runRes.Err
 }
 
 func (r *Room) executeAgentRun(
 	ctx context.Context,
 	snap *config.Snapshot,
 	agent core.AgentDefinition,
-	members []core.AgentDefinition,
 	turn UserTurn,
 	runID string,
-	origin string,
 	suppressPass bool,
 ) (runResult, error) {
 	catalog := snapshotCatalog(snap)
@@ -734,12 +675,12 @@ func (r *Room) executeAgentRun(
 		return runResult{}, err
 	}
 	built, err := r.engine.buildPrompt(ctx, PromptBuildRequest{
-		RoomID:     r.meta.ID,
-		RoomAlias:  r.meta.Alias,
-		RoomKind:   r.meta.Kind,
-		WorkDir:    r.meta.WorkDir,
-		Agent:      agent,
-		RoomRoster: members,
+		RoomID:    r.meta.ID,
+		RoomAlias: r.meta.Alias,
+		RoomKind:  r.meta.Kind,
+		WorkDir:   r.meta.WorkDir,
+		Agent:     agent,
+		ExtraNote: turn.ExtraSystemHint,
 	})
 	if err != nil {
 		return runResult{}, err
@@ -787,7 +728,7 @@ func (r *Room) executeAgentRun(
 		Tools:             toolSet,
 		AllowedSkillDirs:  built.AllowedSkillDirs,
 		DataRoot:          dataRoot,
-		Origin:            origin,
+		Origin:            core.OriginUser,
 		RunID:             runID,
 		TurnTimeout:       turnTimeout,
 		SuppressPassToken: suppressPass,
@@ -813,11 +754,10 @@ func (r *Room) handleHeartbeatTick(
 	}
 
 	snap := r.engine.snapshot()
-	members := resolveRoomMembers(snapshotAgents(snap), r.meta.Members)
-	if len(members) == 0 || r.engine.deps.Model == nil {
+	if r.engine.deps.Model == nil {
 		return HeartbeatOutcome{Sent: false}, nil
 	}
-	agent := members[0]
+	agent := resolvePrimaryAgent(snapshotAgents(snap))
 	model, err := resolveModel(snapshotCatalog(snap), r.meta.ActiveModel, agent.Model, agent.ReasoningLevel)
 	if err != nil {
 		return HeartbeatOutcome{Sent: false}, nil
@@ -944,9 +884,7 @@ func (r *Room) handleHeartbeatTick(
 	r.touchActivity()
 
 	return HeartbeatOutcome{
-		Sent:  true,
-		Text:  reply,
-		RunID: runID,
+		Sent: true,
 	}, nil
 }
 
@@ -959,22 +897,17 @@ func (r *Room) handleCompactSegment(ctx context.Context, focus string) (CompactO
 		)
 	}
 	snap := r.engine.snapshot()
-	members := resolveRoomMembers(snapshotAgents(snap), r.meta.Members)
-	if len(members) == 0 {
-		return CompactOutcome{}, nil
-	}
-	agent := members[0]
+	agent := resolvePrimaryAgent(snapshotAgents(snap))
 	model, err := resolveModel(snapshotCatalog(snap), r.meta.ActiveModel, agent.Model, agent.ReasoningLevel)
 	if err != nil {
 		return CompactOutcome{}, err
 	}
 	built, err := r.engine.buildPrompt(ctx, PromptBuildRequest{
-		RoomID:     r.meta.ID,
-		RoomAlias:  r.meta.Alias,
-		RoomKind:   r.meta.Kind,
-		WorkDir:    r.meta.WorkDir,
-		Agent:      agent,
-		RoomRoster: members,
+		RoomID:    r.meta.ID,
+		RoomAlias: r.meta.Alias,
+		RoomKind:  r.meta.Kind,
+		WorkDir:   r.meta.WorkDir,
+		Agent:     agent,
 	})
 	if err != nil {
 		return CompactOutcome{}, err
@@ -1137,7 +1070,7 @@ func (r *Room) handleChangeActiveModel(ctx context.Context, modelRef string) err
 	return nil
 }
 
-func (r *Room) handleDeliverJobSummary(summary JobSummaryDelivery) error {
+func (r *Room) handleDeliverJobSummary(summary jobSummaryDelivery) error {
 	line := strings.TrimSpace(summary.SummaryLine)
 	if line == "" {
 		return nil
@@ -1218,7 +1151,11 @@ func (r *Room) drainInbox() {
 				task.compactReply <- compactReplyMsg{err: closedErr}
 			case taskResetSegment:
 				task.resetReply <- resetReplyMsg{err: closedErr}
-			case taskChangeWorkDir, taskChangeApprovalMode, taskChangeActiveModel, taskDeliverJobSummary:
+			case taskObserveMessage,
+				taskChangeWorkDir,
+				taskChangeApprovalMode,
+				taskChangeActiveModel,
+				taskDeliverJobSummary:
 				task.errReply <- closedErr
 			}
 		default:
@@ -1425,9 +1362,6 @@ func cloneRoomMeta(meta core.RoomMeta) core.RoomMeta {
 	if meta.ApprovalMode != nil {
 		v := *meta.ApprovalMode
 		copied.ApprovalMode = &v
-	}
-	if len(meta.Members) > 0 {
-		copied.Members = slices.Clone(meta.Members)
 	}
 	return copied
 }

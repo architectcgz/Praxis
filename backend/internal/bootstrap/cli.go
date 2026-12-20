@@ -210,11 +210,37 @@ func inspectLoadedSnapshot(
 		),
 	)
 
-	enabledBots := snap.QQ.EnabledBots()
-	if len(enabledBots) == 0 {
-		add("qq_bots", CheckInfo, "0 enabled QQ bots (serve will fall back to local console)")
+	if snap.Telegram.Enabled {
+		ownerState := "owner via /bind"
+		if snap.Telegram.OwnerUserID != "" {
+			ownerState = "owner configured"
+		}
+		add(
+			"telegram",
+			CheckPass,
+			fmt.Sprintf(
+				"enabled (%s, allowed_groups=%d, max_bot_hops=%d)",
+				ownerState,
+				len(snap.Telegram.AllowedGroupIDs),
+				snap.Telegram.GroupMaxBotHops,
+			),
+		)
 	} else {
-		add("qq_bots", CheckPass, fmt.Sprintf("%d enabled QQ bot(s)", len(enabledBots)))
+		add("telegram", CheckInfo, "disabled")
+	}
+
+	if snap.QQ.Enabled {
+		mode := "prod"
+		if snap.QQ.Sandbox {
+			mode = "sandbox"
+		}
+		add("qq", CheckPass, fmt.Sprintf("enabled (single-bot, %s)", mode))
+	} else {
+		add("qq", CheckInfo, "disabled")
+	}
+
+	if !snap.Telegram.Enabled && !snap.QQ.Enabled {
+		add("channels", CheckInfo, "no IM channel enabled (serve will fall back to local console)")
 	}
 
 	enabledMCP := 0
@@ -252,13 +278,13 @@ func ReadStatus(ctx context.Context, dataDir string) (StatusSummary, error) {
 			summary.DefaultModel = snap.Catalog.DefaultChoice().Ref()
 		}
 		summary.AgentsCount = snap.Agents.Len()
-		summary.EnabledQQBots = len(snap.QQ.EnabledBots())
+		if snap.QQ.Enabled {
+			summary.EnabledQQBots = 1
+		}
 		summary.MCPServersCount = len(snap.MCP.Servers)
-		for _, bot := range snap.QQ.EnabledBots() {
-			if strings.TrimSpace(bot.OwnerOpenID) != "" {
-				summary.OwnerBound = true
-				break
-			}
+		if (snap.Telegram.Enabled && strings.TrimSpace(snap.Telegram.OwnerUserID) != "") ||
+			(snap.QQ.Enabled && strings.TrimSpace(snap.QQ.OwnerOpenID) != "") {
+			summary.OwnerBound = true
 		}
 	}
 
@@ -281,8 +307,11 @@ func ReadStatus(ctx context.Context, dataDir string) (StatusSummary, error) {
 				}
 			}
 			if !summary.OwnerBound {
-				if val, ok, err := db.GetState(ctx, "owner_openid"); err == nil && ok && strings.TrimSpace(val) != "" {
-					summary.OwnerBound = true
+				for _, key := range []string{"tg_owner_id", "qq_owner_openid", "owner_openid"} {
+					if val, ok, err := db.GetState(ctx, key); err == nil && ok && strings.TrimSpace(val) != "" {
+						summary.OwnerBound = true
+						break
+					}
 				}
 			}
 			_ = db.Close()

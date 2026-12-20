@@ -19,7 +19,7 @@ import (
 // mcpErrorMaxRunes 限制 /mcp 状态列表中单条断连错误的展示字符数。
 const mcpErrorMaxRunes = 120
 
-// handleControl 路由并执行全部 16 项显式斜杠控制与高危审批裁决指令，结果回复至 target。
+// handleControl 路由并执行全部显式斜杠控制与高危审批裁决指令，结果回复至 target。
 func (s *Service) handleControl(
 	ctx context.Context,
 	roomID string,
@@ -55,8 +55,8 @@ func (s *Service) handleControl(
 		reply = s.controlCompact(ctx, roomID, arg)
 	case "/schedules":
 		reply = s.controlSchedules(ctx, fields[1:])
-	case "/bindroom":
-		reply = s.controlBindRoom(ctx, target.IsGroup, fields[1:])
+	case "/bindgroup":
+		reply = s.controlBindGroup(ctx, target.IsGroup, fields[1:])
 	case "/mcp":
 		reply = s.controlMCP(fields[1:])
 	case "/skills":
@@ -90,12 +90,12 @@ func controlsHelpText() string {
 /mode [ask|auto|bypass|default] - 查看或切换高危工具审批策略
 /compact [关注点] - 手动触发上下文压缩与记忆提炼
 /schedules [delete|pause|resume <名称或ID>] - 查看或管理定时任务
-/bindroom [别名] - 生成 10 分钟群聊房间绑定码或查看已绑定群房间
+/bindgroup [别名] - 查看群聊房间；Telegram 群内可直接一步绑定，私聊可生成 QQ 群绑定码
 /mcp [reconnect <名称>] - 查看 MCP 服务健康状态或手动重连
-/skills - 查看当前房间智能体绑定的可用技能目录
+/skills - 查看当前房间主智能体绑定的可用技能目录
 /memory - 查看当前作用域可见的长期记忆文件清单
 /reload - 原子热重载 config.yaml、人设、技能与 MCP 配置
-/status - 查看当前房间状态、模型、审批、定时与锚点槽位
+/status - 查看渠道、主人绑定、当前房间状态、模型、审批与定时任务
 /help - 显示本帮助`)
 }
 
@@ -370,9 +370,9 @@ func (s *Service) controlSchedules(ctx context.Context, args []string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func (s *Service) controlBindRoom(ctx context.Context, isGroup bool, args []string) string {
+func (s *Service) controlBindGroup(ctx context.Context, isGroup bool, args []string) string {
 	if isGroup {
-		return "请在私聊或终端发送 /bindroom <别名> 生成 10 分钟绑定码，再到目标群内 @各机器人 发送 /bindroom <别名> <绑定码>。"
+		return "请在 Telegram 群内直接发送 /bindgroup [别名]，或在私聊发送 /bindgroup <别名> 生成 QQ 群绑定码。"
 	}
 	if len(args) == 0 {
 		return s.listGroupRooms(ctx)
@@ -380,7 +380,7 @@ func (s *Service) controlBindRoom(ctx context.Context, isGroup bool, args []stri
 
 	alias := strings.TrimSpace(args[0])
 	if !platform.ValidResourceName(alias) {
-		return "群聊房间别名仅支持字母、数字、连字符和下划线（不超过 64 字符）。"
+		return "群聊房间别名仅支持字母、数字、连字符和下划线（不超过 128 字符）。"
 	}
 
 	room, err := s.deps.DB.GetRoomByAlias(ctx, alias)
@@ -401,13 +401,15 @@ func (s *Service) controlBindRoom(ctx context.Context, isGroup bool, args []stri
 		return "生成群聊绑定码失败，请稍后重试。"
 	}
 	return fmt.Sprintf(
-		"已为群聊房间「%s」（%s）生成 10 分钟内可多次使用的绑定码：%s\n"+
-			"请在目标 QQ 群中同时 @需要加入该房间的机器人，并发送：\n/bindroom %s %s",
+		"已为群聊房间「%s」（%s）生成 10 分钟 QQ 群绑定码：%s\n"+
+			"- QQ 群内请 @机器人 发送：/bindgroup %s %s\n"+
+			"- Telegram 群内主人可直接发送：/bindgroup %s（或在 config.yaml 配置 telegram.allowedGroupIds）",
 		room.Alias,
 		room.ID,
 		ticket.code,
 		room.Alias,
 		ticket.code,
+		room.Alias,
 	)
 }
 
@@ -424,18 +426,22 @@ func (s *Service) listGroupRooms(ctx context.Context) string {
 		}
 		count++
 		bindings, _ := s.deps.DB.ListRoomBindings(ctx, room.ID)
-		var botIDs []string
+		var labels []string
 		for _, item := range bindings {
-			botIDs = append(botIDs, item.BotID)
+			labels = append(labels, fmt.Sprintf("%s:%s", item.ChannelType, item.ExternalChatID))
 		}
-		botText := "未绑定机器人"
-		if len(botIDs) > 0 {
-			botText = "已绑定机器人: " + strings.Join(botIDs, ", ")
+		bindText := "未绑定外部群"
+		if len(labels) > 0 {
+			bindText = "绑定: " + strings.Join(labels, ", ")
 		}
-		fmt.Fprintf(&b, "- %s (%s) | 成员: %s | %s\n", room.Alias, room.ID, strings.Join(room.Members, ", "), botText)
+		name := room.Alias
+		if name == "" {
+			name = "(无别名)"
+		}
+		fmt.Fprintf(&b, "- %s (%s) | %s\n", name, room.ID, bindText)
 	}
 	if count == 0 {
-		return "当前没有群聊房间。发送 /bindroom <别名> 可创建并生成 10 分钟群绑定码。"
+		return "当前没有群聊房间。Telegram 群内可直接发送 /bindgroup [别名]，或私聊发送 /bindgroup <别名> 生成 QQ 群绑定码。"
 	}
 	return "已创建的群聊房间：\n" + strings.TrimSpace(b.String())
 }
@@ -483,30 +489,28 @@ func (s *Service) controlSkills(ctx context.Context, roomID string) string {
 	if err != nil {
 		return core.UserMessageOf(err)
 	}
+	agent := snap.Agents.Primary()
+	if agent.ID == "" {
+		if all := snap.Agents.All(); len(all) > 0 {
+			agent = all[0]
+		}
+	}
+	if agent.ID == "" {
+		return "当前没有可用的主智能体。"
+	}
+
 	connectedMCPs := s.deps.MCP.ConnectedServers()
+	bound := store.CatalogForAgent(agent.ID, agent.Skills, agent.MCPServers, meta.WorkDir, connectedMCPs)
+	if len(bound) == 0 {
+		return fmt.Sprintf("[%s (@%s)] 当前房间没有可用的已绑定技能。", agent.Name, agent.ID)
+	}
 
 	var b strings.Builder
-	total := 0
-	for _, memberID := range meta.Members {
-		agent, ok := snap.Agents.Get(memberID)
-		if !ok {
-			continue
-		}
-		bound := store.CatalogForAgent(agent.ID, agent.Skills, agent.MCPServers, meta.WorkDir, connectedMCPs)
-		total += len(bound)
-		fmt.Fprintf(&b, "[%s (@%s)] (%d 项)\n", agent.Name, agent.ID, len(bound))
-		if len(bound) == 0 {
-			b.WriteString("  (无绑定技能)\n")
-			continue
-		}
-		for _, item := range bound {
-			fmt.Fprintf(&b, "  - %s [%s]: %s\n", item.Name, item.Scope, item.Description)
-		}
+	fmt.Fprintf(&b, "当前房间可用技能 [%s (@%s)] (%d 项)：\n", agent.Name, agent.ID, len(bound))
+	for _, item := range bound {
+		fmt.Fprintf(&b, "- %s [%s]: %s\n", item.Name, item.Scope, item.Description)
 	}
-	if total == 0 && b.Len() == 0 {
-		return "当前房间没有可用的已绑定技能。"
-	}
-	return "当前房间可用技能：\n" + strings.TrimSpace(b.String())
+	return strings.TrimSpace(b.String())
 }
 
 func (s *Service) controlMemory(ctx context.Context, roomID string) string {
@@ -517,16 +521,12 @@ func (s *Service) controlMemory(ctx context.Context, roomID string) string {
 	if err != nil {
 		return core.UserMessageOf(err)
 	}
-	agentID := core.AgentPrimaryID
-	if len(meta.Members) > 0 {
-		agentID = meta.Members[0]
-	}
 
 	var view *memory.ScopedView
 	if meta.Kind == core.RoomGroup {
-		view = s.deps.Memory.ForGroupRoom(meta.ID, agentID)
+		view = s.deps.Memory.ForGroupRoom(meta.ID, core.AgentPrimaryID)
 	} else {
-		view = s.deps.Memory.ForC2C(agentID)
+		view = s.deps.Memory.ForC2C(core.AgentPrimaryID)
 	}
 
 	entries, err := view.List()
@@ -606,18 +606,21 @@ func (s *Service) controlStatus(ctx context.Context, roomID string, isGroup bool
 		}
 	}
 
+	agentText := core.AgentPrimaryID
+	if snap != nil {
+		if primary := snap.Agents.Primary(); primary.ID != "" {
+			agentText = fmt.Sprintf("%s (@%s)", primary.Name, primary.ID)
+		}
+	}
+
 	workDir := "-"
 	approvalMode := "-"
 	segment := 1
-	membersText := "-"
 	roomLabel := roomID
 	if metaErr == nil {
 		workDir = meta.WorkDir
 		approvalMode = string(s.effectiveApprovalMode(meta.ApprovalMode))
 		segment = meta.ActiveSegment
-		if len(meta.Members) > 0 {
-			membersText = strings.Join(meta.Members, ", ")
-		}
 		if meta.Alias != "" {
 			roomLabel = fmt.Sprintf("%s (%s)", meta.Alias, meta.ID)
 		}
@@ -659,20 +662,43 @@ func (s *Service) controlStatus(ctx context.Context, roomID string, isGroup bool
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Praxis 运行状态\n")
-	fmt.Fprintf(&b, "- 渠道: %s | 在线时长: %s\n", s.deps.Channel.Name(), time.Since(s.startedAt).Round(time.Second))
+	b.WriteString("Praxis 运行状态\n")
+	fmt.Fprintf(
+		&b,
+		"- 启用渠道: %s | 在线时长: %s\n",
+		strings.Join(s.channelOrder, ", "),
+		time.Since(s.startedAt).Round(time.Second),
+	)
+	fmt.Fprintf(&b, "- 主人绑定: %s\n", s.formatOwnerStatus())
 	fmt.Fprintf(&b, "- 当前房间: %s | 分段: #%d | 状态: %s\n", roomLabel, segment, stateText)
-	fmt.Fprintf(&b, "- 智能体成员: %s\n", membersText)
+	fmt.Fprintf(&b, "- 主智能体: %s\n", agentText)
 	fmt.Fprintf(&b, "- 当前模型: %s\n", modelText)
 	fmt.Fprintf(&b, "- 工作目录: %s\n", workDir)
 	fmt.Fprintf(&b, "- 审批模式: %s\n", approvalMode)
 	fmt.Fprintf(&b, "- MCP 服务: %d/%d 已连接 | 启用定时任务: %d\n", connectedMCP, totalMCP, activeSchedules)
 	fmt.Fprintf(&b, "- 主动关怀: %s", hbText)
-	if isGroup && s.deps.QQPool != nil {
-		slots := s.deps.QQPool.RemainingAnchorSlots(roomID)
-		fmt.Fprintf(&b, "\n- 群聊可用被动锚点槽位: %d", slots)
+	if isGroup {
+		fmt.Fprintf(&b, "\n- 群聊连续机器人跳数: %d/%d", s.groupBotHopsSnapshot(roomID), s.groupMaxBotHops())
 	}
 	return b.String()
+}
+
+func (s *Service) formatOwnerStatus() string {
+	parts := make([]string, 0, len(s.channelOrder))
+	for _, name := range s.channelOrder {
+		state := "未绑定"
+		if s.channelOwner(name) != "" {
+			state = "已绑定"
+		}
+		if name == "telegram" {
+			if username := s.botUsername("telegram"); username != "" {
+				parts = append(parts, fmt.Sprintf("telegram(@%s): %s", username, state))
+				continue
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", name, state))
+	}
+	return strings.Join(parts, " | ")
 }
 
 func (s *Service) roomMeta(ctx context.Context, roomID string) (core.RoomMeta, error) {
