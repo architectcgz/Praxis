@@ -27,14 +27,18 @@ const (
 	ToolNameScheduleCreate = "schedule_create"
 	ToolNameScheduleList   = "schedule_list"
 	ToolNameScheduleDelete = "schedule_delete"
+	ToolNameStickerSend    = "sticker_send"
+	ToolNameStickerSave    = "sticker_save"
 )
 
 // BuiltinOptions 汇总组装标准内置工具集所需的外部依赖与路径护栏。
 type BuiltinOptions struct {
-	PathGuard   toolcore.PathGuard
-	Proxy       provider.Proxy
-	MemoryScope MemoryScopeResolver
-	Schedules   ScheduleService
+	PathGuard      toolcore.PathGuard
+	Proxy          provider.Proxy
+	MemoryScope    MemoryScopeResolver
+	Schedules      ScheduleService
+	Stickers       *StickerStore
+	StickerDeliver StickerDeliverFunc
 }
 
 // NewBuiltins 按给定依赖一次性构造全套标准内置工具（未提供的可选能力如 Memory/Schedules 自动跳过）。
@@ -56,6 +60,9 @@ func NewBuiltins(opts BuiltinOptions) []toolcore.Tool {
 	}
 	if opts.Schedules != nil {
 		list = append(list, newScheduleTools(opts.Schedules)...)
+	}
+	if opts.Stickers != nil {
+		list = append(list, opts.Stickers.Tools(opts.StickerDeliver)...)
 	}
 	return list
 }

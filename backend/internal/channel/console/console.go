@@ -153,6 +153,24 @@ func (c *Channel) Send(_ context.Context, target channel.OutboundTarget, text st
 	return err
 }
 
+// SendImage 在本地调试终端打印表情包出站占位回执。
+func (c *Channel) SendImage(
+	_ context.Context,
+	target channel.OutboundTarget,
+	fileName string,
+	data []byte,
+) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if target.ReplyAnchor == "" {
+		_, err := fmt.Fprintf(c.out, "\n[Praxis 主动表情包: %s (%d bytes)]\n\n> ", fileName, len(data))
+		return err
+	}
+	_, err := fmt.Fprintf(c.out, "\n[表情包: %s (%d bytes)]\n\n> ", fileName, len(data))
+	return err
+}
+
 // BeginStream 开启终端实时增量流式打印句柄。
 func (c *Channel) BeginStream(_ context.Context, _ channel.OutboundTarget) (channel.StreamWriter, error) {
 	return &consoleStream{ch: c}, nil

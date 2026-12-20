@@ -414,7 +414,7 @@ func convertAttachments(raw []qqAttachment) []channel.Attachment {
 	}
 	out := make([]channel.Attachment, 0, len(raw))
 	for _, item := range raw {
-		u := strings.TrimSpace(item.URL)
+		u := normalizeAttachmentURL(item.URL)
 		name := strings.TrimSpace(item.Filename)
 		mime := strings.TrimSpace(item.ContentType)
 		if u == "" && name == "" {
@@ -427,6 +427,20 @@ func convertAttachments(raw []qqAttachment) []channel.Attachment {
 		})
 	}
 	return out
+}
+
+func normalizeAttachmentURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
+		return u
+	}
+	if strings.HasPrefix(u, "//") {
+		return "https:" + u
+	}
+	return "https://" + u
 }
 
 func attachmentKind(mimeType string) string {

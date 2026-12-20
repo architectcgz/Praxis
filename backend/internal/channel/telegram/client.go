@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,6 +150,120 @@ func (c *Channel) Send(ctx context.Context, target channel.OutboundTarget, text 
 		"chars", utf8.RuneCountInString(text),
 	)
 	return nil
+}
+
+// SendImage 实现 channel.Channel，向 Telegram 私聊或群聊发送静态图片或 GIF 动图表情包。
+func (c *Channel) SendImage(
+	ctx context.Context,
+	target channel.OutboundTarget,
+	fileName string,
+	data []byte,
+) error {
+	chatID := resolveChatID(target)
+	if chatID == "" {
+		return errors.New("telegram chat_id is empty")
+	}
+	if len(data) == 0 {
+		return errors.New("telegram image payload is empty")
+	}
+	name := strings.TrimSpace(fileName)
+	if name == "" {
+		name = "sticker.png"
+	}
+	method := "sendPhoto"
+	fieldName := "photo"
+	if strings.EqualFold(filepath.Ext(name), ".gif") {
+		method = "sendAnimation"
+		fieldName = "animation"
+	}
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if err := writer.WriteField("chat_id", chatID); err != nil {
+		return fmt.Errorf("write telegram chat_id field: %w", err)
+	}
+	if replyToID := parseReplyMessageID(target.ReplyAnchor); replyToID > 0 {
+		encoded, err := json.Marshal(replyParameters{
+			MessageID:                replyToID,
+			AllowSendingWithoutReply: true,
+		})
+		if err != nil {
+			return fmt.Errorf("encode telegram reply_parameters: %w", err)
+		}
+		if err := writer.WriteField("reply_parameters", string(encoded)); err != nil {
+			return fmt.Errorf("write telegram reply_parameters field: %w", err)
+		}
+	}
+	part, err := writer.CreateFormFile(fieldName, name)
+	if err != nil {
+		return fmt.Errorf("create telegram %s form part: %w", fieldName, err)
+	}
+	if _, err := part.Write(data); err != nil {
+		return fmt.Errorf("write telegram %s payload: %w", fieldName, err)
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("close telegram multipart body: %w", err)
+	}
+
+	if _, err := c.callRawWithRetry(ctx, method, writer.FormDataContentType(), buf.Bytes()); err != nil {
+		return err
+	}
+	slog.Info(
+		"telegram image sent",
+		"group", target.IsGroup,
+		"method", method,
+		"bytes", len(data),
+	)
+	return nil
+}
+
+// DownloadFile 通过 Telegram getFile 接口按 file_id 安全下载入站图片或表情包字节（上限 maxBytes）。
+func (c *Channel) DownloadFile(ctx context.Context, fileID string, maxBytes int64) ([]byte, error) {
+	trimmed := strings.TrimSpace(fileID)
+	if trimmed == "" {
+		return nil, errors.New("telegram file_id is empty")
+	}
+	raw, err := c.callAPIWithRetry(ctx, "getFile", map[string]string{"file_id": trimmed})
+	if err != nil {
+		return nil, err
+	}
+	var meta struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, fmt.Errorf("decode telegram getFile result: %w", err)
+	}
+	filePath := strings.TrimLeft(strings.TrimSpace(meta.FilePath), "/")
+	if filePath == "" {
+		return nil, errors.New("telegram getFile returned empty file_path")
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	endpoint := c.apiBase + "/file/bot" + c.cfg.BotToken + "/" + filePath
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build telegram file download request: %w", unwrapNetErr(err))
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("download telegram file: %w", unwrapNetErr(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("telegram file download returned HTTP %d", resp.StatusCode)
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxBodyBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read telegram file body: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("telegram file exceeds %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 // BeginStream 实现 channel.Channel，在私聊与群聊中均通过 sendMessage + editMessageText 提供实时流式气泡。
@@ -324,8 +440,29 @@ func (c *Channel) editMessageChunk(ctx context.Context, chatID string, messageID
 }
 
 func (c *Channel) callAPIWithRetry(ctx context.Context, method string, payload any) (json.RawMessage, error) {
+	var (
+		contentType string
+		rawBody     []byte
+	)
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("encode telegram %s payload: %w", method, err)
+		}
+		contentType = "application/json"
+		rawBody = encoded
+	}
+	return c.callRawWithRetry(ctx, method, contentType, rawBody)
+}
+
+func (c *Channel) callRawWithRetry(
+	ctx context.Context,
+	method string,
+	contentType string,
+	rawBody []byte,
+) (json.RawMessage, error) {
 	for attempt := 0; ; attempt++ {
-		raw, err := c.callAPI(ctx, method, requestTimeout, payload)
+		raw, err := c.callRawAPI(ctx, method, requestTimeout, contentType, rawBody)
 		if err == nil {
 			return raw, nil
 		}
@@ -355,13 +492,31 @@ func (c *Channel) callAPI(
 	timeout time.Duration,
 	payload any,
 ) (json.RawMessage, error) {
-	var bodyReader io.Reader
+	var (
+		contentType string
+		rawBody     []byte
+	)
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
 		if err != nil {
 			return nil, fmt.Errorf("encode telegram %s payload: %w", method, err)
 		}
-		bodyReader = bytes.NewReader(encoded)
+		contentType = "application/json"
+		rawBody = encoded
+	}
+	return c.callRawAPI(ctx, method, timeout, contentType, rawBody)
+}
+
+func (c *Channel) callRawAPI(
+	ctx context.Context,
+	method string,
+	timeout time.Duration,
+	contentType string,
+	rawBody []byte,
+) (json.RawMessage, error) {
+	var bodyReader io.Reader
+	if len(rawBody) > 0 {
+		bodyReader = bytes.NewReader(rawBody)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -372,8 +527,8 @@ func (c *Channel) callAPI(
 	if err != nil {
 		return nil, fmt.Errorf("build telegram %s request: %w", method, unwrapNetErr(err))
 	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 
 	resp, err := c.httpClient.Do(req)

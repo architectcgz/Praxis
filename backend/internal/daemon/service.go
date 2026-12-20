@@ -84,9 +84,14 @@ type c2cDebounceState struct {
 	gen   uint64
 }
 
+type queuedSticker struct {
+	fileName string
+	data     []byte
+}
+
 // Service 是多消息渠道与核心运行时引擎之间的薄协调服务。
 // channels 与 channelOrder 仅在构造期初始化后冻结，热路径可无锁读取。
-// mu 仅保护主人配对状态、群绑定码、C2C 防抖定时器、群机器人连续跳数与房间保序尾节点，持锁期间严禁执行 I/O 或引擎调用。
+// mu 仅保护主人配对状态、群绑定码、C2C 防抖定时器、群机器人连续跳数、待发贴纸与房间保序尾节点，持锁期间严禁执行 I/O 或引擎调用。
 type Service struct {
 	deps         Dependencies
 	channels     map[string]channel.Channel
@@ -104,6 +109,7 @@ type Service struct {
 	roomBindCodes map[string]roomBindTicket
 	c2cDebounce   map[string]*c2cDebounceState
 	groupBotHops  map[string]int
+	turnStickers  map[string]queuedSticker
 	roomTail      map[string]chan struct{}
 }
 
@@ -135,8 +141,50 @@ func NewService(deps Dependencies) *Service {
 		roomBindCodes: make(map[string]roomBindTicket),
 		c2cDebounce:   make(map[string]*c2cDebounceState),
 		groupBotHops:  make(map[string]int),
+		turnStickers:  make(map[string]queuedSticker),
 		roomTail:      make(map[string]chan struct{}),
 	}
+}
+
+// QueueRoomSticker 为目标房间登记本轮待随回复送达的单张表情包图片（同轮重复调用覆盖为最新一张）。
+func (s *Service) QueueRoomSticker(roomID, fileName string, data []byte) error {
+	id := strings.TrimSpace(roomID)
+	if id == "" {
+		return errors.New("sticker room id is empty")
+	}
+	if len(data) == 0 {
+		return errors.New("sticker image payload is empty")
+	}
+	copied := make([]byte, len(data))
+	copy(copied, data)
+
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return errors.New("daemon service is shutting down")
+	}
+	s.turnStickers[id] = queuedSticker{
+		fileName: fileName,
+		data:     copied,
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Service) clearQueuedSticker(roomID string) {
+	s.mu.Lock()
+	delete(s.turnStickers, roomID)
+	s.mu.Unlock()
+}
+
+func (s *Service) takeQueuedSticker(roomID string) (queuedSticker, bool) {
+	s.mu.Lock()
+	st, ok := s.turnStickers[roomID]
+	if ok {
+		delete(s.turnStickers, roomID)
+	}
+	s.mu.Unlock()
+	return st, ok
 }
 
 // Init 预热主伴侣房间并初始化各启用渠道的主人身份或一次性配对码。
@@ -213,6 +261,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	}
 	clear(s.roomBindCodes)
 	clear(s.groupBotHops)
+	clear(s.turnStickers)
 	s.mu.Unlock()
 
 	s.runCancel()
@@ -255,18 +304,38 @@ func (s *Service) DispatchScheduledJob(ctx context.Context, job core.Schedule) e
 		"targetRoom", targetRoom,
 	)
 
+	s.clearQueuedSticker(job.ID)
+	defer s.clearQueuedSticker(job.ID)
+
 	return s.deps.Engine.RunJob(ctx, job, func(deliverCtx context.Context, delivery engine.JobDelivery) error {
+		sticker, hasSticker := s.takeQueuedSticker(job.ID)
 		text := strings.TrimSpace(delivery.Text)
 		if text == "" && delivery.Err != nil {
 			text = fmt.Sprintf("定时任务「%s」执行失败：%s", job.Name, core.UserMessageOf(delivery.Err))
 		}
-		if text == "" {
+		if text == "" && !hasSticker {
 			return nil
 		}
 		if targetRoom == core.DefaultC2CRoomID {
-			return s.sendProactiveC2C(deliverCtx, text)
+			if text != "" {
+				if err := s.sendProactiveC2C(deliverCtx, text); err != nil {
+					return err
+				}
+			}
+			if hasSticker {
+				return s.sendProactiveC2CImage(deliverCtx, sticker.fileName, sticker.data)
+			}
+			return nil
 		}
-		return s.sendProactiveGroup(deliverCtx, targetRoom, text)
+		if text != "" {
+			if err := s.sendProactiveGroup(deliverCtx, targetRoom, text); err != nil {
+				return err
+			}
+		}
+		if hasSticker {
+			return s.sendProactiveGroupImage(deliverCtx, targetRoom, sticker.fileName, sticker.data)
+		}
+		return nil
 	})
 }
 
@@ -275,13 +344,25 @@ func (s *Service) DispatchHeartbeat(ctx context.Context, info proactive.Heartbea
 	if _, ok := s.resolveProactiveC2CTarget(); !ok {
 		return false, nil
 	}
+	s.clearQueuedSticker(core.DefaultC2CRoomID)
+	defer s.clearQueuedSticker(core.DefaultC2CRoomID)
+
 	out, err := s.deps.Engine.SubmitHeartbeat(ctx, engine.HeartbeatTick{
 		Now:            info.Now,
 		LastUserChatAt: info.LastUserChatAt,
 		MinIdle:        info.MinIdle,
 		Upcoming:       info.Upcoming,
 		Deliver: func(deliverCtx context.Context, text string) error {
-			return s.sendProactiveC2C(deliverCtx, text)
+			sticker, hasSticker := s.takeQueuedSticker(core.DefaultC2CRoomID)
+			if err := s.sendProactiveC2C(deliverCtx, text); err != nil {
+				return err
+			}
+			if hasSticker {
+				if imgErr := s.sendProactiveC2CImage(deliverCtx, sticker.fileName, sticker.data); imgErr != nil {
+					slog.Warn("send heartbeat sticker failed", "error", imgErr)
+				}
+			}
+			return nil
 		},
 	})
 	if err != nil {
@@ -339,6 +420,9 @@ func (s *Service) runTurn(
 		stream: stream,
 	}
 
+	s.clearQueuedSticker(roomID)
+	defer s.clearQueuedSticker(roomID)
+
 	outcome, err := s.deps.Engine.SubmitUserTurn(ctx, roomID, engine.UserTurn{
 		Speaker:         speaker,
 		Text:            text,
@@ -348,9 +432,12 @@ func (s *Service) runTurn(
 
 	// 群聊中选择 [PASS] 静默退场时仅关闭流控协程，不外发任何消息。
 	if target.IsGroup && outcome.Passed && err == nil {
+		s.clearQueuedSticker(roomID)
 		s.closeSilentStream(stream)
 		return
 	}
+
+	sticker, hasSticker := s.takeQueuedSticker(roomID)
 
 	reply := display.fullText()
 	if reply == "" {
@@ -375,7 +462,23 @@ func (s *Service) runTurn(
 			reply = notice
 		}
 	}
+
+	sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
+	defer cancel()
+
 	if reply == "" {
+		if hasSticker {
+			s.closeSilentStream(stream)
+			if imgErr := s.sendImage(sendCtx, target, sticker.fileName, sticker.data); imgErr != nil {
+				slog.Warn(
+					"send turn sticker failed",
+					"channel", target.Channel,
+					"roomId", roomID,
+					"error", imgErr,
+				)
+			}
+			return
+		}
 		if target.IsGroup {
 			s.closeSilentStream(stream)
 			return
@@ -383,8 +486,6 @@ func (s *Service) runTurn(
 		reply = "（本轮未生成文本回复）"
 	}
 
-	sendCtx, cancel := context.WithTimeout(context.Background(), outboundTimeout)
-	defer cancel()
 	if stream != nil {
 		if finishErr := stream.Finish(sendCtx, reply); finishErr != nil {
 			slog.Warn(
@@ -394,15 +495,24 @@ func (s *Service) runTurn(
 				"error", finishErr,
 			)
 		}
-		return
-	}
-	if sendErr := s.sendReply(sendCtx, target, reply); sendErr != nil {
+	} else if sendErr := s.sendReply(sendCtx, target, reply); sendErr != nil {
 		slog.Warn(
 			"send turn reply failed",
 			"channel", target.Channel,
 			"roomId", roomID,
 			"error", sendErr,
 		)
+	}
+
+	if hasSticker {
+		if imgErr := s.sendImage(sendCtx, target, sticker.fileName, sticker.data); imgErr != nil {
+			slog.Warn(
+				"send turn sticker failed",
+				"channel", target.Channel,
+				"roomId", roomID,
+				"error", imgErr,
+			)
+		}
 	}
 }
 
@@ -609,6 +719,22 @@ func (s *Service) sendReply(ctx context.Context, target channel.OutboundTarget, 
 	return ch.Send(ctx, target, trimmed)
 }
 
+func (s *Service) sendImage(
+	ctx context.Context,
+	target channel.OutboundTarget,
+	fileName string,
+	data []byte,
+) error {
+	if len(data) == 0 {
+		return nil
+	}
+	ch := s.channelByName(target.Channel)
+	if ch == nil {
+		return fmt.Errorf("channel %q is not registered", target.Channel)
+	}
+	return ch.SendImage(ctx, target, fileName, data)
+}
+
 func (s *Service) resolveProactiveC2CTarget() (channel.OutboundTarget, bool) {
 	if s.hasChannel("telegram") {
 		if owner := s.channelOwner("telegram"); owner != "" {
@@ -650,14 +776,21 @@ func (s *Service) sendProactiveC2C(ctx context.Context, text string) error {
 	return s.sendReply(ctx, target, trimmed)
 }
 
-func (s *Service) sendProactiveGroup(ctx context.Context, roomID, text string) error {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
+func (s *Service) sendProactiveC2CImage(ctx context.Context, fileName string, data []byte) error {
+	if len(data) == 0 {
 		return nil
 	}
+	target, ok := s.resolveProactiveC2CTarget()
+	if !ok {
+		return errors.New("no bound owner channel available for proactive c2c delivery")
+	}
+	return s.sendImage(ctx, target, fileName, data)
+}
+
+func (s *Service) resolveProactiveGroupTarget(ctx context.Context, roomID string) (channel.OutboundTarget, error) {
 	bindings, err := s.deps.DB.ListRoomBindings(ctx, roomID)
 	if err != nil {
-		return err
+		return channel.OutboundTarget{}, err
 	}
 	var chosen *core.RoomBinding
 	for i := range bindings {
@@ -674,22 +807,50 @@ func (s *Service) sendProactiveGroup(ctx context.Context, roomID, text string) e
 		}
 	}
 	if chosen != nil {
-		return s.sendReply(ctx, channel.OutboundTarget{
+		return channel.OutboundTarget{
 			Channel:  chosen.ChannelType,
 			TargetID: chosen.ExternalChatID,
 			GroupID:  chosen.ExternalChatID,
 			IsGroup:  true,
-		}, trimmed)
+		}, nil
 	}
 	if s.hasChannel("console") {
-		return s.sendReply(ctx, channel.OutboundTarget{
+		return channel.OutboundTarget{
 			Channel:  "console",
 			TargetID: roomID,
 			GroupID:  roomID,
 			IsGroup:  true,
-		}, trimmed)
+		}, nil
 	}
-	return fmt.Errorf("no enabled group binding found for room %q", roomID)
+	return channel.OutboundTarget{}, fmt.Errorf("no enabled group binding found for room %q", roomID)
+}
+
+func (s *Service) sendProactiveGroup(ctx context.Context, roomID, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	target, err := s.resolveProactiveGroupTarget(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	return s.sendReply(ctx, target, trimmed)
+}
+
+func (s *Service) sendProactiveGroupImage(
+	ctx context.Context,
+	roomID string,
+	fileName string,
+	data []byte,
+) error {
+	if len(data) == 0 {
+		return nil
+	}
+	target, err := s.resolveProactiveGroupTarget(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	return s.sendImage(ctx, target, fileName, data)
 }
 
 func (s *Service) streamEnabled(target channel.OutboundTarget) bool {

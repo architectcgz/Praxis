@@ -71,6 +71,7 @@ type Channel interface {
 	Name() string
 	Run(ctx context.Context, onMessage func(InboundMessage)) error
 	Send(ctx context.Context, target OutboundTarget, text string) error
+	SendImage(ctx context.Context, target OutboundTarget, fileName string, data []byte) error
 	BeginStream(ctx context.Context, target OutboundTarget) (StreamWriter, error)
 }
 

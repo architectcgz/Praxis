@@ -11,8 +11,10 @@ import (
 	"praxis/internal/config"
 	"praxis/internal/memory"
 	"praxis/internal/platform"
+	"praxis/internal/provider"
 	"praxis/internal/skill"
 	"praxis/internal/storage/sqlite"
+	"praxis/internal/tools"
 )
 
 // InitReport 描述 praxis init 完成后的本地数据目录与核心模板路径。
@@ -210,6 +212,22 @@ func inspectLoadedSnapshot(
 			len(snap.Skills.TrustedWorkspaces),
 		),
 	)
+
+	stickerStore := tools.NewStickerStore(snap.Root.StickersDir, provider.Proxy{}, nil)
+	stickerTotal, stickerCats := stickerStore.Stats()
+	if stickerTotal > 0 {
+		add(
+			"stickers",
+			CheckPass,
+			fmt.Sprintf("%d sticker(s) across %d categories in %s", stickerTotal, stickerCats, snap.Root.StickersDir),
+		)
+	} else {
+		add(
+			"stickers",
+			CheckInfo,
+			fmt.Sprintf("0 stickers in %s (text-only fallback)", snap.Root.StickersDir),
+		)
+	}
 
 	if snap.Telegram.Enabled {
 		ownerState := "owner via /bind"

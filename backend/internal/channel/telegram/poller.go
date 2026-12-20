@@ -52,6 +52,19 @@ type tgEntity struct {
 }
 
 type tgDocument struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name"`
+	MimeType string `json:"mime_type"`
+}
+
+type tgSticker struct {
+	FileID     string `json:"file_id"`
+	IsAnimated bool   `json:"is_animated"`
+	IsVideo    bool   `json:"is_video"`
+}
+
+type tgAnimation struct {
+	FileID   string `json:"file_id"`
 	FileName string `json:"file_name"`
 	MimeType string `json:"mime_type"`
 }
@@ -80,6 +93,8 @@ type tgMessage struct {
 	CaptionEntities []tgEntity    `json:"caption_entities"`
 	ReplyToMessage  *tgMessage    `json:"reply_to_message"`
 	Photo           []tgPhotoSize `json:"photo"`
+	Sticker         *tgSticker    `json:"sticker"`
+	Animation       *tgAnimation  `json:"animation"`
 	Document        *tgDocument   `json:"document"`
 	Voice           *tgVoice      `json:"voice"`
 	Audio           *tgAudio      `json:"audio"`
@@ -393,13 +408,47 @@ func trimAdjacentHorizontalSpace(written, next string) string {
 func extractAttachments(msg *tgMessage) []channel.Attachment {
 	var out []channel.Attachment
 	if len(msg.Photo) > 0 {
-		out = append(out, channel.Attachment{Kind: "image"})
+		fileID := strings.TrimSpace(msg.Photo[len(msg.Photo)-1].FileID)
+		att := channel.Attachment{Kind: "image"}
+		if fileID != "" {
+			att.URL = "tgfile:" + fileID
+		}
+		out = append(out, att)
+	}
+	if msg.Sticker != nil && !msg.Sticker.IsAnimated && !msg.Sticker.IsVideo {
+		if fileID := strings.TrimSpace(msg.Sticker.FileID); fileID != "" {
+			out = append(out, channel.Attachment{
+				Kind:     "image",
+				URL:      "tgfile:" + fileID,
+				FileName: "sticker.webp",
+			})
+		}
+	}
+	if msg.Animation != nil {
+		if fileID := strings.TrimSpace(msg.Animation.FileID); fileID != "" {
+			name := strings.TrimSpace(msg.Animation.FileName)
+			if name == "" {
+				name = "animation.gif"
+			}
+			out = append(out, channel.Attachment{
+				Kind:     "image",
+				URL:      "tgfile:" + fileID,
+				FileName: name,
+			})
+		}
 	}
 	if msg.Document != nil {
-		out = append(out, channel.Attachment{
-			Kind:     attachmentKind(msg.Document.MimeType),
+		kind := attachmentKind(msg.Document.MimeType)
+		att := channel.Attachment{
+			Kind:     kind,
 			FileName: strings.TrimSpace(msg.Document.FileName),
-		})
+		}
+		if kind == "image" {
+			if fileID := strings.TrimSpace(msg.Document.FileID); fileID != "" {
+				att.URL = "tgfile:" + fileID
+			}
+		}
+		out = append(out, att)
 	}
 	if msg.Voice != nil {
 		out = append(out, channel.Attachment{Kind: "audio"})

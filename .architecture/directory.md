@@ -21,7 +21,7 @@ read_when: 从代码路径反查所属设计与需求，或从需求/设计精�
 | `backend/internal/memory/` | `design-memory` | `REQ-MEM-01..02` | `contract-error-protocol`, `contract-validation` | `ScopedView` 私聊/群聊强隔离、原子 Markdown 局部修补、档案预算与纯 Go CJK 二元组检索 |
 | `backend/internal/skill/` | `design-skill` | `REQ-TOOL-01..02` | `contract-error-protocol`, `contract-validation` | `SKILL.md` 三级扫描、前缀缓存稳定目录渲染、`load_skill` 只读工具与路径放行列表 |
 | `backend/internal/toolcore/` | `design-toolcore` | `REQ-TOOL-01..02`, `REQ-COLLAB-03` | `contract-error-protocol`, `contract-validation` | 两阶段 `Tool` 协议、分槽注册表、平面冻结 `ToolSet`、`PathGuard` 守卫与 `OutputSpill` 溢盘 |
-| `backend/internal/tools/` | `design-tools` | `REQ-TOOL-01..02`, `REQ-MEM-01..02`, `REQ-PROACT-01` | `contract-error-protocol`, `contract-validation` | 精简内置工具集（文件、纯 Go 搜索、原生 Shell、代理安全 SSRF 联网、作用域记忆与定时工具） |
+| `backend/internal/tools/` | `design-tools` | `REQ-TOOL-01..02`, `REQ-MEM-01..02`, `REQ-PROACT-01` | `contract-error-protocol`, `contract-validation` | 精简内置工具集（文件、纯 Go 搜索、原生 Shell、代理安全 SSRF 联网、作用域记忆、定时任务与本地语义表情包工具） |
 | `backend/internal/mcp/` | `design-mcp` | `REQ-TOOL-01..02` | `contract-error-protocol`, `contract-validation` | 7x24 MCP 监督协程、2 秒宽限非阻塞启动、退避重连、`list_changed` 串行刷新与远端工具适配 |
 | `backend/internal/provider/` | `design-provider` | `REQ-MODEL-02`, `REQ-EXEC-02` | `contract-error-protocol`, `contract-events`, `contract-validation` | 三大协议薄封装（官方/中转/国产兼容）、能力开关、路径感知 URL 与共享代理传输 |
 | `backend/internal/modelcall/` | `design-modelcall` | `REQ-MODEL-02`, `REQ-EXEC-02`, `REQ-HIST-03` | `contract-error-protocol`, `contract-events` | 纯净 `Complete`/`Stream` 请求器、计时装饰与防重复流式抖动退避重试 |
@@ -91,6 +91,7 @@ backend/
     │   ├── shell.go                        # 宿主机原生终端执行与超时溢盘截留
     │   ├── shell_encoding_other.go         # 非 Windows 终端输出解码
     │   ├── shell_encoding_windows.go       # Windows 控制台 UTF-8 编码适配
+    │   ├── sticker.go                      # 本地语义表情包仓储、纯 Go 中文选图与 sticker_send / sticker_save 工具
     │   ├── web_fetch.go                    # 代理兼容 SSRF 防护 web_fetch、HTML 提取与字符集检查
     │   └── write_file.go                   # write_file 原子写入
     ├── mcp/                                # [design-mcp | REQ-TOOL-01..02]

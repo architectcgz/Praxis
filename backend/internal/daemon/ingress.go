@@ -30,10 +30,7 @@ func (s *Service) HandleInbound(msg channel.InboundMessage) {
 }
 
 func (s *Service) handleC2CInbound(msg channel.InboundMessage) {
-	text := strings.TrimSpace(msg.Text)
-	if text == "" {
-		text = attachmentFallbackText(msg.Attachments)
-	}
+	text := mergeInboundText(msg.Text, msg.Attachments)
 	if text == "" {
 		return
 	}
@@ -83,10 +80,7 @@ func (s *Service) handleC2CInbound(msg channel.InboundMessage) {
 }
 
 func (s *Service) handleGroupInbound(msg channel.InboundMessage) {
-	cleanText := strings.TrimSpace(msg.Text)
-	if cleanText == "" {
-		cleanText = attachmentFallbackText(msg.Attachments)
-	}
+	cleanText := mergeInboundText(msg.Text, msg.Attachments)
 	if cleanText == "" {
 		return
 	}
@@ -955,6 +949,18 @@ func isMentionWordRune(r rune) bool {
 		return true
 	}
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func mergeInboundText(rawText string, items []channel.Attachment) string {
+	trimmed := strings.TrimSpace(rawText)
+	att := attachmentFallbackText(items)
+	if trimmed == "" {
+		return att
+	}
+	if att == "" || strings.HasPrefix(trimmed, "/") {
+		return trimmed
+	}
+	return trimmed + "\n" + att
 }
 
 func attachmentFallbackText(items []channel.Attachment) string {

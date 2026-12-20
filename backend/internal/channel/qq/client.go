@@ -4,6 +4,8 @@ package qq
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,13 +33,16 @@ const (
 	// maxPassiveReplies 是单个被动回复 msg_id 允许的最大回复次数（msg_seq 1..5）。
 	maxPassiveReplies = 5
 
-	tokenEndpoint      = "https://bots.qq.com/app/getAppAccessToken"
-	prodAPIBase        = "https://api.bot.qq.com"
-	sandboxAPIBase     = "https://sandbox.api.sgroup.qq.com"
-	tokenRefreshMargin = 5 * time.Minute
-	requestTimeout     = 20 * time.Second
-	maxBodyBytes       = 1 << 20
-	passiveCacheCap    = 256
+	tokenEndpoint       = "https://bots.qq.com/app/getAppAccessToken"
+	prodAPIBase         = "https://api.bot.qq.com"
+	sandboxAPIBase      = "https://sandbox.api.sgroup.qq.com"
+	tokenRefreshMargin  = 5 * time.Minute
+	requestTimeout      = 20 * time.Second
+	maxBodyBytes        = 1 << 20
+	maxUploadImageBytes = 4 << 20
+	passiveCacheCap     = 256
+	mediaCacheCap       = 128
+	maxMediaCacheTTL    = time.Hour
 )
 
 var (
@@ -195,6 +200,11 @@ type passiveSlot struct {
 	usedSeq    int
 }
 
+type cachedMedia struct {
+	fileInfo  string
+	expiresAt time.Time
+}
+
 // Channel 封装单个 QQ 官方机器人的 v2 HTTP API、WebSocket 网关、Markdown 自动探测与被动回复跟踪。
 type Channel struct {
 	cfg        config.QQConfig
@@ -207,6 +217,10 @@ type Channel struct {
 	passiveMu    sync.Mutex
 	passiveSlots map[string]*passiveSlot
 	passiveOrder []string
+
+	mediaMu    sync.Mutex
+	mediaSlots map[string]cachedMedia
+	mediaOrder []string
 }
 
 // New 基于已校验的 QQConfig 构造单机器人 QQ 通道。
@@ -224,6 +238,7 @@ func New(cfg config.QQConfig, httpClient *http.Client) *Channel {
 		httpClient:   httpClient,
 		tokens:       newTokenProvider(cfg.AppID, cfg.ClientSecret, httpClient),
 		passiveSlots: make(map[string]*passiveSlot),
+		mediaSlots:   make(map[string]cachedMedia),
 	}
 	if cfg.Markdown == config.QQMarkdownOff {
 		c.markdownDisabled.Store(true)
@@ -244,6 +259,142 @@ func (c *Channel) Send(ctx context.Context, target channel.OutboundTarget, text 
 		return c.sendTarget(ctx, true, groupOpenID, text, target.ReplyAnchor)
 	}
 	return c.sendTarget(ctx, false, strings.TrimSpace(target.TargetID), text, target.ReplyAnchor)
+}
+
+// SendImage 实现 channel.Channel，通过 QQ 开放平台 v2 富媒体接口上传并发送内联图片或 GIF 表情包。
+func (c *Channel) SendImage(
+	ctx context.Context,
+	target channel.OutboundTarget,
+	_ string,
+	data []byte,
+) error {
+	if len(data) == 0 {
+		return errors.New("qq image payload is empty")
+	}
+	if len(data) > maxUploadImageBytes {
+		return fmt.Errorf("qq image payload exceeds %d bytes", maxUploadImageBytes)
+	}
+	targetOpenID := strings.TrimSpace(target.TargetID)
+	if target.IsGroup {
+		if gid := strings.TrimSpace(target.GroupID); gid != "" {
+			targetOpenID = gid
+		}
+	}
+	if targetOpenID == "" {
+		if target.IsGroup {
+			return errors.New("qq group_openid is empty")
+		}
+		return errors.New("qq c2c open_id is empty")
+	}
+
+	fileInfo, err := c.uploadImageMedia(ctx, target.IsGroup, targetOpenID, data)
+	if err != nil {
+		return err
+	}
+
+	replyAnchor := strings.TrimSpace(target.ReplyAnchor)
+	msgID := ""
+	seq := 0
+	if replyAnchor != "" {
+		if reserved, ok := c.reservePassiveSeq(replyAnchor); ok {
+			msgID = replyAnchor
+			seq = reserved
+		}
+	}
+	payload := qqMessageRequest{
+		MsgType: 7,
+		Media:   &qqMedia{FileInfo: fileInfo},
+		MsgID:   msgID,
+		MsgSeq:  seq,
+	}
+	if target.IsGroup {
+		err = c.postGroupMessage(ctx, targetOpenID, payload)
+	} else {
+		err = c.postC2CMessage(ctx, targetOpenID, payload)
+	}
+	if err != nil {
+		return err
+	}
+	slog.Info(
+		"qq image sent",
+		"group", target.IsGroup,
+		"proactive", msgID == "",
+		"bytes", len(data),
+	)
+	return nil
+}
+
+func (c *Channel) uploadImageMedia(
+	ctx context.Context,
+	isGroup bool,
+	targetOpenID string,
+	data []byte,
+) (string, error) {
+	sum := sha256.Sum256(data)
+	cacheKey := fmt.Sprintf("%t:%s:%x", isGroup, targetOpenID, sum)
+	if cached, ok := c.lookupMediaCache(cacheKey); ok {
+		return cached, nil
+	}
+
+	var endpoint string
+	if isGroup {
+		endpoint = fmt.Sprintf("%s/v2/groups/%s/files", c.apiBase, url.PathEscape(targetOpenID))
+	} else {
+		endpoint = fmt.Sprintf("%s/v2/users/%s/files", c.apiBase, url.PathEscape(targetOpenID))
+	}
+	// 不传 file_name，确保 QQ 客户端按内联图片或动图渲染而非下载卡片。
+	body, err := c.doAPI(ctx, http.MethodPost, endpoint, qqUploadFileRequest{
+		FileType:   1,
+		FileData:   base64.StdEncoding.EncodeToString(data),
+		SrvSendMsg: false,
+	})
+	if err != nil {
+		return "", err
+	}
+	var resp qqUploadFileResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("decode qq media upload response: %w", err)
+	}
+	fileInfo := strings.TrimSpace(resp.FileInfo)
+	if fileInfo == "" {
+		return "", errors.New("qq media upload returned empty file_info")
+	}
+	if resp.TTL > 120 {
+		ttl := min(time.Duration(resp.TTL-60)*time.Second, maxMediaCacheTTL)
+		c.storeMediaCache(cacheKey, fileInfo, time.Now().Add(ttl))
+	}
+	return fileInfo, nil
+}
+
+func (c *Channel) lookupMediaCache(key string) (string, bool) {
+	now := time.Now()
+	c.mediaMu.Lock()
+	defer c.mediaMu.Unlock()
+	entry, ok := c.mediaSlots[key]
+	if !ok || !now.Before(entry.expiresAt) {
+		if ok {
+			delete(c.mediaSlots, key)
+		}
+		return "", false
+	}
+	return entry.fileInfo, true
+}
+
+func (c *Channel) storeMediaCache(key, fileInfo string, expiresAt time.Time) {
+	c.mediaMu.Lock()
+	defer c.mediaMu.Unlock()
+	if _, exists := c.mediaSlots[key]; !exists {
+		if len(c.mediaOrder) >= mediaCacheCap {
+			oldest := c.mediaOrder[0]
+			c.mediaOrder = c.mediaOrder[1:]
+			delete(c.mediaSlots, oldest)
+		}
+		c.mediaOrder = append(c.mediaOrder, key)
+	}
+	c.mediaSlots[key] = cachedMedia{
+		fileInfo:  fileInfo,
+		expiresAt: expiresAt,
+	}
 }
 
 // BeginStream 实现 channel.Channel；仅对带有效被动锚点的单聊目标开启 C2C 原生流式输出，群聊返回 nil。
@@ -406,10 +557,26 @@ type qqMarkdown struct {
 	Content string `json:"content"`
 }
 
+type qqMedia struct {
+	FileInfo string `json:"file_info"`
+}
+
+type qqUploadFileRequest struct {
+	FileType   int    `json:"file_type"`
+	FileData   string `json:"file_data"`
+	SrvSendMsg bool   `json:"srv_send_msg"`
+}
+
+type qqUploadFileResponse struct {
+	FileInfo string `json:"file_info"`
+	TTL      int    `json:"ttl"`
+}
+
 type qqMessageRequest struct {
 	MsgType  int         `json:"msg_type"`
 	Content  string      `json:"content,omitempty"`
 	Markdown *qqMarkdown `json:"markdown,omitempty"`
+	Media    *qqMedia    `json:"media,omitempty"`
 	MsgID    string      `json:"msg_id,omitempty"`
 	MsgSeq   int         `json:"msg_seq,omitempty"`
 }

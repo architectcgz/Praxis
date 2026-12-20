@@ -71,6 +71,7 @@ type App struct {
 	root       config.DataRoot
 	cfg        *config.Holder
 	skillStore atomic.Pointer[skill.Store]
+	stickers   *tools.StickerStore
 	mcpMgr     *mcp.Manager
 	spill      *toolcore.OutputSpill
 	proactive  *proactive.Scheduler
@@ -203,13 +204,22 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	pathGuard := toolcore.NewPathGuard(root.HomeDir)
 	spill := toolcore.NewOutputSpill(root.ToolOutputDir)
 	schedAdapter := &scheduleServiceAdapter{}
+	stickerDeliver := &stickerDeliverAdapter{}
+	var tgFileFetch tools.TelegramFileFetchFunc
+	if tgCh != nil {
+		tgFileFetch = tgCh.DownloadFile
+	}
+	stickerStore := tools.NewStickerStore(root.StickersDir, providerProxy, tgFileFetch)
+	_ = stickerStore.Reload()
 	askTool, bindAskAgent := engine.NewAskAgentTool()
 
 	builtins := tools.NewBuiltins(tools.BuiltinOptions{
-		PathGuard:   pathGuard,
-		Proxy:       providerProxy,
-		MemoryScope: memoryScopeResolver(memStore),
-		Schedules:   schedAdapter,
+		PathGuard:      pathGuard,
+		Proxy:          providerProxy,
+		MemoryScope:    memoryScopeResolver(memStore),
+		Schedules:      schedAdapter,
+		Stickers:       stickerStore,
+		StickerDeliver: stickerDeliver.deliver,
 	})
 	builtins = append(builtins, askTool)
 	registry := toolcore.NewRegistry(builtins)
@@ -221,10 +231,11 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 
 	// 6. 装配审批门控、工具执行器、系统提示词组装器、预压缩记忆刷盘器与单协程房间引擎。
 	app := &App{
-		root:   root,
-		cfg:    cfgHolder,
-		mcpMgr: mcpMgr,
-		spill:  spill,
+		root:     root,
+		cfg:      cfgHolder,
+		stickers: stickerStore,
+		mcpMgr:   mcpMgr,
+		spill:    spill,
 	}
 	app.skillStore.Store(skill.NewStore(root.Root, initialSnap.Skills.TrustedWorkspaces))
 
@@ -234,6 +245,7 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 		cfg:         cfgHolder,
 		mem:         memStore,
 		skillStore:  &app.skillStore,
+		stickers:    stickerStore,
 		mcp:         mcpMgr,
 		botIdentity: botIdentity,
 	}
@@ -302,6 +314,7 @@ func Assemble(ctx context.Context, opts Options) (_ *App, retErr error) {
 	if err := svc.Init(startupCtx); err != nil {
 		return nil, err
 	}
+	stickerDeliver.bind(svc.QueueRoomSticker)
 	cleanups = append(cleanups, func(closeCtx context.Context) error {
 		if consoleCh != nil {
 			consoleCh.Close()
@@ -375,6 +388,9 @@ func (a *App) reload(ctx context.Context) (daemon.ReloadReport, error) {
 
 	nextSkillStore := skill.NewStore(a.root.Root, nextSnap.Skills.TrustedWorkspaces)
 	a.skillStore.Store(nextSkillStore)
+	if a.stickers != nil {
+		_ = a.stickers.Reload()
+	}
 
 	var notes []string
 	if mcpErr := a.mcpMgr.Reload(ctx, nextSnap.MCP.Servers); mcpErr != nil {
@@ -600,6 +616,7 @@ type promptBuilderAdapter struct {
 	cfg         *config.Holder
 	mem         *memory.Store
 	skillStore  *atomic.Pointer[skill.Store]
+	stickers    *tools.StickerStore
 	mcp         *mcp.Manager
 	botIdentity daemon.BotIdentityFunc
 }
@@ -635,6 +652,21 @@ func (b *promptBuilderAdapter) BuildPrompt(
 			"Call `load_skill` with the exact skill name before applying a skill's instructions or bundled files.\n",
 		)
 		sb.WriteString(catalog)
+	}
+	if b.stickers != nil && toolFilterAllows(req.Agent.Tools, tools.ToolNameStickerSend) {
+		if stickerCatalog := b.stickers.PromptCatalog(); stickerCatalog != "" {
+			if sb.Len() > 0 {
+				sb.WriteString("\n\n")
+			}
+			sb.WriteString("## Sticker Library\n")
+			sb.WriteString(
+				"You may call `sticker_send(category, mood)` at most once per reply to attach a real image/GIF " +
+					"meme sticker when the mood fits naturally. Do not spam stickers on every message, and never " +
+					"substitute Unicode emojis in text. In private chat, use `sticker_save` to collect good meme " +
+					"images from `[收到附件]`.\n",
+			)
+			sb.WriteString(stickerCatalog)
+		}
 	}
 
 	// 2. 动态作用域隔离记忆块（私聊 profile vs 群聊 room/agent 严格隔离）。
@@ -945,6 +977,38 @@ func (a *scheduleServiceAdapter) Delete(ctx context.Context, idOrName string) (c
 		)
 	}
 	return a.scheduler.Delete(ctx, idOrName)
+}
+
+type stickerDeliverAdapter struct {
+	fn tools.StickerDeliverFunc
+}
+
+func (a *stickerDeliverAdapter) bind(fn tools.StickerDeliverFunc) {
+	a.fn = fn
+}
+
+func (a *stickerDeliverAdapter) deliver(roomID, fileName string, data []byte) error {
+	if a.fn == nil {
+		return errors.New("sticker delivery target is not bound")
+	}
+	return a.fn(roomID, fileName, data)
+}
+
+func toolFilterAllows(filter core.ToolFilter, name string) bool {
+	for _, denied := range filter.Deny {
+		if denied == "*" || denied == name {
+			return false
+		}
+	}
+	if len(filter.Allow) == 0 {
+		return true
+	}
+	for _, allowed := range filter.Allow {
+		if allowed == "*" || allowed == name {
+			return true
+		}
+	}
+	return false
 }
 
 func telegramConnectionChanged(a, b config.TelegramConfig) bool {
