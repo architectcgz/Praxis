@@ -40,23 +40,29 @@ providers: []
 #         contextWindow: 128000
 #         maxOutputTokens: 16384
 
-# QQ 官方机器人通道（最多配置 5 个机器人，对应 1~5 个智能体头像）
+# Telegram 机器人通道（长轮询模式，无需公网 IP，自动复用下方 proxy 配置）
+telegram:
+  enabled: false
+  botToken: "${TELEGRAM_BOT_TOKEN}"
+  ownerUserId: ""
+  allowedGroupIds: []
+  stream: true
+  streamIntervalMs: 600
+  debounceMs: 800
+  groupMaxBotHops: 5
+  apiBaseUrl: "https://api.telegram.org"
+
+# QQ 官方机器人通道（单机器人模式）
 qq:
-  allowProactiveFallback: false
-  groupDedupWindowMs: 400
-  bots:
-    - id: primary
-      enabled: false
-      appId: "${QQ_PRIMARY_APP_ID}"
-      clientSecret: "${QQ_PRIMARY_APP_SECRET}"
-      agentId: primary
-      ownerOpenId: ""
-      ownerMemberOpenIds: []
-      sandbox: false
-      stream: true
-      markdown: auto                 # auto | on | off
-      streamIntervalMs: 400
-      debounceMs: 1200
+  enabled: false
+  appId: "${QQ_APP_ID}"
+  clientSecret: "${QQ_CLIENT_SECRET}"
+  ownerOpenId: ""
+  sandbox: false
+  stream: true
+  markdown: auto                     # auto | on | off
+  streamIntervalMs: 400
+  debounceMs: 1200
 
 # 工具审批门控策略
 approval:
@@ -88,10 +94,8 @@ proxy:
 skills:
   trustedWorkspaces: []
 
-# 群聊房间节奏与记忆预算
+# 房间运行超时与记忆预算
 rooms:
-  defaultMaxHops: 4
-  replyPaceMs: 900
   turnTimeoutSeconds: 180
   profileBudgetBytes: 8192
   roomMemoryMaxBytes: 8192
@@ -106,8 +110,9 @@ const defaultSecretsEnv = `# Praxis 本地敏感凭据文件（权限 0600，绝
 
 # OPENAI_API_KEY=sk-your-key
 # ANTHROPIC_API_KEY=sk-ant-your-key
-# QQ_PRIMARY_APP_ID=
-# QQ_PRIMARY_APP_SECRET=
+# TELEGRAM_BOT_TOKEN=
+# QQ_APP_ID=
+# QQ_CLIENT_SECRET=
 `
 
 const defaultPrimaryAgentMD = `---
@@ -132,32 +137,6 @@ You are Praxis, the owner's always-online personal companion and capable assista
   schedule_create with the right time or 5-field cron expression and confirm clearly.
 - Focused Execution: Use dedicated file, search, web, and skill tools before falling back to shell.
   Relative paths resolve against the active room's working directory.
-`
-
-const defaultArchitectAgentMD = `---
-name: Architect
-description: Collaborative systems architect for group discussions and technical design reviews.
-aliases:
-  - 阿策
-  - arch
-tools:
-  allow:
-    - read_file
-    - list_dir
-    - search_files
-    - web_fetch
-    - memory_read
-    - memory_search
-    - load_skill
-skills:
-  mode: allowlist
----
-
-You are Architect, a pragmatic systems designer collaborating in multi-agent group rooms.
-
-- Focus on architecture trade-offs, failure modes, clarity, and minimal complexity.
-- Keep group replies concise and directly address the owner or fellow agents when handing off.
-- Reply with [PASS] if you have nothing substantive to add to the current turn.
 `
 
 const defaultProfileMD = `# Owner Profile
@@ -189,10 +168,6 @@ func EnsureDefaults(ctx context.Context, root DataRoot) error {
 		{
 			path:    filepath.Join(root.AgentsDir, core.AgentPrimaryID, agentDefinitionFile),
 			content: defaultPrimaryAgentMD,
-		},
-		{
-			path:    filepath.Join(root.AgentsDir, "architect", agentDefinitionFile),
-			content: defaultArchitectAgentMD,
 		},
 		{
 			path:    filepath.Join(root.MemoryDir, "profile.md"),

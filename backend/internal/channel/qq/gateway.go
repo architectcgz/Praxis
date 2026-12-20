@@ -86,8 +86,8 @@ type gatewaySession struct {
 	dedup     *msgDedup
 }
 
-// run 维持单个 QQ 官方机器人 WebSocket 长连接、心跳 ACK 看门狗、断线重连与事件分发，直至 ctx 取消。
-func (c *client) run(ctx context.Context, onMessage func(channel.InboundMessage)) error {
+// Run 维持 QQ 官方机器人 WebSocket 长连接、心跳 ACK 看门狗、断线重连与事件分发，直至 ctx 取消。
+func (c *Channel) Run(ctx context.Context, onMessage func(channel.InboundMessage)) error {
 	state := &gatewaySession{
 		dedup: newMsgDedup(dedupCapacity),
 	}
@@ -107,7 +107,6 @@ func (c *client) run(ctx context.Context, onMessage func(channel.InboundMessage)
 		}
 		slog.Warn(
 			"qq gateway disconnected; scheduling reconnect",
-			"botId", c.cfg.ID,
 			"delay", backoff,
 			"error", err,
 		)
@@ -123,7 +122,7 @@ func (c *client) run(ctx context.Context, onMessage func(channel.InboundMessage)
 	}
 }
 
-func (c *client) runGatewayOnce(
+func (c *Channel) runGatewayOnce(
 	ctx context.Context,
 	state *gatewaySession,
 	onMessage func(channel.InboundMessage),
@@ -137,7 +136,7 @@ func (c *client) runGatewayOnce(
 		return err
 	}
 
-	slog.Info("qq gateway connecting", "botId", c.cfg.ID)
+	slog.Info("qq gateway connecting")
 	dialCtx, cancelDial := context.WithTimeout(ctx, requestTimeout)
 	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPClient: c.httpClient,
@@ -243,13 +242,13 @@ func (c *client) runGatewayOnce(
 				return
 			case <-ticker.C:
 				if awaitingACK.Load() {
-					slog.Warn("qq gateway heartbeat ack timeout; forcing reconnect", "botId", c.cfg.ID)
+					slog.Warn("qq gateway heartbeat ack timeout; forcing reconnect")
 					reportHBErr(errors.New("qq gateway heartbeat ack timeout"))
 					return
 				}
 				awaitingACK.Store(true)
 				if err := sendHeartbeat(); err != nil {
-					slog.Warn("qq gateway heartbeat send failed", "botId", c.cfg.ID, "error", err)
+					slog.Warn("qq gateway heartbeat send failed", "error", err)
 					reportHBErr(fmt.Errorf("send qq heartbeat: %w", err))
 					return
 				}
@@ -307,7 +306,7 @@ func (c *client) runGatewayOnce(
 	}
 }
 
-func (c *client) handleDispatch(
+func (c *Channel) handleDispatch(
 	eventType string,
 	raw json.RawMessage,
 	state *gatewaySession,
@@ -318,14 +317,14 @@ func (c *client) handleDispatch(
 		var ready wsReady
 		if json.Unmarshal(raw, &ready) == nil && ready.SessionID != "" {
 			state.sessionID = ready.SessionID
-			slog.Info("qq gateway connected and ready", "botId", c.cfg.ID)
+			slog.Info("qq gateway connected and ready")
 		}
 	case "RESUMED":
-		slog.Info("qq gateway session resumed", "botId", c.cfg.ID)
+		slog.Info("qq gateway session resumed")
 	case "C2C_MESSAGE_CREATE":
 		var ev c2cMessageEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
-			slog.Warn("decode qq c2c message failed", "botId", c.cfg.ID, "error", err)
+			slog.Warn("decode qq c2c message failed", "error", err)
 			return
 		}
 		msgID := strings.TrimSpace(ev.ID)
@@ -343,29 +342,26 @@ func (c *client) handleDispatch(
 		receivedAt := parseEventTimestamp(ev.Timestamp, now.UTC())
 		slog.Info(
 			"qq inbound c2c message",
-			"botId", c.cfg.ID,
 			"msgId", msgID,
 			"chars", utf8.RuneCountInString(text),
 			"attachments", len(attachments),
 		)
 		onMessage(channel.InboundMessage{
-			Channel:     "qq",
-			BotID:       c.cfg.ID,
-			AgentID:     c.cfg.AgentID,
-			MessageID:   msgID,
-			SenderID:    openID,
-			ReplyTarget: openID,
-			Text:        text,
-			RawText:     ev.Content,
-			Attachments: attachments,
-			ReceivedAt:  receivedAt,
-			ReplyAnchor: msgID,
-			IsGroup:     false,
+			Channel:       c.Name(),
+			MessageID:     msgID,
+			SenderID:      openID,
+			ReplyTarget:   openID,
+			Text:          text,
+			Attachments:   attachments,
+			ReceivedAt:    receivedAt,
+			ReplyAnchor:   msgID,
+			IsGroup:       false,
+			AddressedToMe: true,
 		})
 	case "GROUP_AT_MESSAGE_CREATE":
 		var ev groupAtMessageEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
-			slog.Warn("decode qq group message failed", "botId", c.cfg.ID, "error", err)
+			slog.Warn("decode qq group message failed", "error", err)
 			return
 		}
 		msgID := strings.TrimSpace(ev.ID)
@@ -384,26 +380,23 @@ func (c *client) handleDispatch(
 		receivedAt := parseEventTimestamp(ev.Timestamp, now.UTC())
 		slog.Info(
 			"qq inbound group message",
-			"botId", c.cfg.ID,
 			"groupOpenId", groupID,
 			"msgId", msgID,
 			"chars", utf8.RuneCountInString(text),
 			"attachments", len(attachments),
 		)
 		onMessage(channel.InboundMessage{
-			Channel:     "qq",
-			BotID:       c.cfg.ID,
-			AgentID:     c.cfg.AgentID,
-			MessageID:   msgID,
-			SenderID:    memberID,
-			ReplyTarget: groupID,
-			GroupID:     groupID,
-			Text:        text,
-			RawText:     ev.Content,
-			Attachments: attachments,
-			ReceivedAt:  receivedAt,
-			ReplyAnchor: msgID,
-			IsGroup:     true,
+			Channel:       c.Name(),
+			MessageID:     msgID,
+			SenderID:      memberID,
+			ReplyTarget:   groupID,
+			GroupID:       groupID,
+			Text:          text,
+			Attachments:   attachments,
+			ReceivedAt:    receivedAt,
+			ReplyAnchor:   msgID,
+			IsGroup:       true,
+			AddressedToMe: true,
 		})
 	}
 }
@@ -461,27 +454,6 @@ func stripLeadingMentions(raw string) string {
 	}
 }
 
-// StripAllMentions 移除文本中所有 QQ 协议级 <@!...>/<@...> 提及标签并归一水平空白，供跨机器人多 @ 去重键使用。
-func StripAllMentions(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		if raw[i] == '<' {
-			if end, ok := matchMentionTagAtStart(raw[i:]); ok {
-				b.WriteByte(' ')
-				i += end
-				continue
-			}
-		}
-		b.WriteByte(raw[i])
-		i++
-	}
-	return normalizeHorizontalSpace(b.String())
-}
-
 // matchMentionTagAtStart 检查 s 是否以合法的 "<@!...>" 或 "<@...>" 提及标签开头并返回其结束字节偏移。
 func matchMentionTagAtStart(s string) (int, bool) {
 	if !strings.HasPrefix(s, "<@") {
@@ -508,38 +480,7 @@ func matchMentionTagAtStart(s string) (int, bool) {
 	return 0, false
 }
 
-func normalizeHorizontalSpace(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	pendingSpace := false
-	lineStart := true
-	for _, r := range s {
-		if r == '\r' {
-			continue
-		}
-		if r == '\n' {
-			b.WriteByte('\n')
-			pendingSpace = false
-			lineStart = true
-			continue
-		}
-		if unicode.IsSpace(r) {
-			if !lineStart {
-				pendingSpace = true
-			}
-			continue
-		}
-		if pendingSpace {
-			b.WriteByte(' ')
-			pendingSpace = false
-		}
-		b.WriteRune(r)
-		lineStart = false
-	}
-	return strings.TrimSpace(b.String())
-}
-
-func (c *client) fetchGatewayURL(ctx context.Context) (string, error) {
+func (c *Channel) fetchGatewayURL(ctx context.Context) (string, error) {
 	body, err := c.doAPI(ctx, http.MethodGet, c.apiBase+"/gateway", nil)
 	if err != nil {
 		return "", fmt.Errorf("fetch qq gateway url: %w", err)

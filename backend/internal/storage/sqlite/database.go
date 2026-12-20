@@ -92,6 +92,42 @@ var migrations = []schemaMigration{
 			);
 		`,
 	},
+	{
+		version: 2,
+		ddl: `
+			ALTER TABLE rooms DROP COLUMN members_json;
+
+			CREATE TABLE room_bindings_v2 (
+				channel_type TEXT NOT NULL,
+				external_chat_id TEXT NOT NULL,
+				room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+				owner_member_id TEXT NOT NULL DEFAULT '',
+				bound_at INTEGER NOT NULL CHECK (bound_at > 0),
+				PRIMARY KEY (channel_type, external_chat_id)
+			);
+			INSERT INTO room_bindings_v2 (
+				channel_type, external_chat_id, room_id, owner_member_id, bound_at
+			)
+			SELECT channel_type, external_chat_id, room_id, owner_member_id, bound_at
+			FROM (
+				SELECT
+					channel_type,
+					external_chat_id,
+					room_id,
+					owner_member_id,
+					bound_at,
+					ROW_NUMBER() OVER (
+						PARTITION BY channel_type, external_chat_id
+						ORDER BY bound_at DESC, bot_id ASC
+					) AS rn
+				FROM room_bindings
+			)
+			WHERE rn = 1;
+			DROP TABLE room_bindings;
+			ALTER TABLE room_bindings_v2 RENAME TO room_bindings;
+			CREATE INDEX idx_room_bindings_room ON room_bindings (room_id);
+		`,
+	},
 }
 
 // Open 打开或新建指定路径的 SQLite 数据库，启用 WAL/外键/忙等待超时并按序执行内嵌结构迁移。

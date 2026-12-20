@@ -22,10 +22,14 @@ const (
 	minStreamIntervalMS     = 150
 	maxStreamIntervalMS     = 5000
 
-	defaultDebounceMS         = 1200
-	maxDebounceMS             = 10000
-	defaultGroupDedupWindowMS = 400
-	maxGroupDedupWindowMS     = 5000
+	defaultDebounceMS = 1200
+	maxDebounceMS     = 10000
+
+	defaultTelegramStreamIntervalMS = 600
+	defaultTelegramDebounceMS       = 800
+	defaultTelegramGroupMaxBotHops  = 5
+	maxTelegramGroupMaxBotHops      = 20
+	defaultTelegramAPIBaseURL       = "https://api.telegram.org"
 
 	defaultApprovalTimeoutSec = 300
 	minApprovalTimeoutSec     = 10
@@ -45,9 +49,6 @@ const (
 	defaultHeartbeatMaxPerDay       = 3
 	maxHeartbeatPerDay              = 50
 
-	defaultRoomMaxHops    = 4
-	maxRoomMaxHops        = 8
-	defaultReplyPaceMS    = 900
 	defaultTurnTimeoutSec = 180
 	defaultProfileBudget  = 8192
 	defaultRoomMemoryMax  = 8192
@@ -63,6 +64,7 @@ type configDocument struct {
 	WorkDir      string                    `yaml:"workDir"`
 	DefaultModel string                    `yaml:"defaultModel"`
 	Providers    []providerYAML            `yaml:"providers"`
+	Telegram     *telegramYAML             `yaml:"telegram"`
 	QQ           *qqYAML                   `yaml:"qq"`
 	Approval     *approvalYAML             `yaml:"approval"`
 	Proactive    *proactiveYAML            `yaml:"proactive"`
@@ -93,25 +95,28 @@ type modelYAML struct {
 	Capabilities          core.ModelCapabilities `yaml:"capabilities"`
 }
 
-type qqYAML struct {
-	AllowProactiveFallback bool        `yaml:"allowProactiveFallback"`
-	GroupDedupWindowMS     *int        `yaml:"groupDedupWindowMs"`
-	Bots                   []qqBotYAML `yaml:"bots"`
+type telegramYAML struct {
+	Enabled          bool     `yaml:"enabled"`
+	BotToken         string   `yaml:"botToken"`
+	OwnerUserID      string   `yaml:"ownerUserId"`
+	AllowedGroupIDs  []string `yaml:"allowedGroupIds"`
+	Stream           *bool    `yaml:"stream"`
+	StreamIntervalMS *int     `yaml:"streamIntervalMs"`
+	DebounceMS       *int     `yaml:"debounceMs"`
+	GroupMaxBotHops  *int     `yaml:"groupMaxBotHops"`
+	APIBaseURL       string   `yaml:"apiBaseUrl"`
 }
 
-type qqBotYAML struct {
-	ID                 string   `yaml:"id"`
-	Enabled            bool     `yaml:"enabled"`
-	AppID              string   `yaml:"appId"`
-	ClientSecret       string   `yaml:"clientSecret"`
-	AgentID            string   `yaml:"agentId"`
-	OwnerOpenID        string   `yaml:"ownerOpenId"`
-	OwnerMemberOpenIDs []string `yaml:"ownerMemberOpenIds"`
-	Sandbox            bool     `yaml:"sandbox"`
-	Stream             *bool    `yaml:"stream"`
-	Markdown           string   `yaml:"markdown"`
-	StreamIntervalMS   *int     `yaml:"streamIntervalMs"`
-	DebounceMS         *int     `yaml:"debounceMs"`
+type qqYAML struct {
+	Enabled          bool   `yaml:"enabled"`
+	AppID            string `yaml:"appId"`
+	ClientSecret     string `yaml:"clientSecret"`
+	OwnerOpenID      string `yaml:"ownerOpenId"`
+	Sandbox          bool   `yaml:"sandbox"`
+	Stream           *bool  `yaml:"stream"`
+	Markdown         string `yaml:"markdown"`
+	StreamIntervalMS *int   `yaml:"streamIntervalMs"`
+	DebounceMS       *int   `yaml:"debounceMs"`
 }
 
 type approvalYAML struct {
@@ -148,8 +153,6 @@ type skillsYAML struct {
 }
 
 type roomsYAML struct {
-	DefaultMaxHops      *int `yaml:"defaultMaxHops"`
-	ReplyPaceMS         *int `yaml:"replyPaceMs"`
 	TurnTimeoutSeconds  *int `yaml:"turnTimeoutSeconds"`
 	ProfileBudgetBytes  *int `yaml:"profileBudgetBytes"`
 	RoomMemoryMaxBytes  *int `yaml:"roomMemoryMaxBytes"`
@@ -189,7 +192,11 @@ func buildSnapshot(
 	if err := validateAgentModels(agents, catalog); err != nil {
 		return nil, err
 	}
-	qqCfg, err := parseQQConfig(doc.QQ, agents)
+	tgCfg, err := parseTelegramConfig(doc.Telegram)
+	if err != nil {
+		return nil, err
+	}
+	qqCfg, err := parseQQConfig(doc.QQ)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +230,7 @@ func buildSnapshot(
 		WorkDir:   workDir,
 		Catalog:   catalog,
 		Agents:    agents,
+		Telegram:  tgCfg,
 		QQ:        qqCfg,
 		Approval:  approvalCfg,
 		Proactive: proactiveCfg,
@@ -445,191 +453,234 @@ func validateAgentModels(agents core.AgentDefinitions, catalog *core.ModelCatalo
 	return nil
 }
 
-func parseQQConfig(raw *qqYAML, agents core.AgentDefinitions) (QQConfig, error) {
-	cfg := QQConfig{
-		GroupDedupWindowMS: defaultGroupDedupWindowMS,
+func parseTelegramConfig(raw *telegramYAML) (TelegramConfig, error) {
+	cfg := TelegramConfig{
+		Stream:           true,
+		StreamIntervalMS: defaultTelegramStreamIntervalMS,
+		DebounceMS:       defaultTelegramDebounceMS,
+		GroupMaxBotHops:  defaultTelegramGroupMaxBotHops,
+		APIBaseURL:       defaultTelegramAPIBaseURL,
 	}
 	if raw == nil {
 		return cfg, nil
 	}
-	cfg.AllowProactiveFallback = raw.AllowProactiveFallback
-	if raw.GroupDedupWindowMS != nil {
-		v := *raw.GroupDedupWindowMS
-		if v < 0 || v > maxGroupDedupWindowMS {
-			return QQConfig{}, core.NewError(
-				core.ErrInvalidInput,
-				fmt.Sprintf("qq.groupDedupWindowMs 必须在 0 到 %d 之间。", maxGroupDedupWindowMS),
-				fmt.Errorf("qq.groupDedupWindowMs %d out of range", v),
-			)
-		}
-		cfg.GroupDedupWindowMS = v
-	}
-	if len(raw.Bots) > MaxQQBots {
-		return QQConfig{}, core.NewError(
+
+	token := strings.TrimSpace(raw.BotToken)
+	if strings.ContainsFunc(token, unicode.IsControl) || strings.ContainsAny(token, " \t/?#") {
+		return TelegramConfig{}, core.NewError(
 			core.ErrInvalidInput,
-			fmt.Sprintf("qq.bots 最多支持配置 %d 个机器人。", MaxQQBots),
-			fmt.Errorf("qq.bots count %d exceeds max %d", len(raw.Bots), MaxQQBots),
+			"telegram.botToken 包含非法字符。",
+			errors.New("telegram.botToken contains invalid characters"),
+		)
+	}
+	if raw.Enabled && token == "" {
+		return TelegramConfig{}, core.NewError(
+			core.ErrInvalidInput,
+			"已启用的 Telegram 通道缺少 botToken。",
+			errors.New("enabled telegram channel requires botToken"),
 		)
 	}
 
-	seenIDs := make(map[string]struct{}, len(raw.Bots))
-	seenAppIDs := make(map[string]struct{}, len(raw.Bots))
-	bots := make([]QQBotConfig, 0, len(raw.Bots))
-
-	for i, rb := range raw.Bots {
-		bot, err := parseQQBot(i, rb, agents, seenIDs, seenAppIDs)
-		if err != nil {
-			return QQConfig{}, err
+	ownerID := strings.TrimSpace(raw.OwnerUserID)
+	if ownerID != "" {
+		parsed, err := strconv.ParseInt(ownerID, 10, 64)
+		if err != nil || parsed <= 0 {
+			return TelegramConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("telegram.ownerUserId %q 必须是正整数用户 ID。", raw.OwnerUserID),
+				fmt.Errorf("invalid telegram.ownerUserId %q", raw.OwnerUserID),
+			)
 		}
-		bots = append(bots, bot)
+		ownerID = strconv.FormatInt(parsed, 10)
 	}
-	cfg.Bots = bots
+
+	allowedGroups, err := cleanStringList(raw.AllowedGroupIDs, "telegram.allowedGroupIds")
+	if err != nil {
+		return TelegramConfig{}, err
+	}
+	for i, groupID := range allowedGroups {
+		parsed, parseErr := strconv.ParseInt(groupID, 10, 64)
+		if parseErr != nil || parsed == 0 {
+			return TelegramConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("telegram.allowedGroupIds 中的群组 ID %q 必须是有效整数。", groupID),
+				fmt.Errorf("invalid telegram.allowedGroupIds entry %q", groupID),
+			)
+		}
+		allowedGroups[i] = strconv.FormatInt(parsed, 10)
+	}
+
+	if raw.Stream != nil {
+		cfg.Stream = *raw.Stream
+	}
+	if raw.StreamIntervalMS != nil {
+		v := *raw.StreamIntervalMS
+		if v < minStreamIntervalMS || v > maxStreamIntervalMS {
+			return TelegramConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf(
+					"telegram.streamIntervalMs 须在 %d~%d 之间。",
+					minStreamIntervalMS,
+					maxStreamIntervalMS,
+				),
+				fmt.Errorf("telegram.streamIntervalMs %d out of range", v),
+			)
+		}
+		cfg.StreamIntervalMS = v
+	}
+	if raw.DebounceMS != nil {
+		v := *raw.DebounceMS
+		if v < 0 || v > maxDebounceMS {
+			return TelegramConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("telegram.debounceMs 须在 0~%d 之间。", maxDebounceMS),
+				fmt.Errorf("telegram.debounceMs %d out of range", v),
+			)
+		}
+		cfg.DebounceMS = v
+	}
+	if raw.GroupMaxBotHops != nil {
+		v := *raw.GroupMaxBotHops
+		if v < 0 || v > maxTelegramGroupMaxBotHops {
+			return TelegramConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("telegram.groupMaxBotHops 须在 0~%d 之间。", maxTelegramGroupMaxBotHops),
+				fmt.Errorf("telegram.groupMaxBotHops %d out of range", v),
+			)
+		}
+		cfg.GroupMaxBotHops = v
+	}
+	if strings.TrimSpace(raw.APIBaseURL) != "" {
+		apiBaseURL, urlErr := validateTelegramAPIBaseURL(raw.APIBaseURL)
+		if urlErr != nil {
+			return TelegramConfig{}, urlErr
+		}
+		cfg.APIBaseURL = apiBaseURL
+	}
+
+	cfg.Enabled = raw.Enabled
+	cfg.BotToken = token
+	cfg.OwnerUserID = ownerID
+	cfg.AllowedGroupIDs = allowedGroups
 	return cfg, nil
 }
 
-func parseQQBot(
-	index int,
-	rb qqBotYAML,
-	agents core.AgentDefinitions,
-	seenIDs map[string]struct{},
-	seenAppIDs map[string]struct{},
-) (QQBotConfig, error) {
-	id := strings.TrimSpace(rb.ID)
-	if !platform.ValidResourceName(id) {
-		return QQBotConfig{}, core.NewError(
+func validateTelegramAPIBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.ContainsFunc(trimmed, unicode.IsControl) {
+		return "", core.NewError(
 			core.ErrInvalidInput,
-			fmt.Sprintf("qq.bots[%d].id %q 格式非法。", index, rb.ID),
-			fmt.Errorf("invalid qq bot id %q", rb.ID),
+			"telegram.apiBaseUrl 包含非法控制字符。",
+			errors.New("telegram.apiBaseUrl contains control characters"),
 		)
 	}
-	if _, dup := seenIDs[id]; dup {
-		return QQBotConfig{}, core.NewError(
+	normalized := strings.TrimRight(trimmed, "/")
+	parsed, err := url.Parse(normalized)
+	if err != nil ||
+		strings.ContainsAny(normalized, "?#") ||
+		parsed.User != nil ||
+		parsed.Hostname() == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", core.NewError(
 			core.ErrInvalidInput,
-			fmt.Sprintf("qq.bots 中存在重复的机器人 ID %q。", id),
-			fmt.Errorf("duplicate qq bot id %q", id),
+			"telegram.apiBaseUrl 必须是合法的 http/https 地址。",
+			errors.New("telegram.apiBaseUrl must be http/https without userinfo/query/fragment"),
 		)
 	}
-	seenIDs[id] = struct{}{}
+	return normalized, nil
+}
 
-	agentID := strings.TrimSpace(rb.AgentID)
-	if agentID == "" {
-		agentID = core.AgentPrimaryID
+func parseQQConfig(raw *qqYAML) (QQConfig, error) {
+	cfg := QQConfig{
+		Stream:           true,
+		Markdown:         QQMarkdownAuto,
+		StreamIntervalMS: defaultStreamIntervalMS,
+		DebounceMS:       defaultDebounceMS,
 	}
-	if _, ok := agents.Get(agentID); !ok {
-		return QQBotConfig{}, core.NewError(
-			core.ErrInvalidInput,
-			fmt.Sprintf("QQ 机器人 %q 绑定的智能体 %q 不存在。", id, agentID),
-			fmt.Errorf("qq bot %q references unknown agentId %q", id, agentID),
-		)
+	if raw == nil {
+		return cfg, nil
 	}
 
-	appID := strings.TrimSpace(rb.AppID)
+	appID := strings.TrimSpace(raw.AppID)
 	if strings.ContainsFunc(appID, unicode.IsControl) {
-		return QQBotConfig{}, core.NewError(
+		return QQConfig{}, core.NewError(
 			core.ErrInvalidInput,
-			fmt.Sprintf("QQ 机器人 %q 的 appId 包含非法控制字符。", id),
-			fmt.Errorf("qq bot %q appId contains control characters", id),
+			"qq.appId 包含非法控制字符。",
+			errors.New("qq.appId contains control characters"),
 		)
 	}
-	if appID != "" {
-		if _, dup := seenAppIDs[appID]; dup {
-			return QQBotConfig{}, core.NewError(
-				core.ErrInvalidInput,
-				fmt.Sprintf("qq.bots 中存在重复的 appId %q。", appID),
-				fmt.Errorf("duplicate qq bot appId %q", appID),
-			)
-		}
-		seenAppIDs[appID] = struct{}{}
-	}
-
-	mdMode, err := parseQQMarkdownMode(id, rb.Markdown)
-	if err != nil {
-		return QQBotConfig{}, err
-	}
-	stream := true
-	if rb.Stream != nil {
-		stream = *rb.Stream
-	}
-	streamInterval := defaultStreamIntervalMS
-	if rb.StreamIntervalMS != nil {
-		v := *rb.StreamIntervalMS
-		if v < minStreamIntervalMS || v > maxStreamIntervalMS {
-			return QQBotConfig{}, core.NewError(
-				core.ErrInvalidInput,
-				fmt.Sprintf("QQ 机器人 %q 的 streamIntervalMs 须在 %d~%d 之间。", id, minStreamIntervalMS, maxStreamIntervalMS),
-				fmt.Errorf("qq bot %q streamIntervalMs %d out of range", id, v),
-			)
-		}
-		streamInterval = v
-	}
-	debounce := defaultDebounceMS
-	if rb.DebounceMS != nil {
-		v := *rb.DebounceMS
-		if v < 0 || v > maxDebounceMS {
-			return QQBotConfig{}, core.NewError(
-				core.ErrInvalidInput,
-				fmt.Sprintf("QQ 机器人 %q 的 debounceMs 须在 0~%d 之间。", id, maxDebounceMS),
-				fmt.Errorf("qq bot %q debounceMs %d out of range", id, v),
-			)
-		}
-		debounce = v
-	}
-
-	ownerOpenID := strings.TrimSpace(rb.OwnerOpenID)
-	if strings.ContainsFunc(ownerOpenID, unicode.IsControl) {
-		return QQBotConfig{}, core.NewError(
-			core.ErrInvalidInput,
-			fmt.Sprintf("QQ 机器人 %q 的 ownerOpenId 包含非法字符。", id),
-			fmt.Errorf("qq bot %q ownerOpenId contains control characters", id),
-		)
-	}
-	ownerMembers, err := cleanStringList(rb.OwnerMemberOpenIDs, fmt.Sprintf("qq.bots.%s.ownerMemberOpenIds", id))
-	if err != nil {
-		return QQBotConfig{}, err
-	}
-
-	secret := strings.TrimSpace(rb.ClientSecret)
+	secret := strings.TrimSpace(raw.ClientSecret)
 	if strings.ContainsFunc(secret, unicode.IsControl) {
-		return QQBotConfig{}, core.NewError(
+		return QQConfig{}, core.NewError(
 			core.ErrInvalidInput,
-			fmt.Sprintf("QQ 机器人 %q 的 clientSecret 包含非法字符。", id),
-			fmt.Errorf("qq bot %q clientSecret contains control characters", id),
+			"qq.clientSecret 包含非法控制字符。",
+			errors.New("qq.clientSecret contains control characters"),
 		)
 	}
-	if rb.Enabled {
-		if appID == "" {
-			return QQBotConfig{}, core.NewError(
+	ownerOpenID := strings.TrimSpace(raw.OwnerOpenID)
+	if strings.ContainsFunc(ownerOpenID, unicode.IsControl) {
+		return QQConfig{}, core.NewError(
+			core.ErrInvalidInput,
+			"qq.ownerOpenId 包含非法控制字符。",
+			errors.New("qq.ownerOpenId contains control characters"),
+		)
+	}
+	mdMode, err := parseQQMarkdownMode(raw.Markdown)
+	if err != nil {
+		return QQConfig{}, err
+	}
+	if raw.Stream != nil {
+		cfg.Stream = *raw.Stream
+	}
+	if raw.StreamIntervalMS != nil {
+		v := *raw.StreamIntervalMS
+		if v < minStreamIntervalMS || v > maxStreamIntervalMS {
+			return QQConfig{}, core.NewError(
 				core.ErrInvalidInput,
-				fmt.Sprintf("已启用的 QQ 机器人 %q 缺少 appId。", id),
-				fmt.Errorf("enabled qq bot %q requires appId", id),
+				fmt.Sprintf("qq.streamIntervalMs 须在 %d~%d 之间。", minStreamIntervalMS, maxStreamIntervalMS),
+				fmt.Errorf("qq.streamIntervalMs %d out of range", v),
+			)
+		}
+		cfg.StreamIntervalMS = v
+	}
+	if raw.DebounceMS != nil {
+		v := *raw.DebounceMS
+		if v < 0 || v > maxDebounceMS {
+			return QQConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				fmt.Sprintf("qq.debounceMs 须在 0~%d 之间。", maxDebounceMS),
+				fmt.Errorf("qq.debounceMs %d out of range", v),
+			)
+		}
+		cfg.DebounceMS = v
+	}
+	if raw.Enabled {
+		if appID == "" {
+			return QQConfig{}, core.NewError(
+				core.ErrInvalidInput,
+				"已启用的 QQ 通道缺少 appId。",
+				errors.New("enabled qq channel requires appId"),
 			)
 		}
 		if secret == "" {
-			return QQBotConfig{}, core.NewError(
+			return QQConfig{}, core.NewError(
 				core.ErrInvalidInput,
-				fmt.Sprintf("已启用的 QQ 机器人 %q 缺少 clientSecret。", id),
-				fmt.Errorf("enabled qq bot %q requires clientSecret", id),
+				"已启用的 QQ 通道缺少 clientSecret。",
+				errors.New("enabled qq channel requires clientSecret"),
 			)
 		}
 	}
 
-	return QQBotConfig{
-		ID:                 id,
-		Enabled:            rb.Enabled,
-		AppID:              appID,
-		ClientSecret:       secret,
-		AgentID:            agentID,
-		OwnerOpenID:        ownerOpenID,
-		OwnerMemberOpenIDs: ownerMembers,
-		Sandbox:            rb.Sandbox,
-		Stream:             stream,
-		Markdown:           mdMode,
-		StreamIntervalMS:   streamInterval,
-		DebounceMS:         debounce,
-	}, nil
+	cfg.Enabled = raw.Enabled
+	cfg.AppID = appID
+	cfg.ClientSecret = secret
+	cfg.OwnerOpenID = ownerOpenID
+	cfg.Sandbox = raw.Sandbox
+	cfg.Markdown = mdMode
+	return cfg, nil
 }
 
-func parseQQMarkdownMode(botID, raw string) (QQMarkdownMode, error) {
+func parseQQMarkdownMode(raw string) (QQMarkdownMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "auto":
 		return QQMarkdownAuto, nil
@@ -640,8 +691,8 @@ func parseQQMarkdownMode(botID, raw string) (QQMarkdownMode, error) {
 	default:
 		return "", core.NewError(
 			core.ErrInvalidInput,
-			fmt.Sprintf("QQ 机器人 %q 的 markdown 模式仅支持 auto、on 或 off。", botID),
-			fmt.Errorf("qq bot %q invalid markdown mode %q", botID, raw),
+			"qq.markdown 模式仅支持 auto、on 或 off。",
+			fmt.Errorf("qq invalid markdown mode %q", raw),
 		)
 	}
 }
@@ -910,8 +961,6 @@ func parseSkillsConfig(raw *skillsYAML, homeDir string) (SkillsConfig, error) {
 
 func parseRoomsConfig(raw *roomsYAML) (RoomsConfig, error) {
 	cfg := RoomsConfig{
-		DefaultMaxHops:      defaultRoomMaxHops,
-		ReplyPace:           time.Duration(defaultReplyPaceMS) * time.Millisecond,
 		TurnTimeout:         time.Duration(defaultTurnTimeoutSec) * time.Second,
 		ProfileBudgetBytes:  defaultProfileBudget,
 		RoomMemoryMaxBytes:  defaultRoomMemoryMax,
@@ -919,28 +968,6 @@ func parseRoomsConfig(raw *roomsYAML) (RoomsConfig, error) {
 	}
 	if raw == nil {
 		return cfg, nil
-	}
-	if raw.DefaultMaxHops != nil {
-		v := *raw.DefaultMaxHops
-		if v < 1 || v > maxRoomMaxHops {
-			return RoomsConfig{}, core.NewError(
-				core.ErrInvalidInput,
-				fmt.Sprintf("rooms.defaultMaxHops 须在 1~%d 之间。", maxRoomMaxHops),
-				fmt.Errorf("rooms.defaultMaxHops %d out of range", v),
-			)
-		}
-		cfg.DefaultMaxHops = v
-	}
-	if raw.ReplyPaceMS != nil {
-		v := *raw.ReplyPaceMS
-		if v < 0 || v > 10000 {
-			return RoomsConfig{}, core.NewError(
-				core.ErrInvalidInput,
-				"rooms.replyPaceMs 须在 0~10000 毫秒之间。",
-				fmt.Errorf("rooms.replyPaceMs %d out of range", v),
-			)
-		}
-		cfg.ReplyPace = time.Duration(v) * time.Millisecond
 	}
 	if raw.TurnTimeoutSeconds != nil {
 		v := *raw.TurnTimeoutSeconds

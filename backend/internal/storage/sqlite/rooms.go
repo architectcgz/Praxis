@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -32,17 +31,13 @@ func (d *Database) CreateRoom(ctx context.Context, room core.RoomMeta) error {
 	if room.ApprovalMode != nil {
 		approvalMode = string(*room.ApprovalMode)
 	}
-	membersJSON, err := marshalMembers(room.Members)
-	if err != nil {
-		return core.NewError(core.ErrInternal, "编码房间成员列表失败。", err)
-	}
 
-	_, err = d.db.ExecContext(
+	_, err := d.db.ExecContext(
 		ctx,
 		`INSERT INTO rooms (
 			id, alias, kind, work_dir, approval_mode,
-			active_segment, active_model, members_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			active_segment, active_model, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		room.ID,
 		nullableString(room.Alias),
 		string(room.Kind),
@@ -50,7 +45,6 @@ func (d *Database) CreateRoom(ctx context.Context, room core.RoomMeta) error {
 		approvalMode,
 		seg,
 		room.ActiveModel,
-		membersJSON,
 		createdAt.UTC().UnixNano(),
 		updatedAt.UTC().UnixNano(),
 	)
@@ -72,7 +66,7 @@ func (d *Database) GetRoom(ctx context.Context, roomID string) (core.RoomMeta, e
 	row := d.db.QueryRowContext(
 		ctx,
 		`SELECT id, alias, kind, work_dir, approval_mode,
-		        active_segment, active_model, members_json, created_at, updated_at
+		        active_segment, active_model, created_at, updated_at
 		FROM rooms
 		WHERE id = ?`,
 		roomID,
@@ -85,7 +79,7 @@ func (d *Database) GetRoomByAlias(ctx context.Context, alias string) (core.RoomM
 	row := d.db.QueryRowContext(
 		ctx,
 		`SELECT id, alias, kind, work_dir, approval_mode,
-		        active_segment, active_model, members_json, created_at, updated_at
+		        active_segment, active_model, created_at, updated_at
 		FROM rooms
 		WHERE alias = ?`,
 		alias,
@@ -98,7 +92,7 @@ func (d *Database) ListRooms(ctx context.Context) ([]core.RoomMeta, error) {
 	rows, err := d.db.QueryContext(
 		ctx,
 		`SELECT id, alias, kind, work_dir, approval_mode,
-		        active_segment, active_model, members_json, created_at, updated_at
+		        active_segment, active_model, created_at, updated_at
 		FROM rooms
 		ORDER BY updated_at DESC, id ASC`,
 	)
@@ -198,19 +192,18 @@ func (d *Database) TouchRoom(ctx context.Context, roomID string, at time.Time) e
 	)
 }
 
-// UpsertRoomBinding 写入或更新 (channel_type, bot_id, external_chat_id) -> room_id 的渠道绑定。
+// UpsertRoomBinding 写入或更新 (channel_type, external_chat_id) -> room_id 的渠道绑定。
 func (d *Database) UpsertRoomBinding(ctx context.Context, binding core.RoomBinding) error {
 	_, err := d.db.ExecContext(
 		ctx,
 		`INSERT INTO room_bindings (
-			channel_type, bot_id, external_chat_id, room_id, owner_member_id, bound_at
-		) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(channel_type, bot_id, external_chat_id) DO UPDATE SET
+			channel_type, external_chat_id, room_id, owner_member_id, bound_at
+		) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(channel_type, external_chat_id) DO UPDATE SET
 			room_id = excluded.room_id,
 			owner_member_id = excluded.owner_member_id,
 			bound_at = excluded.bound_at`,
 		binding.ChannelType,
-		binding.BotID,
 		binding.ExternalChatID,
 		binding.RoomID,
 		binding.OwnerMemberID,
@@ -233,7 +226,6 @@ func (d *Database) UpsertRoomBinding(ctx context.Context, binding core.RoomBindi
 func (d *Database) GetRoomBinding(
 	ctx context.Context,
 	channelType string,
-	botID string,
 	externalChatID string,
 ) (core.RoomBinding, error) {
 	var (
@@ -242,13 +234,12 @@ func (d *Database) GetRoomBinding(
 	)
 	err := d.db.QueryRowContext(
 		ctx,
-		`SELECT channel_type, bot_id, external_chat_id, room_id, owner_member_id, bound_at
+		`SELECT channel_type, external_chat_id, room_id, owner_member_id, bound_at
 		FROM room_bindings
-		WHERE channel_type = ? AND bot_id = ? AND external_chat_id = ?`,
+		WHERE channel_type = ? AND external_chat_id = ?`,
 		channelType,
-		botID,
 		externalChatID,
-	).Scan(&b.ChannelType, &b.BotID, &b.ExternalChatID, &b.RoomID, &b.OwnerMemberID, &boundNs)
+	).Scan(&b.ChannelType, &b.ExternalChatID, &b.RoomID, &b.OwnerMemberID, &boundNs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return core.RoomBinding{}, core.NewError(core.ErrNotFound, "当前会话尚未绑定任何房间。", err)
 	}
@@ -259,14 +250,14 @@ func (d *Database) GetRoomBinding(
 	return b, nil
 }
 
-// ListRoomBindings 返回指定逻辑房间下的全部外部机器人绑定。
+// ListRoomBindings 返回指定逻辑房间下的全部外部渠道绑定。
 func (d *Database) ListRoomBindings(ctx context.Context, roomID string) ([]core.RoomBinding, error) {
 	rows, err := d.db.QueryContext(
 		ctx,
-		`SELECT channel_type, bot_id, external_chat_id, room_id, owner_member_id, bound_at
+		`SELECT channel_type, external_chat_id, room_id, owner_member_id, bound_at
 		FROM room_bindings
 		WHERE room_id = ?
-		ORDER BY channel_type ASC, bot_id ASC, external_chat_id ASC`,
+		ORDER BY channel_type ASC, external_chat_id ASC`,
 		roomID,
 	)
 	if err != nil {
@@ -282,7 +273,6 @@ func (d *Database) ListRoomBindings(ctx context.Context, roomID string) ([]core.
 		)
 		if err := rows.Scan(
 			&b.ChannelType,
-			&b.BotID,
 			&b.ExternalChatID,
 			&b.RoomID,
 			&b.OwnerMemberID,
@@ -316,13 +306,12 @@ func (d *Database) execRoomUpdate(ctx context.Context, stmt, action string, args
 
 func (d *Database) scanRoom(ctx context.Context, row rowScanner) (core.RoomMeta, error) {
 	var (
-		room        core.RoomMeta
-		alias       sql.NullString
-		kind        string
-		approval    sql.NullString
-		membersJSON string
-		createdNs   int64
-		updatedNs   int64
+		room      core.RoomMeta
+		alias     sql.NullString
+		kind      string
+		approval  sql.NullString
+		createdNs int64
+		updatedNs int64
 	)
 	err := row.Scan(
 		&room.ID,
@@ -332,7 +321,6 @@ func (d *Database) scanRoom(ctx context.Context, row rowScanner) (core.RoomMeta,
 		&approval,
 		&room.ActiveSegment,
 		&room.ActiveModel,
-		&membersJSON,
 		&createdNs,
 		&updatedNs,
 	)
@@ -348,27 +336,9 @@ func (d *Database) scanRoom(ctx context.Context, row rowScanner) (core.RoomMeta,
 		mode := core.ApprovalMode(approval.String)
 		room.ApprovalMode = &mode
 	}
-	if err := json.Unmarshal([]byte(membersJSON), &room.Members); err != nil {
-		return core.RoomMeta{}, core.NewError(
-			core.ErrInternal,
-			"房间成员数据格式损坏。",
-			fmt.Errorf("decode members_json for room %q: %w", room.ID, err),
-		)
-	}
 	room.CreatedAt = nanoToTime(createdNs)
 	room.UpdatedAt = nanoToTime(updatedNs)
 	return room, nil
-}
-
-func marshalMembers(members []string) (string, error) {
-	if members == nil {
-		return "[]", nil
-	}
-	raw, err := json.Marshal(members)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
 }
 
 func ensureNano(t time.Time) int64 {

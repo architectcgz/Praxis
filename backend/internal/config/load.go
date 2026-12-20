@@ -20,10 +20,7 @@ import (
 	"praxis/internal/platform"
 )
 
-const (
-	maxConfigFileBytes = 4 << 20
-	MaxQQBots          = 5
-)
+const maxConfigFileBytes = 4 << 20
 
 // QQMarkdownMode 控制 QQ 通道 Markdown 发送与自动探测降级策略。
 type QQMarkdownMode string
@@ -34,48 +31,30 @@ const (
 	QQMarkdownOff  QQMarkdownMode = "off"
 )
 
-// QQBotConfig 保存单个 QQ 官方机器人的连接凭据、绑定智能体与流式/防抖参数。
-type QQBotConfig struct {
-	ID                 string
-	Enabled            bool
-	AppID              string
-	ClientSecret       string
-	AgentID            string
-	OwnerOpenID        string
-	OwnerMemberOpenIDs []string
-	Sandbox            bool
-	Stream             bool
-	Markdown           QQMarkdownMode
-	StreamIntervalMS   int
-	DebounceMS         int
-}
-
-// QQConfig 汇总最多 5 个 QQ 官方机器人实例与群聊协调参数。
+// QQConfig 保存单个 QQ 官方机器人的连接凭据、主人标识与流式/防抖参数。
 type QQConfig struct {
-	Bots                   []QQBotConfig
-	AllowProactiveFallback bool
-	GroupDedupWindowMS     int
+	Enabled          bool
+	AppID            string
+	ClientSecret     string
+	OwnerOpenID      string
+	Stream           bool
+	Markdown         QQMarkdownMode
+	StreamIntervalMS int
+	DebounceMS       int
+	Sandbox          bool
 }
 
-// EnabledBots 返回所有已启用的 QQ 机器人配置切片。
-func (c QQConfig) EnabledBots() []QQBotConfig {
-	var out []QQBotConfig
-	for _, bot := range c.Bots {
-		if bot.Enabled {
-			out = append(out, bot)
-		}
-	}
-	return out
-}
-
-// BotByID 按配置 ID 查找 QQ 机器人。
-func (c QQConfig) BotByID(id string) (QQBotConfig, bool) {
-	for _, bot := range c.Bots {
-		if bot.ID == id {
-			return bot, true
-		}
-	}
-	return QQBotConfig{}, false
+// TelegramConfig 保存单个 Telegram Bot 的凭据、主人标识、允许群组与流式/防抖/防循环参数。
+type TelegramConfig struct {
+	Enabled          bool
+	BotToken         string
+	OwnerUserID      string
+	AllowedGroupIDs  []string
+	Stream           bool
+	StreamIntervalMS int
+	DebounceMS       int
+	GroupMaxBotHops  int
+	APIBaseURL       string
 }
 
 // ApprovalConfig 保存交互式工具审批门控的超时、白名单与自动审核模型参数。
@@ -126,10 +105,8 @@ type SkillsConfig struct {
 	TrustedWorkspaces []string
 }
 
-// RoomsConfig 保存多智能体群聊轮次预算、回复节奏与记忆注入字节上限。
+// RoomsConfig 保存单轮对话超时与记忆注入字节上限。
 type RoomsConfig struct {
-	DefaultMaxHops      int
-	ReplyPace           time.Duration
 	TurnTimeout         time.Duration
 	ProfileBudgetBytes  int
 	RoomMemoryMaxBytes  int
@@ -172,6 +149,7 @@ type Snapshot struct {
 	WorkDir   string
 	Catalog   *core.ModelCatalog
 	Agents    core.AgentDefinitions
+	Telegram  TelegramConfig
 	QQ        QQConfig
 	Approval  ApprovalConfig
 	Proactive ProactiveConfig

@@ -5,7 +5,7 @@ import "time"
 // DefaultC2CRoomID 是主伴侣私聊房间的固定标识。
 const DefaultC2CRoomID = "c2c-main"
 
-// RoomKind 标识房间运行形态：私聊伴侣、多智能体群聊房间或隔离定时任务。
+// RoomKind 标识房间运行形态：私聊伴侣、群聊房间或隔离定时任务。
 type RoomKind string
 
 const (
@@ -79,15 +79,13 @@ type RoomMeta struct {
 	ApprovalMode  *ApprovalMode `json:"approvalMode,omitempty"`
 	ActiveSegment int           `json:"activeSegment"`
 	ActiveModel   string        `json:"activeModel,omitempty"`
-	Members       []string      `json:"members,omitempty"`
 	CreatedAt     time.Time     `json:"createdAt"`
 	UpdatedAt     time.Time     `json:"updatedAt"`
 }
 
-// RoomBinding 将外部消息渠道（含不同 QQ Bot AppID 下的 group_openid）映射到统一逻辑房间。
+// RoomBinding 将外部消息渠道的会话标识映射到统一逻辑房间。
 type RoomBinding struct {
 	ChannelType    string    `json:"channelType"`
-	BotID          string    `json:"botId"`
 	ExternalChatID string    `json:"externalChatId"`
 	RoomID         string    `json:"roomId"`
 	OwnerMemberID  string    `json:"ownerMemberId,omitempty"`

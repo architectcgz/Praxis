@@ -40,10 +40,11 @@ const (
 	OutcomeInterrupted = "interrupted"
 	OutcomeFailed      = "failed"
 
-	OriginUser       = "user"
-	OriginProactive  = "proactive"
-	OriginJobSummary = "job_summary"
-	OriginHandoff    = "handoff"
+	OriginUser         = "user"
+	OriginProactive    = "proactive"
+	OriginJobSummary   = "job_summary"
+	OriginHandoff      = "handoff"
+	OriginGroupObserve = "group_observe"
 )
 
 // ContentBlock 表示单条消息中的结构化内容块（文本、思考、工具调用/回执及多模态槽位）。

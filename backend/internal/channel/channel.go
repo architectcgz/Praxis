@@ -24,45 +24,41 @@ type Attachment struct {
 
 // InboundMessage 表示任意聊天渠道收到的标准化入站消息。
 type InboundMessage struct {
-	Channel     string
-	BotID       string
-	AgentID     string
-	MessageID   string
-	SenderID    string
-	ReplyTarget string
-	GroupID     string
-	Text        string
-	RawText     string
-	Attachments []Attachment
-	ReceivedAt  time.Time
-	ReplyAnchor string
-	IsGroup     bool
-	Interactive bool
+	Channel       string
+	MessageID     string
+	SenderID      string
+	SenderName    string
+	SenderIsBot   bool
+	ReplyTarget   string
+	GroupID       string
+	GroupTitle    string
+	Text          string
+	Attachments   []Attachment
+	ReceivedAt    time.Time
+	ReplyAnchor   string
+	IsGroup       bool
+	AddressedToMe bool
+	Interactive   bool
 }
 
 // ReplyTo 基于入站消息构造对应的被动回复出站目标。
 func (m InboundMessage) ReplyTo() OutboundTarget {
 	return OutboundTarget{
 		Channel:     m.Channel,
-		BotID:       m.BotID,
 		TargetID:    m.ReplyTarget,
 		GroupID:     m.GroupID,
 		IsGroup:     m.IsGroup,
 		ReplyAnchor: m.ReplyAnchor,
-		AgentID:     m.AgentID,
 	}
 }
 
-// OutboundTarget 描述一次出站回复或主动推送的路由目标、发言者标识与被动回复锚点。
+// OutboundTarget 描述一次出站回复或主动推送的路由目标与被动回复锚点。
 type OutboundTarget struct {
 	Channel     string
-	BotID       string
 	TargetID    string
 	GroupID     string
 	IsGroup     bool
 	ReplyAnchor string
-	AgentID     string
-	AgentName   string
 }
 
 // StreamWriter 封装单次流式回复句柄；每次调用均传入截至当前的全量展示文本。

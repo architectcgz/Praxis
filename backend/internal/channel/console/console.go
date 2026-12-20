@@ -1,4 +1,4 @@
-// Package console 提供零外部依赖的本地终端交互通道，支持私聊与多智能体群聊本地调试。
+// Package console 提供零外部依赖的本地终端交互通道，支持私聊与群聊本地调试。
 package console
 
 import (
@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"praxis/internal/channel"
 	"praxis/internal/platform"
@@ -19,14 +18,15 @@ import (
 const (
 	// OwnerID 是本地终端交互模式下的固定主人发送者标识。
 	OwnerID = "local-owner"
-	// BotID 是本地终端通道的固定机器人标识。
-	BotID = "console"
 
-	scannerInitialBuf = 64 * 1024
-	scannerMaxBuf     = 1024 * 1024
+	consoleReplyAnchor = "console"
+	scannerInitialBuf  = 64 * 1024
+	scannerMaxBuf      = 1024 * 1024
 )
 
-// Channel 通过标准输入输出实现 channel.Channel 接口，支持多智能体名称标注与 @agent 前缀解析。
+var _ channel.Channel = (*Channel)(nil)
+
+// Channel 通过标准输入输出实现 channel.Channel 接口。
 type Channel struct {
 	in      io.Reader
 	out     io.Writer
@@ -47,7 +47,7 @@ func New(in io.Reader, out io.Writer) *Channel {
 	}
 }
 
-// NewGroup 构造模拟群聊房间的本地终端调试通道，便于本地验证多智能体协作与 @agent 路由。
+// NewGroup 构造模拟群聊房间的本地终端调试通道。
 func NewGroup(in io.Reader, out io.Writer, groupID string) *Channel {
 	return &Channel{
 		in:      in,
@@ -111,12 +111,11 @@ func (c *Channel) Run(ctx context.Context, onMessage func(channel.InboundMessage
 					return nil
 				}
 			}
-			raw := strings.TrimSpace(line)
-			if raw == "" {
+			text := strings.TrimSpace(line)
+			if text == "" {
 				c.printPrompt()
 				continue
 			}
-			agentID, text := parseLeadingAgentMention(raw)
 			isGroup := c.groupID != ""
 			replyTarget := OwnerID
 			if isGroup {
@@ -124,52 +123,39 @@ func (c *Channel) Run(ctx context.Context, onMessage func(channel.InboundMessage
 			}
 			msgID := fmt.Sprintf("console_%d_%s", c.msgSeq.Add(1), platform.NewShortID())
 			onMessage(channel.InboundMessage{
-				Channel:     c.Name(),
-				BotID:       BotID,
-				AgentID:     agentID,
-				MessageID:   msgID,
-				SenderID:    OwnerID,
-				ReplyTarget: replyTarget,
-				GroupID:     c.groupID,
-				Text:        text,
-				RawText:     raw,
-				ReceivedAt:  time.Now().UTC(),
-				ReplyAnchor: BotID,
-				IsGroup:     isGroup,
-				Interactive: true,
+				Channel:       c.Name(),
+				MessageID:     msgID,
+				SenderID:      OwnerID,
+				SenderName:    OwnerID,
+				ReplyTarget:   replyTarget,
+				GroupID:       c.groupID,
+				Text:          text,
+				ReceivedAt:    time.Now().UTC(),
+				ReplyAnchor:   consoleReplyAnchor,
+				IsGroup:       isGroup,
+				AddressedToMe: true,
+				Interactive:   true,
 			})
 		}
 	}
 }
 
-// Send 向终端输出完整消息，按出站目标自动展示 [AgentName] 发言标识与主动推送头。
+// Send 向终端输出完整消息，按回复锚点区分被动回复与主动推送。
 func (c *Channel) Send(_ context.Context, target channel.OutboundTarget, text string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	speaker := displaySpeaker(target.AgentName, target.AgentID)
 	if target.ReplyAnchor == "" {
-		if speaker != "" {
-			_, err := fmt.Fprintf(c.out, "\n[%s 主动消息]\n%s\n\n> ", speaker, text)
-			return err
-		}
 		_, err := fmt.Fprintf(c.out, "\n[Praxis 主动消息]\n%s\n\n> ", text)
-		return err
-	}
-	if speaker != "" {
-		_, err := fmt.Fprintf(c.out, "\n[%s]\n%s\n\n> ", speaker, text)
 		return err
 	}
 	_, err := fmt.Fprintf(c.out, "\n%s\n\n> ", text)
 	return err
 }
 
-// BeginStream 开启终端实时增量流式打印句柄，并携带当前智能体展示名称。
-func (c *Channel) BeginStream(_ context.Context, target channel.OutboundTarget) (channel.StreamWriter, error) {
-	return &consoleStream{
-		ch:      c,
-		speaker: displaySpeaker(target.AgentName, target.AgentID),
-	}, nil
+// BeginStream 开启终端实时增量流式打印句柄。
+func (c *Channel) BeginStream(_ context.Context, _ channel.OutboundTarget) (channel.StreamWriter, error) {
+	return &consoleStream{ch: c}, nil
 }
 
 func (c *Channel) printPrompt() {
@@ -178,34 +164,8 @@ func (c *Channel) printPrompt() {
 	_, _ = fmt.Fprint(c.out, "> ")
 }
 
-func displaySpeaker(agentName, agentID string) string {
-	if name := strings.TrimSpace(agentName); name != "" {
-		return name
-	}
-	return strings.TrimSpace(agentID)
-}
-
-// parseLeadingAgentMention 解析本地调试输入开头的 "@agent 正文" 前缀；无合法前缀时原样返回。
-func parseLeadingAgentMention(raw string) (string, string) {
-	if !strings.HasPrefix(raw, "@") {
-		return "", raw
-	}
-	rest := raw[1:]
-	end := strings.IndexFunc(rest, unicode.IsSpace)
-	if end <= 0 {
-		return "", raw
-	}
-	agent := strings.TrimSpace(rest[:end])
-	body := strings.TrimSpace(rest[end:])
-	if agent == "" || body == "" {
-		return "", raw
-	}
-	return agent, body
-}
-
 type consoleStream struct {
 	ch      *Channel
-	speaker string
 	printed string
 	started bool
 }
@@ -215,11 +175,7 @@ func (s *consoleStream) Update(_ context.Context, fullText string) error {
 	defer s.ch.mu.Unlock()
 	if !s.started {
 		s.started = true
-		if s.speaker != "" {
-			_, _ = fmt.Fprintf(s.ch.out, "\n[%s]\n", s.speaker)
-		} else {
-			_, _ = fmt.Fprint(s.ch.out, "\n")
-		}
+		_, _ = fmt.Fprint(s.ch.out, "\n")
 	}
 	if strings.HasPrefix(fullText, s.printed) {
 		delta := fullText[len(s.printed):]
@@ -239,10 +195,6 @@ func (s *consoleStream) Finish(_ context.Context, finalText string) error {
 	s.ch.mu.Lock()
 	defer s.ch.mu.Unlock()
 	if !s.started {
-		if s.speaker != "" {
-			_, err := fmt.Fprintf(s.ch.out, "\n[%s]\n%s\n\n> ", s.speaker, finalText)
-			return err
-		}
 		_, err := fmt.Fprintf(s.ch.out, "\n%s\n\n> ", finalText)
 		return err
 	}
