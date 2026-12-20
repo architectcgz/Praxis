@@ -45,6 +45,8 @@ var (
 
 	// errStreamTextTooLong 表示流式帧文本超出了 QQ 单条消息字符上限。
 	errStreamTextTooLong = errors.New("qq stream message exceeds max rune limit")
+	// errStreamPrefixMismatch 表示后续流式帧未保持 QQ 已下发文本前缀。
+	errStreamPrefixMismatch = errors.New("qq stream frame does not preserve accepted prefix")
 )
 
 type apiError struct {
@@ -495,6 +497,7 @@ type c2cStream struct {
 	msgSeq      int
 	contentType string
 	streamMsgID string
+	accepted    string
 	index       int
 }
 
@@ -507,6 +510,24 @@ func (s *c2cStream) Finish(ctx context.Context, finalText string) error {
 }
 
 func (s *c2cStream) push(ctx context.Context, text string, inputState int) error {
+	if s.index > 0 {
+		if strings.HasPrefix(s.accepted, text) {
+			if inputState != 10 {
+				return nil
+			}
+			text = s.accepted
+		} else if !strings.HasPrefix(text, s.accepted) {
+			if inputState != 10 {
+				return errStreamPrefixMismatch
+			}
+			if _, sealErr := s.postFrame(ctx, s.accepted, 10); sealErr != nil {
+				slog.Warn("qq c2c stream seal on prefix mismatch failed", "error", sealErr)
+			} else {
+				s.index++
+			}
+			return s.ch.sendTarget(ctx, false, s.openID, text, s.msgID)
+		}
+	}
 	if utf8.RuneCountInString(text) > MaxMessageRunes {
 		return errStreamTextTooLong
 	}
@@ -526,6 +547,7 @@ func (s *c2cStream) push(ctx context.Context, text string, inputState int) error
 			s.streamMsgID = resp.ID
 		}
 	}
+	s.accepted = text
 	if inputState == 10 {
 		slog.Info(
 			"qq c2c stream finished",

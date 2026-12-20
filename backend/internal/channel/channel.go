@@ -171,12 +171,16 @@ func (s *ThrottledStream) Finish(ctx context.Context, finalText string) error {
 		return s.ch.Send(ctx, s.target, finalText)
 	}
 
+	if flushed != "" && strings.HasPrefix(flushed, finalText) {
+		finalText = flushed
+	}
+
 	if s.maxRunes > 0 && utf8.RuneCountInString(finalText) > s.maxRunes {
-		chunks := SplitChunks(finalText, s.maxRunes)
-		if len(chunks) == 0 {
+		first, rest := splitStreamOverflow(finalText, flushed, s.maxRunes)
+		if first == "" {
 			return nil
 		}
-		if err := writer.Finish(ctx, chunks[0]); err != nil {
+		if err := writer.Finish(ctx, first); err != nil {
 			slog.Warn(
 				"stream finish failed after accepted frames; skipping duplicate full send",
 				"channel", s.ch.Name(),
@@ -184,7 +188,7 @@ func (s *ThrottledStream) Finish(ctx context.Context, finalText string) error {
 			)
 			return err
 		}
-		for _, chunk := range chunks[1:] {
+		for _, chunk := range rest {
 			if err := s.ch.Send(ctx, s.target, chunk); err != nil {
 				return err
 			}
@@ -324,4 +328,31 @@ func SplitChunks(text string, maxRunes int) []string {
 		chunks = append(chunks, rest)
 	}
 	return chunks
+}
+
+// splitStreamOverflow 在已有已下发前缀时按单气泡上限切分首片与续片，确保首片完整保留已下发前缀。
+func splitStreamOverflow(finalText, flushed string, maxRunes int) (string, []string) {
+	if flushed == "" || !strings.HasPrefix(finalText, flushed) {
+		chunks := SplitChunks(finalText, maxRunes)
+		if len(chunks) == 0 {
+			return "", nil
+		}
+		return chunks[0], chunks[1:]
+	}
+	flushedRunes := utf8.RuneCountInString(flushed)
+	runes := []rune(finalText)
+	if len(runes) <= maxRunes {
+		return finalText, nil
+	}
+	cut := maxRunes
+	if flushedRunes < maxRunes {
+		tailWindow := string(runes[flushedRunes:maxRunes])
+		if idx := strings.LastIndex(tailWindow, "\n\n"); idx >= 0 {
+			cut = flushedRunes + utf8.RuneCountInString(tailWindow[:idx])
+		} else if idx := strings.LastIndex(tailWindow, "\n"); idx >= 0 {
+			cut = flushedRunes + utf8.RuneCountInString(tailWindow[:idx])
+		}
+	}
+	first := flushed + strings.TrimRight(string(runes[flushedRunes:cut]), " \t\r\n")
+	return first, SplitChunks(string(runes[cut:]), maxRunes)
 }

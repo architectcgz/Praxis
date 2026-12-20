@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"praxis/internal/bootstrap"
 	"praxis/internal/platform"

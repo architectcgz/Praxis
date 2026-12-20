@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"praxis/core"
 	"praxis/internal/channel"
@@ -333,10 +334,9 @@ func (s *Service) runTurn(
 	}
 
 	display := &turnDisplay{
-		svc:     s,
-		target:  target,
-		stream:  stream,
-		isGroup: target.IsGroup,
+		svc:    s,
+		target: target,
+		stream: stream,
 	}
 
 	outcome, err := s.deps.Engine.SubmitUserTurn(ctx, roomID, engine.UserTurn{
@@ -425,6 +425,9 @@ func (a *turnAccumulator) beginTurn() {
 }
 
 func (a *turnAccumulator) appendDelta(delta string) string {
+	if a.buf.Len() == 0 {
+		delta = strings.TrimLeftFunc(delta, unicode.IsSpace)
+	}
 	if delta == "" {
 		return a.buf.String()
 	}
@@ -443,10 +446,9 @@ func (a *turnAccumulator) text() string {
 
 // turnDisplay 投影单智能体多轮流式事件，私聊与 Telegram 群聊统一复用节流刷出与审批提示。
 type turnDisplay struct {
-	svc     *Service
-	target  channel.OutboundTarget
-	stream  *channel.ThrottledStream
-	isGroup bool
+	svc    *Service
+	target channel.OutboundTarget
+	stream *channel.ThrottledStream
 
 	mu  sync.Mutex
 	acc turnAccumulator
@@ -469,7 +471,7 @@ func (d *turnDisplay) handleEvent(ev core.StreamEvent) {
 		d.mu.Lock()
 		display := d.acc.appendDelta(ev.Text)
 		d.mu.Unlock()
-		if d.stream != nil {
+		if d.stream != nil && display != "" {
 			d.stream.Push(display)
 		}
 
@@ -482,16 +484,6 @@ func (d *turnDisplay) handleEvent(ev core.StreamEvent) {
 			"step", ev.ToolStep,
 			"ok", ev.ToolOK,
 		)
-		// 群聊不提前推送占位文案，确保 [PASS] 静默退场时零外发气泡。
-		if d.stream == nil || d.isGroup || ev.ToolStep != "started" {
-			return
-		}
-		d.mu.Lock()
-		empty := d.acc.buf.Len() == 0
-		d.mu.Unlock()
-		if empty {
-			d.stream.Push(fmt.Sprintf("正在执行 `%s`...", ev.ToolName))
-		}
 
 	case core.EventApprovalRequired:
 		d.svc.deliverApprovalPrompt(ev, d.target)
