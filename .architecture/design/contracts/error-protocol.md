@@ -35,7 +35,7 @@ const (
 	ErrNotFound   ErrorKind = "not_found"  // 房间、代理、技能、模型、定时任务或待审批单不存在
 	ErrConflict   ErrorKind = "conflict"   // 唯一键冲突、单实例锁占用、房间关闭中或审批重复/已过期
 	ErrStorage    ErrorKind = "storage"    // SQLite/JSONL/记忆/溢盘读写故障、数据损坏或主版本不兼容
-	ErrUpstream   ErrorKind = "upstream"   // LLM 官方/中转、MCP 服务器、QQ 平台或网页抓取外部故障
+	ErrUpstream   ErrorKind = "upstream"   // LLM 官方/中转、MCP 服务器、Telegram/QQ 平台或网页抓取外部故障
 	ErrExecution  ErrorKind = "execution"  // 执行中止、超时、上下文资源超限或未预期内部故障
 )
 
@@ -59,7 +59,7 @@ type AppError struct {
 | `not_found` | 房间别名、Agent、技能名、定时任务名、审批短码或目标文件不存在 | `room`, `agent`, `skill`, `schedule`, `approval`, `file` | 恒为 `false` |
 | `conflict` | 单实例锁已被占用、活跃定时任务同名、审批已被裁决或过期、房间正在关闭 | `instance_locked`, `duplicate_name`, `approval_resolved`, `room_closing` | 恒为 `false` |
 | `storage` | SQLite 读写失败、JSONL 追加/刷盘失败、完整行损坏、不支持的主版本、溢盘失败 | `io_failed`, `corrupted`, `incompatible_version`, `spill_failed` | 恒为 `false` |
-| `upstream` | 模型接口 4xx/5xx/断流/空块契约违背、MCP 连接或调用失败、QQ API 异常、网页抓取失败 | `http_error`, `stream_broken`, `contract_violation`, `mcp_error`, `channel_error` | 仅 408/429/5xx、网络断流、意外 EOF 与流读超时可为 `true`；确定性 `*url.Error`/TLS `x509`/400/401/403 恒为 `false` |
+| `upstream` | 模型接口 4xx/5xx/断流/空块契约违背、MCP 连接或调用失败、Telegram/QQ API 异常、网页抓取失败 | `http_error`, `stream_broken`, `contract_violation`, `mcp_error`, `channel_error` | 仅 408/429/5xx、网络断流、意外 EOF 与流读超时可为 `true`；确定性 `*url.Error`/TLS `x509`/400/401/403 恒为 `false` |
 | `execution` | 用户 `/stop`、模型/工具/审批 5 分钟超时、必留上下文超出模型窗口、崩溃恢复中断、内部兜底异常 | `canceled`, `timeout`, `approval_timeout`, `resource_limit`, `interrupted`, `internal` | 恒为 `false` |
 
 ### 2.3 明确不归类为错误的正常状态
@@ -73,7 +73,7 @@ type AppError struct {
 
 ## 3. 传播、落盘与脱敏边界
 
-- **上游错误即时收口**：`provider`、`mcp`、`channel/qq` 与 `tools/web` 必须在收到外部错误的第一时间构造 `AppError`，将上游原始响应正文截断并仅保留于 `Cause`（日志记录时脱敏），`UserMessage` 仅提供类似“模型服务限流（HTTP 429），稍后可重试”或“MCP 服务暂时不可用”的安全摘要。
+- **上游错误即时收口**：`provider`、`mcp`、`channel/telegram`、`channel/qq` 与 `tools/web` 必须在收到外部错误的第一时间构造 `AppError`，将上游原始响应正文截断并仅保留于 `Cause`（日志记录时脱敏），`UserMessage` 仅提供类似“模型服务限流（HTTP 429），稍后可重试”或“MCP 服务暂时不可用”的安全摘要。
 - **确定性网络错误禁重试**：解析失败的 URL、非法协议、DNS 明确错误或 TLS `x509` 证书错误一律标记 `Retryable: false`，避免无效等待消耗用户时间。
 - **JSONL 轨迹错误序列化（`ErrorSummary`）**：落盘至 `msg.blocks[].err` 或 `run_end.err` 时，仅序列化 `{ kind, reason?, message, httpStatus? }`（使用 `UserMessage`），严禁写入 `Cause`。
 - **兜底保护**：消费边界遇到未经 `AppError` 包装的普通 Go `error` 时，在渠道输出统一降级为通用安全提示（如“执行遇到内部错误，请查看本地诊断日志”），绝不直接回显 `err.Error()`。

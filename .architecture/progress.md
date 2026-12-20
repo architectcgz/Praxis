@@ -14,15 +14,15 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-CHAN-01` | 多通道抽象、QQ 私聊与多机器人群聊接入 | `[TODO]` | `design-channel`, `design-daemon`, `design-config`, `design-storage` | - | 目标架构已定稿，待按新架构实现与验收 |
-| `REQ-CHAN-02` | 流式回复、多机器人自然交付与消息聚合 | `[TODO]` | `design-channel`, `design-daemon`, `design-engine` | - | 目标架构已定稿，待按新架构实现与验收 |
+| `REQ-CHAN-01` | 多通道抽象、Telegram 与单机器人 QQ 接入 | `[TODO]` | `design-channel`, `design-daemon`, `design-config`, `design-storage` | - | 目标架构已定稿，待按新架构实现与验收 |
+| `REQ-CHAN-02` | 流式回复、消息聚合与群聊交付 | `[TODO]` | `design-channel`, `design-daemon`, `design-engine` | - | 目标架构已定稿，待按新架构实现与验收 |
 | `REQ-CHAN-03` | 快捷斜杠控制与聊天内显式审批交互 | `[TODO]` | `design-daemon`, `design-engine`, `design-approval`, `design-config` | - | 目标架构已定稿，待按新架构实现与验收 |
 
 ## 人设与长期记忆（0 / 2）
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-MEM-01` | 多 Agent 人设定制与严格隔离的分层长期记忆 | `[TODO]` | `design-memory`, `design-config`, `design-context`, `design-engine`, `design-tools` | - | 目标架构已定稿，待按新架构实现与验收 |
+| `REQ-MEM-01` | Agent 人设定制与严格隔离的分层长期记忆 | `[TODO]` | `design-memory`, `design-config`, `design-context`, `design-engine`, `design-tools` | - | 目标架构已定稿，待按新架构实现与验收 |
 | `REQ-MEM-02` | 可精细维护与中文友好的本地笔记检索 | `[TODO]` | `design-memory`, `design-tools`, `design-daemon` | - | 目标架构已定稿，待按新架构实现与验收 |
 
 ## 主动触达与定时任务（0 / 2）
@@ -38,7 +38,7 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 | --- | --- | --- | --- | --- | --- |
 | `REQ-EXEC-01` | 多房间隔离与单房间严格有序执行 | `[TODO]` | `contract-events`, `contract-error-protocol`, `contract-validation`, `design-engine`, `design-daemon`, `design-storage` | - | 目标架构已定稿，待按新架构实现与验收 |
 | `REQ-EXEC-02` | 透明的实时执行进展与清晰终态反馈 | `[TODO]` | `contract-error-protocol`, `contract-events`, `design-core`, `design-platform`, `design-provider`, `design-modelcall`, `design-engine`, `design-daemon`, `design-channel` | - | 目标架构已定稿，待按新架构实现与验收 |
-| `REQ-EXEC-03` | 随时中止任务与主人优先抢占 | `[TODO]` | `contract-events`, `design-engine`, `design-daemon`, `design-approval` | - | 目标架构已定稿，待按新架构实现与验收 |
+| `REQ-EXEC-03` | 随时中止任务与主人优先控制 | `[TODO]` | `contract-events`, `design-engine`, `design-daemon`, `design-approval` | - | 目标架构已定稿，待按新架构实现与验收 |
 | `REQ-EXEC-04` | 长对话自动压缩延续与超限保护 | `[TODO]` | `design-context`, `design-memory`, `design-engine`, `design-storage`, `design-daemon` | - | 目标架构已定稿，待按新架构实现与验收 |
 
 ## 模型接入与配置管理（0 / 2）
@@ -60,9 +60,9 @@ rule: 仅在需求开始、受阻或全部验收标准达成时更新对应 REQ 
 
 | REQ ID | 需求名称 | 状态 | 关联设计 | 完成日期 | 阻塞 / 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-COLLAB-01` | 多 Agent 群聊房间与分视角共享上下文 | `[TODO]` | `design-engine`, `design-context`, `design-channel`, `design-memory`, `design-config` | - | 目标架构已定稿，待按新架构实现与验收 |
-| `REQ-COLLAB-02` | 自然轮流发言、自主接力与防循环护栏 | `[TODO]` | `design-engine`, `design-daemon`, `design-channel` | - | 目标架构已定稿，待按新架构实现与验收 |
-| `REQ-COLLAB-03` | 私聊轻量同步只读专项咨询（`ask_agent`） | `[TODO]` | `design-engine`, `design-tools`, `design-toolcore`, `contract-history-jsonl` | - | 目标架构已定稿，待按新架构实现与验收 |
+| `REQ-COLLAB-01` | 独立进程群聊协作与被动旁听完整上下文 | `[TODO]` | `design-engine`, `design-context`, `design-channel`, `design-memory`, `design-config` | - | 目标架构已定稿，待按新架构实现与验收 |
+| `REQ-COLLAB-02` | 自然接力、人类优先防循环护栏与静默退出 | `[TODO]` | `design-engine`, `design-daemon`, `design-channel` | - | 目标架构已定稿，待按新架构实现与验收 |
+| `REQ-COLLAB-03` | 进程内轻量同步只读专项咨询（`ask_agent`） | `[TODO]` | `design-engine`, `design-tools`, `design-toolcore`, `contract-history-jsonl` | - | 目标架构已定稿，待按新架构实现与验收 |
 
 ## 历史轨迹、恢复与可观测性（0 / 3）
 

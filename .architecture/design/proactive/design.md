@@ -24,7 +24,7 @@ read_when: 修改 5 段 Cron 解析、过期一次性任务收敛、隔离定时
 ### 构造与装配依赖
 
 - `NewScheduler(db *sqlite.DB, cfg ProactiveConfig, hooks DispatchHooks) *Scheduler`
-  - 注入依赖：`*sqlite.DB`（读取/推进 `schedules` 与读写 `kv_state`）、`ProactiveConfig`（时区、`missedOnceTtlMinutes`、默认开启的 `HeartbeatConfig`）、`DispatchHooks`（`RunJob` 与 `RunHeartbeat` 最小回调）。
+  - 注入依赖：`*sqlite.Database`（读取/推进 `schedules` 与读写 `daemon_state`）、`ProactiveConfig`（时区、`missedOnceTTLMinutes`、默认开启的 `HeartbeatConfig`）、`DispatchHooks`（`RunJob` 与 `RunHeartbeat` 最小回调）。
 
 ### 方法清单
 
@@ -32,7 +32,7 @@ read_when: 修改 5 段 Cron 解析、过期一次性任务收敛、隔离定时
 | --- | --- | --- |
 | `Scheduler` | `Start(ctx context.Context)` | 启动定时任务唤醒协程与主动关怀心跳协程，响应 `ctx` 取消优雅退出 |
 | `Scheduler` | `NotifySchedulesChanged()` | 非阻塞信号通知调度协程重算最近 `next_run_at` 定时器（创建/删除定时任务后调用） |
-| `Scheduler` | `TouchUserChat(ctx context.Context, at time.Time)` | 主人在私聊发消息时刷新 `kv_state["last_user_chat_at"]`，重置静默计时 |
+| `Scheduler` | `TouchUserChat(ctx context.Context, at time.Time)` | 主人在私聊发消息时刷新 `daemon_state["last_user_chat_at"]`，重置静默计时 |
 | `Scheduler` | `UpdateConfig(cfg ProactiveConfig)` | `/reload` 热重载时区、免打扰时段、双冷却阈值与日上限并即时生效 |
 
 ## 3. 依赖契约

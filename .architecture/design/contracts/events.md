@@ -4,31 +4,31 @@ layer: contract
 access: read-only
 covers: [REQ-EXEC-01, REQ-EXEC-02, REQ-EXEC-03, REQ-TOOL-03, REQ-COLLAB-01, REQ-COLLAB-02]
 depends: [contract-error-protocol]
-read_when: 任意生产、转换或消费底层模型 SSE 流事件，或引擎向守护层与消息渠道推送的 6 种核心 StreamEvent 时必读。
+read_when: 生产或消费底层模型流事件（provider -> modelcall）与核心运行流事件（engine -> daemon/channel）时必读。
 ---
 
-# 事件协议契约（`events`）
+# 双层运行事件契约（`events`）
 
-本契约定义 Praxis 内外两层精简事件协议：
-1. **底层协议流事件（`provider.ProviderEvent`）**：三大模型协议（`openai_chat` / `openai_responses` / `anthropic`）解码后的内部 SSE 事件，仅在 `provider -> modelcall` 之间流转；
-2. **核心运行流事件（`core.StreamEvent`）**：由 `engine` 在运行期向 `daemon` 与通道投影发射的 **6 种统一业务事件**，自带 `RoomID`、`RunID`、`AgentID` 与 `Turn` 坐标，天然支持私聊流式与群聊多 Agent 发言路由。
+系统严格区分两层事件模型，绝不混用：
+1. **内部模型协议流事件（`provider.StreamEvent`）**：仅供 `provider -> modelcall` 传输，封装底层模型流碎片与同源协议推理续传状态（`ReasoningState`）。
+2. **核心运行流事件（`core.StreamEvent`）**：由 `engine` 在运行期向 `daemon` 与通道投影发射的 **6 种统一业务事件**，自带 `RoomID`、`RunID`、`AgentID`、`Speaker` 与 `Turn` 坐标，统一驱动私聊与群聊流式回复、工具进展、审批提示与终态收尾。
 
 ---
 
 ## 1. 适用边界与不变量
 
-- **生产方**：`provider` 生产 `ProviderEvent`；`engine`（`Room` / `RunLoop` / `FloorController`）生产 `core.StreamEvent`。
-- **消费方**：`modelcall` 消费 `ProviderEvent` 并保序组装完整响应；`daemon` 消费 `core.StreamEvent` 并驱动 `channel`（C2C 流式节流器、群聊分 Agent 发送、审批提示与终态收尾）。
+- **生产方**：`provider` 生产内部模型流事件；`engine`（`Room` / `RunLoop`）生产 `core.StreamEvent`。
+- **消费方**：`modelcall` 消费协议流事件并保序组装完整响应；`daemon` 消费 `core.StreamEvent` 并驱动 `channel`（Telegram 私聊/群聊 `ThrottledStream`、QQ C2C `ThrottledStream` 或群完整发送、审批提示与终态收尾）。
 - **核心不变量**：
-  1. **每条核心事件自带 Agent 身份**：所有 `core.StreamEvent` 必填 `RoomID`、`RunID`、`AgentID`，确保多 Agent 群聊房间里通道层可精确按 `AgentID` 匹配对应 QQ 机器人头像或角色署名。
-  2. **敏感信息零泄漏**：事件严禁携带 `SystemPrompt`、API Key、`reasoningState` 密文或原始 `Cause.Error()`；失败信息统一使用遵循 `contract-error-protocol` 的脱敏 `*core.AppError` / `ErrorSummary`。
-  3. **背压与排空闭合**：`provider.Stream` 使用有界缓冲通道（默认 16）与单帧/总响应上限（8 MiB）及读空闲超时；`complete` 与 `error` 互斥且至多发送一次，之后关闭通道；调用方提前中止必须取消 `ctx` 并排空通道直至关闭。
+  1. **每条核心事件自带房间与 Agent 坐标**：所有 `core.StreamEvent` 必填 `RoomID`、`RunID`、`AgentID`，确保多房间并发运行期间流式状态与审批提示精准路由。
+  2. **敏感信息零泄漏**：事件严禁携带 `SystemPrompt`、API Key、`reasoningState` 密文或原始 `Cause.Error()`；失败信息统一使用遵循 `contract-error-protocol` 的脱敏 `ErrText`。
+  3. **背压与排空闭合**：`provider.Stream` 使用有界缓冲通道与单帧/总响应上限（8 MiB）及读空闲超时；`complete` 与 `error` 互斥且至多发送一次，之后关闭通道；调用方提前中止必须取消 `ctx` 并排空通道直至关闭。
   4. **单次 Run 唯一终态**：每个 `RunID` 启动后有且仅有一次 `EventRunFinished` 收尾（`completed` | `interrupted` | `failed`），确保通道流式状态必然闭合，不永久悬停。
-  5. **审批提示顺序屏障**：`daemon` 收到 `EventApprovalNeeded` 并将审批提示**成功发送至聊天渠道后**，才向 `approval.Gate` 标记提示已送达屏障，防止用户此前预发的消息被误判为审批响应。
+  5. **审批提示顺序屏障**：`daemon` 收到 `EventApprovalRequired` 并将审批提示**成功发送至聊天渠道后**，才向 `approval.Gate` 标记提示已送达屏障，防止用户此前预发的消息被误判为审批响应。
 
 ---
 
-## 2. 第一层：内部模型协议流事件（`provider.ProviderEvent`）
+## 2. 第一层：内部模型协议流事件（`provider`）
 
 仅供 `provider -> modelcall` 内部使用：
 
@@ -52,55 +52,56 @@ read_when: 任意生产、转换或消费底层模型 SSE 流事件，或引擎�
 type StreamEventKind string
 
 const (
-	EventTextDelta      StreamEventKind = "text_delta"
-	EventThinkingDelta  StreamEventKind = "thinking_delta"
-	EventToolProgress   StreamEventKind = "tool_progress"
-	EventApprovalNeeded StreamEventKind = "approval_needed"
-	EventFloorChanged   StreamEventKind = "floor_changed"
-	EventRunFinished    StreamEventKind = "run_finished"
+	EventTurnStarted      StreamEventKind = "turn_started"
+	EventTextDelta        StreamEventKind = "text_delta"
+	EventThinkingDelta    StreamEventKind = "thinking_delta"
+	EventToolState        StreamEventKind = "tool_state"
+	EventApprovalRequired StreamEventKind = "approval_required"
+	EventRunFinished      StreamEventKind = "run_finished"
 )
 
 type StreamEvent struct {
-	Kind     StreamEventKind
-	RoomID   string
-	RunID    string
-	AgentID  string
-	Turn     int
-	Text     string            // EventTextDelta / EventThinkingDelta / EventRunFinished(FinalText)
-	Tool     *ToolProgress     // EventToolProgress
-	Approval *ApprovalPrompt   // EventApprovalNeeded
-	Floor    *FloorTransition  // EventFloorChanged
-	Summary  *RunFinishSummary // EventRunFinished
+	Kind     StreamEventKind  `json:"kind"`
+	RoomID   string           `json:"roomId"`
+	RunID    string           `json:"runId"`
+	AgentID  string           `json:"agentId"`
+	Speaker  string           `json:"speaker,omitempty"`
+	Turn     int              `json:"turn,omitempty"`
+	Text     string           `json:"text,omitempty"`
+	CallID   string           `json:"callId,omitempty"`
+	ToolName string           `json:"toolName,omitempty"`
+	ToolStep string           `json:"toolStep,omitempty"`
+	ToolOK   bool             `json:"toolOk,omitempty"`
+	Approval *PendingApproval `json:"approval,omitempty"`
+	Outcome  string           `json:"outcome,omitempty"`
+	ErrText  string           `json:"err,omitempty"`
+	At       time.Time        `json:"at"`
 }
 ```
 
 ### 3.2 6 种变体语义表
 
-| 变体 `Kind` | 载荷结构 | 触发时机与消费行为 |
+| 变体 `Kind` | 有效字段 | 触发时机与消费行为 |
 | --- | --- | --- |
-| `text_delta` | `Text: string` | 助手正文增量到达。C2C 模式喂给流式节流器实时刷新；群聊模式在通道侧按回合累积并在回合结束时作为完整消息发送。 |
-| `thinking_delta` | `Text: string` | 思考过程增量到达。本地控制台可按需展示，QQ 等外部聊天默认静默不刷屏；不回传模型。 |
-| `tool_progress` | `ToolProgress{Phase, CallID, ToolName, Summary, OK, DurationMs}` | `Phase` 为 `"declared"`（模型声明调用）、`"started"`（通过审批开始执行）或 `"finished"`（单工具执行完毕）。用于向用户展示简洁工具状态（如“正在读取文件…”）。 |
-| `approval_needed` | `ApprovalPrompt{ApprovalID, CallID, ToolName, Preview, RiskNote, TimeoutSec}` | 高危工具进入人工等待态。`ApprovalID` 为 2-4 位短码，`Preview` 为冻结命令/修改全文，`RiskNote` 为可选 AI 风险提示。渠道立即向主人推送并提示显式 `/y` / `/n`（群聊提示 `@我 /y`）。 |
-| `floor_changed` | `FloorTransition{FromAgent, ToAgent, Reason, Hop}` | 群聊多 Agent 房间发生发言权切换（如 `mention_queue`、`handoff`、`freeform`）时触发。供日志追踪、控制台提示与通道切换发送机器人。 |
-| `run_finished` | `RunFinishSummary{Outcome, FinalText, Turns, ToolCalls, DurationMs, Usage, Err}` | 单次 Agent Run 终态落盘后发射（`Outcome`: `"completed"` / `"interrupted"` / `"failed"`）。闭合 C2C 流式气泡、发送群聊最终文本（若未发）或输出脱敏 `Err.UserMessage`。 |
+| `turn_started` | `Turn` | 单次 ReAct 迭代轮次启动时发射，用于重置当轮流式文本累积或通知终端新回合开始。 |
+| `text_delta` | `Text` | 助手正文增量到达。Telegram 私聊与群聊以及 QQ 私聊喂给 `ThrottledStream` 实时原地刷新；不支持流式的目标按回合累积并在结束时发送。群聊 `[PASS]` 前缀由引擎流过滤器抑制，确认静默时不向外发射。 |
+| `thinking_delta` | `Text` | 思考过程增量到达。本地控制台可按需展示，Telegram/QQ 外部聊天默认静默不刷屏；不回传模型。 |
+| `tool_state` | `CallID`, `ToolName`, `ToolStep`, `ToolOK`, `Text` | 工具阶段推进（如 `"declared"` / `"started"` / `"finished"`），向用户展示简洁工具进展。 |
+| `approval_required` | `Approval *PendingApproval` | 高危工具进入人工等待态。`PendingApproval` 携带短码、工具名、冻结参数预览与超时秒数；渠道立即向主人推送并提示显式 `/y` / `/n`（仅接受主人本人裁决）。 |
+| `run_finished` | `Outcome`, `Text`, `ErrText` | 单次 Run 终态落盘后发射（`Outcome`: `"completed"` / `"interrupted"` / `"failed"`）。闭合流式气泡、发送未流出的最终文本（`[PASS]` 静默除外）或输出脱敏 `ErrText`。 |
 
 ---
 
 ## 4. 最小合法样例
 
-**私聊单轮带工具审批与完成的事件序列**：
+**带工具审批与流式完成的事件序列**：
 
 ```json
-{"kind":"tool_progress","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":1,"tool":{"phase":"declared","callId":"call_1","toolName":"shell","summary":"go build ./..."}}
-{"kind":"approval_needed","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":1,"approval":{"approvalId":"a3","callId":"call_1","toolName":"shell","preview":"workdir: /repo\nscript: go build ./...","timeoutSec":300}}
-{"kind":"tool_progress","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":1,"tool":{"phase":"finished","callId":"call_1","toolName":"shell","ok":true,"durationMs":842}}
-{"kind":"text_delta","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":2,"text":"构建已通过，没有报错。"}
-{"kind":"run_finished","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":2,"summary":{"outcome":"completed","finalText":"构建已通过，没有报错。","turns":2,"toolCalls":1,"durationMs":3420,"usage":{"in":1240,"out":38,"cacheRead":960}}}
-```
-
-**群聊房间发言权交接事件**：
-
-```json
-{"kind":"floor_changed","roomId":"room_dev","runId":"run_01k","agentId":"coder","turn":0,"floor":{"fromAgent":"architect","toAgent":"coder","reason":"handoff","hop":2}}
+{"kind":"turn_started","roomId":"c2c-main","runId":"run_01j","agentId":"primary","speaker":"Praxis","turn":1,"at":"2026-12-20T01:00:00.000Z"}
+{"kind":"tool_state","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":1,"callId":"call_1","toolName":"shell","toolStep":"declared","text":"go build ./...","at":"2026-12-20T01:00:00.200Z"}
+{"kind":"approval_required","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":1,"approval":{"shortId":"a3","callId":"call_1","toolName":"shell","preview":"workdir: /repo\nscript: go build ./..."},"at":"2026-12-20T01:00:00.250Z"}
+{"kind":"tool_state","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":1,"callId":"call_1","toolName":"shell","toolStep":"finished","toolOk":true,"at":"2026-12-20T01:00:02.100Z"}
+{"kind":"turn_started","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":2,"at":"2026-12-20T01:00:02.120Z"}
+{"kind":"text_delta","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":2,"text":"构建已通过，没有报错。","at":"2026-12-20T01:00:02.800Z"}
+{"kind":"run_finished","roomId":"c2c-main","runId":"run_01j","agentId":"primary","turn":2,"outcome":"completed","text":"构建已通过，没有报错。","at":"2026-12-20T01:00:02.850Z"}
 ```
